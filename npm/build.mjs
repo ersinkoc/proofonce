@@ -125,5 +125,5 @@ function readdirSafe(path) {
 
 const [what, binary] = process.argv.slice(2);
 if (what === "cli") buildCli();
-else if (what in targets && binary) buildTarget(what, binary);
+else if (Object.hasOwn(targets, what) && binary) buildTarget(what, binary);
 else throw new Error(`usage: build.mjs cli | <${Object.keys(targets).join("|")}> <binary>`);

@@ -6,7 +6,7 @@ use proofonce::verify::{Report, Verdict, verify};
 use proofonce::{front, repair};
 
 const HEAD: &str =
-    "import { type int, requires, ensures, assert, isInt, idiv } from \"./proofonce.ts\";\n";
+    "import { type int, requires, ensures, assert, invariant, decreases, isInt, idiv } from \"./proofonce.ts\";\n";
 
 fn reports(code: &str) -> Vec<Report> {
     let p = front::parse(&format!("{HEAD}{code}")).unwrap_or_else(|d| panic!("{d:?}"));
@@ -101,7 +101,7 @@ fn caller_relies_on_the_contract_only() {
     let code = "function g(a: int): int { ensures(r => r >= 0); return Math.abs(a); }
         function f(a: int): int { ensures(r => r === 5); return g(5); }";
     let r = reports(code).pop().unwrap();
-    assert!(matches!(r.problems[0].verdict, Verdict::WeakCallee(_)), "{r:?}");
+    assert!(matches!(r.problems[0].verdict, Verdict::Suspect { survived: true, .. }), "{r:?}");
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn hints_at_weak_contracts_and_dead_branches() {
 #[test]
 fn refuses_what_it_cannot_model() {
     for (code, part) in [
-        ("function f(a: int): int { requires(a > 0); while (true) {} }", "loops"),
+        ("function f(a: int): int { requires(a > 0); while (true) {} }", "decreases"),
         ("function f(a: int): int { ensures(r => false); return f(a); }", "recursion"),
         ("function f(a: number): int { requires(true); return 1; }", "`number`"),
         ("function f(a: int): int { requires(true); return a / 2; }", "`/`"),
@@ -184,6 +184,18 @@ fn repairs_an_off_by_one() {
     );
     assert_eq!(r.body[0].edit.text, "items + size - 1");
     assert!(!r.ambiguous);
+}
+
+#[test]
+fn does_not_edit_code_that_was_not_seen_failing() {
+    // Only the invariant is too weak; `return 0` would be provable but wrong.
+    let r = repaired(
+        "function f(n: int): int { requires(n >= 1 && n <= 1000); ensures(r => r < n);
+        let x = 0; let i = 0;
+        while (i < n) { invariant(() => i >= 0 && i <= n); decreases(() => n - i); x = i; i++; }
+        return x; }",
+    );
+    assert!(r.body.is_empty() && r.requires.is_none(), "{r:?}");
 }
 
 #[test]

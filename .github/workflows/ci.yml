@@ -35,7 +35,7 @@ jobs:
           key: proofs-${{ github.sha }}
           restore-keys: proofs-
       - run: cargo test --locked
-      - run: cargo run --locked -- examples/discount.ts
+      - run: cargo run --locked -- examples/discount.ts examples/loops.ts
       - uses: actions/cache/save@v6
         if: github.ref == 'refs/heads/main'
         with:

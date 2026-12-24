@@ -1,7 +1,7 @@
 //! Random programs. "Proved" must survive execution, and execution must agree
 //! with a real JavaScript engine.
 
-use proofonce::ast::{Program, Ty};
+use proofonce::ast::{Program, Stmt, Ty};
 use proofonce::interp::{self, Stop};
 use proofonce::smt::Smt;
 use proofonce::verify::{Verdict, verify};
@@ -85,22 +85,78 @@ fn function(r: &mut Rng, name: &str) -> String {
     s
 }
 
-fn head(path: &str) -> String {
-    format!("import {{ type int, requires, ensures, idiv }} from \"{path}\";\n")
+/// A counting loop with an invariant that is sometimes right.
+fn looping(r: &mut Rng, name: &str) -> String {
+    let vars = ["a", "b", "x", "i"];
+    let update = match r.below(8) {
+        0 => "x += 1;".to_string(),
+        1 => "x += i;".to_string(),
+        2 => "x = Math.max(x, i);".to_string(),
+        3 => format!("if ({}) x++;", cond(r, &vars, 1)),
+        4 => "x -= 1;".to_string(),
+        5 => format!("if ({}) return {};", cond(r, &vars, 1), int(r, &vars, 1)),
+        6 => "if (x > 50) { x = 0; } else { x += 2; }".to_string(),
+        _ => format!("x = {};", int(r, &vars, 1)),
+    };
+    let start = r.pick(&["0", "a", "Math.abs(a)", "b"]);
+    let count = r.pick(&["i >= 0 && i <= b", "i >= 0 && i <= b", "i >= 0 && i <= b", "i <= b", "i >= 0"]);
+    let inv = r.pick(&["x >= 0", "x >= a", "x === a + i", "x === i", "x <= 2000", "x >= i", "x <= 100 + i * i", "x >= -2000 && x <= 2000"]);
+    let measure = r.pick(&["b - i", "b - i", "b - i", "b", "100 - i", "x"]);
+    let ens = r.pick(&["r >= 0", "r >= a", "r === a + b", "r === b", "r <= 5000", "true", "r >= b"]);
+    format!(
+        "export function {name}(a: int, b: int): int {{
+  requires(Math.abs(a) <= 100 && b >= 0 && b <= 60);
+  ensures(r => {ens});
+  let x = {start};
+  let i = 0;
+  while (i < b) {{
+    invariant(() => {count});
+    invariant(() => {inv});
+    decreases(() => {measure});
+    {update}
+    i += {};
+  }}
+  return {};
+}}\n",
+        r.pick(&["1", "1", "1", "2"]),
+        r.pick(&["x", "x", "i", "Math.abs(x)"]),
+    )
 }
 
-fn soundness(seed: u64, count: usize) {
+/// Drops the invariants, so that wrong ones do not hide what the loop computes.
+fn strip(stmts: &mut [Stmt]) {
+    for s in stmts {
+        match s {
+            Stmt::While(w) => {
+                w.invariants.clear();
+                strip(&mut w.body);
+            }
+            Stmt::Block(b) => strip(b),
+            Stmt::If(_, t, e, _) => {
+                strip(t);
+                strip(e.as_deref_mut().unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn head(path: &str) -> String {
+    format!("import {{ type int, requires, ensures, invariant, decreases, idiv }} from \"{path}\";\n")
+}
+
+fn soundness(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
     let mut r = Rng(seed);
     let mut smt = Smt::new(None);
     let (mut proved, mut refuted, mut other) = (0, 0, 0);
     for n in 0..count {
-        let src = head("./proofonce.ts") + &function(&mut r, "f");
+        let src = head("./proofonce.ts") + &make(&mut r, "f");
         let p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
         // `verify` itself panics if a counterexample does not replay.
         let report = verify(&p, 0, &mut smt);
         let failing = interp::samples(&p, 0, 2000)
             .into_iter()
-            .find(|a| matches!(interp::run(&p, 0, a), Err(Stop::Fail(..))));
+            .find(|a| matches!(interp::run(&p, 0, a, 1000), Err(Stop::Fail(..))));
         if report.ok() {
             proved += 1;
             assert_eq!(failing, None, "#{n}: proved, but it fails\n{src}");
@@ -117,24 +173,33 @@ fn soundness(seed: u64, count: usize) {
 // Separate tests, so that the harness runs them in parallel.
 #[test]
 fn proofs_survive_execution_1() {
-    soundness(1, 60);
+    soundness(1, 60, function);
 }
 #[test]
 fn proofs_survive_execution_2() {
-    soundness(22, 60);
+    soundness(22, 60, function);
 }
 #[test]
 fn proofs_survive_execution_3() {
-    soundness(333, 60);
+    soundness(333, 60, function);
 }
 #[test]
 fn proofs_survive_execution_4() {
-    soundness(4444, 60);
+    soundness(4444, 60, function);
+}
+
+#[test]
+fn loop_proofs_survive_execution_1() {
+    soundness(5, 150, looping);
+}
+#[test]
+fn loop_proofs_survive_execution_2() {
+    soundness(66, 150, looping);
 }
 
 /// The function's result with its postcondition ignored.
 fn value(p: &Program, i: usize, args: &[i128]) -> Option<i128> {
-    interp::run(p, i, args).ok()
+    interp::run(p, i, args, 1000).ok()
 }
 
 #[test]
@@ -144,10 +209,14 @@ fn interpreter_agrees_with_node() {
     for i in 0..300 {
         src += &function(&mut r, &format!("f{i}"));
     }
+    for i in 300..450 {
+        src += &looping(&mut r, &format!("f{i}"));
+    }
     let mut p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}"));
     for f in &mut p.funcs {
         assert_eq!(f.ret, Ty::Int);
         f.ensures.clear();
+        strip(&mut f.body);
     }
     let (mut calls, mut want) = (String::new(), vec![]);
     for i in 0..p.funcs.len() {
@@ -173,9 +242,10 @@ fn interpreter_agrees_with_node() {
     let text = String::from_utf8(out.stdout).unwrap();
     let got: Vec<_> = text.lines().collect();
     assert_eq!(got.len(), want.len());
-    assert!(want.len() > 10_000, "only {} comparisons", want.len());
+    let loops = want.iter().filter(|w| w.0 >= 300).count();
+    assert!(want.len() - loops > 10_000 && loops > 5_000, "only {} comparisons, {loops} with loops", want.len());
     for ((i, args, v), g) in want.iter().zip(got) {
         assert_eq!(&v.to_string(), g, "f{i}{args:?}");
     }
-    println!("{} calls agree", want.len());
+    println!("{} calls agree, {loops} with loops", want.len());
 }

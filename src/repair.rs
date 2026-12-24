@@ -5,7 +5,7 @@
 
 use crate::ast::*;
 use crate::front;
-use crate::interp::{self, Value};
+use crate::interp::{self, QUICK, Stop, Value};
 use crate::smt::Smt;
 use crate::verify::{self, Report, Verdict};
 use std::time::{Duration, Instant};
@@ -48,8 +48,13 @@ pub struct Repairs {
 pub fn repair(src: &str, prog: &Program, index: usize, report: &Report, smt: &mut Smt) -> Repairs {
     let f = &prog.funcs[index];
     let deadline = Instant::now() + BUDGET;
-    let samples = interp::samples(prog, index, 400);
-    let before: Vec<_> = samples.iter().map(|a| interp::run(prog, index, a).ok()).collect();
+    // Inputs that run into the iteration limit say nothing about a candidate.
+    let (samples, before): (Vec<_>, Vec<_>) = interp::samples(prog, index, 400)
+        .into_iter()
+        .map(|a| (interp::run(prog, index, &a, QUICK), a))
+        .filter(|(r, _)| matches!(r, Ok(_) | Err(Stop::Fail(..))))
+        .map(|(r, a)| (a, r.ok()))
+        .unzip();
     let bad: Vec<_> = report
         .problems
         .iter()
@@ -60,19 +65,25 @@ pub fn repair(src: &str, prog: &Program, index: usize, report: &Report, smt: &mu
         .collect();
 
     let mut out = Repairs::default();
+    // Without a failure that really happens the code may well be right, and the
+    // thing to change is an invariant or another function's contract.
+    if bad.is_empty() {
+        return out;
+    }
     for edit in body_edits(src, f) {
         if out.body.len() == KEEP || Instant::now() > deadline {
             break;
         }
         let Ok(new) = front::parse(&edit.apply(src)) else { continue };
         // Running is far cheaper than proving, so filter with it first.
-        if bad.iter().any(|a| interp::run(&new, index, a).is_err()) {
+        if bad.iter().any(|a| interp::run(&new, index, a, interp::PATIENT).is_err()) {
             continue;
         }
-        let outputs: Vec<_> = samples.iter().map(|a| interp::run(&new, index, a).ok()).collect();
-        if outputs.contains(&None) || !verify::holds(&new, index, smt) {
+        let runs: Vec<_> = samples.iter().map(|a| interp::run(&new, index, a, QUICK)).collect();
+        if runs.iter().any(|r| matches!(r, Err(Stop::Fail(..)))) || !verify::holds(&new, index, smt) {
             continue;
         }
+        let outputs: Vec<_> = runs.into_iter().map(Result::ok).collect();
         let was_ok = before.iter().filter(|o| o.is_some()).count();
         let same = before.iter().zip(&outputs).filter(|(a, b)| a.is_some() && a == b).count();
         if !out.body.iter().any(|x| x.outputs == outputs) {
@@ -230,6 +241,7 @@ fn conditions_and_returns<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr, boo
                 conditions_and_returns(e.as_deref().unwrap_or_default(), f);
             }
             Stmt::Block(b) => conditions_and_returns(b, f),
+            Stmt::While(w) => conditions_and_returns(&w.body, f),
             _ => {}
         }
     }
@@ -271,14 +283,14 @@ fn precondition(
         let Ok(new) = front::parse(&edit.apply(src)) else { return None };
         let allowed = working
             .iter()
-            .filter(|a| interp::run(&new, index, a) != Err(interp::Stop::Precondition))
+            .filter(|a| interp::run(&new, index, a, QUICK) != Err(Stop::Precondition))
             .count();
         if allowed * 3 < working.len() * 2 {
             continue;
         }
         let broken = interp::samples(&new, index, 200)
             .iter()
-            .any(|a| matches!(interp::run(&new, index, a), Err(interp::Stop::Fail(..))));
+            .any(|a| matches!(interp::run(&new, index, a, QUICK), Err(Stop::Fail(..))));
         if broken || !verify::holds(&new, index, smt) {
             continue;
         }

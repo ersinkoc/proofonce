@@ -69,12 +69,39 @@ Exit codes: `0` everything proved, `1` something is not proved, `2` a file could
 | `requires(cond)` | Must hold when the function is called | Checked, because unverified code may call in |
 | `ensures(r => cond)` | Holds for the returned value `r` | Does nothing |
 | `assert(cond)` | Holds at this point | Does nothing |
+| `invariant(() => cond)` | Holds whenever the loop condition is evaluated | Does nothing |
+| `decreases(() => n)` | Shrinks in every iteration and never drops below zero, so the loop ends | Does nothing |
 | `isInt(x, ...)` | `x` is a safe integer; use it inside `requires` | Checked |
 | `idiv(a, b)` | Integer division, truncating toward zero | Computes the result |
 
 Without being asked, proofonce also proves that nothing divides by zero, that arithmetic stays within ±(2^53 - 1), that every `throw` is unreachable, and that every path returns.
 
 It warns about branches no input can reach, and about weak contracts: if a body of just `return 0` would pass too, the contract does not say much.
+
+### Loops
+
+A loop can run any number of times, so proofonce proves one arbitrary iteration instead. You say what stays true between iterations and which number shrinks. Both go first in the loop body, and `decreases` is mandatory: a loop that never ends would "prove" anything.
+
+```ts
+export function sumTo(n: int): int {
+  requires(n >= 0 && n <= 1_000_000);
+  ensures(r => 2 * r === n * (n + 1));
+
+  let total = 0;
+  let i = 0;
+  while (i < n) {
+    invariant(() => i >= 0 && i <= n);
+    invariant(() => 2 * total === i * (i + 1));
+    decreases(() => n - i);
+
+    i += 1;
+    total += i;
+  }
+  return total;
+}
+```
+
+If the code is right but an invariant says too little, proofonce tells you so and shows the situation the invariants fail to rule out, instead of calling it a bug. It never edits code that it has not seen failing.
 
 ## Why "once"
 
@@ -93,12 +120,12 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 - Top-level `function` declarations and `const f = (...) => { ... }`
 - `int` and `boolean` parameters, results and locals
-- `let`, `const`, assignment, `if`, `return`, `throw`
+- `let`, `const`, assignment, `if`, `while`, `return`, `throw`
 - `+ - * %`, comparisons, `&& || !`, `?:`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
 - Calls to other contracted functions in the same file
 
-Not yet: loops, arrays, objects, strings, fractions, recursion, and calls across files.
+Not yet: `for`, `break` and `continue`, arrays, objects, strings, fractions, recursion, and calls across files.
 
 ## What "proved" rests on
 

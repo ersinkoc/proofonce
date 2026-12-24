@@ -2,6 +2,7 @@
 //! counterexamples and to compare repair candidates; it never proves anything.
 
 use crate::ast::*;
+use std::cell::Cell;
 
 /// Integers are `i128`; booleans are 0 and 1.
 pub type Value = i128;
@@ -13,6 +14,8 @@ pub enum Stop {
     Precondition,
     /// A contract computed something beyond `i128`; no conclusion possible.
     TooBig,
+    /// The loops ran longer than allowed; no conclusion possible.
+    TooLong,
 }
 
 type Res<T> = Result<T, Stop>;
@@ -25,55 +28,75 @@ enum Mode {
     Spec,
 }
 
+/// Loop iterations allowed when trying many inputs.
+pub const QUICK: u32 = 300;
+/// Loop iterations allowed for one input that matters.
+pub const PATIENT: u32 = 1_000_000;
+
+struct Machine<'p> {
+    prog: &'p Program,
+    /// Loop iterations left, shared with every function called.
+    fuel: Cell<u32>,
+}
+
 /// Runs `func` and checks its contract on the way in and out.
-pub fn run(prog: &Program, func: usize, args: &[Value]) -> Res<Value> {
-    let f = &prog.funcs[func];
+pub fn run(prog: &Program, func: usize, args: &[Value], iterations: u32) -> Res<Value> {
+    enter(&Machine { prog, fuel: Cell::new(iterations) }, func, args)
+}
+
+fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Value> {
+    let f = &m.prog.funcs[func];
     let mut env = vec![0; f.vars.len()];
     for (&p, &a) in f.params.iter().zip(args) {
         env[p] = a;
     }
     for r in &f.requires {
-        if eval(prog, r, &env, Mode::Spec)? == 0 {
+        if eval(m, r, &env, Mode::Spec)? == 0 {
             return Err(Stop::Precondition);
         }
     }
     let end = Span::new(f.body_end, f.body_end + 1);
-    let (v, at) = exec(prog, &f.body, &mut env)?.ok_or(Stop::Fail(Fail::MissingReturn, end))?;
+    let (v, at) = exec(m, &f.body, &mut env)?.ok_or(Stop::Fail(Fail::MissingReturn, end))?;
     for (i, e) in f.ensures.iter().enumerate() {
         env[e.result] = v;
-        if eval(prog, &e.pred, &env, Mode::Spec)? == 0 {
+        if eval(m, &e.pred, &env, Mode::Spec)? == 0 {
             return Err(Stop::Fail(Fail::Ensures(i), at));
         }
     }
     Ok(v)
 }
 
-fn exec(prog: &Program, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Option<(Value, Span)>> {
+fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Option<(Value, Span)>> {
     for s in stmts {
         match s {
-            Stmt::Set(v, e) => env[*v] = eval(prog, e, env, Mode::Code)?,
+            Stmt::Set(v, e) => env[*v] = eval(m, e, env, Mode::Code)?,
             Stmt::If(c, t, e, _) => {
-                let taken = if eval(prog, c, env, Mode::Code)? != 0 {
+                let taken = if eval(m, c, env, Mode::Code)? != 0 {
                     Some(t)
                 } else {
                     e.as_ref()
                 };
                 if let Some(b) = taken
-                    && let Some(r) = exec(prog, b, env)?
+                    && let Some(r) = exec(m, b, env)?
                 {
                     return Ok(Some(r));
                 }
             }
             Stmt::Block(b) => {
-                if let Some(r) = exec(prog, b, env)? {
+                if let Some(r) = exec(m, b, env)? {
                     return Ok(Some(r));
                 }
             }
-            Stmt::Return(e) => return Ok(Some((eval(prog, e, env, Mode::Code)?, e.span))),
+            Stmt::Return(e) => return Ok(Some((eval(m, e, env, Mode::Code)?, e.span))),
             Stmt::Throw(span) => return Err(Stop::Fail(Fail::Throw, *span)),
             Stmt::Assert(e) => {
-                if eval(prog, e, env, Mode::Spec)? == 0 {
+                if eval(m, e, env, Mode::Spec)? == 0 {
                     return Err(Stop::Fail(Fail::Assert, e.span));
+                }
+            }
+            Stmt::While(w) => {
+                if let Some(r) = run_loop(m, w, env)? {
+                    return Ok(Some(r));
                 }
             }
         }
@@ -81,8 +104,36 @@ fn exec(prog: &Program, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Option<(Val
     Ok(None)
 }
 
-fn eval(prog: &Program, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
-    let ev = |e: &Expr| eval(prog, e, env, mode);
+/// Checks the annotations in the same places and order as the proof does.
+fn run_loop(m: &Machine, w: &While, env: &mut Vec<Value>) -> Res<Option<(Value, Span)>> {
+    let invariants = |env: &[Value], fail| {
+        for i in &w.invariants {
+            if eval(m, i, env, Mode::Spec)? == 0 {
+                return Err(Stop::Fail(fail, i.span));
+            }
+        }
+        Ok(())
+    };
+    invariants(env, Fail::InvariantInit)?;
+    while eval(m, &w.cond, env, Mode::Code)? != 0 {
+        let before = eval(m, &w.decreases, env, Mode::Spec)?;
+        if before < 0 {
+            return Err(Stop::Fail(Fail::DecreasesNegative, w.decreases.span));
+        }
+        m.fuel.set(m.fuel.get().checked_sub(1).ok_or(Stop::TooLong)?);
+        if let Some(r) = exec(m, &w.body, env)? {
+            return Ok(Some(r));
+        }
+        invariants(env, Fail::InvariantStep)?;
+        if eval(m, &w.decreases, env, Mode::Spec)? >= before {
+            return Err(Stop::Fail(Fail::DecreasesStep, w.decreases.span));
+        }
+    }
+    Ok(None)
+}
+
+fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
+    let ev = |e: &Expr| eval(m, e, env, mode);
     Ok(match &e.kind {
         Kind::Int(n) => *n as Value,
         Kind::Bool(b) => *b as Value,
@@ -166,22 +217,22 @@ fn eval(prog: &Program, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
         }
         Kind::Call(i, args) => {
             let args = args.iter().map(ev).collect::<Res<Vec<_>>>()?;
-            match first_broken_requires(prog, *i, &args)? {
+            match first_broken_requires(m, *i, &args)? {
                 Some(n) => return Err(Stop::Fail(Fail::CallRequires(*i, n), e.span)),
-                None => run(prog, *i, &args)?,
+                None => enter(m, *i, &args)?,
             }
         }
     })
 }
 
-fn first_broken_requires(prog: &Program, func: usize, args: &[Value]) -> Res<Option<usize>> {
-    let f = &prog.funcs[func];
+fn first_broken_requires(m: &Machine, func: usize, args: &[Value]) -> Res<Option<usize>> {
+    let f = &m.prog.funcs[func];
     let mut env = vec![0; f.vars.len()];
     for (&p, &a) in f.params.iter().zip(args) {
         env[p] = a;
     }
     for (n, r) in f.requires.iter().enumerate() {
-        if eval(prog, r, &env, Mode::Spec)? == 0 {
+        if eval(m, r, &env, Mode::Spec)? == 0 {
             return Ok(Some(n));
         }
     }
@@ -222,6 +273,7 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
         .try_fold(1usize, |n, c| n.checked_mul(c.len()))
         .unwrap_or(usize::MAX);
 
+    let machine = Machine { prog, fuel: Cell::new(0) };
     let mut out = vec![];
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     for i in 0..total.min(limit * 20) {
@@ -242,7 +294,7 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
                 c[pick]
             })
             .collect();
-        if first_broken_requires(prog, func, &args) == Ok(None) {
+        if first_broken_requires(&machine, func, &args) == Ok(None) {
             out.push(args);
             if out.len() == limit {
                 break;

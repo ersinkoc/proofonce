@@ -138,6 +138,16 @@ jobs:
           path: packed
       - shell: bash
         run: mkdir bin && tar -xzf packed/*.tgz -C bin --strip-components=1
+      - name: Start Docker, which is not always running on this image
+        shell: pwsh
+        run: |
+          Start-Service docker
+          foreach ($i in 1..30) {
+            docker version
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep 2
+          }
+          exit 1
       - shell: pwsh
         run: |
           docker run --rm -v "${PWD}:C:\repo" -w C:\repo mcr.microsoft.com/windows/servercore:ltsc2025 cmd /c "if exist C:\Windows\System32\msvcp140.dll (echo this image has the runtime, so it proves nothing & exit 1) else (bin\proofonce.exe examples\discount.ts)"

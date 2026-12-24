@@ -855,7 +855,7 @@ impl<'b, 'a> Types<'b, 'a> {
     fn within(&self, t: &'b js::TSType<'a>, open: &mut Vec<&'b str>, left: &mut usize) -> Type {
         match t {
             js::TSType::TSBooleanKeyword(_) => Type::Plain(Ty::Bool),
-            js::TSType::TSNumberKeyword(_) => unsupported("`number` may be fractional; use `int` for verified code"),
+            js::TSType::TSNumberKeyword(_) => unsupported(FRACTIONAL),
             js::TSType::TSParenthesizedType(p) => self.within(&p.type_annotation, open, left),
             js::TSType::TSTypeLiteral(l) => self.fields(&l.members, vec![], open, left),
             js::TSType::TSTypeReference(r) => {
@@ -967,7 +967,12 @@ impl<'b, 'a> Types<'b, 'a> {
                 n if !plain_name(n) => unsupported(format!("`{n}` is not a plain name, which is not supported")),
                 // Two declarations of one name are overloads or a mistake.
                 _ if !own.insert(name.to_string()) => unsupported("the field is declared twice"),
-                _ => ty,
+                n => match ty {
+                    Type::Unsupported(why) if why == FRACTIONAL => {
+                        unsupported(format!("`number` may be fractional; use `int` for the field `{n}`"))
+                    }
+                    ty => ty,
+                },
             };
             out.retain(|f| f.0 != name);
             out.push((name.to_string(), ty));
@@ -982,11 +987,18 @@ fn spend(left: &mut usize) -> bool {
     some
 }
 
+/// Whether `object.name` can be written. What counts as a letter beyond ASCII
+/// is for the parser to say.
 fn plain_name(name: &str) -> bool {
-    let letter = |c: char| c.is_alphabetic() || matches!(c, '_' | '$');
-    name.starts_with(letter) && name.chars().all(|c| letter(c) || c.is_numeric())
+    let alloc = Allocator::default();
+    let read = || Parser::new(&alloc, alloc.alloc_str(&format!("o.{name}")), SourceType::ts()).parse();
+    !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && (name.is_ascii() || matches!(read(), r if !r.panicked && r.errors.is_empty()))
 }
 
+const FRACTIONAL: &str = "`number` may be fractional; use `int` for verified code";
 const SUPPORTED: &str = "supported types: `int`, `boolean`, and object types of this file";
 
 /// The type of a single value.

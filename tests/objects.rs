@@ -284,6 +284,8 @@ fn field_names_that_are_not_plain_are_refused() {
         ("{ \"my field\": int }", "\"my field\": x"),
         ("{ \"a.b\": int; a: { b: int } }", "\"a.b\": x"),
         ("{ 1: int }", "1: x"),
+        ("{ \"a²\": int }", "\"a²\": x"),
+        ("{ \"\": int }", "\"\": x"),
     ] {
         let code = format!("{head}type O = {ty};\nexport function f(o: O): int {{ const {{ {take} }} = o; return x * 2; }}
 export function g({{ {take} }}: O): int {{ return x * 2; }}\nexport function h(n: int): int {{ return n * 2; }}\n");
@@ -291,6 +293,29 @@ export function g({{ {take} }}: O): int {{ return x * 2; }}\nexport function h(n
         assert_eq!(added.done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["h"]);
         assert!(added.skipped.iter().all(|s| s.1.contains("not a plain name")), "{:?}", added.skipped);
     }
+}
+
+#[test]
+fn field_names_can_use_letters_of_any_language() {
+    let code = "import { type int } from \"proofonce\";
+interface Ürün { ücret: int; şişe2: int; \"a²\": int }
+function g(ü: Ürün): int { return Math.floor(ü.ücret / ü.şişe2); }
+export function f(ü: Ürün): int { return g(ü); }
+";
+    let added = add(code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    assert_eq!(added.source.matches("requires(ü.şişe2 !== 0);").count(), 2, "{}", added.source);
+}
+
+#[test]
+fn the_field_that_was_the_reason_is_named() {
+    let code = "interface O { weight: number; price: number; size: number }
+const sample = { weight: 1.5, price: 2.5 };
+export function f(o: O): boolean { return o.price > 0; }
+export function g(o: O): boolean { return o.size > 0; }
+";
+    let added = whole(code);
+    assert_eq!(added.done.len(), 1);
+    assert!(added.skipped[0].1.ends_with("the field `price`; this file sets `price` to 2.5"), "{:?}", added.skipped);
 }
 
 /// The usual name for the result can be taken by an object.

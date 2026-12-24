@@ -206,7 +206,7 @@ fn prepare(
     for (name, why) in skipped.iter_mut().filter(|s| s.1.starts_with("`number` may be fractional")) {
         if let Some((_, value)) = outline.fractions.iter().find(|f| f.0 == *name) {
             why.push_str(&format!("; this file calls it with {value}"));
-        } else if let Some((field, value)) = outline.fraction_fields.first() {
+        } else if let Some((field, value)) = outline.fraction_fields.iter().find(|f| why.ends_with(&format!("the field `{}`", f.0))) {
             why.push_str(&format!("; this file sets `{field}` to {value}"));
         }
     }

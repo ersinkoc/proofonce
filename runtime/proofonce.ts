@@ -1,0 +1,26 @@
+// Runtime side of the contracts. The `proofonce` tool gives these names their
+// logical meaning; this file only makes the same code runnable.
+
+/** A whole number within ±(2^53 - 1). TypeScript itself cannot enforce this. */
+export type int = number;
+
+/** Precondition. Still checked at run time, because unverified code may call in. */
+export function requires(...conditions: boolean[]): void {
+  for (const ok of conditions) if (!ok) throw new Error("requires violated");
+}
+
+/** Postcondition. Proved ahead of time, so it costs nothing here. */
+export function ensures(_predicate: (result: any) => boolean): void {}
+
+/** A fact that must hold at this point. Proved ahead of time. */
+export function assert(_condition: boolean): void {}
+
+/** True for whole numbers in the safe range; use in `requires` at untyped boundaries. */
+export function isInt(...values: number[]): boolean {
+  return values.every(Number.isSafeInteger);
+}
+
+/** Integer division, truncating toward zero. Exact for every pair of safe integers. */
+export function idiv(a: int, b: int): int {
+  return (a - (a % b)) / b;
+}

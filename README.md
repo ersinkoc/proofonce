@@ -1,0 +1,131 @@
+# proofonce
+
+**Write the contract inside the function, prove it once, and stop re-running tests for it.**
+
+proofonce checks TypeScript functions against contracts written in the code. It does not try examples. It asks the [Z3](https://github.com/Z3Prover/z3) solver whether *any* input can break the function, and there are three possible answers:
+
+- **Proved:** no input within the contract breaks it.
+- **Refuted:** here is an input that does, and it was executed to make sure.
+- **Undecided:** neither could be shown. This never counts as proved.
+
+When a function is wrong, proofonce looks for a small edit that fixes it and only shows edits that pass the full proof.
+
+> **Status: early prototype.** It verifies a small subset of TypeScript, listed [below](#what-it-can-verify). Code outside the subset is an error, never silently skipped.
+
+## Example
+
+```ts
+import { type int, requires, ensures, idiv } from "./proofonce.ts";
+
+export function pageCount(items: int, size: int): int {
+  requires(items >= 0 && items <= 1_000_000);
+  requires(size >= 1 && size <= 1000);
+  ensures(r => r * size >= items);
+  ensures(r => (r - 1) * size < items);
+
+  return idiv(items + size, size);
+}
+```
+
+```text
+  ✗ pageCount: 3 proved, 1 not proved
+    9:10  `ensures (r - 1) * size < items` does not hold
+      | return idiv(items + size, size);
+      counterexample (executed): items = 10, size = 10  ->  returns 2
+    fix (proved):
+      1. same result on 55 of 55 inputs that already worked
+        - return idiv(items + size, size);
+        + return idiv(items + size - 1, size);
+```
+
+The file stays ordinary TypeScript. Editors and `tsc` need no plugin, and Node 23.6 or newer runs it directly.
+
+## Getting started
+
+You need Rust 1.93 or newer, CMake, Python 3 and a C++ compiler. The first build compiles Z3 from source, which takes several minutes.
+
+```sh
+cargo install --locked --git https://github.com/ersinkoc/proofonce
+
+proofonce init src          # writes src/proofonce.ts, the small runtime file
+proofonce src/pricing.ts    # verify
+proofonce --fix src/pricing.ts
+```
+
+The runtime must be imported by its plain path, `./proofonce.ts`. For that, `tsconfig.json` needs `rewriteRelativeImportExtensions`, or `allowImportingTsExtensions` if `tsc` only checks types.
+
+| Option | Effect |
+|---|---|
+| `--fix` | Write a proved fix to the file. Contracts are never changed. If several different fixes are possible, nothing is written. |
+| `--no-repair` | Do not look for fixes. |
+| `--no-cache` | Prove everything again. |
+
+Exit codes: `0` everything proved, `1` something is not proved, `2` a file could not be verified.
+
+## Contracts
+
+| Call | Meaning | At run time |
+|---|---|---|
+| `requires(cond)` | Must hold when the function is called | Checked, because unverified code may call in |
+| `ensures(r => cond)` | Holds for the returned value `r` | Does nothing |
+| `assert(cond)` | Holds at this point | Does nothing |
+| `isInt(x, ...)` | `x` is a safe integer; use it inside `requires` | Checked |
+| `idiv(a, b)` | Integer division, truncating toward zero | Computes the result |
+
+Without being asked, proofonce also proves that nothing divides by zero, that arithmetic stays within ±(2^53 - 1), that every `throw` is unreachable, and that every path returns.
+
+It warns about branches no input can reach, and about weak contracts: if a body of just `return 0` would pass too, the contract does not say much.
+
+## Why "once"
+
+A test runs again on every build. A proof stays valid until the question changes, so proofonce remembers it under a hash of the exact question put to the solver.
+
+| Change | Proved again? |
+|---|---|
+| Comments, formatting, names | No |
+| The body of a function you call | Not the caller |
+| The contract of a function you call | Yes |
+| The Z3 version | Yes |
+
+Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep that directory out of the repository: a cache that travels with the source would let a pull request bring its own fake proofs. The [CI workflow](.github/workflows/ci.yml) of this project shows a setup in which pull requests read the main branch's cache and never save one.
+
+## What it can verify
+
+- Top-level `function` declarations and `const f = (...) => { ... }`
+- `int` and `boolean` parameters, results and locals
+- `let`, `const`, assignment, `if`, `return`, `throw`
+- `+ - * %`, comparisons, `&& || !`, `?:`
+- `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
+- Calls to other contracted functions in the same file
+
+Not yet: loops, arrays, objects, strings, fractions, recursion, and calls across files.
+
+## What "proved" rests on
+
+- **The contract.** A proof shows that the code meets the contract, not that the contract is what you meant.
+- **`tsc`.** The file is expected to pass a strict type check.
+- **Integers at the border.** `int` is an alias of `number`. If unverified code calls in, guard the function with `requires(isInt(x))`.
+- **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
+- **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.
+
+Proofs replace unit tests of pure logic. They do not replace tests of databases, networks or user interfaces.
+
+## Development
+
+```sh
+cargo test    # needs Node 23.6 or newer on the PATH
+```
+
+| File | Role |
+|---|---|
+| [`src/front.rs`](src/front.rs) | TypeScript to the verified subset; rejects everything else |
+| [`src/ast.rs`](src/ast.rs) | The subset itself |
+| [`src/vc.rs`](src/vc.rs) | Turns a function into solver questions |
+| [`src/smt.rs`](src/smt.rs) | Talks to Z3 and remembers proofs |
+| [`src/interp.rs`](src/interp.rs) | Runs functions to confirm counterexamples |
+| [`src/verify.rs`](src/verify.rs) | Combines the answers into a verdict |
+| [`src/repair.rs`](src/repair.rs) | Finds edits and proves them |
+
+## License
+
+[MIT](LICENSE)

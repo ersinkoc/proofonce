@@ -1,0 +1,392 @@
+//! Turns one function into SMT-LIB queries.
+//!
+//! The function is executed symbolically once. Every intermediate value gets a
+//! name, so queries stay linear in the size of the source. Each obligation sees
+//! only the facts established before it.
+
+use crate::ast::*;
+use std::fmt::Write;
+
+#[derive(Clone, Debug)]
+pub struct Obligation {
+    pub fail: Fail,
+    pub span: Span,
+    /// Unsatisfiable exactly when the obligation holds.
+    pub query: String,
+}
+
+pub struct Vcs {
+    /// SMT names of the parameters, in order.
+    pub params: Vec<String>,
+    pub obligations: Vec<Obligation>,
+    /// Satisfiable exactly when some input meets every `requires`.
+    pub feasible: String,
+    /// Branches with a query that is unsatisfiable when the branch is dead.
+    pub branches: Vec<(Span, String)>,
+    /// Trivial results with a query that is unsatisfiable when returning just
+    /// that value would already satisfy the contract.
+    pub trivial: Vec<(Trivial, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Trivial {
+    Const(i64),
+    Bool(bool),
+    Param(VarId),
+}
+
+type Env = Vec<String>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Program code: overflow and division are obligations.
+    Code,
+    /// This function's own contract: only definedness is an obligation.
+    Spec,
+    /// A contract whose definedness is established elsewhere.
+    Trusted,
+}
+
+struct Gen<'a> {
+    prog: &'a Program,
+    func: &'a Func,
+    text: String,
+    next: usize,
+    out: Vec<Obligation>,
+    branches: Vec<(Span, String)>,
+}
+
+pub fn generate(prog: &Program, index: usize) -> Vcs {
+    let func = &prog.funcs[index];
+    let mut g = Gen { prog, func, text: String::new(), next: 0, out: vec![], branches: vec![] };
+    let mut env = vec!["unbound".to_string(); func.vars.len()];
+    let mut params = vec![];
+    for &p in &func.params {
+        env[p] = g.fresh(func.vars[p].ty);
+        params.push(env[p].clone());
+    }
+    for r in &func.requires {
+        let t = g.eval(r, &env, "true", Mode::Spec);
+        g.assume("true", &t);
+    }
+    let feasible = g.text.clone();
+
+    // Definedness of `ensures` for an arbitrary result; the clauses themselves
+    // must not leak into the facts, so the text is rolled back afterwards.
+    for e in &func.ensures {
+        env[e.result] = g.fresh(func.ret);
+        g.eval(&e.pred, &env, "true", Mode::Spec);
+    }
+    g.text.truncate(feasible.len());
+
+    let trivial = g.trivial(&env);
+    g.text.truncate(feasible.len());
+
+    if let Some((pc, _)) = g.exec(&func.body, "true".into(), env) {
+        let end = Span::new(func.body_end, func.body_end + 1);
+        g.oblige(Fail::MissingReturn, end, &pc, "false");
+    }
+    Vcs { params, obligations: g.out, feasible, branches: g.branches, trivial }
+}
+
+impl Gen<'_> {
+    fn declare(&mut self, ty: Ty) -> String {
+        let name = format!("v{}", self.next);
+        self.next += 1;
+        let sort = if ty == Ty::Int { "Int" } else { "Bool" };
+        writeln!(self.text, "(declare-const {name} {sort})").unwrap();
+        name
+    }
+
+    /// An arbitrary value of the type.
+    fn fresh(&mut self, ty: Ty) -> String {
+        let name = self.declare(ty);
+        if ty == Ty::Int {
+            writeln!(self.text, "(assert {})", safe(&name)).unwrap();
+        }
+        name
+    }
+
+    /// Names a term, so that later uses do not copy it.
+    fn define(&mut self, ty: Ty, term: String) -> String {
+        if !term.starts_with('(') {
+            return term;
+        }
+        let name = self.declare(ty);
+        writeln!(self.text, "(assert (= {name} {term}))").unwrap();
+        name
+    }
+
+    fn assume(&mut self, pc: &str, fact: &str) {
+        writeln!(self.text, "(assert (=> {pc} {fact}))").unwrap();
+    }
+
+    fn and(&mut self, pc: &str, c: &str) -> String {
+        if pc == "true" {
+            c.to_string()
+        } else {
+            self.define(Ty::Bool, format!("(and {pc} {c})"))
+        }
+    }
+
+    /// Records a proof obligation and assumes it from here on, so that one
+    /// mistake is reported once.
+    fn oblige(&mut self, fail: Fail, span: Span, pc: &str, goal: &str) {
+        let query = format!("{}(assert {pc})\n(assert (not {goal}))\n", self.text);
+        self.out.push(Obligation { fail, span, query });
+        self.assume(pc, goal);
+    }
+
+    fn eval(&mut self, e: &Expr, env: &Env, pc: &str, mode: Mode) -> String {
+        match &e.kind {
+            Kind::Int(n) => int(*n),
+            Kind::Bool(b) => b.to_string(),
+            Kind::Var(v) => env[*v].clone(),
+            Kind::Neg(a) => {
+                let a = self.eval(a, env, pc, mode);
+                self.define(Ty::Int, format!("(- {a})"))
+            }
+            Kind::Not(a) => {
+                let a = self.eval(a, env, pc, mode);
+                self.define(Ty::Bool, format!("(not {a})"))
+            }
+            Kind::Arith(op, a, b) => {
+                let a = self.eval(a, env, pc, mode);
+                let b = self.eval(b, env, pc, mode);
+                let op = match op {
+                    Arith::Add => "+",
+                    Arith::Sub => "-",
+                    Arith::Mul => "*",
+                };
+                let r = self.define(Ty::Int, format!("({op} {a} {b})"));
+                if mode == Mode::Code {
+                    self.oblige(Fail::Overflow, e.span, pc, &safe(&r));
+                }
+                r
+            }
+            Kind::Div(op, a, b) => {
+                let a = self.eval(a, env, pc, mode);
+                let b = self.eval(b, env, pc, mode);
+                if mode != Mode::Trusted {
+                    self.oblige(Fail::DivByZero, e.span, pc, &format!("(not (= {b} 0))"));
+                }
+                self.division(*op, &a, &b)
+            }
+            Kind::Cmp(op, a, b) => {
+                let a = self.eval(a, env, pc, mode);
+                let b = self.eval(b, env, pc, mode);
+                let t = match op {
+                    Cmp::Eq => format!("(= {a} {b})"),
+                    Cmp::Ne => format!("(not (= {a} {b}))"),
+                    Cmp::Lt => format!("(< {a} {b})"),
+                    Cmp::Le => format!("(<= {a} {b})"),
+                    Cmp::Gt => format!("(> {a} {b})"),
+                    Cmp::Ge => format!("(>= {a} {b})"),
+                };
+                self.define(Ty::Bool, t)
+            }
+            Kind::And(a, b) => {
+                let a = self.eval(a, env, pc, mode);
+                let rhs = self.and(pc, &a);
+                let b = self.eval(b, env, &rhs, mode);
+                self.define(Ty::Bool, format!("(and {a} {b})"))
+            }
+            Kind::Or(a, b) => {
+                let a = self.eval(a, env, pc, mode);
+                let not_a = self.define(Ty::Bool, format!("(not {a})"));
+                let rhs = self.and(pc, &not_a);
+                let b = self.eval(b, env, &rhs, mode);
+                self.define(Ty::Bool, format!("(or {a} {b})"))
+            }
+            Kind::Ite(c, a, b) => {
+                let c = self.eval(c, env, pc, mode);
+                let not_c = self.define(Ty::Bool, format!("(not {c})"));
+                let (then_pc, else_pc) = (self.and(pc, &c), self.and(pc, &not_c));
+                let a = self.eval(a, env, &then_pc, mode);
+                let b = self.eval(b, env, &else_pc, mode);
+                self.define(e.ty, format!("(ite {c} {a} {b})"))
+            }
+            Kind::Min(v) | Kind::Max(v) => {
+                let op = if matches!(e.kind, Kind::Min(_)) { "<=" } else { ">=" };
+                let terms: Vec<_> = v.iter().map(|a| self.eval(a, env, pc, mode)).collect();
+                terms
+                    .into_iter()
+                    .reduce(|x, y| self.define(Ty::Int, format!("(ite ({op} {x} {y}) {x} {y})")))
+                    .expect("front end rejects empty Math.min/max")
+            }
+            Kind::Abs(a) => {
+                let a = self.eval(a, env, pc, mode);
+                self.define(Ty::Int, format!("(ite (>= {a} 0) {a} (- {a}))"))
+            }
+            Kind::IsInt(v) => {
+                for a in v {
+                    self.eval(a, env, pc, mode);
+                }
+                "true".into()
+            }
+            Kind::Call(i, args) => {
+                let args: Vec<_> = args.iter().map(|a| self.eval(a, env, pc, mode)).collect();
+                self.call(*i, args, e.span, pc)
+            }
+        }
+    }
+
+    /// The caller sees the callee's contract only, never its body.
+    fn call(&mut self, index: usize, args: Vec<String>, span: Span, pc: &str) -> String {
+        let callee = &self.prog.funcs[index];
+        let mut env = vec!["unbound".to_string(); callee.vars.len()];
+        for (&p, a) in callee.params.iter().zip(args) {
+            env[p] = a;
+        }
+        for (n, r) in callee.requires.iter().enumerate() {
+            let t = self.eval(r, &env, pc, Mode::Trusted);
+            self.oblige(Fail::CallRequires(index, n), span, pc, &t);
+        }
+        let result = self.fresh(callee.ret);
+        for e in &callee.ensures {
+            env[e.result] = result.clone();
+            let t = self.eval(&e.pred, &env, pc, Mode::Trusted);
+            self.assume(pc, &t);
+        }
+        result
+    }
+
+    /// SMT-LIB `div`/`mod` round so that the remainder is never negative;
+    /// JavaScript does not. Reduce to non-negative dividends.
+    fn division(&mut self, op: Div, a: &str, b: &str) -> String {
+        let t = match op {
+            Div::Trunc => format!("(ite (>= {a} 0) (div {a} {b}) (- (div (- {a}) {b})))"),
+            Div::Rem => format!("(ite (>= {a} 0) (mod {a} {b}) (- (mod (- {a}) {b})))"),
+            // With a positive divisor SMT-LIB `div` is exactly floor.
+            Div::Floor => format!("(ite (> {b} 0) (div {a} {b}) (div (- {a}) (- {b})))"),
+            Div::Ceil => format!("(- (ite (> {b} 0) (div (- {a}) {b}) (div {a} (- {b}))))"),
+        };
+        self.define(Ty::Int, t)
+    }
+
+    /// Returns the path condition and environment at the end of the list, or
+    /// `None` when no path gets there.
+    fn exec(&mut self, stmts: &[Stmt], pc: String, env: Env) -> Option<(String, Env)> {
+        let (mut pc, mut env) = (pc, env);
+        for s in stmts {
+            match s {
+                Stmt::Set(v, e) => env[*v] = self.eval(e, &env, &pc, Mode::Code),
+                Stmt::Block(b) => (pc, env) = self.exec(b, pc, env)?,
+                Stmt::Assert(e) => {
+                    let t = self.eval(e, &env, &pc, Mode::Spec);
+                    self.oblige(Fail::Assert, e.span, &pc, &t);
+                }
+                Stmt::Throw(span) => {
+                    self.oblige(Fail::Throw, *span, &pc, "false");
+                    return None;
+                }
+                Stmt::Return(e) => {
+                    let r = self.eval(e, &env, &pc, Mode::Code);
+                    let func = self.func;
+                    for (i, c) in func.ensures.iter().enumerate() {
+                        env[c.result] = r.clone();
+                        let t = self.eval(&c.pred, &env, &pc, Mode::Trusted);
+                        self.oblige(Fail::Ensures(i), e.span, &pc, &t);
+                    }
+                    return None;
+                }
+                Stmt::If(c, then, other, _) => {
+                    let c = self.eval(c, &env, &pc, Mode::Code);
+                    let not_c = self.define(Ty::Bool, format!("(not {c})"));
+                    let (then_pc, else_pc) = (self.and(&pc, &c), self.and(&pc, &not_c));
+                    self.branch(then, &then_pc);
+                    let a = self.exec(then, then_pc, env.clone());
+                    let b = match other {
+                        Some(o) => {
+                            self.branch(o, &else_pc);
+                            self.exec(o, else_pc, env)
+                        }
+                        None => Some((else_pc, env)),
+                    };
+                    (pc, env) = match (a, b) {
+                        (Some(a), Some(b)) => self.merge(&c, a, b),
+                        (one, other) => one.or(other)?,
+                    };
+                }
+            }
+        }
+        Some((pc, env))
+    }
+
+    fn merge(&mut self, c: &str, a: (String, Env), b: (String, Env)) -> (String, Env) {
+        let pc = self.define(Ty::Bool, format!("(or {} {})", a.0, b.0));
+        let env = (0..a.1.len())
+            .map(|v| {
+                let (x, y) = (&a.1[v], &b.1[v]);
+                // A variable set on one side only is out of scope after the merge.
+                if x == y || x == "unbound" || y == "unbound" {
+                    x.clone()
+                } else {
+                    self.define(self.func.vars[v].ty, format!("(ite {c} {x} {y})"))
+                }
+            })
+            .collect();
+        (pc, env)
+    }
+
+    fn branch(&mut self, body: &[Stmt], pc: &str) {
+        // `throw` documents a branch that is meant to be impossible.
+        if let Some(span) = first_span(body) {
+            self.branches.push((span, format!("{}(assert {pc})\n", self.text)));
+        }
+    }
+
+    fn trivial(&mut self, env: &Env) -> Vec<(Trivial, String)> {
+        let func = self.func;
+        if func.ensures.is_empty() {
+            return vec![];
+        }
+        let mut options = match func.ret {
+            Ty::Int => vec![(Trivial::Const(0), "0".to_string())],
+            Ty::Bool => vec![
+                (Trivial::Bool(true), "true".to_string()),
+                (Trivial::Bool(false), "false".to_string()),
+            ],
+        };
+        for &p in &func.params {
+            if func.vars[p].ty == func.ret {
+                options.push((Trivial::Param(p), env[p].clone()));
+            }
+        }
+        let start = self.text.len();
+        options
+            .into_iter()
+            .map(|(what, term)| {
+                let mut env = env.clone();
+                let all: Vec<_> = func
+                    .ensures
+                    .iter()
+                    .map(|c| {
+                        env[c.result] = term.clone();
+                        self.eval(&c.pred, &env, "true", Mode::Trusted)
+                    })
+                    .collect();
+                let query = format!("{}(assert (not (and true {})))\n", self.text, all.join(" "));
+                self.text.truncate(start);
+                (what, query)
+            })
+            .collect()
+    }
+}
+
+fn first_span(body: &[Stmt]) -> Option<Span> {
+    match body.first()? {
+        Stmt::Set(_, e) | Stmt::Return(e) | Stmt::Assert(e) => Some(e.span),
+        Stmt::If(_, _, _, s) => Some(*s),
+        Stmt::Block(b) => first_span(b),
+        Stmt::Throw(_) => None,
+    }
+}
+
+fn int(n: i64) -> String {
+    if n < 0 { format!("(- {})", n.unsigned_abs()) } else { n.to_string() }
+}
+
+fn safe(t: &str) -> String {
+    format!("(and (<= (- {MAX_SAFE}) {t}) (<= {t} {MAX_SAFE}))")
+}

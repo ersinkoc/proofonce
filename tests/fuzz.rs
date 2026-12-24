@@ -1,0 +1,181 @@
+//! Random programs. "Proved" must survive execution, and execution must agree
+//! with a real JavaScript engine.
+
+use proofonce::ast::{Program, Ty};
+use proofonce::interp::{self, Stop};
+use proofonce::smt::Smt;
+use proofonce::verify::{Verdict, verify};
+use proofonce::front;
+use std::fmt::Write;
+use std::process::Command;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+    fn pick<'a>(&mut self, v: &[&'a str]) -> &'a str {
+        v[self.below(v.len())]
+    }
+}
+
+fn int(r: &mut Rng, vars: &[&str], depth: usize) -> String {
+    if depth == 0 || r.below(4) == 0 {
+        return match r.below(3) {
+            0 => r.pick(&["0", "1", "2", "-1", "-3", "7", "10", "100"]).to_string(),
+            _ => r.pick(vars).to_string(),
+        };
+    }
+    let a = int(r, vars, depth - 1);
+    let b = int(r, vars, depth - 1);
+    match r.below(13) {
+        0..3 => format!("({a} + {b})"),
+        3..5 => format!("({a} - {b})"),
+        5 => format!("({a} * {b})"),
+        6 => format!("idiv({a}, {b})"),
+        7 => format!("({a} % {b})"),
+        8 => format!("Math.floor({a} / {b})"),
+        9 => format!("Math.ceil({a} / {b})"),
+        10 => format!("Math.{}({a}, {b})", r.pick(&["min", "max"])),
+        11 => format!("Math.abs({a})"),
+        _ => format!("({} ? {a} : {b})", cond(r, vars, depth - 1)),
+    }
+}
+
+fn cond(r: &mut Rng, vars: &[&str], depth: usize) -> String {
+    if depth > 0 && r.below(3) == 0 {
+        let (a, b) = (cond(r, vars, depth - 1), cond(r, vars, depth - 1));
+        return match r.below(3) {
+            0 => format!("({a} && {b})"),
+            1 => format!("({a} || {b})"),
+            _ => format!("!({a})"),
+        };
+    }
+    let op = r.pick(&["<", "<=", ">", ">=", "===", "!=="]);
+    format!("{} {op} {}", int(r, vars, depth.min(1)), int(r, vars, 0))
+}
+
+/// Mostly small inputs, so that a useful share of the functions is provable.
+fn function(r: &mut Rng, name: &str) -> String {
+    let ab = ["a", "b"];
+    let abx = ["a", "b", "x"];
+    let bound = r.pick(&["10", "1000", "1000000", "9007199254740991"]);
+    let extra = r.pick(&["b > 0", "a <= b", "b !== 0", "a >= 0", "true"]);
+    let ens = match r.below(6) {
+        0 => "r >= 0".to_string(),
+        1 => "r >= a || r >= b".to_string(),
+        2 => "r <= a * a + b * b + 200".to_string(),
+        3 => "r !== a || r >= b || true".to_string(),
+        4 => format!("r * r >= {}", int(r, &ab, 1).replace('%', "+").replace('/', "-").replace("idiv", "Math.max").replace("Math.floor", "Math.abs").replace("Math.ceil", "Math.abs")),
+        _ => "-10000000 <= r && r <= 10000000".to_string(),
+    };
+    let mut s = format!(
+        "export function {name}(a: int, b: int): int {{\n  requires(Math.abs(a) <= {bound} && Math.abs(b) <= {bound});\n  requires({extra});\n  ensures(r => {ens});\n"
+    );
+    writeln!(s, "  let x = {};", int(r, &ab, 2)).unwrap();
+    writeln!(s, "  if ({}) {{ x {} {}; }} else {{ {} }}",
+        cond(r, &abx, 1), r.pick(&["=", "+=", "-=", "*="]), int(r, &abx, 1),
+        ["x++;", "x--;", "const y = x; x = y;", "return a;", ""][r.below(5)]).unwrap();
+    writeln!(s, "  if ({}) return {};", cond(r, &abx, 1), int(r, &abx, 1)).unwrap();
+    writeln!(s, "  return {};\n}}", int(r, &abx, 2)).unwrap();
+    s
+}
+
+fn head(path: &str) -> String {
+    format!("import {{ type int, requires, ensures, idiv }} from \"{path}\";\n")
+}
+
+fn soundness(seed: u64, count: usize) {
+    let mut r = Rng(seed);
+    let mut smt = Smt::new(None);
+    let (mut proved, mut refuted, mut other) = (0, 0, 0);
+    for n in 0..count {
+        let src = head("./proofonce.ts") + &function(&mut r, "f");
+        let p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
+        // `verify` itself panics if a counterexample does not replay.
+        let report = verify(&p, 0, &mut smt);
+        let failing = interp::samples(&p, 0, 2000)
+            .into_iter()
+            .find(|a| matches!(interp::run(&p, 0, a), Err(Stop::Fail(..))));
+        if report.ok() {
+            proved += 1;
+            assert_eq!(failing, None, "#{n}: proved, but it fails\n{src}");
+        } else if report.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))) {
+            refuted += 1;
+        } else {
+            other += 1;
+        }
+    }
+    println!("seed {seed}: {proved} proved, {refuted} refuted, {other} undecided");
+    assert!(proved >= count / 50 && refuted >= count / 50, "the generator lost its bite");
+}
+
+// Separate tests, so that the harness runs them in parallel.
+#[test]
+fn proofs_survive_execution_1() {
+    soundness(1, 60);
+}
+#[test]
+fn proofs_survive_execution_2() {
+    soundness(22, 60);
+}
+#[test]
+fn proofs_survive_execution_3() {
+    soundness(333, 60);
+}
+#[test]
+fn proofs_survive_execution_4() {
+    soundness(4444, 60);
+}
+
+/// The function's result with its postcondition ignored.
+fn value(p: &Program, i: usize, args: &[i128]) -> Option<i128> {
+    interp::run(p, i, args).ok()
+}
+
+#[test]
+fn interpreter_agrees_with_node() {
+    let mut r = Rng(99);
+    let mut src = head("./proofonce.ts");
+    for i in 0..300 {
+        src += &function(&mut r, &format!("f{i}"));
+    }
+    let mut p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}"));
+    for f in &mut p.funcs {
+        assert_eq!(f.ret, Ty::Int);
+        f.ensures.clear();
+    }
+    let (mut calls, mut want) = (String::new(), vec![]);
+    for i in 0..p.funcs.len() {
+        for args in interp::samples(&p, i, 200) {
+            // Overflow and division by zero are failures, not values to compare.
+            if let Some(v) = value(&p, i, &args) {
+                writeln!(calls, "[{i},{},{}],", args[0], args[1]).unwrap();
+                want.push((i, args, v));
+            }
+        }
+    }
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let file = dir.join("node-diff.mts");
+    let fns: Vec<_> = (0..p.funcs.len()).map(|i| format!("f{i}")).collect();
+    let driver = format!(
+        "{src}\nconst fs = [{}];\nconsole.log([{calls}].map(([i, a, b]) => String(fs[i](a, b))).join(\"\\n\"));\n",
+        fns.join(",")
+    );
+    std::fs::write(&file, driver).unwrap();
+    std::fs::write(dir.join("proofonce.ts"), front::RUNTIME).unwrap();
+    let out = Command::new("node").arg(&file).output().expect("this test needs Node 23.6 or newer");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let got: Vec<_> = text.lines().collect();
+    assert_eq!(got.len(), want.len());
+    assert!(want.len() > 10_000, "only {} comparisons", want.len());
+    for ((i, args, v), g) in want.iter().zip(got) {
+        assert_eq!(&v.to_string(), g, "f{i}{args:?}");
+    }
+    println!("{} calls agree", want.len());
+}

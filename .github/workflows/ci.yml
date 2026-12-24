@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      PROOFONCE_CACHE_DIR: ${{ github.workspace }}/../proofonce-cache
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # The first run compiles Z3 from source; later runs reuse it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Pull requests read the proofs of main but never save any. Otherwise one
+      # commit could plant a proof that a later commit relies on.
+      - uses: actions/cache/restore@v6
+        with:
+          path: ${{ github.workspace }}/../proofonce-cache
+          key: proofs-${{ github.sha }}
+          restore-keys: proofs-
+      - run: cargo test --locked
+      - run: cargo run --locked -- examples/discount.ts
+      - uses: actions/cache/save@v6
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: ${{ github.workspace }}/../proofonce-cache
+          key: proofs-${{ github.sha }}
+      - run: npx --yes -p typescript@7 tsc -p .

@@ -1,0 +1,952 @@
+//! TypeScript source to the verified subset. This is an allowlist: any syntax
+//! not handled here is an error inside a contracted function.
+
+use crate::ast::*;
+use oxc_allocator::Allocator;
+use oxc_ast::ast as js;
+use oxc_ast_visit::{Visit, walk};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
+use oxc_syntax::operator::{
+    AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct Diag {
+    pub span: Span,
+    pub msg: String,
+}
+
+type Res<T> = Result<T, Diag>;
+
+fn err<T>(span: Span, msg: impl Into<String>) -> Res<T> {
+    Err(Diag { span, msg: msg.into() })
+}
+
+const CONTRACT: [&str; 3] = ["requires", "ensures", "assert"];
+const LIBRARY: [&str; 6] = ["requires", "ensures", "assert", "isInt", "idiv", "int"];
+/// Names with a fixed meaning for the verifier; rebinding them would make the
+/// proof talk about different code than the one that runs.
+const RESERVED: [&str; 10] = [
+    "requires", "ensures", "assert", "isInt", "idiv", "int", "Math", "undefined", "NaN", "Infinity",
+];
+
+pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
+    let alloc = Allocator::default();
+    let ret = Parser::new(&alloc, src, SourceType::ts()).parse();
+    if ret.panicked || !ret.errors.is_empty() {
+        return Err(ret
+            .errors
+            .iter()
+            .map(|e| {
+                let at = e.labels.iter().flatten().next();
+                let start = at.map_or(0, |l| l.offset() as u32);
+                Diag {
+                    span: Span::new(start, start + at.map_or(0, |l| l.len() as u32)),
+                    msg: format!("syntax error: {e}"),
+                }
+            })
+            .collect());
+    }
+    lower_program(&ret.program)
+}
+
+/// A top-level function, whichever way it was written.
+struct Raw<'b, 'a> {
+    name: &'b js::BindingIdentifier<'a>,
+    params: &'b js::FormalParameters<'a>,
+    ret: Option<&'b js::TSTypeAnnotation<'a>>,
+    body: &'b js::FunctionBody<'a>,
+    span: Span,
+    /// Set when the declaration itself is outside the subset.
+    unsupported: Option<&'static str>,
+}
+
+/// `Math` functions that code outside the contracts may call as well. Methods
+/// inherited from `Object` can hand out or change `Math` itself.
+const PURE_MATH: [&str; 22] = [
+    "abs", "atan2", "cbrt", "ceil", "cos", "exp", "floor", "hypot", "imul", "log", "log10", "log2",
+    "max", "min", "pow", "random", "round", "sign", "sin", "sqrt", "tan", "trunc",
+];
+
+/// Facts about the whole file, at any depth.
+#[derive(Default)]
+struct Scan {
+    markers: Vec<Span>,
+    assigned: Vec<(String, Span)>,
+    bound: Vec<(String, Span)>,
+    /// Uses of `Math` other than calling a method, which could replace one.
+    math: Vec<Span>,
+}
+
+fn is_math(e: &js::Expression) -> bool {
+    matches!(e, js::Expression::Identifier(id) if id.name == "Math")
+}
+
+impl<'a> Visit<'a> for Scan {
+    fn visit_call_expression(&mut self, it: &js::CallExpression<'a>) {
+        if let js::Expression::Identifier(id) = &it.callee
+            && CONTRACT.contains(&id.name.as_str())
+        {
+            self.markers.push(it.span);
+        }
+        match &it.callee {
+            js::Expression::StaticMemberExpression(m) if is_math(&m.object) && PURE_MATH.contains(&m.property.name.as_str()) =>
+            {
+                self.visit_arguments(&it.arguments);
+            }
+            _ => walk::walk_call_expression(self, it),
+        }
+    }
+
+    fn visit_simple_assignment_target(&mut self, it: &js::SimpleAssignmentTarget<'a>) {
+        // A type assertion does not change what is assigned.
+        if let Some(id) = it.get_expression().map_or_else(
+            || match it {
+                js::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Some(&**id),
+                _ => None,
+            },
+            |e| e.get_inner_expression().get_identifier_reference(),
+        ) {
+            self.assigned.push((id.name.to_string(), id.span));
+        }
+        walk::walk_simple_assignment_target(self, it);
+    }
+
+    fn visit_assignment_target_property_identifier(
+        &mut self,
+        it: &js::AssignmentTargetPropertyIdentifier<'a>,
+    ) {
+        self.assigned.push((it.binding.name.to_string(), it.binding.span));
+        walk::walk_assignment_target_property_identifier(self, it);
+    }
+
+    fn visit_binding_identifier(&mut self, it: &js::BindingIdentifier<'a>) {
+        self.bound.push((it.name.to_string(), it.span));
+    }
+
+    fn visit_identifier_reference(&mut self, it: &js::IdentifierReference<'a>) {
+        if it.name == "Math" {
+            self.math.push(it.span);
+        }
+    }
+}
+
+fn lower_program(program: &js::Program) -> Result<Program, Vec<Diag>> {
+    let mut raws = vec![];
+    let mut library = Library::default();
+    let mut diags = vec![];
+    for s in &program.body {
+        if let Err(d) = top_level(s, &mut raws, &mut library) {
+            diags.push(d);
+        }
+    }
+    let imports = library.names;
+    let mut scan = Scan::default();
+    scan.visit_program(program);
+    // Without the import, `assert` and friends are somebody else's functions.
+    if imports.is_empty() {
+        scan.markers.clear();
+    }
+
+    let has_contract = |r: &Raw| scan.markers.iter().any(|m| r.span.contains_inclusive(*m));
+    for m in &scan.markers {
+        if !raws.iter().any(|r| r.span.contains_inclusive(*m)) {
+            diags.push(Diag {
+                span: *m,
+                msg: "contracts can only be verified in a top-level `function` or `const f = (...) => {...}`".into(),
+            });
+        }
+    }
+
+    let mut index = HashMap::new();
+    let mut names = HashSet::new();
+    let mut out = Program { runtime: library.files, ..Program::default() };
+    let (contracted, rest): (Vec<_>, Vec<_>) = raws.iter().partition(|r| has_contract(r));
+    for r in contracted.iter().chain(&rest) {
+        if !names.insert(r.name.name.as_str()) {
+            diags.push(Diag { span: r.name.span, msg: format!("`{}` is defined twice", r.name.name) });
+        }
+    }
+    out.skipped = rest.iter().map(|r| r.name.name.to_string()).collect();
+    for (i, r) in contracted.iter().enumerate() {
+        index.insert(r.name.name.to_string(), i);
+    }
+    for (name, span) in &scan.assigned {
+        if index.contains_key(name) || RESERVED.contains(&name.as_str()) {
+            diags.push(Diag { span: *span, msg: format!("`{name}` cannot be reassigned") });
+        }
+    }
+    for (name, span) in &scan.bound {
+        if RESERVED.contains(&name.as_str()) && !library.spans.contains(span) {
+            diags.push(Diag {
+                span: *span,
+                msg: format!("`{name}` is reserved for the verifier and cannot be redefined"),
+            });
+        }
+        if index.get(name).is_some_and(|&i| contracted[i].name.span != *span) {
+            diags.push(Diag {
+                span: *span,
+                msg: format!("`{name}` is a contracted function; use another name here"),
+            });
+        }
+    }
+    for span in &scan.math {
+        diags.push(Diag { span: *span, msg: "`Math` can only be used to call one of its functions".into() });
+    }
+
+    let mut sigs = vec![];
+    for r in &contracted {
+        match signature(r, &imports) {
+            Ok(s) => sigs.push(s),
+            Err(d) => diags.push(d),
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+    for (r, sig) in contracted.iter().zip(&sigs) {
+        let lower = Lower {
+            index: &index,
+            sigs: &sigs,
+            imports: &imports,
+            skipped: &out.skipped,
+            vars: vec![],
+            mutable: vec![],
+            scopes: vec![Scope::new()],
+            ret: sig.ret,
+            in_contract: false,
+        };
+        match lower.func(r, sig) {
+            Ok(f) => out.funcs.push(f),
+            Err(d) => diags.push(d),
+        }
+    }
+    if diags.is_empty() {
+        reject_recursion(&out, &mut diags);
+    }
+    if diags.is_empty() { Ok(out) } else { Err(diags) }
+}
+
+/// What the file imports from the runtime library.
+#[derive(Default)]
+struct Library {
+    names: HashSet<String>,
+    spans: Vec<Span>,
+    files: Vec<(String, Span)>,
+}
+
+/// Collects functions and library imports. Other declarations need no handling:
+/// [`Scan`] sees every name bound anywhere in the file.
+fn top_level<'b, 'a>(
+    s: &'b js::Statement<'a>,
+    raws: &mut Vec<Raw<'b, 'a>>,
+    library: &mut Library,
+) -> Res<()> {
+    match s {
+        js::Statement::ImportDeclaration(d) => return import(d, library),
+        js::Statement::ExportNamedDeclaration(d) => match &d.declaration {
+            Some(js::Declaration::FunctionDeclaration(f)) => function(f, raws),
+            Some(js::Declaration::VariableDeclaration(v)) => variables(v, raws),
+            _ => {}
+        },
+        js::Statement::ExportDefaultDeclaration(d) => {
+            if let js::ExportDefaultDeclarationKind::FunctionDeclaration(f) = &d.declaration {
+                function(f, raws);
+            }
+        }
+        js::Statement::FunctionDeclaration(f) => function(f, raws),
+        js::Statement::VariableDeclaration(v) => variables(v, raws),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
+    let from = d.source.value.as_str();
+    let relative = from.starts_with("./") || from.starts_with("../");
+    let file = from.rsplit('/').next().unwrap_or_default();
+    if !relative || !matches!(file, "proofonce" | "proofonce.ts" | "proofonce.js") {
+        return Ok(());
+    }
+    // Any other spelling may load a different file than the one that is checked.
+    let folders = from.trim_start_matches("./").trim_start_matches("../").split('/');
+    let plain = |s: &str| {
+        !matches!(s, "" | "." | "..")
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    if file != "proofonce.ts" || !folders.into_iter().all(plain) {
+        return err(d.source.span, "import the runtime by its plain path, ending in `/proofonce.ts`");
+    }
+    library.files.push((from.to_string(), d.source.span));
+    for s in d.specifiers.iter().flatten() {
+        let js::ImportDeclarationSpecifier::ImportSpecifier(s) = s else {
+            return err(d.span, "import the names one by one: `import { requires, ensures } from ...`");
+        };
+        let name = s.imported.name().to_string();
+        if !LIBRARY.contains(&name.as_str()) {
+            return err(s.span, format!("proofonce.ts has no `{name}`"));
+        }
+        if name != s.local.name.as_str() {
+            return err(s.local.span, format!("`{name}` cannot be imported under another name"));
+        }
+        library.names.insert(name);
+        library.spans.push(s.local.span);
+    }
+    Ok(())
+}
+
+/// The runtime file that proofs are about.
+pub const RUNTIME: &str = include_str!("../runtime/proofonce.ts");
+
+/// A file that merely has the right name could define `idiv` differently, so the
+/// imported file must be the one this verifier was built with.
+pub fn check_runtime(prog: &Program, file: &Path) -> Vec<Diag> {
+    let lines = |s: &str| s.lines().map(str::to_string).collect::<Vec<_>>();
+    prog.runtime
+        .iter()
+        .filter_map(|(from, span)| {
+            let path = file.parent()?.join(from);
+            let msg = match std::fs::read_to_string(&path) {
+                Ok(text) if lines(&text) == lines(RUNTIME) => return None,
+                Ok(_) => "this file differs from the runtime of this verifier; rewrite it with `proofonce init`".into(),
+                Err(e) => format!("cannot read {}: {e}", path.display()),
+            };
+            Some(Diag { span: *span, msg })
+        })
+        .collect()
+}
+
+fn function<'b, 'a>(f: &'b js::Function<'a>, raws: &mut Vec<Raw<'b, 'a>>) {
+    let (Some(name), Some(body)) = (&f.id, &f.body) else { return };
+    let unsupported = if f.r#async {
+        Some("an `async` function")
+    } else if f.generator {
+        Some("a generator function")
+    } else if f.type_parameters.is_some() {
+        Some("a generic function")
+    } else if f.this_param.is_some() {
+        Some("a `this` parameter")
+    } else {
+        None
+    };
+    raws.push(Raw { name, params: &f.params, ret: f.return_type.as_deref(), body, span: f.span, unsupported });
+}
+
+fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 'a>>) {
+    for d in &v.declarations {
+        if let (js::BindingPattern::BindingIdentifier(name), Some(js::Expression::ArrowFunctionExpression(f))) =
+            (&d.id, &d.init)
+        {
+            let unsupported = if f.r#async {
+                Some("an `async` function")
+            } else if f.type_parameters.is_some() {
+                Some("a generic function")
+            } else if f.expression {
+                Some("an arrow function without braces")
+            } else if v.kind != js::VariableDeclarationKind::Const {
+                Some("a function variable that is not `const`")
+            } else if d.type_annotation.is_some() {
+                Some("a function type on the variable")
+            } else {
+                None
+            };
+            raws.push(Raw {
+                name,
+                params: &f.params,
+                ret: f.return_type.as_deref(),
+                body: &f.body,
+                span: f.span,
+                unsupported,
+            });
+        }
+    }
+}
+
+struct Sig {
+    params: Vec<(String, Ty, Span)>,
+    ret: Ty,
+}
+
+fn signature(r: &Raw, imports: &HashSet<String>) -> Res<Sig> {
+    if let Some(what) = r.unsupported {
+        return err(r.name.span, format!("{what} cannot be verified"));
+    }
+    if let Some(rest) = &r.params.rest {
+        return err(rest.span, "rest parameters are not supported");
+    }
+    let mut params: Vec<(String, Ty, Span)> = vec![];
+    for p in &r.params.items {
+        let js::BindingPattern::BindingIdentifier(id) = &p.pattern else {
+            return err(p.span, "a parameter must be a plain name");
+        };
+        if p.optional || p.initializer.is_some() {
+            return err(p.span, "optional and default parameters are not supported");
+        }
+        if params.iter().any(|q| q.0 == id.name.as_str()) {
+            return err(id.span, "duplicate parameter name");
+        }
+        let Some(t) = &p.type_annotation else {
+            return err(p.span, "the parameter needs a type (`int` or `boolean`)");
+        };
+        params.push((id.name.to_string(), ty(&t.type_annotation, imports)?, id.span));
+    }
+    let Some(ret) = r.ret else {
+        return err(r.name.span, "the return type must be written (`int` or `boolean`)");
+    };
+    Ok(Sig { params, ret: ty(&ret.type_annotation, imports)? })
+}
+
+fn ty(t: &js::TSType, imports: &HashSet<String>) -> Res<Ty> {
+    match t {
+        js::TSType::TSBooleanKeyword(_) => Ok(Ty::Bool),
+        js::TSType::TSNumberKeyword(t) => {
+            err(t.span, "`number` may be fractional; use `int` for verified code")
+        }
+        js::TSType::TSTypeReference(r) if r.type_arguments.is_none() => match &r.type_name {
+            js::TSTypeName::IdentifierReference(id) if id.name == "int" => {
+                if imports.contains("int") {
+                    Ok(Ty::Int)
+                } else {
+                    err(id.span, "`int` is not imported: `import { type int } from \"./proofonce.ts\"`")
+                }
+            }
+            _ => err(r.span, "supported types: `int`, `boolean`"),
+        },
+        other => err(other.span(), "supported types: `int`, `boolean`"),
+    }
+}
+
+fn reject_recursion(p: &Program, diags: &mut Vec<Diag>) {
+    // Callee contracts are assumed, so a cycle could justify itself.
+    for start in 0..p.funcs.len() {
+        let mut seen = vec![];
+        let mut todo = p.funcs[start].callees();
+        while let Some(f) = todo.pop() {
+            if f == start {
+                diags.push(Diag {
+                    span: p.funcs[start].name_span,
+                    msg: "recursion is not supported yet (termination cannot be proved)".into(),
+                });
+                break;
+            }
+            if !seen.contains(&f) {
+                seen.push(f);
+                todo.extend(p.funcs[f].callees());
+            }
+        }
+    }
+}
+
+/// `None` marks a name declared further down in the block. JavaScript refuses
+/// to read it there, even when an outer variable has the same name.
+type Scope = HashMap<String, Option<VarId>>;
+
+struct Lower<'c> {
+    index: &'c HashMap<String, usize>,
+    sigs: &'c [Sig],
+    imports: &'c HashSet<String>,
+    skipped: &'c [String],
+    vars: Vec<Var>,
+    mutable: Vec<bool>,
+    scopes: Vec<Scope>,
+    ret: Ty,
+    in_contract: bool,
+}
+
+impl Lower<'_> {
+    fn func(mut self, r: &Raw, sig: &Sig) -> Res<Func> {
+        let mut params = vec![];
+        for (name, ty, span) in &sig.params {
+            params.push(self.bind(name, *ty, false, *span)?);
+        }
+        let (mut requires, mut ensures) = (vec![], vec![]);
+        let mut contract_end = r.body.span.start + 1;
+        let mut statements = r.body.statements.iter().peekable();
+        while let Some(call) = statements.peek().and_then(|s| contract_call(s)) {
+            self.imported(&call.1.callee)?;
+            self.in_contract = true;
+            match call.0 {
+                "requires" => {
+                    for a in &call.1.arguments {
+                        requires.push(self.typed(argument(a)?, Ty::Bool)?);
+                    }
+                }
+                _ => ensures.push(self.ensures(call.1)?),
+            }
+            self.in_contract = false;
+            contract_end = statements.next().expect("peeked").span().end;
+        }
+        self.open(&r.body.statements)?;
+        let mut body = vec![];
+        for s in statements {
+            self.stmt(s, &mut body)?;
+        }
+        Ok(Func {
+            name: r.name.name.to_string(),
+            vars: self.vars,
+            params,
+            ret: sig.ret,
+            requires,
+            ensures,
+            body,
+            name_span: r.name.span,
+            contract_end,
+            body_end: r.body.span.end - 1,
+        })
+    }
+
+    fn ensures(&mut self, c: &js::CallExpression) -> Res<Ensures> {
+        let shape = "must have the form `ensures(r => condition)`";
+        let [arg] = c.arguments.as_slice() else { return err(c.span, shape) };
+        let js::Expression::ArrowFunctionExpression(f) = argument(arg)? else {
+            return err(c.span, shape);
+        };
+        let ([p], [js::Statement::ExpressionStatement(body)], None, true, false) = (
+            f.params.items.as_slice(),
+            f.body.statements.as_slice(),
+            &f.params.rest,
+            f.expression,
+            f.r#async,
+        ) else {
+            return err(c.span, shape);
+        };
+        let js::BindingPattern::BindingIdentifier(id) = &p.pattern else {
+            return err(c.span, shape);
+        };
+        if p.initializer.is_some() || p.optional {
+            return err(c.span, shape);
+        }
+        if let Some(t) = &p.type_annotation
+            && ty(&t.type_annotation, self.imports)? != self.ret
+        {
+            return err(p.span, "the result must have the return type of the function");
+        }
+        self.scopes.push(Scope::new());
+        let result = self.bind(id.name.as_str(), self.ret, false, id.span)?;
+        let pred = self.typed(&body.expression, Ty::Bool)?;
+        self.scopes.pop();
+        Ok(Ensures { result, pred })
+    }
+
+    fn bind(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> Res<VarId> {
+        let scope = self.scopes.last_mut().expect("at least one scope");
+        if matches!(scope.get(name), Some(Some(_))) {
+            return err(span, format!("`{name}` is already declared in this block"));
+        }
+        let id = self.vars.len();
+        scope.insert(name.to_string(), Some(id));
+        self.vars.push(Var { name: name.to_string(), ty });
+        self.mutable.push(mutable);
+        Ok(id)
+    }
+
+    fn lookup(&self, name: &str, span: Span) -> Res<Option<VarId>> {
+        match self.scopes.iter().rev().find_map(|s| s.get(name)) {
+            Some(None) => err(span, format!("`{name}` is used before its declaration")),
+            Some(Some(v)) => Ok(Some(*v)),
+            None => Ok(None),
+        }
+    }
+
+    /// Opens a scope for these statements, knowing what they will declare.
+    fn open<'s, 'a: 's>(&mut self, stmts: impl IntoIterator<Item = &'s js::Statement<'a>>) -> Res<()> {
+        let mut scope = Scope::new();
+        for s in stmts {
+            let js::Statement::VariableDeclaration(v) = s else { continue };
+            for d in &v.declarations {
+                for id in d.id.get_binding_identifiers() {
+                    let name = id.name.as_str();
+                    // The body of a function shares its scope with the parameters.
+                    if self.scopes.len() == 1 && self.scopes[0].contains_key(name) {
+                        return err(id.span, format!("`{name}` is already declared in this block"));
+                    }
+                    scope.insert(name.to_string(), None);
+                }
+            }
+        }
+        self.scopes.push(scope);
+        Ok(())
+    }
+
+    fn block(&mut self, s: &js::Statement) -> Res<Vec<Stmt>> {
+        let mut out = vec![];
+        match s {
+            js::Statement::BlockStatement(b) => {
+                self.open(&b.body)?;
+                for s in &b.body {
+                    self.stmt(s, &mut out)?;
+                }
+            }
+            s => {
+                self.open([])?;
+                self.stmt(s, &mut out)?;
+            }
+        }
+        self.scopes.pop();
+        Ok(out)
+    }
+
+    fn stmt(&mut self, s: &js::Statement, out: &mut Vec<Stmt>) -> Res<()> {
+        match s {
+            js::Statement::EmptyStatement(_) => {}
+            js::Statement::BlockStatement(_) => out.push(Stmt::Block(self.block(s)?)),
+            js::Statement::ReturnStatement(r) => match &r.argument {
+                Some(e) => out.push(Stmt::Return(self.typed(e, self.ret)?)),
+                None => return err(r.span, "`return` needs a value"),
+            },
+            js::Statement::ThrowStatement(t) => out.push(Stmt::Throw(t.span)),
+            js::Statement::IfStatement(i) => {
+                let c = self.typed(&i.test, Ty::Bool)?;
+                let then = self.block(&i.consequent)?;
+                let other = i.alternate.as_ref().map(|s| self.block(s)).transpose()?;
+                out.push(Stmt::If(c, then, other, i.span));
+            }
+            js::Statement::VariableDeclaration(v) => self.declare(v, out)?,
+            js::Statement::ExpressionStatement(e) => self.expr_stmt(&e.expression, out)?,
+            js::Statement::WhileStatement(_)
+            | js::Statement::DoWhileStatement(_)
+            | js::Statement::ForStatement(_)
+            | js::Statement::ForInStatement(_)
+            | js::Statement::ForOfStatement(_) => {
+                return err(s.span(), "loops are not supported yet");
+            }
+            _ => return err(s.span(), "this statement is outside the verified subset"),
+        }
+        Ok(())
+    }
+
+    fn declare(&mut self, v: &js::VariableDeclaration, out: &mut Vec<Stmt>) -> Res<()> {
+        let mutable = match v.kind {
+            js::VariableDeclarationKind::Const => false,
+            js::VariableDeclarationKind::Let => true,
+            _ => return err(v.span, "only `let` and `const` are supported"),
+        };
+        for d in &v.declarations {
+            let js::BindingPattern::BindingIdentifier(id) = &d.id else {
+                return err(d.span, "destructuring is not supported");
+            };
+            let Some(init) = &d.init else {
+                return err(d.span, "the variable needs an initial value");
+            };
+            let e = self.expr(init)?;
+            if let Some(t) = &d.type_annotation
+                && ty(&t.type_annotation, self.imports)? != e.ty
+            {
+                return err(d.span, "the value does not match the written type");
+            }
+            // Bound after the initialiser; using it inside is an error in JS too.
+            let var = self.bind(id.name.as_str(), e.ty, mutable, id.span)?;
+            out.push(Stmt::Set(var, e));
+        }
+        Ok(())
+    }
+
+    fn expr_stmt(&mut self, e: &js::Expression, out: &mut Vec<Stmt>) -> Res<()> {
+        match e {
+            js::Expression::CallExpression(c) if callee(c) == Some("assert") => {
+                self.imported(&c.callee)?;
+                let [a] = c.arguments.as_slice() else {
+                    return err(c.span, "`assert` takes one condition");
+                };
+                self.in_contract = true;
+                let a = self.typed(argument(a)?, Ty::Bool)?;
+                self.in_contract = false;
+                out.push(Stmt::Assert(a));
+            }
+            js::Expression::CallExpression(c) if matches!(callee(c), Some("requires" | "ensures")) => {
+                return err(c.span, "`requires` and `ensures` must come first in the function");
+            }
+            js::Expression::AssignmentExpression(a) => {
+                let js::AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
+                    return err(a.span, "only local variables can be assigned");
+                };
+                let var = self.assignable(id)?;
+                let rhs = self.typed(&a.right, self.vars[var].ty)?;
+                let op = match a.operator {
+                    AssignmentOperator::Assign => {
+                        out.push(Stmt::Set(var, rhs));
+                        return Ok(());
+                    }
+                    AssignmentOperator::Addition => Some(Arith::Add),
+                    AssignmentOperator::Subtraction => Some(Arith::Sub),
+                    AssignmentOperator::Multiplication => Some(Arith::Mul),
+                    AssignmentOperator::Remainder => None,
+                    _ => return err(a.span, "this assignment operator is not supported"),
+                };
+                self.want(&rhs, Ty::Int)?;
+                let lhs = Box::new(Expr { kind: Kind::Var(var), ty: Ty::Int, span: id.span });
+                let kind = match op {
+                    Some(op) => Kind::Arith(op, lhs, Box::new(rhs)),
+                    None => Kind::Div(Div::Rem, lhs, Box::new(rhs)),
+                };
+                out.push(Stmt::Set(var, Expr { kind, ty: Ty::Int, span: a.span }));
+            }
+            js::Expression::UpdateExpression(u) => {
+                let js::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
+                    return err(u.span, "only local variables can be incremented");
+                };
+                let var = self.assignable(id)?;
+                let lhs = Expr { kind: Kind::Var(var), ty: self.vars[var].ty, span: id.span };
+                self.want(&lhs, Ty::Int)?;
+                let op = match u.operator {
+                    UpdateOperator::Increment => Arith::Add,
+                    UpdateOperator::Decrement => Arith::Sub,
+                };
+                // Zero-width span: repair has no literal here to edit.
+                let at = Span::new(u.span.end, u.span.end);
+                let one = Expr { kind: Kind::Int(1), ty: Ty::Int, span: at };
+                let kind = Kind::Arith(op, Box::new(lhs), Box::new(one));
+                out.push(Stmt::Set(var, Expr { kind, ty: Ty::Int, span: u.span }));
+            }
+            _ => return err(e.span(), "this expression is not supported as a statement"),
+        }
+        Ok(())
+    }
+
+    fn assignable(&self, id: &js::IdentifierReference) -> Res<VarId> {
+        match self.lookup(id.name.as_str(), id.span)? {
+            Some(v) if self.mutable[v] => Ok(v),
+            Some(_) => err(id.span, format!("`{}` cannot be reassigned (parameter or `const`)", id.name)),
+            None => err(id.span, format!("`{}` is not a local variable", id.name)),
+        }
+    }
+
+    fn imported(&self, callee: &js::Expression) -> Res<()> {
+        match callee {
+            js::Expression::Identifier(id) if !self.imports.contains(id.name.as_str()) => {
+                err(id.span, format!("`{}` is not imported from proofonce.ts", id.name))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn want(&self, e: &Expr, ty: Ty) -> Res<()> {
+        if e.ty == ty {
+            return Ok(());
+        }
+        err(e.span, if ty == Ty::Int { "expected `int` here" } else { "expected `boolean` here" })
+    }
+
+    fn typed(&mut self, e: &js::Expression, ty: Ty) -> Res<Expr> {
+        let e = self.expr(e)?;
+        self.want(&e, ty)?;
+        Ok(e)
+    }
+
+    fn boxed(&mut self, e: &js::Expression, ty: Ty) -> Res<Box<Expr>> {
+        self.typed(e, ty).map(Box::new)
+    }
+
+    fn expr(&mut self, e: &js::Expression) -> Res<Expr> {
+        let span = e.span();
+        let int = |kind| Ok(Expr { kind, ty: Ty::Int, span });
+        let boolean = |kind| Ok(Expr { kind, ty: Ty::Bool, span });
+        match e {
+            js::Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
+            js::Expression::BooleanLiteral(b) => boolean(Kind::Bool(b.value)),
+            js::Expression::NumericLiteral(n) => {
+                if n.value.fract() != 0.0 || n.value.abs() > MAX_SAFE as f64 {
+                    return err(span, "only whole numbers in the safe range are supported");
+                }
+                int(Kind::Int(n.value as i64))
+            }
+            js::Expression::Identifier(id) => match self.lookup(id.name.as_str(), span)? {
+                Some(v) => Ok(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span }),
+                None => err(span, format!("`{}` is not a parameter or local of this function", id.name)),
+            },
+            js::Expression::UnaryExpression(u) => match u.operator {
+                UnaryOperator::UnaryNegation => {
+                    let a = self.typed(&u.argument, Ty::Int)?;
+                    match a.kind {
+                        Kind::Int(n) => int(Kind::Int(-n)),
+                        _ => int(Kind::Neg(Box::new(a))),
+                    }
+                }
+                UnaryOperator::LogicalNot => boolean(Kind::Not(self.boxed(&u.argument, Ty::Bool)?)),
+                _ => err(span, "this unary operator is not supported"),
+            },
+            js::Expression::LogicalExpression(l) => {
+                let make = match l.operator {
+                    LogicalOperator::And => Kind::And,
+                    LogicalOperator::Or => Kind::Or,
+                    LogicalOperator::Coalesce => return err(span, "`??` is not supported"),
+                };
+                boolean(make(self.boxed(&l.left, Ty::Bool)?, self.boxed(&l.right, Ty::Bool)?))
+            }
+            js::Expression::ConditionalExpression(c) => {
+                let test = self.boxed(&c.test, Ty::Bool)?;
+                let a = self.expr(&c.consequent)?;
+                let b = self.boxed(&c.alternate, a.ty)?;
+                Ok(Expr { ty: a.ty, kind: Kind::Ite(test, Box::new(a), b), span })
+            }
+            js::Expression::BinaryExpression(b) => self.binary(b),
+            js::Expression::CallExpression(c) => self.call(c),
+            _ => err(span, "this expression is outside the verified subset"),
+        }
+    }
+
+    fn binary(&mut self, b: &js::BinaryExpression) -> Res<Expr> {
+        use BinaryOperator as Op;
+        let arith = match b.operator {
+            Op::Addition => Some(Arith::Add),
+            Op::Subtraction => Some(Arith::Sub),
+            Op::Multiplication => Some(Arith::Mul),
+            _ => None,
+        };
+        let cmp = match b.operator {
+            Op::StrictEquality => Some(Cmp::Eq),
+            Op::StrictInequality => Some(Cmp::Ne),
+            Op::LessThan => Some(Cmp::Lt),
+            Op::LessEqualThan => Some(Cmp::Le),
+            Op::GreaterThan => Some(Cmp::Gt),
+            Op::GreaterEqualThan => Some(Cmp::Ge),
+            _ => None,
+        };
+        if let Some(op) = arith {
+            let kind = Kind::Arith(op, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?);
+            return Ok(Expr { kind, ty: Ty::Int, span: b.span });
+        }
+        if b.operator == Op::Remainder {
+            let kind = Kind::Div(Div::Rem, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?);
+            return Ok(Expr { kind, ty: Ty::Int, span: b.span });
+        }
+        if let Some(op) = cmp {
+            let l = self.expr(&b.left)?;
+            if !matches!(op, Cmp::Eq | Cmp::Ne) {
+                self.want(&l, Ty::Int)?;
+            }
+            let r = self.boxed(&b.right, l.ty)?;
+            return Ok(Expr { kind: Kind::Cmp(op, Box::new(l), r), ty: Ty::Bool, span: b.span });
+        }
+        err(
+            b.span,
+            match b.operator {
+                Op::Division => "`/` may give a fraction; use `idiv(a, b)` or `Math.floor(a / b)`",
+                Op::Equality => "use `===` instead of `==`",
+                Op::Inequality => "use `!==` instead of `!=`",
+                _ => "this operator is outside the verified subset",
+            },
+        )
+    }
+
+    fn call(&mut self, c: &js::CallExpression) -> Res<Expr> {
+        if c.optional || c.type_arguments.is_some() {
+            return err(c.span, "this form of call is not supported");
+        }
+        if let js::Expression::StaticMemberExpression(m) = &c.callee {
+            if let js::Expression::Identifier(o) = &m.object
+                && o.name == "Math"
+                && !m.optional
+            {
+                return self.math(m.property.name.as_str(), c);
+            }
+            return err(c.span, "only methods of `Math` can be called");
+        }
+        let Some(name) = callee(c) else { return err(c.span, "this form of call is not supported") };
+        match name {
+            "idiv" => {
+                self.imported(&c.callee)?;
+                let [a, b] = c.arguments.as_slice() else { return err(c.span, "`idiv` takes two values") };
+                let kind = Kind::Div(
+                    Div::Trunc,
+                    self.boxed(argument(a)?, Ty::Int)?,
+                    self.boxed(argument(b)?, Ty::Int)?,
+                );
+                Ok(Expr { kind, ty: Ty::Int, span: c.span })
+            }
+            "isInt" => {
+                self.imported(&c.callee)?;
+                Ok(Expr { kind: Kind::IsInt(self.ints(c)?), ty: Ty::Bool, span: c.span })
+            }
+            _ if self.lookup(name, c.span)?.is_some() => err(c.span, format!("`{name}` is not a function")),
+            _ => {
+                let Some(&i) = self.index.get(name) else {
+                    return err(
+                        c.span,
+                        if self.skipped.iter().any(|s| s == name) {
+                            format!("`{name}` has no contract; give it `requires`/`ensures` to call it here")
+                        } else {
+                            format!("`{name}` is not a contracted function in this file")
+                        },
+                    );
+                };
+                if self.in_contract {
+                    return err(c.span, "function calls inside contracts are not supported yet");
+                }
+                let sigs = self.sigs;
+                let sig = &sigs[i];
+                if sig.params.len() != c.arguments.len() {
+                    return err(c.span, format!("`{name}` takes {} arguments", sig.params.len()));
+                }
+                let mut args = vec![];
+                for (a, p) in c.arguments.iter().zip(&sig.params) {
+                    args.push(self.typed(argument(a)?, p.1)?);
+                }
+                Ok(Expr { kind: Kind::Call(i, args), ty: sig.ret, span: c.span })
+            }
+        }
+    }
+
+    fn ints(&mut self, c: &js::CallExpression) -> Res<Vec<Expr>> {
+        c.arguments.iter().map(|a| self.typed(argument(a)?, Ty::Int)).collect()
+    }
+
+    fn math(&mut self, name: &str, c: &js::CallExpression) -> Res<Expr> {
+        let kind = match name {
+            "min" | "max" => {
+                let v = self.ints(c)?;
+                if v.is_empty() {
+                    return err(c.span, "at least one value is required");
+                }
+                if name == "min" { Kind::Min(v) } else { Kind::Max(v) }
+            }
+            "abs" => {
+                let [a] = c.arguments.as_slice() else { return err(c.span, "exactly one value is required") };
+                Kind::Abs(self.boxed(argument(a)?, Ty::Int)?)
+            }
+            "trunc" | "floor" | "ceil" => {
+                // `/` is only exact enough directly under a rounding call: for safe
+                // integers the double quotient never crosses an integer boundary.
+                let [a] = c.arguments.as_slice() else { return err(c.span, "exactly one value is required") };
+                let js::Expression::BinaryExpression(b) = argument(a)?.without_parentheses() else {
+                    return err(c.span, format!("`Math.{name}` is only supported as `Math.{name}(a / b)`"));
+                };
+                if b.operator != BinaryOperator::Division {
+                    return err(c.span, format!("`Math.{name}` is only supported as `Math.{name}(a / b)`"));
+                }
+                let op = match name {
+                    "trunc" => Div::Trunc,
+                    "floor" => Div::Floor,
+                    _ => Div::Ceil,
+                };
+                Kind::Div(op, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?)
+            }
+            _ => return err(c.span, format!("`Math.{name}` is not supported")),
+        };
+        Ok(Expr { kind, ty: Ty::Int, span: c.span })
+    }
+}
+
+fn argument<'b, 'a>(a: &'b js::Argument<'a>) -> Res<&'b js::Expression<'a>> {
+    match a.as_expression() {
+        Some(e) => Ok(e),
+        None => err(a.span(), "spread is not supported"),
+    }
+}
+
+fn callee<'b>(c: &'b js::CallExpression) -> Option<&'b str> {
+    match &c.callee {
+        js::Expression::Identifier(id) => Some(id.name.as_str()),
+        _ => None,
+    }
+}
+
+fn contract_call<'b, 'a>(s: &'b js::Statement<'a>) -> Option<(&'b str, &'b js::CallExpression<'a>)> {
+    let js::Statement::ExpressionStatement(e) = s else { return None };
+    let js::Expression::CallExpression(c) = &e.expression else { return None };
+    let name = callee(c)?;
+    matches!(name, "requires" | "ensures").then_some((name, c))
+}

@@ -1,0 +1,262 @@
+//! What is proved, what is refuted, and what is refused.
+
+use proofonce::ast::Fail;
+use proofonce::smt::Smt;
+use proofonce::verify::{Report, Verdict, verify};
+use proofonce::{front, repair};
+
+const HEAD: &str =
+    "import { type int, requires, ensures, assert, isInt, idiv } from \"./proofonce.ts\";\n";
+
+fn reports(code: &str) -> Vec<Report> {
+    let p = front::parse(&format!("{HEAD}{code}")).unwrap_or_else(|d| panic!("{d:?}"));
+    let mut smt = Smt::new(None);
+    (0..p.funcs.len()).map(|i| verify(&p, i, &mut smt)).collect()
+}
+
+fn fails(code: &str) -> Vec<Fail> {
+    reports(code).pop().unwrap().problems.iter().map(|p| p.fail).collect()
+}
+
+fn refused(code: &str) -> String {
+    front::parse(&format!("{HEAD}{code}")).expect_err("must be refused")[0].msg.clone()
+}
+
+#[test]
+fn rounding_follows_javascript() {
+    let ok = |expr: &str, a: i64, b: i64, want: i64| {
+        let code = format!(
+            "function f(a: int, b: int): int {{ requires(a === {a} && b === {b}); ensures(r => r === {want}); return {expr}; }}"
+        );
+        assert!(reports(&code)[0].ok(), "{expr} with {a}, {b}");
+    };
+    for (a, b) in [(7i64, 2i64), (-7, 2), (7, -2), (-7, -2), (6, 3), (-6, 3), (0, -5)] {
+        let q = a as f64 / b as f64;
+        ok("idiv(a, b)", a, b, q.trunc() as i64);
+        ok("Math.trunc(a / b)", a, b, q.trunc() as i64);
+        ok("Math.floor(a / b)", a, b, q.floor() as i64);
+        ok("Math.ceil(a / b)", a, b, q.ceil() as i64);
+        ok("a % b", a, b, a % b);
+    }
+}
+
+#[test]
+fn finds_each_kind_of_failure() {
+    assert_eq!(fails("function f(a: int): int { ensures(r => true); return idiv(1, a); }"), [Fail::DivByZero]);
+    assert_eq!(fails("function f(a: int): int { ensures(r => r > a); return a + 1; }"), [Fail::Overflow]);
+    assert_eq!(fails("function f(a: int): int { ensures(r => r > a); return a; }"), [Fail::Ensures(0)]);
+    assert_eq!(fails("function f(a: int): int { requires(a > 0); assert(a > 1); return a; }"), [Fail::Assert]);
+    assert_eq!(fails("function f(a: int): int { requires(a > 0); if (a === 5) throw 1; return a; }"), [Fail::Throw]);
+    assert_eq!(fails("function f(a: int): int { requires(a > 0); if (a === 5) return 1; }"), [Fail::MissingReturn]);
+    assert_eq!(
+        fails("function g(a: int): int { requires(a > 0); return a; } function f(a: int): int { ensures(r => true); return g(a); }"),
+        [Fail::CallRequires(0, 0)]
+    );
+    // Contracts themselves must be well defined.
+    assert_eq!(fails("function f(a: int): int { ensures(r => r % a === 0); return 0; }"), [Fail::DivByZero, Fail::Ensures(0)]);
+}
+
+#[test]
+fn intermediate_overflow_is_not_hidden_by_a_small_result() {
+    let code = "function f(a: int, b: int): int { requires(b === 100); ensures(r => r === a); return idiv(a * b, b); }";
+    assert_eq!(fails(code), [Fail::Overflow]);
+}
+
+#[test]
+fn conditions_guard_what_they_protect() {
+    for body in [
+        "return b !== 0 && a % b === 0;",
+        "return b === 0 || a % b === 0;",
+        "return b === 0 ? false : a % b === 0;",
+        "if (b === 0) return false; return a % b === 0;",
+    ] {
+        let code = format!("function f(a: int, b: int): boolean {{ ensures(r => b !== 0 || r === r); {body} }}");
+        assert!(reports(&code)[0].ok(), "{body}");
+    }
+    assert_eq!(
+        fails("function f(a: int, b: int): boolean { ensures(r => true); return a % b === 0 && b !== 0; }"),
+        [Fail::DivByZero]
+    );
+}
+
+#[test]
+fn assignments_merge_after_branches() {
+    let code = "function f(a: int): int { requires(a > -100 && a < 100); ensures(r => r >= 0 && r <= 101);
+        let x = a; let hit = false;
+        if (a < 0) { x = -a; hit = true; } else { const x = 5; }
+        if (hit) x += 1; else { x++; }
+        return x; }";
+    assert!(reports(code)[0].ok());
+}
+
+#[test]
+fn contradictory_requires_prove_nothing() {
+    let r = &reports("function f(a: int): int { requires(a > 0); requires(a < 0); ensures(r => false); return a; }")[0];
+    assert_eq!(r.feasible, Some(false));
+    assert!(!r.ok());
+}
+
+#[test]
+fn caller_relies_on_the_contract_only() {
+    let code = "function g(a: int): int { ensures(r => r >= 0); return Math.abs(a); }
+        function f(a: int): int { ensures(r => r === 5); return g(5); }";
+    let r = reports(code).pop().unwrap();
+    assert!(matches!(r.problems[0].verdict, Verdict::WeakCallee(_)), "{r:?}");
+}
+
+#[test]
+fn hints_at_weak_contracts_and_dead_branches() {
+    let r = &reports("function f(a: int): int { requires(a > 0); ensures(r => r >= 0); if (a < 0) return 7; return a; }")[0];
+    assert!(r.ok());
+    assert_eq!(r.dead.len(), 1);
+    assert_eq!(r.trivial.len(), 1, "only `return 0`; `return a` is what it already does");
+}
+
+#[test]
+fn refuses_what_it_cannot_model() {
+    for (code, part) in [
+        ("function f(a: int): int { requires(a > 0); while (true) {} }", "loops"),
+        ("function f(a: int): int { ensures(r => false); return f(a); }", "recursion"),
+        ("function f(a: number): int { requires(true); return 1; }", "`number`"),
+        ("function f(a: int): int { requires(true); return a / 2; }", "`/`"),
+        ("function f(a: int): int { requires(true); return 0.5; }", "whole numbers"),
+        ("function f(a: int): int { requires(true); a = 1; return a; }", "cannot be reassigned"),
+        ("function f(a: int): int { requires(true); return Math.round(a / 2); }", "Math.round"),
+        ("function f(a: int): int { const b = a; requires(b > 0); return b; }", "must come first"),
+        ("async function f(a: int): int { requires(true); return a; }", "async"),
+        ("function f(a: int = 1): int { requires(true); return a; }", "default"),
+        ("function f(a: int): boolean { requires(true); return a == 1; }", "`===`"),
+        ("function f(a: int): int { requires(true); return x; }", "`x`"),
+        ("function g(a: int): int { return a; } function f(a: int): int { requires(true); return g(a); }", "no contract"),
+        ("class C { m(a: int): int { requires(a > 0); return a; } }", "top-level"),
+        ("function o() { function f(a: int): int { requires(a > 0); return a; } }", "not supported"),
+        ("const Math = { abs: (x: any) => 1 }; function f(a: int): int { requires(true); return Math.abs(a); }", "reserved"),
+        ("function f(a: int): int { requires(true); return 1; } f = null as any;", "cannot be reassigned"),
+        ("function f(a: int): int { requires(true); const idiv = 1; return idiv; }", "reserved"),
+        ("{ var Math: any = {}; } function f(a: int): int { requires(true); return Math.abs(a); }", "reserved"),
+        ("({ Math } = {} as any); function f(a: int): int { requires(true); return Math.abs(a); }", "cannot be reassigned"),
+        ("Math.abs = (x: number) => 1; function f(a: int): int { requires(true); return Math.abs(a); }", "`Math`"),
+        ("(Math as any).abs = 1; function f(a: int): int { requires(true); return Math.abs(a); }", "`Math`"),
+        ("(Math.abs as any) = 1; function f(a: int): int { requires(true); return Math.abs(a); }", "`Math`"),
+        ("delete (Math as any).abs; function f(a: int): int { requires(true); return Math.abs(a); }", "`Math`"),
+        ("function f(a: int): int { requires(true); return a; } (f as any) = 1;", "cannot be reassigned"),
+        ("function f(a: int): int { requires(true); return a; } [(f as any)] = [1];", "cannot be reassigned"),
+        ("(Math.valueOf() as any).abs = 1; function f(a: int): int { requires(true); return Math.abs(a); }", "`Math`"),
+        ("const m = Math; function f(a: int): int { requires(true); return Math.abs(a); }", "`Math`"),
+        ("function f(a: int): int { requires(true); return a; } { let f = 1; }", "another name"),
+        ("function f(a: int): int { requires(true); const x = 1; { const y = x; const x = 2; return y; } }", "before its declaration"),
+        ("function f(a: int): int { requires(true); let a = 5; return a; }", "already declared"),
+    ] {
+        let msg = refused(code);
+        // The nested case may be refused for the outer function's missing types.
+        assert!(msg.contains(part) || (part == "not supported" && msg.contains("return type")), "{code}\n{msg}");
+    }
+}
+
+#[test]
+fn syntax_errors_are_reported() {
+    assert!(front::parse("function f( {").is_err());
+}
+
+fn repaired(code: &str) -> repair::Repairs {
+    let src = format!("{HEAD}{code}");
+    let p = front::parse(&src).unwrap();
+    let mut smt = Smt::new(None);
+    let report = verify(&p, 0, &mut smt);
+    assert!(!report.ok());
+    let fixes = repair::repair(&src, &p, 0, &report, &mut smt);
+    for f in &fixes.body {
+        let new = f.edit.apply(&src);
+        let p = front::parse(&new).unwrap();
+        assert!(verify(&p, 0, &mut smt).ok(), "offered a fix that does not verify:\n{new}");
+        assert!(f.edit.span.start >= p.funcs[0].contract_end, "touched the contract");
+    }
+    fixes
+}
+
+#[test]
+fn repairs_an_off_by_one() {
+    let r = repaired(
+        "function f(items: int, size: int): int {
+        requires(items >= 0 && items <= 1_000_000); requires(size >= 1 && size <= 1000);
+        ensures(r => r * size >= items); ensures(r => (r - 1) * size < items);
+        return idiv(items + size, size); }",
+    );
+    assert_eq!(r.body[0].edit.text, "items + size - 1");
+    assert!(!r.ambiguous);
+}
+
+#[test]
+fn does_not_choose_between_different_fixes() {
+    let r = repaired(
+        "function f(x: int, lo: int, hi: int): int { requires(lo <= hi);
+        ensures(r => r >= lo && r <= hi); ensures(r => !(x >= lo && x <= hi) || r === x);
+        if (x < lo) return lo; if (x > hi) return lo - 1; return x; }",
+    );
+    assert!(r.ambiguous);
+}
+
+#[test]
+fn suggested_requires_names_the_callers_it_breaks() {
+    let r = repaired(
+        "function f(a: int, b: int): int { ensures(r => true); return idiv(a, b); }
+        function g(a: int): int { ensures(r => true); return f(a, a); }",
+    );
+    let (_, cond, callers) = r.requires.unwrap();
+    assert_eq!((cond.as_str(), callers), ("b !== 0", vec!["g".to_string()]));
+}
+
+#[test]
+fn cache_reuses_proofs_but_not_across_contract_changes() {
+    let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cache-test");
+    let _ = std::fs::remove_file(&file);
+    let run = |g_ensures: &str, g_body: &str| {
+        let code = format!(
+            "{HEAD}function g(a: int): int {{ ensures(r => {g_ensures}); return {g_body}; }}
+            function f(a: int): int {{ ensures(r => r >= 0); return g(a); }}"
+        );
+        let p = front::parse(&code).unwrap();
+        let mut smt = Smt::new(Some(file.clone()));
+        let ok = verify(&p, 1, &mut smt).ok();
+        smt.save().unwrap();
+        (ok, smt.calls)
+    };
+    assert!(run("r >= 0", "Math.abs(a)").1 > 0);
+    assert_eq!(run("r >= 0", "Math.max(a, 0)"), (true, 0), "callee body is irrelevant");
+    let (ok, calls) = run("r >= -1", "Math.abs(a)");
+    assert!(!ok && calls > 0, "callee contract is not");
+}
+
+#[test]
+fn the_imported_runtime_must_be_the_real_one() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("runtime-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = front::parse(&format!("{HEAD}function f(a: int): int {{ requires(true); return a; }}")).unwrap();
+    let check = |text: &str| {
+        std::fs::write(dir.join("proofonce.ts"), text).unwrap();
+        front::check_runtime(&p, &dir.join("code.ts")).is_empty()
+    };
+    assert!(check(front::RUNTIME));
+    assert!(check(&front::RUNTIME.replace('\n', "\r\n")));
+    assert!(!check(&front::RUNTIME.replace("(a - (a % b)) / b", "0")));
+}
+
+#[test]
+fn names_from_other_modules_are_not_trusted() {
+    let code = "import { type int, requires, idiv } from \"evil/proofonce\";
+        function f(a: int): int { requires(true); return a; }";
+    assert!(front::parse(code).unwrap_err()[0].msg.contains("reserved"));
+    for from in ["./proofonce.ts", "../proofonce.ts", "../../lib/my-dir/proofonce.ts"] {
+        assert!(front::parse(&format!("import {{ requires }} from \"{from}\";")).is_ok(), "{from}");
+    }
+    for from in ["./proofonce", "./proofonce.js", "./a%2f../proofonce.ts", "./x?/proofonce.ts", "./a/../proofonce.ts", "./a//proofonce.ts"] {
+        let code = format!("import {{ requires }} from \"{from}\";");
+        assert!(front::parse(&code).unwrap_err()[0].msg.contains("plain path"), "{from}");
+    }
+}
+
+#[test]
+fn repair_leaves_assertions_alone() {
+    let r = repaired("function f(a: int): int { requires(a > 0 && a < 9); assert(a > 1); return a; }");
+    assert!(r.body.iter().all(|f| !f.edit.text.contains(">=")), "{r:?}");
+}

@@ -12,7 +12,7 @@ proofonce proves that a TypeScript function meets the contract written inside it
 
 1. **Never make a proof pass by changing what is promised.** In a function that has a contract, do not delete or loosen an `ensures`, do not add or tighten a `requires`, and do not remove an `assert` or the contract itself, unless the user asked for that. Each of these makes a counterexample disappear without fixing anything.
 2. **Never rename `draft` to `ensures` yourself.** A draft describes what the code does now, which may be the bug. Show it to the user and let them decide.
-3. **If the contract looks wrong, ask.** Show the function, the promise and the counterexample.
+3. **If the contract looks wrong or leaves a choice, ask.** Show the function, the promise, the counterexample and the options. If the user cannot answer now, leave that function failing and say so. A failing check is better than a guess that looks proved.
 4. **Only `proved` is proved.** Report `not_proved` and `undecided` as they are, and say what the contract promises. A proof is worth as much as its contract.
 5. **Leave the library alone.** Do not edit `proofonce.ts` or `node_modules/proofonce`, and do not get around the checker with `any`.
 
@@ -21,10 +21,10 @@ proofonce proves that a TypeScript function meets the contract written inside it
 | Command | Use |
 |---|---|
 | `proofonce --json <file.ts>...` | Check. Start here and end here. |
-| `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched. |
+| `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched, and where several fixes behave differently none is written, so it is safe on any file. |
 | `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. |
 
-Exit code: `0` everything proved, `1` something is not proved, `2` the file could not be verified. If the command is missing, tell the user how to get it: `cargo install --locked --git https://github.com/ersinkoc/proofonce`. Do not fall back to claiming that the code is correct.
+Exit code: `0` everything with a contract is proved, `1` something is not, `2` a file could not be verified or no file had a contract. If the command is missing, tell the user how to get it: `cargo install --locked --git https://github.com/ersinkoc/proofonce`. Do not fall back to claiming that the code is correct.
 
 ## Workflow
 
@@ -38,7 +38,7 @@ Exit code: `0` everything proved, `1` something is not proved, `2` the file coul
 | `not_proved` | No failure was seen, but no proof either | See `not_ruled_out` below |
 | `contradictory_requires` | No input is allowed at all | Ask the user which condition is wrong |
 
-If `fix_applied` is true, the file has already been changed and the entry describes the code before that. Run the check again before you edit anything.
+If `fix_applied` is true, the file was changed and the entry describes it as it is now. Read the file again before you edit it, and tell the user what was changed.
 
 3. Run it again after every change, until the exit code is 0.
 4. Then run the project's own type check. proofonce expects code that passes `tsc --strict`.
@@ -57,7 +57,7 @@ If `fix_applied` is true, the file has already been changed and the entry descri
 
 ### Hints on proved functions
 
-- `unconfirmed_drafts`: list them for the user and ask.
+- `unconfirmed_drafts`: list them for the user and ask. If a function promises nothing else, do not present it as guaranteed.
 - `also_satisfied_by`: the contract is so weak that this body would pass too. Mention it.
 - `says_nothing_about_result`: only the absence of failures is proved.
 - `requires_can_be_met` is `null`: the solver could not tell whether any input is allowed. Simplify the conditions.
@@ -88,7 +88,8 @@ export function sumTo(n: int): int {
 - A `for` loop that counts by one needs no `decreases` and no range for its counter. Every other loop needs `decreases`: a number that shrinks and never drops below zero.
 - An exported function can be called with `0.5`, because `int` is only an alias of `number`. `requires(isInt(x))` guards against that; suggest it for functions that unverified code calls.
 - Say what the result means, not how it is computed. `ensures(r => r * size >= items)` is a promise; repeating the body is not.
-- Take limits from the user or from the code. Do not invent `n <= 1_000_000` just to get rid of an overflow; ask what the real limit is.
+- In a function you write yourself, use `ensures` for what the user asked for, and `draft` for what you only noticed about your code.
+- Take limits from the user or from the code. If a new function needs a limit that nobody gave you, choose a generous one, mark it with a comment, and tell the user, because `requires` throws beyond it.
 
 ## What can be verified
 

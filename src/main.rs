@@ -37,7 +37,8 @@ usage: proofonce [options] <file.ts>...
 environment:
   PROOFONCE_CACHE_DIR  where proofs are remembered (default: the user cache directory)
 
-exit code: 0 everything proved, 1 something is not proved, 2 a file could not be verified";
+exit code: 0 everything with a contract is proved, 1 something is not,
+           2 a file could not be verified or no file had a contract";
 
 struct Options {
     fix: bool,
@@ -129,13 +130,27 @@ fn main() -> ExitCode {
     }
     let mut smt = Smt::new(cache);
     let mut results = vec![];
-    let mut worst = 0;
+    let (mut worst, mut checked) = (0, false);
     for f in &files {
         let mut out = json!({ "path": f });
         let code = check_path(f, adding, &opt, &mut smt, &mut out);
-        out["status"] = json!(["proved", "not_proved", "error"][code as usize]);
+        let status = match code {
+            Some(0) => "proved",
+            Some(1) => "not_proved",
+            Some(_) => "error",
+            None => "no_contracts",
+        };
+        out["status"] = json!(status);
         results.push(out);
-        worst = worst.max(code);
+        checked |= code.is_some();
+        worst = worst.max(code.unwrap_or(0));
+    }
+    if !checked {
+        // Success would sound as if something had been proved.
+        worst = 2;
+        if !opt.json {
+            println!("\nnothing was verified");
+        }
     }
     if opt.json {
         let all = json!({
@@ -155,8 +170,9 @@ fn main() -> ExitCode {
     ExitCode::from(worst)
 }
 
-/// Prints as it goes, or fills `out` when JSON is wanted.
-fn check_path(path: &str, adding: bool, opt: &Options, smt: &mut Smt, out: &mut Value) -> u8 {
+/// Prints as it goes, or fills `out` when JSON is wanted. Returns the exit code
+/// for this file, or `None` if it has no contracts.
+fn check_path(path: &str, adding: bool, opt: &Options, smt: &mut Smt, out: &mut Value) -> Option<u8> {
     let mut src = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => return refuse(path, "", &[whole_file(format!("cannot read the file: {e}"))], opt, out),
@@ -196,22 +212,25 @@ fn whole_file(msg: String) -> Diag {
     Diag { span: Span::default(), msg }
 }
 
-fn refuse(path: &str, src: &str, diags: &[Diag], opt: &Options, out: &mut Value) -> u8 {
+fn refuse(path: &str, src: &str, diags: &[Diag], opt: &Options, out: &mut Value) -> Option<u8> {
     if opt.json {
         out["errors"] = diags.iter().map(|d| json::error(src, d)).collect();
     } else {
         println!("{path}");
         text::errors(src, diags);
     }
-    2
+    Some(2)
 }
 
-fn check_source(path: &str, mut src: String, opt: &Options, smt: &mut Smt, out: &mut Value) -> u8 {
+fn check_source(
+    path: &str,
+    mut src: String,
+    opt: &Options,
+    smt: &mut Smt,
+    out: &mut Value,
+) -> Option<u8> {
     let parsed = front::parse(&src).and_then(|p| {
-        let mut diags = front::check_runtime(&p, Path::new(path));
-        if diags.is_empty() && p.funcs.is_empty() {
-            diags.push(whole_file("no function has a contract, nothing was verified".into()));
-        }
+        let diags = front::check_runtime(&p, Path::new(path));
         if diags.is_empty() { Ok(p) } else { Err(diags) }
     });
     let mut prog = match parsed {
@@ -220,6 +239,15 @@ fn check_source(path: &str, mut src: String, opt: &Options, smt: &mut Smt, out: 
     };
     if !opt.json {
         println!("{path}");
+    }
+    if prog.funcs.is_empty() {
+        if opt.json {
+            out["functions"] = json!([]);
+            out["not_checked"] = json!(prog.skipped);
+        } else {
+            println!("  - no function has a contract");
+        }
+        return None;
     }
     let mut functions = vec![];
     let mut failed = vec![];
@@ -262,16 +290,36 @@ fn check_source(path: &str, mut src: String, opt: &Options, smt: &mut Smt, out: 
             invariants: invariants.as_deref(),
             applied,
         };
-        if opt.json {
-            functions.push(json::function(&checked));
-        } else {
+        if !opt.json {
             text::function(&checked);
         }
-        if let Some(text) = new {
-            src = text;
-            prog = front::parse(&src).expect("the edit was parsed before it was proved");
-        } else if !report.ok() {
-            failed.push(i);
+        let Some(text) = new else {
+            if opt.json {
+                functions.push(json::function(&checked));
+            }
+            if !report.ok() {
+                failed.push(i);
+            }
+            continue;
+        };
+        src = text;
+        prog = front::parse(&src).expect("the edit was parsed before it was proved");
+        if opt.json {
+            // Describe the code as it is now; the old one is gone.
+            let report = verify(&prog, i, smt);
+            let now = Checked {
+                src: &src,
+                prog: &prog,
+                index: i,
+                report: &report,
+                fixes: None,
+                invariants: None,
+                applied,
+            };
+            functions.push(json::function(&now));
+            if !report.ok() {
+                failed.push(i);
+            }
         }
     }
     // A caller's proof rests on its callees' contracts.
@@ -295,7 +343,7 @@ fn check_source(path: &str, mut src: String, opt: &Options, smt: &mut Smt, out: 
     } else if !prog.skipped.is_empty() {
         println!("  - no contract, not checked: {}", prog.skipped.join(", "));
     }
-    !failed.is_empty() as u8
+    Some(!failed.is_empty() as u8)
 }
 
 fn has_loop(stmts: &[Stmt]) -> bool {

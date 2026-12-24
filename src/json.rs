@@ -11,7 +11,7 @@ use proofonce::repair::{Edit, Repairs};
 use proofonce::verify::{Problem, Verdict};
 use serde_json::{Map, Value, json};
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 pub fn error(src: &str, d: &Diag) -> Value {
     // An empty span stands for the file as a whole.
@@ -44,7 +44,7 @@ pub fn function(c: &Checked) -> Value {
         "line": position(c.src, f.name_span).0,
         "status": status,
         "requires_can_be_met": r.feasible,
-        // The status is that of the code before an applied fix.
+        // If so, everything here describes the code after it.
         "fix_applied": matches!(c.applied, Applied::Yes),
         "problems": r.problems.iter().map(|p| problem(c, p)).collect::<Vec<_>>(),
         "fixes": c.fixes.map(|r| fixes(c.src, r)),

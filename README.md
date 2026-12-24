@@ -131,6 +131,7 @@ export function lineTotal(price: int, count: int): int {
 
 - Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` in the same file. So does a field that the file sets to a fraction, as in `{ weight: 1.5 }`.
 - Fields of object types are converted if a function with a new contract reads them. The type may be used elsewhere, so your word covers those places as well.
+- Only the files you name are changed. If a type is in another file, `add` prints the command that names both: `proofonce add --int src/types.ts src/cart.ts`. Name the files that use the type as well, and their fractions are noticed.
 - `requires(isInt(...))` stops other values at the border. It is written where unverified code can call the function at that moment: when it is exported, or used by code in the file that is not verified. If you export a function later, add the line yourself. **Calls with a fraction now throw**, also from files that `add` has not seen.
 - Amounts kept as `9.99` do not fit. Keep cents instead.
 
@@ -241,9 +242,10 @@ export function lineTotal(line: Line): int {
 }
 ```
 
-- The type is an `interface` or `type` of the same file, or written in place. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
+- The type is an `interface` or `type`, written in place, in the same file, or in another file of the project: `import type { Line } from "./types"`. Re-exports are followed. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
 - A field of another type, like `name`, can be there but not be used. The same goes for optional fields.
 - A parameter, or an object in one, can be passed on to a contracted function. Fields are matched by name.
+- Not yet: types from packages, path aliases such as `@/types`, default exports, and `import * as types`.
 - Fields cannot be changed. Two parameters may be the same object, so writing to one could change the other.
 
 ## What "proved" rests on
@@ -254,7 +256,7 @@ export function lineTotal(line: Line): int {
 - **Plain data in objects.** Reading a field twice is expected to give the same value. TypeScript also accepts an object with a getter or a proxy there, which can answer differently each time. Such code, and values that do not have the type they claim, such as the result of `JSON.parse(...) as Order`, are not noticed; `requires(isInt(order.price))` stops a missing or fractional number.
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
-- **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere.
+- **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths`, `rootDirs` and `moduleSuffixes` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere. Types in other files are found the way `tsc` finds them without such settings.
 - **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.
 
 Proofs replace unit tests of pure logic. They do not replace tests of databases, networks or user interfaces.
@@ -276,6 +278,7 @@ cargo test    # needs Node 23.6 or newer on the PATH
 | [`runtime/`](runtime) | The npm package; `proofonce.js` and `proofonce.d.ts` are generated with `tsc -p runtime` |
 | [`npm/`](npm) | The packages of `@proofonce/cli`; built and tried on every system by the [Binaries workflow](.github/workflows/binaries.yml) |
 | [`src/front.rs`](src/front.rs) | TypeScript to the verified subset; rejects everything else |
+| [`src/types.rs`](src/types.rs) | Object types, in this file and the ones it imports from |
 | [`src/ast.rs`](src/ast.rs) | The subset itself |
 | [`src/vc.rs`](src/vc.rs) | Turns a function into solver questions |
 | [`src/smt.rs`](src/smt.rs) | Talks to Z3 and remembers proofs |

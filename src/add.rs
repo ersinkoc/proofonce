@@ -6,13 +6,15 @@
 //! as `draft` for somebody to confirm.
 
 use crate::ast::*;
-use crate::front::{self, Diag};
+use crate::front::{self, Diag, Traces};
 use crate::interp::{self, QUICK, Stop, Value};
 use crate::needs::{Need, needs, show};
 use crate::smt::{self, Answer, Smt};
 use crate::suggest;
+use crate::types::{self, Files};
 use crate::vc;
 use crate::verify;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Stands in for a contract while a function is being worked on.
@@ -43,48 +45,179 @@ pub struct Added {
     pub skipped: Vec<(String, String)>,
     /// Those of them that `--int` would handle, if their numbers are whole.
     pub unclear: Vec<String>,
+    /// Files with types that would have to be named for that as well.
+    pub unclear_in: Vec<PathBuf>,
+    /// Other named files whose types were converted, with their new text.
+    pub others: Vec<(PathBuf, String)>,
 }
 
 #[derive(Clone, Copy)]
 pub struct Options<'a> {
-    /// The user says that the numbers in this file are whole.
+    /// The user says that the numbers in the named files are whole.
     pub int: bool,
     /// Where to import from if the file does not import the library yet.
     pub library: &'a str,
+    /// Where the file is, to find the ones it takes types from.
+    pub path: Option<&'a Path>,
+    /// The files the user named, which are the only ones that may be changed.
+    pub named: &'a [PathBuf],
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options { int: false, library: "proofonce", path: None, named: &[] }
+    }
+}
+
+/// How this file can import the library.
+pub fn library_for(path: &Path) -> &'static str {
+    if path.with_file_name("proofonce.ts").is_file() { "./proofonce.ts" } else { "proofonce" }
+}
+
+/// Another file that types are taken from.
+struct Other {
+    path: PathBuf,
+    real: PathBuf,
+    named: bool,
+    /// Its text with every `number` in a type converted, and the original.
+    converted: String,
+    before: String,
+}
+
+impl Other {
+    fn text(&self) -> (PathBuf, String) {
+        (self.real.clone(), self.converted.clone())
+    }
+}
+
+/// The files with types that could be converted, and traces of fractions in
+/// them and in all files that were named.
+fn others(options: &Options, files: &Files) -> Result<(Vec<Other>, Traces), Vec<Diag>> {
+    let mut traces = Traces::default();
+    let this = options.path.map(types::real);
+    let named: Vec<PathBuf> = options.named.iter().map(|p| types::real(p)).collect();
+    let used = files.used();
+    let mut all: Vec<PathBuf> = named.iter().cloned().chain(used.iter().map(|p| types::real(p))).collect();
+    all.sort();
+    all.dedup();
+    for path in all.iter().filter(|p| Some(*p) != this.as_ref()) {
+        let found = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| Traces::of_file(path, &text));
+        match found {
+            Ok(found) => traces.extend(&found),
+            // The user relies on it: a fraction in there would go unnoticed.
+            Err(why) if options.int && named.contains(path) => {
+                let given = options.named.iter().find(|p| types::real(p) == *path).unwrap_or(path);
+                let msg = format!("{} cannot be searched for fractions: {why}", types::shown(given));
+                return Err(vec![Diag { span: Span::default(), msg }]);
+            }
+            Err(_) => {}
+        }
+    }
+    let mut out: Vec<Other> = vec![];
+    for path in used {
+        let real = types::real(&path);
+        if !out.iter().any(|o| o.real == real)
+            && let Ok(before) = std::fs::read_to_string(&path)
+        {
+            let named = named.contains(&real);
+            out.push(Other { path, real, named, converted: String::new(), before });
+        }
+    }
+    Ok((out, traces))
+}
+
+impl Other {
+    /// Returns whether there is anything to convert. `library` is how the file at
+    /// `main` imports the library.
+    fn convert(&mut self, traces: &Traces, main: Option<&Path>, library: &str) -> bool {
+        let Ok(o) = front::outline_with(&self.before, traces) else { return false };
+        let mut edits: Vec<(Span, String)> =
+            o.type_numbers.iter().map(|n| (*n, CONVERTED_TYPE.to_string())).collect();
+        if edits.is_empty() {
+            return false;
+        }
+        if !o.names.iter().any(|n| n == "int") {
+            let (at, before, after) = match &o.runtime {
+                Some((_, end)) => {
+                    let line = self.before[*end as usize..].find('\n').map_or(self.before.len() as u32, |i| end + i as u32);
+                    (line, "\n", "")
+                }
+                None => (o.top.0, "", if o.top.1 { "\n" } else { "\n\n" }),
+            };
+            let copy = main
+                .filter(|_| library.starts_with('.') && library_for(&self.path) == "proofonce")
+                .and_then(|main| types::import_path(&self.path, &main.with_file_name("").join(library)));
+            let near = copy.as_deref().unwrap_or(library_for(&self.path));
+            let from = o.runtime.as_ref().map_or(near, |r| &r.0);
+            edits.push((Span::new(at, at), format!("{before}import type {{ int }} from \"{from}\";{after}")));
+        }
+        self.converted = edited(&self.before, edits);
+        true
+    }
+}
+
+fn edited(text: &str, mut edits: Vec<(Span, String)>) -> String {
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    let mut out = text.to_string();
+    for (span, text) in edits {
+        out.replace_range(span.start as usize..span.end as usize, &text);
+    }
+    out
 }
 
 /// Fails only if the file cannot be verified for reasons that have nothing to
 /// do with missing contracts.
 pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag>> {
-    let outline = front::outline(src)?;
+    let mut outline = front::outline(src)?;
     let mut out = Added { source: src.to_string(), ..Added::default() };
-    // See what would happen, but do not act on it.
-    let (_, all, skipped) = prepare(src, &outline, options.library, &|_| true, true)?;
+    let disk = options.path.map(Files::around).unwrap_or_default();
+    let everything = |_: &front::Shape| true;
+    // The functions that work without touching any type.
+    let own = prepare(src, &outline, options.library, &everything, false, &disk)?.1;
+    let (mut others, more) = others(&options, &disk)?;
+    outline = front::outline_with(src, &more)?;
+    let mut traces = more;
+    traces.extend(&outline.traces);
+    let library = outline.runtime.as_ref().map_or(options.library, |r| &r.0).to_string();
+    others.retain_mut(|o| o.convert(&traces, options.path, &library));
+
+    // See what would happen if all numbers were whole, but do not act on it.
+    let with = |keep: &dyn Fn(&Other) -> bool| disk.replacing(others.iter().filter(|o| keep(o)).map(Other::text));
+    let (_, all, skipped) = prepare(src, &outline, options.library, &everything, true, &with(&|_| true))?;
     // Some functions do not say `number` themselves, but read such a field.
-    let via_types: Vec<String> = if outline.type_numbers.is_empty() {
-        vec![]
-    } else {
-        let without = prepare(src, &outline, options.library, &|_| true, false)?.1;
-        all.iter().filter(|n| !without.contains(n)).cloned().collect()
-    };
+    let via_types: Vec<String> = all.iter().filter(|n| !own.contains(n)).cloned().collect();
     let numeric = |name: &str| {
         via_types.iter().any(|n| n == name)
             || outline.functions.iter().any(|f| f.name == name && !f.numbers.is_empty())
     };
     if !options.int {
         out.skipped.extend(skipped.into_iter().filter(|s| numeric(&s.0)));
-        for name in all.into_iter().filter(|n| numeric(n)) {
+        for name in all.iter().filter(|n| numeric(n)) {
             let why = "it uses `number`, with no trace of fractions";
             out.skipped.push((name.clone(), why.into()));
-            out.unclear.push(name);
+            out.unclear.push(name.clone());
         }
     }
     let wanted = |f: &front::Shape| options.int || !numeric(&f.name);
-    let (mut work, mut open, skipped) = prepare(src, &outline, options.library, &wanted, options.int)?;
+    let mut files = if options.int { with(&|o| o.named) } else { disk.clone() };
+    let (mut work, mut open, skipped) = prepare(src, &outline, options.library, &wanted, options.int, &files)?;
+    if options.int {
+        out.unclear = all.iter().filter(|n| !open.contains(n)).cloned().collect();
+    }
+    if !out.unclear.is_empty() {
+        for o in &others {
+            let rest = prepare(src, &outline, options.library, &everything, true, &with(&|p| p.real != o.real))?.1;
+            if out.unclear.iter().any(|n| !rest.contains(n)) {
+                out.unclear_in.push(o.path.clone());
+            }
+        }
+    }
     out.skipped.extend(skipped);
     let import = import_text(src, &outline, options.library, &|_| true);
 
-    while let Some(prog) = settle(&mut work, &mut open, &mut out.skipped)? {
+    while let Some(prog) = settle(&mut work, &mut open, &mut out.skipped, &files)? {
         // Callees first, because callers need their `requires`.
         let index = |name: &String| prog.funcs.iter().position(|f| f.name == *name).expect("is open");
         let next = open
@@ -114,21 +247,21 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
 
     // What is left are the fields of object types. Those that no contract needs
     // stay as they were.
-    let mut int_field = false;
-    while let Some(at) = work.find(CONVERTED_TYPE) {
-        let with = |ty: &str| format!("{}{ty}{}", &work[..at], &work[at + CONVERTED_TYPE.len()..]);
-        let before = with("number");
-        work = if front::parse(&before).is_ok() {
-            before
-        } else {
-            int_field = true;
-            with("int")
-        };
+    let int_field;
+    (work, int_field) = restore(&work, &|text| front::parse_at(text, &files).is_ok());
+    for o in others.iter().filter(|o| options.int && o.named) {
+        let with = |text: &str| files.replacing([(o.real.clone(), text.to_string())]);
+        let (text, any) = restore(&o.converted, &|text| front::parse_at(&work, &with(text)).is_ok());
+        // Without such a field the import is not needed either.
+        files = with(if any { &text } else { &o.before });
+        if any {
+            out.others.push((o.path.clone(), text));
+        }
     }
 
     // Only now is it known which callers are verified. A stronger condition on
     // the parameters cannot make a proof fail, and verified callers meet it.
-    let (mut now, prog) = (front::outline(&work)?, front::parse(&work)?);
+    let (mut now, prog) = (front::outline(&work)?, front::parse_at(&work, &files)?);
     for (name, lines) in out.done.iter_mut().filter(|d| numeric(&d.0)) {
         let i = prog.funcs.iter().position(|f| f.name == *name).expect("was just written");
         let Some(g) = guard(&prog, i).filter(|g| !lines.contains(g)) else { continue };
@@ -151,12 +284,39 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
         }
         None => work,
     };
-    let prog = front::parse(&out.source)?;
+    let prog = front::parse_at(&out.source, &files)?;
     for (name, _) in &out.done {
         let i = prog.funcs.iter().position(|f| f.name == *name).expect("was just written");
         assert!(verify::holds(&prog, i, smt), "the contract of {name} was proved a moment ago");
     }
     Ok(out)
+}
+
+/// Turns every converted type back into `number` where `works` allows it, and
+/// says whether any had to stay. Most can go back, so they are tried together.
+fn restore(text: &str, works: &dyn Fn(&str) -> bool) -> (String, bool) {
+    let parts: Vec<&str> = text.split(CONVERTED_TYPE).collect();
+    let mut stay = vec![true; parts.len() - 1];
+    let build = |stay: &[bool]| {
+        let types = stay.iter().map(|s| if *s { "int" } else { "number" }).chain([""]);
+        parts.iter().zip(types).flat_map(|(part, ty)| [*part, ty]).collect::<String>()
+    };
+    let mut todo = vec![(0, stay.len())];
+    while let Some((from, to)) = todo.pop() {
+        if from == to {
+            continue;
+        }
+        stay[from..to].fill(false);
+        if works(&build(&stay)) {
+            continue;
+        }
+        stay[from..to].fill(true);
+        if to - from > 1 {
+            let middle = from + (to - from) / 2;
+            todo.extend([(from, middle), (middle, to)]);
+        }
+    }
+    (build(&stay), stay.contains(&true))
 }
 
 /// Stops a value that is not a whole number at the border.
@@ -176,13 +336,14 @@ fn prepare(
     library: &str,
     wanted: &dyn Fn(&front::Shape) -> bool,
     types: bool,
+    files: &Files,
 ) -> Result<(String, Vec<String>, Skipped), Vec<Diag>> {
     let (mut open, mut skipped) = (vec![], vec![]);
     let import = import_text(src, outline, library, &|_| true);
-    let mut edits: Vec<(Span, &str)> = vec![];
+    let mut edits: Vec<(Span, String)> = vec![];
     if let Some(text) = &import {
         let at = import_place(src, outline).0;
-        edits.push((Span::new(at, at), text));
+        edits.push((Span::new(at, at), text.clone()));
     }
     for f in outline.functions.iter().filter(|f| !f.contracted && wanted(f)) {
         let fraction = outline.fractions.iter().find(|c| c.0 == f.name).filter(|_| !f.numbers.is_empty());
@@ -191,22 +352,21 @@ fn prepare(
             continue;
         }
         open.push(f.name.clone());
-        edits.push((Span::new(f.body_start, f.body_start), PLACEHOLDER));
-        edits.extend(f.numbers.iter().map(|n| (*n, CONVERTED)));
+        edits.push((Span::new(f.body_start, f.body_start), PLACEHOLDER.into()));
+        edits.extend(f.numbers.iter().map(|n| (*n, CONVERTED.into())));
     }
     if types {
-        edits.extend(outline.type_numbers.iter().map(|n| (*n, CONVERTED_TYPE)));
+        edits.extend(outline.type_numbers.iter().map(|n| (*n, CONVERTED_TYPE.into())));
     }
-    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
-    let mut work = src.to_string();
-    for (span, text) in edits {
-        work.replace_range(span.start as usize..span.end as usize, text);
-    }
-    settle(&mut work, &mut open, &mut skipped)?;
+    let mut work = edited(src, edits);
+    settle(&mut work, &mut open, &mut skipped, files)?;
     for (name, why) in skipped.iter_mut().filter(|s| s.1.starts_with("`number` may be fractional")) {
         if let Some((_, value)) = outline.fractions.iter().find(|f| f.0 == *name) {
             why.push_str(&format!("; this file calls it with {value}"));
-        } else if let Some((field, value)) = outline.fraction_fields.iter().find(|f| why.ends_with(&format!("the field `{}`", f.0))) {
+        } else if let Some(field) = why.split("the field `").nth(1).and_then(|w| w.split('`').next())
+            && let Some(value) = outline.traces.of_field(field)
+        {
+            let field = field.to_string();
             why.push_str(&format!("; this file sets `{field}` to {value}"));
         }
     }
@@ -257,9 +417,10 @@ fn settle(
     work: &mut String,
     open: &mut Vec<String>,
     skipped: &mut Skipped,
+    files: &Files,
 ) -> Result<Option<Program>, Vec<Diag>> {
     loop {
-        let diags = match front::parse(work) {
+        let diags = match front::parse_at(work, files) {
             Ok(p) => return Ok((!open.is_empty()).then_some(p)),
             Err(d) => d,
         };
@@ -330,7 +491,7 @@ fn contract(work: &str, prog: &Program, index: usize, smt: &mut Smt) -> Result<(
         }
         let text: String = lines.iter().map(|l| format!("\n  {l}")).collect();
         let new = replace_placeholder(work, name, &format!("{text}\n"));
-        let p = front::parse(&new).expect("the contract uses parameters only");
+        let p = prog.parse_again(&new).expect("the contract uses parameters only");
         if verify::holds(&p, index, smt) {
             return Ok((new, lines));
         }

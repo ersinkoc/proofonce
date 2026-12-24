@@ -7,7 +7,6 @@
 //! failure impossible to understand.
 
 use crate::ast::*;
-use crate::front;
 use crate::interp::{self, QUICK, Stop};
 use crate::repair::Edit;
 use crate::smt::{self, Answer, Smt};
@@ -70,7 +69,7 @@ pub fn suggest(src: &str, prog: &Program, index: usize, smt: &mut Smt) -> Vec<Ed
 
     // What counts is the program the user would get, so prove exactly that.
     let edits = edits(src, prog, index, &found);
-    let ok = front::parse(&apply(src, &edits)).is_ok_and(|p| verify::holds(&p, index, smt));
+    let ok = prog.parse_again(&apply(src, &edits)).is_ok_and(|p| verify::holds(&p, index, smt));
     if ok { edits } else { vec![] }
 }
 

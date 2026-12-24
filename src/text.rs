@@ -7,7 +7,9 @@ use proofonce::ast::*;
 use proofonce::front::Diag;
 use proofonce::interp;
 use proofonce::repair::{Edit, Repairs};
+use proofonce::types::shown as shown_path;
 use proofonce::verify::{Problem, Report, Verdict};
+use std::path::Path;
 
 pub fn function(c: &Checked) {
     print_report(c.src, c.prog, c.index, c.report, c.strict);
@@ -48,8 +50,25 @@ pub fn added(path: &str, added: &Added) {
     for (name, why) in &added.skipped {
         println!("  - {name}: left alone, {why}");
     }
+    for (other, _) in &added.others {
+        println!("  {}: `number` is `int` now in the types that these functions read", shown_path(other));
+    }
     if !added.unclear.is_empty() {
-        println!("  if the numbers in this file are whole, such as cents or counts: proofonce add --int {path}");
+        let mut files: Vec<_> = added.unclear_in.iter().map(|p| shown_path(p)).collect();
+        let elsewhere = !files.is_empty();
+        files.push(shown_path(Path::new(path)));
+        let these = if elsewhere { "these files" } else { "this file" };
+        print!("  if the numbers in {these} are whole, such as cents or counts: ");
+        // A command is there to be copied into a shell.
+        let harmless = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':');
+        if files.iter().all(|f| f.chars().all(harmless)) {
+            println!("proofonce add --int {}", files.join(" "));
+        } else {
+            println!("use `proofonce add --int` with {}", files.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join(", "));
+        }
+        if elsewhere {
+            println!("  name the files that use these types too: a fraction in any other file is not noticed, and will throw");
+        }
     }
     if added.done.iter().any(|d| d.1.iter().any(|l| l.starts_with("requires("))) {
         println!("  note: `requires` is checked when the code runs, so calls that break it now throw");

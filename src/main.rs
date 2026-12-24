@@ -18,6 +18,7 @@ use proofonce::add;
 use proofonce::repair::{Edit, Repairs, repair};
 use proofonce::smt::Smt;
 use proofonce::suggest::{self, suggest};
+use proofonce::types::{Files, real};
 use proofonce::verify::{Report, Verdict, verify};
 use serde_json::{Value, json};
 use std::env;
@@ -34,7 +35,8 @@ usage: proofonce [options] <file.ts>...
   --fix        write proved fixes and missing invariants to the file; contracts stay as they are
   --no-repair  do not look for fixes or invariants
   --no-cache   ignore earlier proofs
-  --int        with add: the numbers in these files are whole, so turn `number` into `int`
+  --int        with add: the numbers in these files are whole, so turn `number` into `int`;
+               no other file is changed
   --json       print one JSON document instead of text
 
 environment:
@@ -143,7 +145,7 @@ fn main() -> ExitCode {
     let (mut worst, mut checked) = (0, false);
     for f in &files {
         let mut out = json!({ "path": f });
-        let code = check_path(f, adding, &opt, &mut smt, &mut out);
+        let code = check_path(f, &files, adding, &opt, &mut smt, &mut out);
         let status = match code {
             Some(0) => "proved",
             Some(1) => "not_proved",
@@ -184,17 +186,35 @@ fn main() -> ExitCode {
 
 /// Prints as it goes, or fills `out` when JSON is wanted. Returns the exit code
 /// for this file, or `None` if it has no contracts.
-fn check_path(path: &str, adding: bool, opt: &Options, smt: &mut Smt, out: &mut Value) -> Option<u8> {
+fn check_path(
+    path: &str,
+    named: &[String],
+    adding: bool,
+    opt: &Options,
+    smt: &mut Smt,
+    out: &mut Value,
+) -> Option<u8> {
     let mut src = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => return refuse(path, "", &[whole_file(format!("cannot read the file: {e}"))], opt, out),
     };
     if adding {
-        let local = Path::new(path).with_file_name("proofonce.ts").is_file();
-        let library = if local { "./proofonce.ts" } else { "proofonce" };
-        let added = add::add(&src, add::Options { int: opt.int, library }, smt);
+        let at = Path::new(path);
+        if at.extension().is_some_and(|e| e == "tsx" || e == "jsx") {
+            // Named for its fractions, which matter to the other files.
+            if opt.json {
+                out["functions"] = json!([]);
+            } else {
+                println!("{path}\n  - contracts in files with JSX are not supported yet");
+            }
+            return None;
+        }
+        let named: Vec<PathBuf> = named.iter().map(PathBuf::from).collect();
+        let options =
+            add::Options { int: opt.int, library: add::library_for(at), path: Some(at), named: &named };
+        let added = add::add(&src, options, smt);
         if let Err(diags) = &added
-            && front::parse(&src).is_ok()
+            && front::parse_at(&src, &Files::around(at)).is_ok()
         {
             // Otherwise the check below explains what is wrong with the file.
             let why = diags.first().map_or("", |d| d.msg.as_str());
@@ -203,12 +223,13 @@ fn check_path(path: &str, adding: bool, opt: &Options, smt: &mut Smt, out: &mut 
         if let Ok(added) = added {
             if !added.done.is_empty() {
                 // An older runtime lacks functions that the new lines call.
-                let prog = front::parse(&added.source).unwrap_or_default();
-                let mut diags = front::check_runtime(&prog, Path::new(path));
+                let texts = added.others.iter().map(|(p, text)| (real(p), text.clone()));
+                let prog = front::parse_at(&added.source, &Files::around(at).replacing(texts));
+                let mut diags = prog.map_or_else(|d| d, |p| front::check_runtime(&p, at));
                 if diags.is_empty()
-                    && let Err(e) = std::fs::write(path, &added.source)
+                    && let Err(e) = write_all(at, &added)
                 {
-                    diags.push(whole_file(format!("cannot write the file: {e}")));
+                    diags.push(whole_file(e));
                 }
                 if !diags.is_empty() {
                     for d in &mut diags {
@@ -226,6 +247,25 @@ fn check_path(path: &str, adding: bool, opt: &Options, smt: &mut Smt, out: &mut 
         }
     }
     check_source(path, src, opt, smt, out)
+}
+
+/// Writes the file and the types it needs from others, or nothing.
+fn write_all(path: &Path, added: &add::Added) -> Result<(), String> {
+    let mut before: Vec<(&Path, String)> = vec![];
+    let others = added.others.iter().map(|(p, text)| (p.as_path(), text));
+    for (p, text) in others.chain([(path, &added.source)]) {
+        let done = std::fs::read_to_string(p).and_then(|old| {
+            before.push((p, old));
+            std::fs::write(p, text)
+        });
+        if let Err(e) = done {
+            for (p, old) in before {
+                let _ = std::fs::write(p, old);
+            }
+            return Err(format!("cannot write {}: {e}", p.display()));
+        }
+    }
+    Ok(())
 }
 
 /// An error without a place in the source.
@@ -250,7 +290,7 @@ fn check_source(
     smt: &mut Smt,
     out: &mut Value,
 ) -> Option<u8> {
-    let parsed = front::parse(&src).and_then(|p| {
+    let parsed = front::parse_at(&src, &Files::around(Path::new(path))).and_then(|p| {
         let diags = front::check_runtime(&p, Path::new(path));
         if diags.is_empty() { Ok(p) } else { Err(diags) }
     });
@@ -329,7 +369,7 @@ fn check_source(
             continue;
         };
         src = text;
-        prog = front::parse(&src).expect("the edit was parsed before it was proved");
+        prog = prog.parse_again(&src).expect("the edit was parsed before it was proved");
         if opt.json || opt.strict {
             // Describe the code as it is now; the old one is gone.
             let report = verify(&prog, i, smt);

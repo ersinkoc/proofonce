@@ -188,6 +188,8 @@ pub struct Program {
     pub skipped: Vec<String>,
     /// Import paths of the runtime library.
     pub runtime: Vec<(String, Span)>,
+    /// Where types from other files are looked up.
+    pub files: crate::types::Files,
     /// Names imported from the library, and where that import starts.
     pub import: Option<(Vec<String>, u32)>,
 }

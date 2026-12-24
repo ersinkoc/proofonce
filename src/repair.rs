@@ -4,7 +4,6 @@
 //! verifier as hand-written code, so a bad candidate can only be discarded.
 
 use crate::ast::*;
-use crate::front;
 use crate::interp::{self, QUICK, Stop, Value};
 use crate::smt::Smt;
 use crate::verify::{self, Report, Verdict};
@@ -73,7 +72,7 @@ pub fn repair(src: &str, prog: &Program, index: usize, report: &Report, smt: &mu
         if out.body.len() == KEEP || Instant::now() > deadline {
             break;
         }
-        let Ok(new) = front::parse(&edit.apply(src)) else { continue };
+        let Ok(new) = prog.parse_again(&edit.apply(src)) else { continue };
         // Running is far cheaper than proving, so filter with it first.
         if bad.iter().any(|a| interp::run(&new, index, a, interp::PATIENT).is_err()) {
             continue;
@@ -281,7 +280,7 @@ fn precondition(
         let at = Span::new(f.contract_end, f.contract_end);
         let edit = Edit { span: at, text: format!("\n  requires({cond});") };
         // Fails for every candidate alike when `requires` is not imported.
-        let Ok(new) = front::parse(&edit.apply(src)) else { return None };
+        let Ok(new) = prog.parse_again(&edit.apply(src)) else { return None };
         let allowed = working
             .iter()
             .filter(|a| interp::run(&new, index, a, QUICK) != Err(Stop::Precondition))

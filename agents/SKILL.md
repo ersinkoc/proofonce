@@ -23,8 +23,8 @@ proofonce proves that a TypeScript function meets the contract written inside it
 | `proofonce --json <file.ts>...` | Check. Start here and end here. |
 | `proofonce --strict --json <file.ts>` | For CI: weak contracts and unconfirmed drafts are errors too. |
 | `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched, and where several fixes behave differently none is written, so it is safe on any file. |
-| `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. |
-| `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in this file are whole.** |
+| `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. `added.whole_numbers_unclear_in` lists other files with types that they need. |
+| `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in these files are whole.** Name the files from `whole_numbers_unclear_in` too, and ask about them; other files are never changed. `added.types_changed_in` lists the files whose types were changed; tell the user. |
 
 Exit code: `0` everything with a contract is proved, `1` something is not, `2` a file could not be verified or no file had a contract. The command usually comes from npm, so run it as `npx proofonce ...` in the project. If it is missing, tell the user how to get it: `npm install --save-dev @proofonce/cli`. Do not fall back to claiming that the code is correct.
 
@@ -100,12 +100,12 @@ export function sumTo(n: int): int {
 ## What can be verified
 
 - Top-level functions and `const f = (...) => { ... }`, with `int` and `boolean` for parameters, results and locals
-- Parameters that are objects of an `interface` or `type` in the same file: read their fields, take them apart, pass them on
+- Parameters that are objects of an `interface` or `type`, in the same file or imported from another file of the project: read their fields, take them apart, pass them on
 - `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `return`, `throw` (which must be unreachable)
 - `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
 - Calls to contracted functions in the same file
 
-Not supported: `number`, fractions, strings, arrays, returning or changing objects, types from other files, recursion, `break`, `continue`. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
+Not supported: `number`, fractions, strings, arrays, returning or changing objects, types from packages, calls to functions in other files, recursion, `break`, `continue`. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

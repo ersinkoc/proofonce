@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage: proofonce [options] <file.ts>...
+       proofonce add <file.ts>...   write contracts for functions that have none
        proofonce init [directory]   write the runtime file proofonce.ts
 
   --fix        write proved fixes and missing invariants to the file; contracts stay as they are
@@ -56,8 +57,13 @@ fn init(dir: &str) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    let adding = args.first().is_some_and(|a| a == "add");
+    if adding {
+        args.remove(0);
+    }
     match &args[..] {
+        _ if adding => {}
         [cmd] if cmd == "init" => return init("."),
         [cmd, dir] if cmd == "init" => return init(dir),
         _ => {}
@@ -82,12 +88,56 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let mut smt = Smt::new(cache);
-    let worst = files.iter().map(|f| check_file(f, &opt, &mut smt)).max().unwrap_or(0);
+    let mut run = |f: &String| {
+        if adding && !add_contracts(f, &mut smt) {
+            return 2;
+        }
+        check_file(f, &opt, &mut smt)
+    };
+    let worst = files.iter().map(&mut run).max().unwrap_or(0);
     println!("\nZ3 queries: {}, from cache: {}", smt.calls, smt.hits);
     if let Err(e) = smt.save() {
         eprintln!("warning: could not write the cache: {e}");
     }
     ExitCode::from(worst)
+}
+
+/// Returns whether the file is worth checking afterwards.
+fn add_contracts(path: &str, smt: &mut Smt) -> bool {
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{path}: cannot read: {e}");
+            return false;
+        }
+    };
+    let added = match proofonce::add::add(&src, smt) {
+        Ok(a) => a,
+        // The normal check explains what is wrong with the file.
+        Err(_) => return true,
+    };
+    println!("{path}: contracts");
+    for (name, lines) in &added.done {
+        println!("  + {name}");
+        for l in lines {
+            println!("        {l}");
+        }
+    }
+    for (name, why) in &added.skipped {
+        println!("  - {name}: left alone, {why}");
+    }
+    if added.done.is_empty() {
+        return !added.skipped.is_empty() || !src.is_empty();
+    }
+    if let Err(e) = std::fs::write(path, &added.source) {
+        eprintln!("{path}: cannot write: {e}");
+        return false;
+    }
+    if added.done.iter().any(|d| d.1.iter().any(|l| l.starts_with("requires("))) {
+        println!("  note: `requires` is checked when the code runs, so calls that break it now throw");
+    }
+    println!();
+    true
 }
 
 fn check_file(path: &str, opt: &Options, smt: &mut Smt) -> u8 {

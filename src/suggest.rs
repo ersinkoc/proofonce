@@ -31,27 +31,7 @@ struct Candidate {
 /// function is proved.
 pub fn suggest(src: &str, prog: &Program, index: usize, smt: &mut Smt) -> Vec<Edit> {
     let deadline = Instant::now() + BUDGET;
-    let mut found = candidates(&prog.funcs[index]);
-    drop_refuted(prog, index, &mut found);
-    loop {
-        let trial = with(prog, index, &found);
-        let failed: Vec<Span> = vc::generate(&trial, index)
-            .obligations
-            .iter()
-            .filter(|o| matches!(o.fail, Fail::InvariantInit | Fail::InvariantStep))
-            .filter(|o| found.iter().any(|c| c.expr.span == o.span))
-            .filter(|o| smt.check(&o.query, smt::QUICK) != Answer::Unsat)
-            .map(|o| o.span)
-            .collect();
-        if failed.is_empty() {
-            break;
-        }
-        // The others were proved with these assumed, so they need another look.
-        found.retain(|c| !failed.contains(&c.expr.span));
-        if Instant::now() > deadline {
-            return vec![];
-        }
-    }
+    let mut found = strongest(prog, index, deadline, smt);
     if found.is_empty() || !verify::holds(&with(prog, index, &found), index, smt) {
         return vec![];
     }
@@ -92,6 +72,39 @@ pub fn suggest(src: &str, prog: &Program, index: usize, smt: &mut Smt) -> Vec<Ed
     let edits = edits(src, prog, index, &found);
     let ok = front::parse(&apply(src, &edits)).is_ok_and(|p| verify::holds(&p, index, smt));
     if ok { edits } else { vec![] }
+}
+
+/// The program with every simple invariant that holds in this function.
+pub fn with_strongest(prog: &Program, index: usize, smt: &mut Smt) -> Program {
+    let found = strongest(prog, index, Instant::now() + BUDGET, smt);
+    with(prog, index, &found)
+}
+
+fn strongest(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec<Candidate> {
+    let mut found = candidates(&prog.funcs[index]);
+    if found.is_empty() {
+        return found;
+    }
+    drop_refuted(prog, index, &mut found);
+    loop {
+        let trial = with(prog, index, &found);
+        let failed: Vec<Span> = vc::generate(&trial, index)
+            .obligations
+            .iter()
+            .filter(|o| matches!(o.fail, Fail::InvariantInit | Fail::InvariantStep))
+            .filter(|o| found.iter().any(|c| c.expr.span == o.span))
+            .filter(|o| smt.check(&o.query, smt::QUICK) != Answer::Unsat)
+            .map(|o| o.span)
+            .collect();
+        if failed.is_empty() {
+            return found;
+        }
+        // The others were proved with these assumed, so they need another look.
+        found.retain(|c| !failed.contains(&c.expr.span));
+        if Instant::now() > deadline {
+            return vec![];
+        }
+    }
 }
 
 /// Applies edits that are sorted by position.

@@ -54,6 +54,54 @@ pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
     lower_program(&ret.program)
 }
 
+/// The functions and imports of a file, whether or not they can be verified.
+pub struct Outline {
+    pub functions: Vec<Shape>,
+    /// Names imported from the library.
+    pub names: Vec<String>,
+    /// Where the first library import that can take another function starts.
+    pub import: Option<u32>,
+    /// Path and end of the first library import of any kind.
+    pub runtime: Option<(String, u32)>,
+}
+
+pub struct Shape {
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
+    /// Byte offset just after the opening brace.
+    pub body_start: u32,
+    pub contracted: bool,
+}
+
+pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
+    let alloc = Allocator::default();
+    let ret = Parser::new(&alloc, src, SourceType::ts()).parse();
+    if ret.panicked || !ret.errors.is_empty() {
+        return Err(parse(src).err().unwrap_or_default());
+    }
+    let (mut raws, mut library) = (vec![], Library::default());
+    for s in &ret.program.body {
+        top_level(s, &mut raws, &mut library).map_err(|d| vec![d])?;
+    }
+    let mut scan = Scan::default();
+    scan.visit_program(&ret.program);
+    let functions = raws
+        .iter()
+        .filter(|r| !r.expression)
+        .map(|r| Shape {
+            name: r.name.name.to_string(),
+            name_span: r.name.span,
+            span: r.span,
+            body_start: r.body.span.start + 1,
+            contracted: !library.names.is_empty()
+                && scan.markers.iter().any(|m| r.span.contains_inclusive(*m)),
+        })
+        .collect();
+    let runtime = library.files.first().map(|(from, span)| (from.clone(), span.end));
+    Ok(Outline { functions, names: library.names.into_iter().collect(), import: library.start, runtime })
+}
+
 /// A top-level function, whichever way it was written.
 struct Raw<'b, 'a> {
     name: &'b js::BindingIdentifier<'a>,
@@ -61,6 +109,8 @@ struct Raw<'b, 'a> {
     ret: Option<&'b js::TSTypeAnnotation<'a>>,
     body: &'b js::FunctionBody<'a>,
     span: Span,
+    /// An arrow function without braces, which has no room for a contract.
+    expression: bool,
     /// Set when the declaration itself is outside the subset.
     unsupported: Option<&'static str>,
 }
@@ -408,7 +458,7 @@ fn function<'b, 'a>(f: &'b js::Function<'a>, raws: &mut Vec<Raw<'b, 'a>>) {
     } else {
         None
     };
-    raws.push(Raw { name, params: &f.params, ret: f.return_type.as_deref(), body, span: f.span, unsupported });
+    raws.push(Raw { name, params: &f.params, ret: f.return_type.as_deref(), body, span: f.span, expression: false, unsupported });
 }
 
 fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 'a>>) {
@@ -435,6 +485,7 @@ fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 
                 ret: f.return_type.as_deref(),
                 body: &f.body,
                 span: f.span,
+                expression: f.expression,
                 unsupported,
             });
         }

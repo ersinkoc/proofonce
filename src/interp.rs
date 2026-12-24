@@ -172,14 +172,7 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
         }
         Kind::Cmp(op, a, b) => {
             let (a, b) = (ev(a)?, ev(b)?);
-            (match op {
-                Cmp::Eq => a == b,
-                Cmp::Ne => a != b,
-                Cmp::Lt => a < b,
-                Cmp::Le => a <= b,
-                Cmp::Gt => a > b,
-                Cmp::Ge => a >= b,
-            }) as Value
+            op.holds(a, b) as Value
         }
         Kind::And(a, b) => {
             if ev(a)? == 0 {

@@ -6,6 +6,7 @@ use proofonce::interp::{self, Stop};
 use proofonce::smt::Smt;
 use proofonce::suggest::{apply, suggest};
 use proofonce::verify::{Verdict, verify};
+use proofonce::add::add;
 use proofonce::front;
 use std::fmt::Write;
 use std::process::Command;
@@ -275,6 +276,62 @@ fn suggested_invariants_survive_execution() {
     }
     println!("suggestions completed {found} of {asked} proofs");
     assert!(found > 0);
+}
+
+fn additions(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
+    let mut r = Rng(seed);
+    let mut smt = Smt::new(None);
+    let mut done = 0;
+    for _ in 0..count {
+        let bare: String = make(&mut r, "f")
+            .lines()
+            .filter(|l| !["requires(", "ensures(", "invariant("].iter().any(|c| l.trim().starts_with(c)))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let src = format!("import {{ type int, decreases, idiv }} from \"./proofonce.ts\";\n{bare}");
+        // Loops with their own `decreases` already count as contracted.
+        if src.contains("decreases(()") {
+            continue;
+        }
+        let added = add(&src, &mut smt).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
+        if added.done.is_empty() {
+            assert_eq!(added.source, src);
+            continue;
+        }
+        done += 1;
+        let p = front::parse(&added.source).unwrap();
+        assert!(verify(&p, 0, &mut smt).ok(), "{}", added.source);
+        let rest: String = added.source.lines().skip(1).map(|l| format!("{l}\n")).collect();
+        let lines = &added.done[0].1;
+        let kept: Vec<&str> =
+            rest.lines().filter(|l| !l.is_empty() && !lines.contains(&l.trim().to_string())).collect();
+        assert_eq!(kept, bare.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>());
+
+        // The same function without conditions, to see what worked before.
+        let mut before = p.clone();
+        before.funcs[0].requires.clear();
+        for a in interp::samples(&before, 0, 500) {
+            if interp::run(&before, 0, &a, 300).is_ok() {
+                let after = interp::run(&p, 0, &a, 300);
+                assert!(after.is_ok(), "{a:?} worked before: {after:?}\n{}", added.source);
+            }
+        }
+    }
+    println!("seed {seed}: contracts for {done} of {count}");
+    assert!(done > count / 10);
+}
+
+#[test]
+fn added_contracts_hold_and_forbid_nothing_that_works_1() {
+    additions(17, 14, function);
+}
+#[test]
+fn added_contracts_hold_and_forbid_nothing_that_works_3() {
+    additions(171, 14, function);
+}
+#[test]
+fn added_contracts_hold_and_forbid_nothing_that_works_2() {
+    additions(18, 40, counting);
 }
 
 /// The function's result with its postcondition ignored.

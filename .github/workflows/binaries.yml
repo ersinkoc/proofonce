@@ -1,0 +1,106 @@
+# Builds the packages of @proofonce/cli and tries them on every system. Nothing
+# is published from here.
+name: Binaries
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - npm/**
+      - .cargo/**
+      - Cargo.lock
+      - runtime/package.json
+      - .github/workflows/binaries.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: binaries-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: win32-x64, runner: windows-latest }
+          # The oldest image decides which glibc the binary needs.
+          - { target: linux-x64, runner: ubuntu-22.04 }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm }
+          - { target: darwin-arm64, runner: macos-15 }
+          - { target: darwin-x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # No build cache: a release must not contain anything another run left behind.
+      - run: cargo build --release --locked
+      - run: |
+          binary=target/release/proofonce
+          [ "$RUNNER_OS" = Windows ] && binary=$binary.exe
+          node npm/build.mjs ${{ matrix.target }} $binary
+          mkdir packed
+          npm pack ./npm/dist/cli-${{ matrix.target }} --pack-destination packed
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.target }}
+          path: packed/*.tgz
+          if-no-files-found: error
+
+  main-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: |
+          node npm/build.mjs cli
+          mkdir packed
+          npm pack ./npm/dist/cli --pack-destination packed
+          npm pack ./runtime --pack-destination packed
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli
+          path: packed/*.tgz
+          if-no-files-found: error
+
+  try:
+    needs: [build, main-package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, runner: windows-latest }
+          - { name: Linux x64, runner: ubuntu-latest }
+          - { name: Linux arm64, runner: ubuntu-24.04-arm }
+          - { name: macOS arm64, runner: macos-latest }
+          - { name: macOS Intel, runner: macos-15-intel }
+          # As little as possible besides Node, and an older glibc.
+          - { name: Debian slim, runner: ubuntu-latest, container: "node:24-bookworm-slim" }
+    name: try (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        if: ${{ !matrix.container }}
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          path: packed
+          merge-multiple: true
+      - run: node npm/try.mjs packed

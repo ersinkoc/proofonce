@@ -299,6 +299,8 @@ fn the_installed_package_must_be_the_real_one() {
     // A project with the same name imports itself, not the installed package.
     std::fs::write(root.join("package.json"), r#"{ "name": "proofonce", "exports": "./x.js" }"#).unwrap();
     assert!(check().is_some());
+    std::fs::write(root.join("package.json"), r#"{ "name": "proofonce", "exports": "./x.js", "n": 1e999 }"#).unwrap();
+    assert!(check().unwrap().contains("cannot parse"));
     std::fs::write(root.join("package.json"), r#"{ "name": "app", "exports": "./x.js" }"#).unwrap();
     assert_eq!(check(), None);
     let shadow = root.join("src/deep/node_modules/proofonce.js");

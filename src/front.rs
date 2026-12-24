@@ -336,22 +336,29 @@ fn check_copy(file: &Path, from: &str) -> Result<(), String> {
 /// Finds the installed package the way Node does: in the nearest `node_modules`,
 /// unless the project itself has the package's name.
 fn check_package(file: &Path) -> Result<(), String> {
-    let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap_or_default();
-    let ours = json(PACKAGE_JSON);
+    // Node may accept a file that this parser does not, so failing to read one
+    // must never pass for a file without anything of interest.
+    let manifest = |path: &Path| {
+        serde_json::from_str::<serde_json::Value>(&read(path)?)
+            .map_err(|e| format!("cannot parse {}: {e}", plain(path)))
+    };
+    let ours: serde_json::Value =
+        serde_json::from_str(PACKAGE_JSON).expect("the embedded package.json is valid");
     let install = format!("`npm install {PACKAGE}@{}`", ours["version"].as_str().unwrap_or_default());
     let folders = || file.ancestors().skip(1);
     // `require` also takes a single file of that name. Stopping there makes the
     // checks below fail, which is right: it is not the package.
     let found = |d: &Path| d.exists() || ["js", "json", "node"].iter().any(|e| d.with_extension(e).exists());
-    let itself = folders().find(|d| d.join("package.json").is_file()).filter(|d| {
-        let project = json(&read(&d.join("package.json")).unwrap_or_default());
-        project["name"] == PACKAGE && !project["exports"].is_null()
-    });
+    let mut itself = folders().find(|d| d.join("package.json").exists());
+    if let Some(d) = itself {
+        let project = manifest(&d.join("package.json"))?;
+        itself = itself.filter(|_| project["name"] == PACKAGE && !project["exports"].is_null());
+    }
     let dir = itself
         .map(Path::to_path_buf)
         .or_else(|| folders().map(|d| d.join("node_modules").join(PACKAGE)).find(|d| found(d)))
         .ok_or_else(|| format!("the package is not installed; run {install}"))?;
-    let mut theirs = json(&read(&dir.join("package.json"))?);
+    let mut theirs = manifest(&dir.join("package.json"))?;
     // Many fields can redirect an import, some for bundlers only, so all of them
     // must match. Old versions of npm add notes of their own, marked with `_`.
     if let Some(fields) = theirs.as_object_mut() {

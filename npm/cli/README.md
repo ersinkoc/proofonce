@@ -13,7 +13,7 @@ npx proofonce agents                 # instructions for AI coding tools
 
 Early prototype. See the [documentation](https://github.com/ersinkoc/proofonce#readme) for what it can verify and what a proof rests on.
 
-Ready-made binaries exist for Windows x64, macOS (Apple Silicon and Intel) and Linux x64 and arm64 with glibc 2.35 or newer. Nothing is downloaded or run during installation; npm picks the package for your system.
+Ready-made binaries exist for Windows x64, macOS 13.3 or newer (Apple Silicon and Intel) and Linux x64 and arm64 with glibc 2.28 or newer. Nothing is downloaded or run during installation; npm picks the package for your system.
 
 ## License
 

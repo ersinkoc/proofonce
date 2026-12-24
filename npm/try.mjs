@@ -3,7 +3,7 @@
 //   node npm/try.mjs <folder with the .tgz files>
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -61,3 +61,4 @@ writeFileSync(join(app, "a.ts"), text.replace("requires(size !== 0);", ""));
 const broken = run(["--no-repair", "a.ts"]);
 check("a failure gives exit code 1", broken.code === 1 && broken.out.includes("division by zero"), broken.out);
 check("wrong usage gives exit code 2", run(["--nonsense"]).code === 2);
+if (!process.exitCode) rmSync(app, { recursive: true, force: true });

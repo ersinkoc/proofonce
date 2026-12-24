@@ -63,6 +63,14 @@ fn intermediate_overflow_is_not_hidden_by_a_small_result() {
 }
 
 #[test]
+fn is_int_looks_at_what_is_computed() {
+    let code = "function f(a: int): int { requires(a > 0); ensures(r => isInt(r * 2)); return a; }";
+    assert_eq!(fails(code), [Fail::Ensures(0)]);
+    let code = "function f(a: int, b: int): int { requires(isInt(a, a + b)); ensures(r => r === a + b); return a + b; }";
+    assert!(reports(code)[0].ok());
+}
+
+#[test]
 fn conditions_guard_what_they_protect() {
     for body in [
         "return b !== 0 && a % b === 0;",

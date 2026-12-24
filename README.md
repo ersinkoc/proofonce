@@ -129,7 +129,8 @@ export function lineTotal(price: int, count: int): int {
 }
 ```
 
-- Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` in the same file.
+- Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` in the same file. So does a field that the file sets to a fraction, as in `{ weight: 1.5 }`.
+- Fields of object types are converted if a function with a new contract reads them. The type may be used elsewhere, so your word covers those places as well.
 - `requires(isInt(...))` stops other values at the border. It is written where unverified code can call the function at that moment: when it is exported, or used by code in the file that is not verified. If you export a function later, add the line yourself. **Calls with a fraction now throw**, also from files that `add` has not seen.
 - Amounts kept as `9.99` do not fit. Keep cents instead.
 
@@ -219,18 +220,38 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 - Top-level `function` declarations and `const f = (...) => { ... }`
 - `int` and `boolean` parameters, results and locals
+- Parameters that are [objects](#objects)
 - `let`, `const`, assignment, `if`, `while`, `for (...; ...; ...)`, `return`, `throw`
 - `+ - * %`, comparisons, `&& || !`, `?:`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
 - Calls to other contracted functions in the same file
 
-Not yet: `break` and `continue`, `for...of`, arrays, objects, strings, fractions, recursion, and calls across files.
+Not yet: `break` and `continue`, `for...of`, arrays, returning or changing objects, strings, fractions, recursion, and calls across files.
+
+### Objects
+
+```ts
+interface Line { price: int; count: int; name: string }
+
+export function lineTotal(line: Line): int {
+  requires(isInt(line.price, line.count, line.price * line.count));
+  ensures(r => r === line.price * line.count);
+
+  return line.price * line.count;
+}
+```
+
+- The type is an `interface` or `type` of the same file, or written in place. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
+- A field of another type, like `name`, can be there but not be used. The same goes for optional fields.
+- A parameter, or an object in one, can be passed on to a contracted function. Fields are matched by name.
+- Fields cannot be changed. Two parameters may be the same object, so writing to one could change the other.
 
 ## What "proved" rests on
 
 - **The contract.** A proof shows that the code meets the contract, not that the contract is what you meant.
 - **`tsc`.** The file is expected to pass a strict type check.
 - **Integers at the border.** `int` is an alias of `number`. If unverified code calls in, guard the function with `requires(isInt(x))`.
+- **Plain data in objects.** Reading a field twice is expected to give the same value. TypeScript also accepts an object with a getter or a proxy there, which can answer differently each time. Such code, and values that do not have the type they claim, such as the result of `JSON.parse(...) as Order`, are not noticed; `requires(isInt(order.price))` stops a missing or fractional number.
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
 - **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere.

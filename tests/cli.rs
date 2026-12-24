@@ -56,6 +56,21 @@ fn a_counterexample_has_arguments_and_result() {
 }
 
 #[test]
+fn objects_are_shown_as_objects() {
+    let code = "interface P { age: int; name: string } interface O { price: int; who: P; unread: int }
+function f(o: O, ok: boolean): int {
+  requires(o.price === 3 && o.who.age === 5 && ok);
+  ensures(r => r === o.who.age);
+  return o.price;
+}";
+    let (file, dir) = check("objects", &["--no-repair"], code);
+    let evidence = &file["functions"][0]["problems"][0]["evidence"];
+    assert_eq!(evidence["arguments"], json!({ "o": { "price": 3, "who": { "age": 5 } }, "ok": true }));
+    let (_, text) = run(&dir, &["--no-repair", "--no-cache", "a.ts"]);
+    assert!(text.contains("(executed): o = { price: 3, who: { age: 5 } }, ok = true  ->  returns 3"), "{text}");
+}
+
+#[test]
 fn a_missing_invariant_is_not_a_counterexample() {
     let code = "function f(n: int): int {
   requires(n >= 0);

@@ -1,6 +1,6 @@
 //! Output for people.
 
-use crate::explain::{self, position};
+use crate::explain::{self, Shown, position};
 use crate::{Applied, Checked};
 use proofonce::add::Added;
 use proofonce::ast::*;
@@ -94,13 +94,11 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
     let f = &prog.funcs[index];
     println!("    {}  {}", at(src, p.span), explain::problem(src, prog, index, p));
     show(src, p.span);
-    let list = |vars: &mut dyn Iterator<Item = (VarId, interp::Value)>| {
-        vars.map(|(v, x)| format!("{} = {}", f.vars[v].name, value(f.vars[v].ty, x)))
-            .collect::<Vec<_>>()
-            .join(", ")
+    let list = |vars: Vec<(String, Shown)>| {
+        vars.iter().map(|(name, x)| format!("{name} = {}", shown(x))).collect::<Vec<_>>().join(", ")
     };
     let call = |args: &[interp::Value]| {
-        let args = list(&mut f.params.iter().copied().zip(args.iter().copied()));
+        let args = list(explain::arguments(prog, index, args));
         if args.is_empty() { "every call".to_string() } else { args }
     };
     match &p.verdict {
@@ -119,13 +117,23 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
             } else {
                 println!(
                     "      the invariants and contracts do not rule out: {}{}",
-                    list(&mut state.iter().copied()),
+                    list(explain::gather(f, state.iter().copied())),
                     if args.is_empty() { String::new() } else { format!("  (with {})", call(args)) }
                 );
             }
         }
         Verdict::Unknown => println!("      undecided: found neither a proof nor a counterexample"),
         Verdict::Proved => {}
+    }
+}
+
+fn shown(x: &Shown) -> String {
+    match x {
+        Shown::Plain(ty, x) => value(*ty, *x),
+        Shown::Object(fields) => {
+            let fields: Vec<_> = fields.iter().map(|(name, x)| format!("{name}: {}", shown(x))).collect();
+            format!("{{ {} }}", fields.join(", "))
+        }
     }
 }
 

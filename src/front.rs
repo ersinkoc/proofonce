@@ -67,6 +67,11 @@ pub struct Outline {
     pub top: (u32, bool),
     /// Functions that this file calls with a fraction, and that fraction.
     pub fractions: Vec<(String, String)>,
+    /// Every `number` in an object type or type alias of this file, unless a
+    /// field of that name is set to a fraction somewhere in it.
+    pub type_numbers: Vec<Span>,
+    /// Fields that this file sets to a fraction, and that fraction.
+    pub fraction_fields: Vec<(String, String)>,
     /// Uses of names: where, and whether it is a plain call.
     uses: Vec<(String, Span, bool)>,
 }
@@ -118,9 +123,24 @@ pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
             contracted: !library.names.is_empty()
                 && scan.markers.iter().any(|m| r.span.contains_inclusive(*m)),
             exported: r.exported,
-            numbers: scan.numbers.iter().filter(|n| r.span.contains_inclusive(**n)).copied().collect(),
+            numbers: scan.whole().filter(|n| r.span.contains_inclusive(*n)).collect(),
         })
         .collect();
+    let types: Vec<Span> = ret
+        .program
+        .body
+        .iter()
+        .filter_map(|s| match s {
+            js::Statement::ExportNamedDeclaration(d) => d.declaration.as_ref(),
+            s => s.as_declaration(),
+        })
+        .filter(|d| {
+            matches!(d, js::Declaration::TSInterfaceDeclaration(_) | js::Declaration::TSTypeAliasDeclaration(_))
+        })
+        .map(|d| d.span())
+        .collect();
+    let type_numbers =
+        scan.whole().filter(|n| types.iter().any(|t| t.contains_inclusive(*n))).collect();
     let line_after = |at: u32| src[at as usize..].find('\n').map_or(src.len() as u32, |i| at + i as u32 + 1);
     let top = match ret.program.body.first() {
         Some(js::Statement::ImportDeclaration(d)) => (d.span.start, true),
@@ -147,6 +167,8 @@ pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
         runtime,
         top,
         fractions: scan.fractions,
+        type_numbers,
+        fraction_fields: scan.fraction_fields,
         uses,
     })
 }
@@ -184,7 +206,29 @@ struct Scan {
     /// Names that are called directly.
     called: Vec<Span>,
     fractions: Vec<(String, String)>,
-    numbers: Vec<Span>,
+    /// Every `number`, and the field of an object type it belongs to.
+    numbers: Vec<(Span, Option<String>)>,
+    /// The field whose type is being visited.
+    field: Option<String>,
+    fraction_fields: Vec<(String, String)>,
+}
+
+impl Scan {
+    /// Every `number` that is not the type of a field set to a fraction.
+    fn whole(&self) -> impl Iterator<Item = Span> {
+        self.numbers
+            .iter()
+            .filter(|(_, field)| {
+                field.as_ref().is_none_or(|f| !self.fraction_fields.iter().any(|g| g.0 == *f))
+            })
+            .map(|(span, _)| *span)
+    }
+
+    fn set_field(&mut self, name: &str, value: &js::Expression) {
+        if let Some(n) = literal(value).filter(|n| n.fract() != 0.0) {
+            self.fraction_fields.push((name.to_string(), n.to_string()));
+        }
+    }
 }
 
 /// The value of a number literal, with or without a sign.
@@ -257,7 +301,27 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_ts_number_keyword(&mut self, it: &js::TSNumberKeyword) {
-        self.numbers.push(it.span);
+        self.numbers.push((it.span, self.field.clone()));
+    }
+
+    fn visit_ts_property_signature(&mut self, it: &js::TSPropertySignature<'a>) {
+        let outer = std::mem::replace(&mut self.field, it.key.static_name().map(|n| n.to_string()));
+        walk::walk_ts_property_signature(self, it);
+        self.field = outer;
+    }
+
+    fn visit_object_property(&mut self, it: &js::ObjectProperty<'a>) {
+        if let Some(name) = it.key.static_name() {
+            self.set_field(&name, &it.value);
+        }
+        walk::walk_object_property(self, it);
+    }
+
+    fn visit_assignment_expression(&mut self, it: &js::AssignmentExpression<'a>) {
+        if let js::AssignmentTarget::StaticMemberExpression(m) = &it.left {
+            self.set_field(m.property.name.as_str(), &it.right);
+        }
+        walk::walk_assignment_expression(self, it);
     }
 
     fn visit_identifier_reference(&mut self, it: &js::IdentifierReference<'a>) {
@@ -268,7 +332,7 @@ impl<'a> Visit<'a> for Scan {
     }
 }
 
-fn lower_program(program: &js::Program) -> Result<Program, Vec<Diag>> {
+fn lower_program<'b, 'a>(program: &'b js::Program<'a>) -> Result<Program, Vec<Diag>> {
     let mut raws = vec![];
     let mut library = Library::default();
     let mut diags = vec![];
@@ -332,9 +396,10 @@ fn lower_program(program: &js::Program) -> Result<Program, Vec<Diag>> {
         diags.push(Diag { span: *span, msg: "`Math` can only be used to call one of its functions".into() });
     }
 
+    let types = Types::new(program, &imports);
     let mut sigs = vec![];
     for r in &contracted {
-        match signature(r, &imports) {
+        match signature(r, &types) {
             Ok(s) => sigs.push(s),
             Err(d) => diags.push(d),
         }
@@ -346,7 +411,7 @@ fn lower_program(program: &js::Program) -> Result<Program, Vec<Diag>> {
         let lower = Lower {
             index: &index,
             sigs: &sigs,
-            imports: &imports,
+            types: &types,
             skipped: &out.skipped,
             vars: vec![],
             mutable: vec![],
@@ -589,56 +654,272 @@ fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 
 }
 
 struct Sig {
-    params: Vec<(String, Ty, Span)>,
+    params: Vec<(Type, Span)>,
     ret: Ty,
 }
 
-fn signature(r: &Raw, imports: &HashSet<String>) -> Res<Sig> {
+fn signature(r: &Raw, types: &Types) -> Res<Sig> {
     if let Some(what) = r.unsupported {
         return err(r.name.span, format!("{what} cannot be verified"));
     }
     if let Some(rest) = &r.params.rest {
         return err(rest.span, "rest parameters are not supported");
     }
-    let mut params: Vec<(String, Ty, Span)> = vec![];
+    let mut params = vec![];
+    let mut names = HashSet::new();
     for p in &r.params.items {
-        let js::BindingPattern::BindingIdentifier(id) = &p.pattern else {
-            return err(p.span, "a parameter must be a plain name");
-        };
         if p.optional || p.initializer.is_some() {
             return err(p.span, "optional and default parameters are not supported");
         }
-        if params.iter().any(|q| q.0 == id.name.as_str()) {
-            return err(id.span, "duplicate parameter name");
+        for id in p.pattern.get_binding_identifiers() {
+            if !names.insert(id.name.as_str()) {
+                return err(id.span, "duplicate parameter name");
+            }
         }
         let Some(t) = &p.type_annotation else {
-            return err(p.span, "the parameter needs a type (`int` or `boolean`)");
+            return err(p.span, "the parameter needs a type (`int`, `boolean` or an object type)");
         };
-        params.push((id.name.to_string(), ty(&t.type_annotation, imports)?, id.span));
+        let ty = match (types.resolve(&t.type_annotation), &p.pattern) {
+            (Type::Unsupported(why), _) => return err(t.type_annotation.span(), why),
+            (ty @ Type::Object(_), js::BindingPattern::ObjectPattern(_)) => ty,
+            (ty, js::BindingPattern::BindingIdentifier(_)) => ty,
+            _ => return err(p.span, "a parameter must be a plain name, or take apart an object"),
+        };
+        params.push((ty, p.span));
     }
     let Some(ret) = r.ret else {
         return err(r.name.span, "the return type must be written (`int` or `boolean`)");
     };
-    Ok(Sig { params, ret: ty(&ret.type_annotation, imports)? })
+    Ok(Sig { params, ret: ty(&ret.type_annotation, types)? })
 }
 
-fn ty(t: &js::TSType, imports: &HashSet<String>) -> Res<Ty> {
-    match t {
-        js::TSType::TSBooleanKeyword(_) => Ok(Ty::Bool),
-        js::TSType::TSNumberKeyword(t) => {
-            err(t.span, "`number` may be fractional; use `int` for verified code")
+/// A type as far as it matters here.
+#[derive(Clone, Debug)]
+enum Type {
+    Plain(Ty),
+    /// Every field once, whether or not its type is supported.
+    Object(Vec<(String, Type)>),
+    /// Values of this type can be around, but not be used. The text says why.
+    Unsupported(String),
+}
+
+fn unsupported(why: impl Into<String>) -> Type {
+    Type::Unsupported(why.into())
+}
+
+/// The types that a file declares at the top level.
+struct Types<'b, 'a> {
+    declared: HashMap<&'b str, Vec<Declared<'b, 'a>>>,
+    imports: &'b HashSet<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Declared<'b, 'a> {
+    Interface(&'b js::TSInterfaceDeclaration<'a>),
+    Alias(&'b js::TSTypeAliasDeclaration<'a>),
+    /// Anything else that takes the name, such as a class.
+    Other,
+}
+
+/// Fields and names of types that are looked at for one parameter. More would
+/// only slow everything down.
+const MAX_SIZE: usize = 300;
+const TOO_LARGE: &str = "a type of this size is not supported";
+
+impl<'b, 'a> Types<'b, 'a> {
+    fn new(program: &'b js::Program<'a>, imports: &'b HashSet<String>) -> Self {
+        let mut declared: HashMap<&str, Vec<Declared>> = HashMap::new();
+        let mut add = |id: &'b js::BindingIdentifier<'a>, d| declared.entry(id.name.as_str()).or_default().push(d);
+        for s in &program.body {
+            let d = match s {
+                js::Statement::ImportDeclaration(d) => {
+                    for s in d.specifiers.iter().flatten() {
+                        add(s.local(), Declared::Other);
+                    }
+                    None
+                }
+                js::Statement::ExportNamedDeclaration(d) => d.declaration.as_ref(),
+                js::Statement::ExportDefaultDeclaration(d) => {
+                    match &d.declaration {
+                        js::ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => {
+                            add(&i.id, Declared::Interface(i));
+                        }
+                        js::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                            if let Some(id) = &c.id {
+                                add(id, Declared::Other);
+                            }
+                        }
+                        _ => {}
+                    }
+                    None
+                }
+                s => s.as_declaration(),
+            };
+            match d {
+                Some(js::Declaration::TSInterfaceDeclaration(i)) => add(&i.id, Declared::Interface(i)),
+                Some(js::Declaration::TSTypeAliasDeclaration(t)) => add(&t.id, Declared::Alias(t)),
+                Some(js::Declaration::ClassDeclaration(c)) => {
+                    if let Some(id) = &c.id {
+                        add(id, Declared::Other);
+                    }
+                }
+                Some(js::Declaration::TSEnumDeclaration(e)) => add(&e.id, Declared::Other),
+                Some(js::Declaration::TSImportEqualsDeclaration(i)) => add(&i.id, Declared::Other),
+                _ => {}
+            }
         }
-        js::TSType::TSTypeReference(r) if r.type_arguments.is_none() => match &r.type_name {
-            js::TSTypeName::IdentifierReference(id) if id.name == "int" => {
-                if imports.contains("int") {
-                    Ok(Ty::Int)
-                } else {
-                    err(id.span, "`int` is not imported: `import { type int } from \"proofonce\"`")
+        Types { declared, imports }
+    }
+
+    fn resolve(&self, t: &'b js::TSType<'a>) -> Type {
+        self.within(t, &mut vec![], &mut MAX_SIZE.clone())
+    }
+
+    /// `open` are the names being resolved, `left` what remains of [`MAX_SIZE`].
+    fn within(&self, t: &'b js::TSType<'a>, open: &mut Vec<&'b str>, left: &mut usize) -> Type {
+        match t {
+            js::TSType::TSBooleanKeyword(_) => Type::Plain(Ty::Bool),
+            js::TSType::TSNumberKeyword(_) => unsupported("`number` may be fractional; use `int` for verified code"),
+            js::TSType::TSParenthesizedType(p) => self.within(&p.type_annotation, open, left),
+            js::TSType::TSTypeLiteral(l) => self.fields(&l.members, vec![], open, left),
+            js::TSType::TSTypeReference(r) => {
+                let js::TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    return unsupported(SUPPORTED);
+                };
+                let name = id.name.as_str();
+                match &r.type_arguments {
+                    None if name == "int" => match self.imports.contains("int") {
+                        true => Type::Plain(Ty::Int),
+                        false => unsupported("`int` is not imported: `import { type int } from \"proofonce\"`"),
+                    },
+                    None => self.named(name, open, left),
+                    // Fields are never written to anyway.
+                    Some(args) if name == "Readonly" && !self.declared.contains_key(name) => {
+                        match args.params.as_slice() {
+                            [t] => self.within(t, open, left),
+                            _ => unsupported(SUPPORTED),
+                        }
+                    }
+                    Some(_) => unsupported("generic types are not supported"),
                 }
             }
-            _ => err(r.span, "supported types: `int`, `boolean`"),
-        },
-        other => err(other.span(), "supported types: `int`, `boolean`"),
+            _ => unsupported(SUPPORTED),
+        }
+    }
+
+    fn named(&self, name: &'b str, open: &mut Vec<&'b str>, left: &mut usize) -> Type {
+        let Some(all) = self.declared.get(name) else {
+            return unsupported(format!("`{name}` is not declared in this file; {SUPPORTED}"));
+        };
+        let [one] = all.as_slice() else {
+            return unsupported(format!("`{name}` is declared more than once, which is not supported"));
+        };
+        if !spend(left) {
+            return unsupported(TOO_LARGE);
+        }
+        if open.contains(&name) {
+            return unsupported(format!("`{name}` contains itself, which is not supported"));
+        }
+        open.push(name);
+        let out = match one {
+            Declared::Other => unsupported(format!(
+                "`{name}` is not a plain object type of this file, which is not supported yet"
+            )),
+            Declared::Alias(t) if t.type_parameters.is_some() => unsupported("generic types are not supported"),
+            Declared::Interface(i) if i.type_parameters.is_some() => unsupported("generic types are not supported"),
+            Declared::Alias(t) => self.within(&t.type_annotation, open, left),
+            Declared::Interface(i) => self.interface(i, open, left),
+        };
+        open.pop();
+        out
+    }
+
+    fn interface(&self, i: &'b js::TSInterfaceDeclaration<'a>, open: &mut Vec<&'b str>, left: &mut usize) -> Type {
+        let mut inherited: Vec<(String, Type)> = vec![];
+        for e in &i.extends {
+            let base = match (&e.expression, &e.type_arguments) {
+                (js::Expression::Identifier(id), None) => self.named(id.name.as_str(), open, left),
+                _ => unsupported("this form of `extends` is not supported"),
+            };
+            match base {
+                Type::Object(fields) => {
+                    for f in fields {
+                        inherited.retain(|g| g.0 != f.0);
+                        inherited.push(f);
+                    }
+                }
+                Type::Unsupported(why) => return Type::Unsupported(why),
+                Type::Plain(_) => return unsupported("this form of `extends` is not supported"),
+            }
+        }
+        self.fields(&i.body.body, inherited, open, left)
+    }
+
+    /// Adds these members to `out`, in place of inherited ones.
+    fn fields(
+        &self,
+        members: &'b [js::TSSignature<'a>],
+        mut out: Vec<(String, Type)>,
+        open: &mut Vec<&'b str>,
+        left: &mut usize,
+    ) -> Type {
+        let mut own = HashSet::new();
+        for m in members {
+            let (key, computed, ty) = match m {
+                js::TSSignature::TSPropertySignature(p) => {
+                    let ty = match &p.type_annotation {
+                        _ if p.optional => unsupported("optional fields are not supported yet"),
+                        Some(t) => self.within(&t.type_annotation, open, left),
+                        None => unsupported("the field has no type"),
+                    };
+                    (&p.key, p.computed, ty)
+                }
+                js::TSSignature::TSMethodSignature(m) => {
+                    (&m.key, m.computed, unsupported("methods and accessors of objects are not supported"))
+                }
+                // Reading a field that only these allow finds nothing.
+                _ => continue,
+            };
+            let Some(name) = key.static_name().filter(|_| !computed) else { continue };
+            if !spend(left) {
+                return unsupported(TOO_LARGE);
+            }
+            let ty = match &*name {
+                // `{ __proto__: 5 }` does not make a field with the value 5.
+                "__proto__" => unsupported("a field called `__proto__` is not supported"),
+                // Conditions are written as `object.field`.
+                n if !plain_name(n) => unsupported(format!("`{n}` is not a plain name, which is not supported")),
+                // Two declarations of one name are overloads or a mistake.
+                _ if !own.insert(name.to_string()) => unsupported("the field is declared twice"),
+                _ => ty,
+            };
+            out.retain(|f| f.0 != name);
+            out.push((name.to_string(), ty));
+        }
+        Type::Object(out)
+    }
+}
+
+fn spend(left: &mut usize) -> bool {
+    let some = *left > 0;
+    *left -= some as usize;
+    some
+}
+
+fn plain_name(name: &str) -> bool {
+    let letter = |c: char| c.is_alphabetic() || matches!(c, '_' | '$');
+    name.starts_with(letter) && name.chars().all(|c| letter(c) || c.is_numeric())
+}
+
+const SUPPORTED: &str = "supported types: `int`, `boolean`, and object types of this file";
+
+/// The type of a single value.
+fn ty<'b, 'a>(t: &'b js::TSType<'a>, types: &Types<'b, 'a>) -> Res<Ty> {
+    match types.resolve(t) {
+        Type::Plain(ty) => Ok(ty),
+        Type::Object(_) => err(t.span(), "an object is only supported as a parameter so far"),
+        Type::Unsupported(why) if why == SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`"),
+        Type::Unsupported(why) => err(t.span(), why),
     }
 }
 
@@ -665,12 +946,21 @@ fn reject_recursion(p: &Program, diags: &mut Vec<Diag>) {
 
 /// `None` marks a name declared further down in the block. JavaScript refuses
 /// to read it there, even when an outer variable has the same name.
-type Scope = HashMap<String, Option<VarId>>;
+type Scope = HashMap<String, Option<Bound>>;
 
-struct Lower<'c> {
+/// What a name or a field stands for. Fields are never written to: another
+/// parameter may be the same object, and would change as well.
+#[derive(Clone, Debug)]
+enum Bound {
+    Var(VarId),
+    Object(Vec<(String, Bound)>),
+    Unsupported(String),
+}
+
+struct Lower<'c, 'b, 'a> {
     index: &'c HashMap<String, usize>,
     sigs: &'c [Sig],
-    imports: &'c HashSet<String>,
+    types: &'c Types<'b, 'a>,
     skipped: &'c [String],
     vars: Vec<Var>,
     mutable: Vec<bool>,
@@ -679,11 +969,26 @@ struct Lower<'c> {
     in_contract: bool,
 }
 
-impl Lower<'_> {
-    fn func(mut self, r: &Raw, sig: &Sig) -> Res<Func> {
+impl<'b, 'a> Lower<'_, 'b, 'a> {
+    fn func(mut self, r: &Raw<'b, 'a>, sig: &Sig) -> Res<Func> {
         let mut params = vec![];
-        for (name, ty, span) in &sig.params {
-            params.push(self.bind(name, *ty, false, *span)?);
+        for (item, (ty, _)) in r.params.items.iter().zip(&sig.params) {
+            match &item.pattern {
+                js::BindingPattern::BindingIdentifier(id) => {
+                    let bound = self.parameter(id.name.as_str(), ty, &mut params);
+                    self.scopes[0].insert(id.name.to_string(), Some(bound));
+                }
+                js::BindingPattern::ObjectPattern(p) => {
+                    // A name with a space cannot be meant by anything in the
+                    // source. Fields that are taken out get a better one.
+                    let bound = self.parameter(" ", ty, &mut params);
+                    for (id, bound) in self.take_apart(p, &bound)? {
+                        self.rename(&bound, id.name.as_str());
+                        self.scopes[0].insert(id.name.to_string(), Some(bound));
+                    }
+                }
+                _ => unreachable!("refused with the signature"),
+            }
         }
         let (mut requires, mut ensures) = (vec![], vec![]);
         let mut contract_end = r.body.span.start + 1;
@@ -709,6 +1014,11 @@ impl Lower<'_> {
         }
         Ok(Func {
             name: r.name.name.to_string(),
+            objects: self.scopes[0]
+                .iter()
+                .filter(|(_, b)| matches!(b, Some(Bound::Object(_))))
+                .map(|(name, _)| name.clone())
+                .collect(),
             vars: self.vars,
             params,
             ret: sig.ret,
@@ -721,7 +1031,7 @@ impl Lower<'_> {
         })
     }
 
-    fn ensures(&mut self, c: &js::CallExpression, draft: bool) -> Res<Ensures> {
+    fn ensures(&mut self, c: &'b js::CallExpression<'a>, draft: bool) -> Res<Ensures> {
         let shape = "must have the form `ensures(r => condition)`";
         let [arg] = c.arguments.as_slice() else { return err(c.span, shape) };
         let js::Expression::ArrowFunctionExpression(f) = argument(arg)? else {
@@ -743,48 +1053,161 @@ impl Lower<'_> {
             return err(c.span, shape);
         }
         if let Some(t) = &p.type_annotation
-            && ty(&t.type_annotation, self.imports)? != self.ret
+            && ty(&t.type_annotation, self.types)? != self.ret
         {
             return err(p.span, "the result must have the return type of the function");
         }
         self.scopes.push(Scope::new());
-        let result = self.bind(id.name.as_str(), self.ret, false, id.span)?;
+        // Nothing is ever written in here, so this may hide an object parameter.
+        let result = self.variable(id.name.to_string(), self.ret, false);
+        self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(Bound::Var(result)));
         let pred = self.typed(&body.expression, Ty::Bool)?;
         self.scopes.pop();
         Ok(Ensures { draft, result, pred })
     }
 
     fn bind(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> Res<VarId> {
-        let scope = self.scopes.last_mut().expect("at least one scope");
-        if matches!(scope.get(name), Some(Some(_))) {
+        if matches!(self.scopes.last().and_then(|s| s.get(name)), Some(Some(_))) {
             return err(span, format!("`{name}` is already declared in this block"));
         }
-        let id = self.vars.len();
-        scope.insert(name.to_string(), Some(id));
-        self.vars.push(Var { name: name.to_string(), ty });
-        self.mutable.push(mutable);
+        // Conditions are written into the source with names like `name.field`.
+        if matches!(self.scopes[0].get(name), Some(Some(Bound::Object(_)))) {
+            return err(span, format!("`{name}` is an object parameter; use another name here"));
+        }
+        let id = self.variable(name.to_string(), ty, mutable);
+        let scope = self.scopes.last_mut().expect("at least one scope");
+        scope.insert(name.to_string(), Some(Bound::Var(id)));
         Ok(id)
     }
 
-    fn lookup(&self, name: &str, span: Span) -> Res<Option<VarId>> {
+    fn variable(&mut self, name: String, ty: Ty, mutable: bool) -> VarId {
+        self.vars.push(Var { name, ty });
+        self.mutable.push(mutable);
+        self.vars.len() - 1
+    }
+
+    /// One variable for a plain parameter, and one for every field of an object
+    /// that can be used, in the order in which [`Self::fields`] passes them.
+    fn parameter(&mut self, name: &str, ty: &Type, params: &mut Vec<VarId>) -> Bound {
+        match ty {
+            Type::Plain(ty) => {
+                params.push(self.variable(name.to_string(), *ty, false));
+                Bound::Var(params[params.len() - 1])
+            }
+            Type::Object(fields) => Bound::Object(
+                fields
+                    .iter()
+                    .map(|(f, t)| (f.clone(), self.parameter(&format!("{name}.{f}"), t, params)))
+                    .collect(),
+            ),
+            Type::Unsupported(why) => Bound::Unsupported(why.clone()),
+        }
+    }
+
+    /// The fields of an argument that the callee has variables for, found by
+    /// their names: the caller may know the object by another type.
+    fn fields(&self, ty: &Type, given: &Bound, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
+        match (ty, given) {
+            (Type::Unsupported(_), _) => Ok(()),
+            (Type::Plain(ty), Bound::Var(v)) if self.vars[*v].ty == *ty => {
+                // Zero-width span: there is nothing in the source to edit.
+                let span = Span::new(span.end, span.end);
+                out.push(Expr { kind: Kind::Var(*v), ty: *ty, span });
+                Ok(())
+            }
+            (Type::Object(fields), Bound::Object(given)) => fields.iter().try_for_each(|(f, t)| {
+                let path = format!("{path}.{f}");
+                match (given.iter().find(|g| g.0 == *f), t) {
+                    (Some((_, g)), _) => self.fields(t, g, &path, span, out),
+                    (None, Type::Unsupported(_)) => Ok(()),
+                    (None, _) => err(span, format!("`{path}` does not exist here")),
+                }
+            }),
+            (_, Bound::Unsupported(why)) => err(span, format!("`{path}`: {why}")),
+            _ => err(span, format!("`{path}` has another type here")),
+        }
+    }
+
+    /// The names in `{ a, b: { c } }` and the fields they stand for.
+    fn take_apart<'p, 's>(
+        &self,
+        p: &'p js::ObjectPattern<'s>,
+        from: &Bound,
+    ) -> Res<Vec<(&'p js::BindingIdentifier<'s>, Bound)>> {
+        let mut out = vec![];
+        if let Some(rest) = &p.rest {
+            return err(rest.span, "`...` is not supported here");
+        }
+        for f in &p.properties {
+            let Some(name) = f.key.static_name().filter(|_| !f.computed) else {
+                return err(f.span, "computed names are not supported");
+            };
+            let bound = self.field(from, &name, f.span)?;
+            match &f.value {
+                js::BindingPattern::BindingIdentifier(id) => out.push((&**id, bound)),
+                js::BindingPattern::ObjectPattern(p) => out.extend(self.take_apart(p, &bound)?),
+                _ => return err(f.span, "default values and arrays are not supported here"),
+            }
+        }
+        Ok(out)
+    }
+
+    fn rename(&mut self, bound: &Bound, name: &str) {
+        match bound {
+            // Taken out twice: the first name is as good as the second.
+            Bound::Var(v) if !self.vars[*v].name.starts_with(' ') => {}
+            Bound::Var(v) => self.vars[*v].name = name.to_string(),
+            Bound::Object(fields) => {
+                for (f, b) in fields {
+                    self.rename(b, &format!("{name}.{f}"));
+                }
+            }
+            Bound::Unsupported(_) => {}
+        }
+    }
+
+    fn field(&self, of: &Bound, name: &str, span: Span) -> Res<Bound> {
+        match of {
+            Bound::Object(fields) => match fields.iter().find(|f| f.0 == name) {
+                Some((_, b)) => Ok(b.clone()),
+                None => err(span, format!("the type of this object has no field `{name}`")),
+            },
+            Bound::Var(_) => err(span, "only objects have fields"),
+            Bound::Unsupported(why) => err(span, why.clone()),
+        }
+    }
+
+    /// What `e` stands for, if it is a name or a field such as `a.b.c`.
+    fn place(&self, e: &js::Expression) -> Res<Option<Bound>> {
+        match e.without_parentheses() {
+            js::Expression::Identifier(id) => self.lookup(id.name.as_str(), id.span),
+            js::Expression::StaticMemberExpression(m) => match self.place(&m.object)? {
+                Some(of) => self.field(&of, m.property.name.as_str(), m.span).map(Some),
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn lookup(&self, name: &str, span: Span) -> Res<Option<Bound>> {
         match self.scopes.iter().rev().find_map(|s| s.get(name)) {
             Some(None) => err(span, format!("`{name}` is used before its declaration")),
-            Some(Some(v)) => Ok(Some(*v)),
+            Some(Some(b)) => Ok(Some(b.clone())),
             None => Ok(None),
         }
     }
 
     /// Opens a scope for these statements, knowing what they will declare.
-    fn open<'s, 'a: 's>(&mut self, stmts: impl IntoIterator<Item = &'s js::Statement<'a>>) -> Res<()> {
+    fn open(&mut self, stmts: impl IntoIterator<Item = &'b js::Statement<'a>>) -> Res<()> {
         self.hoist(stmts.into_iter().filter_map(|s| match s {
             js::Statement::VariableDeclaration(v) => Some(&**v),
             _ => None,
         }))
     }
 
-    fn hoist<'s, 'a: 's>(
+    fn hoist(
         &mut self,
-        declarations: impl IntoIterator<Item = &'s js::VariableDeclaration<'a>>,
+        declarations: impl IntoIterator<Item = &'b js::VariableDeclaration<'a>>,
     ) -> Res<()> {
         let mut scope = Scope::new();
         for v in declarations {
@@ -803,7 +1226,7 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn block(&mut self, s: &js::Statement) -> Res<Vec<Stmt>> {
+    fn block(&mut self, s: &'b js::Statement<'a>) -> Res<Vec<Stmt>> {
         let mut out = vec![];
         match s {
             js::Statement::BlockStatement(b) => {
@@ -821,7 +1244,7 @@ impl Lower<'_> {
         Ok(out)
     }
 
-    fn stmt(&mut self, s: &js::Statement, out: &mut Vec<Stmt>) -> Res<()> {
+    fn stmt(&mut self, s: &'b js::Statement<'a>, out: &mut Vec<Stmt>) -> Res<()> {
         match s {
             js::Statement::EmptyStatement(_) => {}
             js::Statement::BlockStatement(_) => out.push(Stmt::Block(self.block(s)?)),
@@ -850,7 +1273,7 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn while_loop(&mut self, w: &js::WhileStatement) -> Res<Stmt> {
+    fn while_loop(&mut self, w: &'b js::WhileStatement<'a>) -> Res<Stmt> {
         let cond = self.typed(&w.test, Ty::Bool)?;
         let LoopBody { invariants, decreases, body, annotations_end } = self.loop_body(&w.body)?;
         let Some(decreases) = decreases else {
@@ -872,7 +1295,7 @@ impl Lower<'_> {
     /// Becomes a `while` loop. For a plain counter the range and `decreases` are
     /// filled in. They are proved like hand-written ones, so a mistake in
     /// recognising counters could not make a proof wrong.
-    fn for_loop(&mut self, f: &js::ForStatement) -> Res<Stmt> {
+    fn for_loop(&mut self, f: &'b js::ForStatement<'a>) -> Res<Stmt> {
         let mut out = vec![];
         match &f.init {
             None => self.hoist([])?,
@@ -970,7 +1393,7 @@ impl Lower<'_> {
     }
 
     /// Annotations at the start of a loop body, and the rest of it.
-    fn loop_body(&mut self, s: &js::Statement) -> Res<LoopBody> {
+    fn loop_body(&mut self, s: &'b js::Statement<'a>) -> Res<LoopBody> {
         let js::Statement::BlockStatement(b) = s else {
             return err(s.span(), "the loop body needs braces");
         };
@@ -1019,22 +1442,40 @@ impl Lower<'_> {
         Ok(e)
     }
 
-    fn declare(&mut self, v: &js::VariableDeclaration, out: &mut Vec<Stmt>) -> Res<()> {
+    fn declare(&mut self, v: &'b js::VariableDeclaration<'a>, out: &mut Vec<Stmt>) -> Res<()> {
         let mutable = match v.kind {
             js::VariableDeclarationKind::Const => false,
             js::VariableDeclarationKind::Let => true,
             _ => return err(v.span, "only `let` and `const` are supported"),
         };
         for d in &v.declarations {
-            let js::BindingPattern::BindingIdentifier(id) = &d.id else {
-                return err(d.span, "destructuring is not supported");
-            };
             let Some(init) = &d.init else {
                 return err(d.span, "the variable needs an initial value");
             };
+            if let js::BindingPattern::ObjectPattern(p) = &d.id {
+                let Some(from @ Bound::Object(_)) = self.place(init)? else {
+                    return err(init.span(), "only an object parameter can be taken apart");
+                };
+                for (id, bound) in self.take_apart(p, &from)? {
+                    let v = match bound {
+                        Bound::Var(v) => v,
+                        Bound::Object(_) => return err(id.span, "an object is only supported as a parameter so far"),
+                        Bound::Unsupported(why) => return err(id.span, why),
+                    };
+                    let ty = self.vars[v].ty;
+                    // Zero-width span: there is no expression here to edit.
+                    let span = Span::new(id.span.end, id.span.end);
+                    let var = self.bind(id.name.as_str(), ty, mutable, id.span)?;
+                    out.push(Stmt::Set(var, Expr { kind: Kind::Var(v), ty, span }));
+                }
+                continue;
+            }
+            let js::BindingPattern::BindingIdentifier(id) = &d.id else {
+                return err(d.span, "taking arrays apart is not supported");
+            };
             let e = self.expr(init)?;
             if let Some(t) = &d.type_annotation
-                && ty(&t.type_annotation, self.imports)? != e.ty
+                && ty(&t.type_annotation, self.types)? != e.ty
             {
                 return err(d.span, "the value does not match the written type");
             }
@@ -1067,7 +1508,7 @@ impl Lower<'_> {
             }
             js::Expression::AssignmentExpression(a) => {
                 let js::AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
-                    return err(a.span, "only local variables can be assigned");
+                    return err(a.span, if a.left.is_member_expression() { READ_ONLY } else { "only local variables can be assigned" });
                 };
                 let var = self.assignable(id)?;
                 let rhs = self.typed(&a.right, self.vars[var].ty)?;
@@ -1092,7 +1533,7 @@ impl Lower<'_> {
             }
             js::Expression::UpdateExpression(u) => {
                 let js::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
-                    return err(u.span, "only local variables can be incremented");
+                    return err(u.span, if u.argument.is_member_expression() { READ_ONLY } else { "only local variables can be incremented" });
                 };
                 let var = self.assignable(id)?;
                 let lhs = Expr { kind: Kind::Var(var), ty: self.vars[var].ty, span: id.span };
@@ -1114,7 +1555,7 @@ impl Lower<'_> {
 
     fn assignable(&self, id: &js::IdentifierReference) -> Res<VarId> {
         match self.lookup(id.name.as_str(), id.span)? {
-            Some(v) if self.mutable[v] => Ok(v),
+            Some(Bound::Var(v)) if self.mutable[v] => Ok(v),
             Some(_) => err(id.span, format!("`{}` cannot be reassigned (parameter or `const`)", id.name)),
             None => err(id.span, format!("`{}` is not a local variable", id.name)),
         }
@@ -1122,7 +1563,7 @@ impl Lower<'_> {
 
     fn imported(&self, callee: &js::Expression) -> Res<()> {
         match callee {
-            js::Expression::Identifier(id) if !self.imports.contains(id.name.as_str()) => {
+            js::Expression::Identifier(id) if !self.types.imports.contains(id.name.as_str()) => {
                 err(id.span, format!("`{}` is not imported from proofonce", id.name))
             }
             _ => Ok(()),
@@ -1162,9 +1603,16 @@ impl Lower<'_> {
                 }
                 int(Kind::Int(n.value as i64))
             }
-            js::Expression::Identifier(id) => match self.lookup(id.name.as_str(), span)? {
-                Some(v) => Ok(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span }),
-                None => err(span, format!("`{}` is not a parameter or local of this function", id.name)),
+            js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) => match (self.place(e)?, e) {
+                (Some(Bound::Var(v)), _) => Ok(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span }),
+                (Some(Bound::Object(_)), _) => {
+                    err(span, "an object can only be passed on to a contracted function; use its fields here")
+                }
+                (Some(Bound::Unsupported(why)), _) => err(span, why),
+                (None, js::Expression::Identifier(id)) => {
+                    err(span, format!("`{}` is not a parameter or local of this function", id.name))
+                }
+                _ => err(span, "this expression is outside the verified subset"),
             },
             js::Expression::UnaryExpression(u) => match u.operator {
                 UnaryOperator::UnaryNegation => {
@@ -1291,8 +1739,18 @@ impl Lower<'_> {
                     return err(c.span, format!("`{name}` takes {} arguments", sig.params.len()));
                 }
                 let mut args = vec![];
-                for (a, p) in c.arguments.iter().zip(&sig.params) {
-                    args.push(self.typed(argument(a)?, p.1)?);
+                for (a, (ty, _)) in c.arguments.iter().zip(&sig.params) {
+                    let a = argument(a)?;
+                    match ty {
+                        Type::Plain(ty) => args.push(self.typed(a, *ty)?),
+                        ty => match self.place(a)? {
+                            Some(given) => {
+                                let text = path(a).unwrap_or_default();
+                                self.fields(ty, &given, &text, a.span(), &mut args)?;
+                            }
+                            None => return err(a.span(), "only an object parameter, or an object in one, can be passed on so far"),
+                        },
+                    }
                 }
                 Ok(Expr { kind: Kind::Call(i, args), ty: sig.ret, span: c.span })
             }
@@ -1336,6 +1794,17 @@ impl Lower<'_> {
             _ => return err(c.span, format!("`Math.{name}` is not supported")),
         };
         Ok(Expr { kind, ty: Ty::Int, span: c.span })
+    }
+}
+
+const READ_ONLY: &str = "fields cannot be changed: another parameter may be the same object";
+
+/// The text of a name or field, such as `a.b.c`.
+fn path(e: &js::Expression) -> Option<String> {
+    match e.without_parentheses() {
+        js::Expression::Identifier(id) => Some(id.name.to_string()),
+        js::Expression::StaticMemberExpression(m) => Some(format!("{}.{}", path(&m.object)?, m.property.name)),
+        _ => None,
     }
 }
 

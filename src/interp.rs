@@ -258,7 +258,13 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
     let choices: Vec<&[Value]> = f
         .params
         .iter()
-        .map(|&p| if f.vars[p].ty == Ty::Bool { &[0, 1][..] } else { &pool[..] })
+        .zip(prog.relevant_params(func))
+        .map(|(&p, relevant)| match f.vars[p].ty {
+            // The result is the same whatever is in there.
+            _ if !relevant => &[0][..],
+            Ty::Bool => &[0, 1][..],
+            Ty::Int => &pool[..],
+        })
         .collect();
     let total = choices
         .iter()

@@ -46,7 +46,6 @@ pub struct Repairs {
 }
 
 pub fn repair(src: &str, prog: &Program, index: usize, report: &Report, smt: &mut Smt) -> Repairs {
-    let f = &prog.funcs[index];
     let deadline = Instant::now() + BUDGET;
     // Inputs that run into the iteration limit say nothing about a candidate.
     let (samples, before): (Vec<_>, Vec<_>) = interp::samples(prog, index, 400)
@@ -70,7 +69,7 @@ pub fn repair(src: &str, prog: &Program, index: usize, report: &Report, smt: &mu
     if bad.is_empty() {
         return out;
     }
-    for edit in body_edits(src, f) {
+    for edit in body_edits(src, prog, index) {
         if out.body.len() == KEEP || Instant::now() > deadline {
             break;
         }
@@ -114,9 +113,12 @@ fn arith_text(op: Arith) -> &'static str {
 }
 
 /// Single edits to the body, most conservative first. Contracts are never touched.
-fn body_edits(src: &str, f: &Func) -> Vec<Edit> {
+fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
+    let f = &prog.funcs[index];
     // Tiers: boundary and constant slips, wrong operator or name, clamps, guards.
     let mut tiers: [Vec<Edit>; 4] = Default::default();
+    let relevant = prog.relevant_params(index);
+    let unread: Vec<VarId> = f.params.iter().zip(relevant).filter(|p| !p.1).map(|p| *p.0).collect();
     walk_stmts(&f.body, &mut |e| {
         let mut put = |tier: usize, span: Span, text: String| tiers[tier].push(Edit { span, text });
         let operator = |a: &Expr, b: &Expr, from: &str, to: &str| {
@@ -175,7 +177,8 @@ fn body_edits(src: &str, f: &Func) -> Vec<Edit> {
             // Zero-width spans mark expressions that are not in the source.
             Kind::Var(v) if e.span.start < e.span.end => {
                 for (i, w) in f.vars.iter().enumerate() {
-                    if i != *v && w.ty == e.ty {
+                    // The samples have no values for fields that are not read.
+                    if i != *v && w.ty == e.ty && !unread.contains(&i) {
                         put(1, e.span, w.name.clone());
                     }
                 }
@@ -191,8 +194,7 @@ fn body_edits(src: &str, f: &Func) -> Vec<Edit> {
         }
     });
 
-    let ints: Vec<&str> =
-        f.params.iter().filter(|&&p| f.vars[p].ty == Ty::Int).map(|&p| f.vars[p].name.as_str()).collect();
+    let ints = prog.int_params(index);
     let limits: Vec<&str> = std::iter::once("0").chain(ints.iter().copied()).collect();
     conditions_and_returns(&f.body, &mut |e, is_return| {
         let text = slice(src, e.span);
@@ -258,8 +260,7 @@ fn precondition(
     deadline: Instant,
 ) -> Option<(Edit, String, Vec<String>)> {
     let f = &prog.funcs[index];
-    let ints: Vec<&str> =
-        f.params.iter().filter(|&&p| f.vars[p].ty == Ty::Int).map(|&p| f.vars[p].name.as_str()).collect();
+    let ints = prog.int_params(index);
     let mut single = vec![];
     for p in &ints {
         single.extend([format!("{p} !== 0"), format!("{p} >= 0"), format!("{p} > 0")]);

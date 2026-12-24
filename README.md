@@ -152,6 +152,7 @@ Not yet: `break` and `continue`, `for...of`, arrays, objects, strings, fractions
 - **The contract.** A proof shows that the code meets the contract, not that the contract is what you meant.
 - **`tsc`.** The file is expected to pass a strict type check.
 - **Integers at the border.** `int` is an alias of `number`. If unverified code calls in, guard the function with `requires(isInt(x))`.
+- **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
 - **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere.
 - **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.

@@ -66,6 +66,17 @@ fn adds_the_import_when_it_is_missing() {
 }
 
 #[test]
+fn does_not_add_a_function_to_a_type_import() {
+    let src = "import type { int } from \"proofonce\";
+        import { requires, ensures } from \"proofonce\";
+        function f(n: int): int { requires(n >= 1 && n <= 9); ensures(r => r === n);
+        let x = 0; for (let i = 0; i < n; i++) { x++; } return x; }";
+    let p = front::parse(src).unwrap();
+    let new = apply(src, &suggest(src, &p, 0, &mut Smt::new(None)));
+    assert!(new.contains("import { invariant, requires"), "{new}");
+}
+
+#[test]
 fn is_not_confused_by_reused_names() {
     let got = f("r <= n", "let x = 0;
         for (let i = 0; i < n; i++) { if (i > 3) { let x = 7; for (let k = 0; k < 2; k++) { x = k; } } x = i; }

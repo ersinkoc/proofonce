@@ -238,7 +238,7 @@ struct Library {
     names: HashSet<String>,
     spans: Vec<Span>,
     files: Vec<(String, Span)>,
-    /// Where the first import with names starts.
+    /// Where the first import that can take another function starts.
     start: Option<u32>,
 }
 
@@ -301,7 +301,9 @@ fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
             return err(s.local.span, format!("`{name}` cannot be imported under another name"));
         }
         library.names.insert(name);
-        library.start.get_or_insert(d.span.start);
+        if !d.import_kind.is_type() {
+            library.start.get_or_insert(d.span.start);
+        }
         library.spans.push(s.local.span);
     }
     Ok(())

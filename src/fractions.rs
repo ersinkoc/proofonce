@@ -771,6 +771,13 @@ impl<'a> Visit<'a> for Find<'_> {
         walk::walk_property_definition(self, it);
     }
 
+    fn visit_ts_enum_member(&mut self, it: &js::TSEnumMember<'a>) {
+        if let Some(value) = &it.initializer {
+            self.flow(Node::Field(it.id.static_name().to_string()), value);
+        }
+        walk::walk_ts_enum_member(self, it);
+    }
+
     fn visit_jsx_attribute(&mut self, it: &js::JSXAttribute<'a>) {
         if let (js::JSXAttributeName::Identifier(name), Some(js::JSXAttributeValue::ExpressionContainer(e))) =
             (&it.name, &it.value)

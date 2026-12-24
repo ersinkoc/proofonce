@@ -452,6 +452,7 @@ fn fractions_are_followed_through_files() {
         (direct.clone(), ["export default 0.5;", "", "import { clamp01 } from \"./clamp\"; import rate from \"./a\"; clamp01(rate);"], false),
         (direct.clone(), ["export const RATE = 5;", "", "import { clamp01 } from \"./clamp\"; import { RATE } from \"./a\"; clamp01(RATE);"], true),
         (direct.clone(), ["export const RATE = 0.5;", "", "import { clamp01 } from \"./clamp\"; import { RATE } from \"./a\"; export const f = (RATE: number) => clamp01(RATE);"], true),
+        (direct.clone(), ["export enum Share { Half = 0.5 }", "", "import { clamp01 } from \"./clamp\"; import { Share } from \"./a\"; clamp01(Share.Half);"], false),
         // Results of functions of a namespace.
         (direct.clone(), ["export const half = (v: number) => v / 2;", "", "import { clamp01 } from \"./clamp\"; import * as a from \"./a\"; clamp01(a.half(3));"], false),
         (direct.clone(), ["", "", "import { clamp01 } from \"./clamp\"; import * as a from \"rounding\"; clamp01(a.toOne(3 / 7));"], false),

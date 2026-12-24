@@ -3,7 +3,7 @@
 
 Some TypeScript functions here carry contracts: calls to `requires`, `ensures`, `invariant` and `decreases` imported from `proofonce`. The `proofonce` command proves them for all inputs. They take the place of unit tests for those functions.
 
-- After changing a function with a contract, or one it calls, run `proofonce --json <file>`. Exit code 0 means that everything with a contract is proved, 1 that something is not, 2 that a file could not be verified or no file had a contract.
+- After changing a function with a contract, or one it calls, run `npx proofonce --json <file>`. Exit code 0 means that everything with a contract is proved, 1 that something is not, 2 that a file could not be verified or no file had a contract.
 - **Never make a proof pass by changing what is promised.** Do not delete or loosen an `ensures`, add or tighten a `requires` in a function that has a contract, or remove an `assert` or a whole contract, unless the user asked for that. If the contract itself looks wrong or leaves a choice, show the user the counterexample and ask. If they cannot answer now, leave the function failing and say so.
 - **Never rename `draft` to `ensures` yourself.** A draft says what the code does now. Only the user knows whether that is what they want.
 - `"type": "counterexample"` was found by running the function: fix the body. `"type": "not_ruled_out"` usually means that an `invariant` or the `ensures` of a called function says too little, not that the code is wrong.

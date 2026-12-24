@@ -1,0 +1,154 @@
+# Builds the packages of @proofonce/cli and tries them on every system. Nothing
+# is published from here.
+name: Binaries
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - npm/**
+      - .cargo/**
+      - Cargo.lock
+      - runtime/package.json
+      - .github/workflows/binaries.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: binaries-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: win32-x64, runner: windows-latest }
+          # A new compiler, which Z3 needs, with the libraries of an old system,
+          # so that the binary also starts there. Version 2026.12.19-1.
+          - target: linux-x64
+            runner: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
+          - { target: darwin-arm64, runner: macos-15 }
+          - { target: darwin-x64, runner: macos-15-intel }
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    env:
+      # Z3 uses std::format, which older versions of macOS do not have.
+      MACOSX_DEPLOYMENT_TARGET: "13.3"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install Rust and Python in the container
+        if: ${{ matrix.container }}
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo /opt/python/cp313-cp313/bin >> "$GITHUB_PATH"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # No build cache: a release must not contain anything another run left behind.
+      - run: cargo build --release --locked
+      - name: Check which system libraries the binary needs
+        if: ${{ matrix.container }}
+        run: |
+          ldd target/release/proofonce
+          needed=$(objdump -T target/release/proofonce | grep -oE '(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' | sort -Vu)
+          echo "$needed"
+          [ "$(printf '%s\n' GLIBC_2.28 $(echo "$needed" | grep '^GLIBC_') | sort -V | tail -1)" = GLIBC_2.28 ]
+      - run: |
+          binary=target/release/proofonce
+          [ "$RUNNER_OS" = Windows ] && binary=$binary.exe
+          node npm/build.mjs ${{ matrix.target }} $binary
+          mkdir packed
+          npm pack ./npm/dist/cli-${{ matrix.target }} --pack-destination packed
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.target }}
+          path: packed/*.tgz
+          if-no-files-found: error
+
+  main-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: |
+          node npm/build.mjs cli
+          mkdir packed
+          npm pack ./npm/dist/cli --pack-destination packed
+          npm pack ./runtime --pack-destination packed
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli
+          path: packed/*.tgz
+          if-no-files-found: error
+
+  try:
+    needs: [build, main-package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, runner: windows-latest }
+          - { name: Linux x64, runner: ubuntu-latest }
+          - { name: Linux arm64, runner: ubuntu-24.04-arm }
+          - { name: macOS arm64, runner: macos-latest }
+          - { name: macOS Intel, runner: macos-15-intel }
+          # Old system libraries, and as little as possible besides Node.
+          - { name: Debian 11 slim, runner: ubuntu-latest, container: "node:20-bullseye-slim" }
+    name: try (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        if: ${{ !matrix.container }}
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          path: packed
+          merge-multiple: true
+      - run: node npm/try.mjs packed
+
+  # The runners have the Visual C++ runtime installed; this image does not.
+  clean-windows:
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: cli-win32-x64
+          path: packed
+      - shell: bash
+        run: mkdir bin && tar -xzf packed/*.tgz -C bin --strip-components=1
+      - name: Start Docker, which is not always running on this image
+        shell: pwsh
+        run: |
+          Start-Service docker
+          foreach ($i in 1..30) {
+            docker version
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep 2
+          }
+          exit 1
+      - shell: pwsh
+        run: |
+          docker run --rm -v "${PWD}:C:\repo" -w C:\repo mcr.microsoft.com/windows/servercore:ltsc2025 cmd /c "if exist C:\Windows\System32\msvcp140.dll (echo this image has the runtime, so it proves nothing & exit 1) else (bin\proofonce.exe examples\discount.ts)"
+          exit $LASTEXITCODE

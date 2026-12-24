@@ -25,7 +25,7 @@ proofonce proves that a TypeScript function meets the contract written inside it
 | `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. |
 | `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in this file are whole.** |
 
-Exit code: `0` everything with a contract is proved, `1` something is not, `2` a file could not be verified or no file had a contract. If the command is missing, tell the user how to get it: `cargo install --locked --git https://github.com/ersinkoc/proofonce`. Do not fall back to claiming that the code is correct.
+Exit code: `0` everything with a contract is proved, `1` something is not, `2` a file could not be verified or no file had a contract. The command usually comes from npm, so run it as `npx proofonce ...` in the project. If it is missing, tell the user how to get it: `npm install --save-dev @proofonce/cli`. Do not fall back to claiming that the code is correct.
 
 ## Workflow
 

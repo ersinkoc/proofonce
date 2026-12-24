@@ -42,20 +42,20 @@ The file stays ordinary TypeScript. Editors and `tsc` need no plugin, and Node 2
 
 ## Getting started
 
-You need Rust 1.93 or newer, CMake, Python 3 and a C++ compiler. The first build compiles Z3 from source, which takes several minutes.
+In your project, with Node 18 or newer:
 
 ```sh
-cargo install --locked --git https://github.com/ersinkoc/proofonce
+npm install proofonce                  # requires, ensures and the rest, used by your code
+npm install --save-dev @proofonce/cli  # the proofonce command
 
-npm install proofonce       # in your project: requires, ensures and the rest
-proofonce add src/pricing.ts    # write contracts for functions that have none
-proofonce src/pricing.ts        # verify
-proofonce --fix src/pricing.ts
+npx proofonce add src/pricing.ts    # write contracts for functions that have none
+npx proofonce src/pricing.ts        # verify
+npx proofonce --fix src/pricing.ts
 ```
 
-The two parts share a name: the npm package makes contracts runnable, and the command proves them. The command only accepts the package it was built with, because a different `idiv` would make its proofs meaningless.
+`proofonce` is tiny and makes contracts runnable. `@proofonce/cli` proves them and belongs to development only. The command only accepts the package it was built with, because a different `idiv` would make its proofs meaningless.
 
-Without npm, `proofonce init src` writes the same functions to `src/proofonce.ts`. Import that file by its plain path, `./proofonce.ts`. `tsconfig.json` then needs `rewriteRelativeImportExtensions`, or `allowImportingTsExtensions` if `tsc` only checks types.
+Without the `proofonce` package, `proofonce init src` writes the same functions to `src/proofonce.ts`. Import that file by its plain path, `./proofonce.ts`. `tsconfig.json` then needs `rewriteRelativeImportExtensions`, or `allowImportingTsExtensions` if `tsc` only checks types.
 
 | Option | Effect |
 |---|---|
@@ -135,7 +135,7 @@ export function lineTotal(price: int, count: int): int {
 ### Using it with AI coding tools
 
 ```sh
-proofonce agents    # in the root of your project
+npx proofonce agents    # in the root of your project
 ```
 
 This writes a [skill](agents/SKILL.md) for Claude Code to `.claude/skills/proofonce/` and adds a [section](agents/AGENTS.md) to `AGENTS.md`, which many other tools read. Run it again after an update; it only touches what it wrote itself.
@@ -225,6 +225,12 @@ Proofs replace unit tests of pure logic. They do not replace tests of databases,
 
 ## Development
 
+You need Rust 1.93 or newer, CMake, Python 3 and a C++ compiler. The first build compiles Z3 from source, which takes several minutes. The same goes for installing the command from source, on systems without a ready-made binary:
+
+```sh
+cargo install --locked --git https://github.com/ersinkoc/proofonce
+```
+
 ```sh
 cargo test    # needs Node 23.6 or newer on the PATH
 ```
@@ -232,6 +238,7 @@ cargo test    # needs Node 23.6 or newer on the PATH
 | File | Role |
 |---|---|
 | [`runtime/`](runtime) | The npm package; `proofonce.js` and `proofonce.d.ts` are generated with `tsc -p runtime` |
+| [`npm/`](npm) | The packages of `@proofonce/cli`; built and tried on every system by the [Binaries workflow](.github/workflows/binaries.yml) |
 | [`src/front.rs`](src/front.rs) | TypeScript to the verified subset; rejects everything else |
 | [`src/ast.rs`](src/ast.rs) | The subset itself |
 | [`src/vc.rs`](src/vc.rs) | Turns a function into solver questions |

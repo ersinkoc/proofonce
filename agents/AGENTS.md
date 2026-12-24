@@ -7,7 +7,7 @@ Some TypeScript functions here carry contracts: calls to `requires`, `ensures`, 
 - **Never make a proof pass by changing what is promised.** Do not delete or loosen an `ensures`, add or tighten a `requires` in a function that has a contract, or remove an `assert` or a whole contract, unless the user asked for that. If the contract itself looks wrong or leaves a choice, show the user the counterexample and ask. If they cannot answer now, leave the function failing and say so.
 - **Never rename `draft` to `ensures` yourself.** A draft says what the code does now. Only the user knows whether that is what they want.
 - `"type": "counterexample"` was found by running the function: fix the body. `"type": "not_ruled_out"` usually means that an `invariant` or the `ensures` of a called function says too little, not that the code is wrong.
-- `proofonce --fix <file>` writes proved fixes and missing invariants, but nothing where several fixes behave differently. `proofonce add <file>` writes contracts for functions that have none. Read the diff afterwards.
+- `proofonce --fix <file>` writes proved fixes and missing invariants, but nothing where several fixes behave differently. `proofonce add <file>` writes contracts for functions that have none. Add `--int`, which turns `number` into `int`, only after the user has said that the numbers in that file are whole. Read the diff afterwards.
 - Do not edit `proofonce.ts` or the installed `proofonce` package.
 - Functions listed under `not_checked` have no contract, so nothing is known about them, even with exit code 0.
 - Call something proved only if its status is `proved`, and say what the contract promises.

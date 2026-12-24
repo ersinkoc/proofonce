@@ -48,6 +48,9 @@ pub fn added(path: &str, added: &Added) {
     for (name, why) in &added.skipped {
         println!("  - {name}: left alone, {why}");
     }
+    if !added.unclear.is_empty() {
+        println!("  if the numbers in this file are whole, such as cents or counts: proofonce add --int {path}");
+    }
     if added.done.iter().any(|d| d.1.iter().any(|l| l.starts_with("requires("))) {
         println!("  note: `requires` is checked when the code runs, so calls that break it now throw");
     }

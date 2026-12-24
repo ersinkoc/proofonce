@@ -140,6 +140,18 @@ fn add_reports_what_it_wrote() {
 }
 
 #[test]
+fn whole_numbers_have_to_be_claimed() {
+    let code = "export function f(a: number, b: number): number { return a % b; }";
+    let (file, dir) = check("int-unclear", &["add"], code);
+    assert_eq!(file["added"]["whole_numbers_unclear"], json!(["f"]));
+    assert!(std::fs::read_to_string(dir.join("a.ts")).unwrap().contains(code));
+    let (file, _) = check("int", &["add", "--int"], code);
+    assert_eq!(file["status"], "proved");
+    assert_eq!(file["added"]["functions"][0]["lines"][0], "requires(isInt(a, b));");
+    assert_eq!(run(&dir, &["--int", "a.ts"]).0, 2, "it only makes sense with add");
+}
+
+#[test]
 fn agents_installs_and_updates_without_touching_the_rest() {
     let dir = folder("agents");
     let (skill, notes) = (dir.join(".claude/skills/proofonce/SKILL.md"), dir.join("AGENTS.md"));

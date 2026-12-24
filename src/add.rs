@@ -17,7 +17,17 @@ use std::time::{Duration, Instant};
 
 /// Stands in for a contract while a function is being worked on.
 const PLACEHOLDER: &str = "/*proofonce*/ensures(r => true);";
-const NAMES: [&str; 5] = ["requires", "ensures", "draft", "invariant", "isInt"];
+/// `int` in place of a `number` that may have to come back.
+const CONVERTED: &str = "int/*proofonce*/";
+/// Names a contract can need, as they are imported.
+const NAMES: [(&str, &str); 6] = [
+    ("int", "type int"),
+    ("requires", "requires"),
+    ("ensures", "ensures"),
+    ("draft", "draft"),
+    ("invariant", "invariant"),
+    ("isInt", "isInt"),
+];
 const MAX_DRAFTS: usize = 4;
 /// For one function. Running out of it only means that nothing is written.
 const BUDGET: Duration = Duration::from_secs(15);
@@ -29,45 +39,38 @@ pub struct Added {
     pub done: Vec<(String, Vec<String>)>,
     /// Function name and why it was left alone.
     pub skipped: Vec<(String, String)>,
+    /// Those of them that `--int` would handle, if their numbers are whole.
+    pub unclear: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Options<'a> {
+    /// The user says that the numbers in this file are whole.
+    pub int: bool,
+    /// Where to import from if the file does not import the library yet.
+    pub library: &'a str,
 }
 
 /// Fails only if the file cannot be verified for reasons that have nothing to
 /// do with missing contracts.
-pub fn add(src: &str, smt: &mut Smt) -> Result<Added, Vec<Diag>> {
+pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag>> {
     let outline = front::outline(src)?;
     let mut out = Added { source: src.to_string(), ..Added::default() };
-    let mut open: Vec<String> =
-        outline.functions.iter().filter(|f| !f.contracted).map(|f| f.name.clone()).collect();
-    if open.is_empty() {
-        return Ok(out);
-    }
-    let Some((at, before, after)) = import_edit(src, &outline) else {
-        for name in open {
-            out.skipped.push((name, "import `int` from \"proofonce\" and use it for whole numbers".into()));
+    let numeric = |name: &str| outline.functions.iter().any(|f| f.name == name && !f.numbers.is_empty());
+    if !options.int {
+        // See what would happen, but do not act on it.
+        let (_, open, skipped) = prepare(src, &outline, options.library, &|_| true)?;
+        out.skipped.extend(skipped.into_iter().filter(|s| numeric(&s.0)));
+        for name in open.into_iter().filter(|n| numeric(n)) {
+            let why = "it uses `number`, with no trace of fractions";
+            out.skipped.push((name.clone(), why.into()));
+            out.unclear.push(name);
         }
-        return Ok(out);
-    };
-    let missing = |used: &dyn Fn(&str) -> bool| {
-        let names: Vec<&str> = NAMES
-            .into_iter()
-            .filter(|n| !outline.names.iter().any(|m| m == n) && used(n))
-            .collect();
-        if names.is_empty() { String::new() } else { format!("{before}{}{after}", names.join(", ")) }
-    };
-
-    let mut edits: Vec<(u32, &str)> = outline
-        .functions
-        .iter()
-        .filter(|f| !f.contracted)
-        .map(|f| (f.body_start, PLACEHOLDER))
-        .collect();
-    let all_names = missing(&|_| true);
-    edits.push((at, &all_names));
-    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
-    let mut work = src.to_string();
-    for (at, text) in edits {
-        work.insert_str(at as usize, text);
     }
+    let wanted = |f: &front::Shape| options.int || f.numbers.is_empty();
+    let (mut work, mut open, skipped) = prepare(src, &outline, options.library, &wanted)?;
+    out.skipped.extend(skipped);
+    let import = import_text(src, &outline, options.library, &|_| true);
 
     while let Some(prog) = settle(&mut work, &mut open, &mut out.skipped)? {
         // Callees first, because callers need their `requires`.
@@ -77,23 +80,50 @@ pub fn add(src: &str, smt: &mut Smt) -> Result<Added, Vec<Diag>> {
             .position(|n| !prog.funcs[index(n)].callees().iter().any(|&c| open.contains(&prog.funcs[c].name)))
             .expect("recursion was rejected");
         let name = open.remove(next);
-        match contract(&work, &prog, index(&name), smt) {
+        let i = index(&name);
+        let result = contract(&work, &prog, i, smt).or_else(|e| match (e, guard(&prog.funcs[i])) {
+            // The guard is a contract too, and callers need one.
+            (Failure::NothingToSay, Some(g)) if numeric(&name) => {
+                Ok((replace_placeholder(&work, &name, &format!("\n  {g}\n")), vec![g]))
+            }
+            (e, _) => Err(e),
+        });
+        match result {
             Ok((new, lines)) => {
-                work = new;
+                work = in_function(&new, &name, |f| f.replace(CONVERTED, "int"));
                 out.done.push((name, lines));
             }
             Err(why) => {
-                work = without_placeholder(&work, &name);
-                out.skipped.push((name, why));
+                work = give_up(&work, &name);
+                out.skipped.push((name, why.text().into()));
             }
         }
     }
 
-    let written = |n: &str| out.done.iter().flat_map(|d| &d.1).any(|l| l.contains(&format!("{n}(")));
-    out.source = if all_names.is_empty() {
-        work
-    } else {
-        work.replacen(&all_names, &missing(&written), 1)
+    // Only now is it known which callers are verified. A stronger condition on
+    // the parameters cannot make a proof fail, and verified callers meet it.
+    let (mut now, prog) = (front::outline(&work)?, front::parse(&work)?);
+    for (name, lines) in out.done.iter_mut().filter(|d| numeric(&d.0)) {
+        let f = prog.funcs.iter().find(|f| f.name == *name).expect("was just written");
+        let Some(g) = guard(f).filter(|g| !lines.contains(g)) else { continue };
+        if now.open_to_unverified_code(name) {
+            let shape = now.functions.iter().find(|f| f.name == *name).expect("was just written");
+            work.insert_str(shape.body_start as usize, &format!("\n  {g}"));
+            lines.insert(0, g);
+            now = front::outline(&work)?;
+        }
+    }
+
+    let used = |n: &str| match n {
+        "int" => out.done.iter().any(|d| numeric(&d.0)),
+        n => out.done.iter().flat_map(|d| &d.1).any(|l| l.contains(&format!("{n}("))),
+    };
+    out.source = match import {
+        Some(all) => {
+            let needed = import_text(src, &outline, options.library, &used).unwrap_or_default();
+            work.replacen(&all, &needed, 1)
+        }
+        None => work,
     };
     let prog = front::parse(&out.source)?;
     for (name, _) in &out.done {
@@ -103,24 +133,93 @@ pub fn add(src: &str, smt: &mut Smt) -> Result<Added, Vec<Diag>> {
     Ok(out)
 }
 
-/// Where new names go and the text around them.
-fn import_edit(src: &str, o: &front::Outline) -> Option<(u32, String, String)> {
-    if let Some(start) = o.import {
-        let brace = src[start as usize..].find('{')? as u32;
-        return Some((start + brace + 1, " ".into(), ",".into()));
+/// Stops a value that is not a whole number at the border.
+fn guard(f: &Func) -> Option<String> {
+    let ints: Vec<&str> =
+        f.params.iter().filter(|&&p| f.vars[p].ty == Ty::Int).map(|&p| f.vars[p].name.as_str()).collect();
+    (!ints.is_empty()).then(|| format!("requires(isInt({}));", ints.join(", ")))
+}
+
+type Skipped = Vec<(String, String)>;
+
+/// The source with every name imported and a placeholder in the functions to
+/// work on, those functions, and the ones that cannot be handled.
+fn prepare(
+    src: &str,
+    outline: &front::Outline,
+    library: &str,
+    wanted: &dyn Fn(&front::Shape) -> bool,
+) -> Result<(String, Vec<String>, Skipped), Vec<Diag>> {
+    let (mut open, mut skipped) = (vec![], vec![]);
+    let import = import_text(src, outline, library, &|_| true);
+    let mut edits: Vec<(Span, &str)> = vec![];
+    if let Some(text) = &import {
+        let at = import_place(src, outline).0;
+        edits.push((Span::new(at, at), text));
     }
-    // Only types are imported so far, and functions cannot join those.
-    let (from, end) = o.runtime.as_ref()?;
-    let end = *end as usize;
-    let line = src[end..].find('\n').map_or(src.len(), |i| end + i);
-    Some((line as u32, "\nimport { ".into(), format!(" }} from \"{from}\";")))
+    for f in outline.functions.iter().filter(|f| !f.contracted && wanted(f)) {
+        let fraction = outline.fractions.iter().find(|c| c.0 == f.name).filter(|_| !f.numbers.is_empty());
+        if let Some((name, value)) = fraction {
+            skipped.push((name.clone(), format!("this file calls it with {value}, which is not whole")));
+            continue;
+        }
+        open.push(f.name.clone());
+        edits.push((Span::new(f.body_start, f.body_start), PLACEHOLDER));
+        edits.extend(f.numbers.iter().map(|n| (*n, CONVERTED)));
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    let mut work = src.to_string();
+    for (span, text) in edits {
+        work.replace_range(span.start as usize..span.end as usize, text);
+    }
+    settle(&mut work, &mut open, &mut skipped)?;
+    Ok((work, open, skipped))
+}
+
+/// Where missing names are imported, and the text around them.
+fn import_place(src: &str, o: &front::Outline) -> (u32, &'static str, &'static str) {
+    if let Some(start) = o.import
+        && let Some(brace) = src[start as usize..].find('{')
+    {
+        return (start + brace as u32 + 1, " ", ",");
+    }
+    if let Some((_, end)) = o.runtime {
+        // Only types are imported so far, and functions cannot join those.
+        let line = src[end as usize..].find('\n').map_or(src.len() as u32, |i| end + i as u32);
+        return (line, "\nimport { ", "");
+    }
+    (o.top.0, "import { ", if o.top.1 { "\n" } else { "\n\n" })
+}
+
+/// The text that imports the names that are used and missing, if any.
+fn import_text(
+    src: &str,
+    o: &front::Outline,
+    library: &str,
+    used: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let names: Vec<&str> = NAMES
+        .into_iter()
+        .filter(|(n, _)| !o.names.iter().any(|m| m == n) && used(n))
+        .map(|(_, text)| text)
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let (_, before, after) = import_place(src, o);
+    let from = if o.import.is_some() {
+        String::new()
+    } else {
+        format!(" }} from \"{}\";", o.runtime.as_ref().map_or(library, |r| &r.0))
+    };
+    Some(format!("{before}{}{from}{after}", names.join(", ")))
 }
 
 /// Gives up on functions that cannot be verified until the rest can.
 fn settle(
     work: &mut String,
     open: &mut Vec<String>,
-    skipped: &mut Vec<(String, String)>,
+    skipped: &mut Skipped,
 ) -> Result<Option<Program>, Vec<Diag>> {
     loop {
         let diags = match front::parse(work) {
@@ -135,26 +234,45 @@ fn settle(
             open.contains(&f.name).then(|| (f.name.clone(), d.msg.clone()))
         });
         let Some((name, why)) = hit else { return Err(diags) };
-        *work = without_placeholder(work, &name);
+        *work = give_up(work, &name);
         open.retain(|n| *n != name);
         skipped.push((name, why));
     }
 }
 
-fn without_placeholder(work: &str, name: &str) -> String {
-    replace_placeholder(work, name, "")
+/// Puts a function back as it was.
+fn give_up(work: &str, name: &str) -> String {
+    in_function(work, name, |f| f.replacen(PLACEHOLDER, "", 1).replace(CONVERTED, "number"))
+}
+
+fn in_function(work: &str, name: &str, change: impl Fn(&str) -> String) -> String {
+    let outline = front::outline(work).expect("only contracts were added");
+    let f = outline.functions.iter().find(|f| f.name == name).expect("is in the file");
+    let (a, b) = (f.span.start as usize, f.span.end as usize);
+    format!("{}{}{}", &work[..a], change(&work[a..b]), &work[b..])
 }
 
 fn replace_placeholder(work: &str, name: &str, text: &str) -> String {
-    let outline = front::outline(work).expect("only contracts were added");
-    let f = outline.functions.iter().find(|f| f.name == name).expect("is in the file");
-    let at = f.body_start as usize;
-    assert!(work[at..].starts_with(PLACEHOLDER));
-    format!("{}{text}{}", &work[..at], &work[at + PLACEHOLDER.len()..])
+    in_function(work, name, |f| f.replacen(PLACEHOLDER, text, 1))
+}
+
+enum Failure {
+    /// It cannot fail, and there is no simple fact about its result.
+    NothingToSay,
+    Other(&'static str),
+}
+
+impl Failure {
+    fn text(&self) -> &'static str {
+        match self {
+            Failure::NothingToSay => "it cannot fail, and nothing simple can be said about its result",
+            Failure::Other(why) => why,
+        }
+    }
 }
 
 /// The source with a proved contract for one function, and the lines of it.
-fn contract(work: &str, prog: &Program, index: usize, smt: &mut Smt) -> Result<(String, Vec<String>), String> {
+fn contract(work: &str, prog: &Program, index: usize, smt: &mut Smt) -> Result<(String, Vec<String>), Failure> {
     let name = &prog.funcs[index].name;
     let deadline = Instant::now() + BUDGET;
     let requires = requires(prog, index, deadline, smt)?;
@@ -186,9 +304,9 @@ fn contract(work: &str, prog: &Program, index: usize, smt: &mut Smt) -> Result<(
         }
     }
     Err(if requires.is_empty() && verify::holds(prog, index, smt) {
-        "it cannot fail, and nothing simple can be said about its result".into()
+        Failure::NothingToSay
     } else {
-        "a loop needs an invariant that was not found".into()
+        Failure::Other("a loop needs an invariant that was not found")
     })
 }
 
@@ -198,7 +316,7 @@ fn requires(
     index: usize,
     deadline: Instant,
     smt: &mut Smt,
-) -> Result<Vec<Expr>, String> {
+) -> Result<Vec<Expr>, Failure> {
     let with = |requires: &[Expr]| {
         let mut p = prog.clone();
         p.funcs[index].requires = requires.to_vec();
@@ -243,7 +361,7 @@ fn requires(
         let p = if seen.is_some() { p } else { suggest::with_strongest(&p, index, smt) };
         for o in vc::generate(&p, index).obligations {
             if Instant::now() > deadline {
-                return Err("finding its conditions takes too long".into());
+                return Err(Failure::Other("finding its conditions takes too long"));
             }
             let fails = match seen {
                 Some(s) => s == (o.fail, o.span),
@@ -270,11 +388,11 @@ fn requires(
         break;
     }
     if !fine(&found, smt) {
-        return Err(match unknown {
-            Some(Fail::MissingReturn) => "a path ends without returning a value".into(),
-            Some(Fail::Overflow) => "a computed value can leave the safe range, and no condition on the parameters was found that prevents it".into(),
-            _ => "it can fail, and no condition on the parameters was found that prevents it".into(),
-        });
+        return Err(Failure::Other(match unknown {
+            Some(Fail::MissingReturn) => "a path ends without returning a value",
+            Some(Fail::Overflow) => "a computed value can leave the safe range, and no condition on the parameters was found that prevents it",
+            _ => "it can fail, and no condition on the parameters was found that prevents it",
+        }));
     }
     let mut i = 0;
     while i < found.len() {

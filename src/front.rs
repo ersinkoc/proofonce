@@ -63,6 +63,24 @@ pub struct Outline {
     pub import: Option<u32>,
     /// Path and end of the first library import of any kind.
     pub runtime: Option<(String, u32)>,
+    /// Where an import can be added, and whether another import follows there.
+    pub top: (u32, bool),
+    /// Functions that this file calls with a fraction, and that fraction.
+    pub fractions: Vec<(String, String)>,
+    /// Uses of names: where, and whether it is a plain call.
+    uses: Vec<(String, Span, bool)>,
+}
+
+impl Outline {
+    /// Whether code that is not verified can call this function: from another
+    /// file, or from this one.
+    pub fn open_to_unverified_code(&self, name: &str) -> bool {
+        self.functions.iter().any(|f| f.name == name && f.exported)
+            || self.uses.iter().filter(|u| u.0 == name).any(|(_, span, call)| {
+                !call
+                    || !self.functions.iter().any(|f| f.contracted && f.span.contains_inclusive(*span))
+            })
+    }
 }
 
 pub struct Shape {
@@ -72,6 +90,9 @@ pub struct Shape {
     /// Byte offset just after the opening brace.
     pub body_start: u32,
     pub contracted: bool,
+    pub exported: bool,
+    /// Every `number` written as a type in this function.
+    pub numbers: Vec<Span>,
 }
 
 pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
@@ -96,10 +117,38 @@ pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
             body_start: r.body.span.start + 1,
             contracted: !library.names.is_empty()
                 && scan.markers.iter().any(|m| r.span.contains_inclusive(*m)),
+            exported: r.exported,
+            numbers: scan.numbers.iter().filter(|n| r.span.contains_inclusive(**n)).copied().collect(),
+        })
+        .collect();
+    let line_after = |at: u32| src[at as usize..].find('\n').map_or(src.len() as u32, |i| at + i as u32 + 1);
+    let top = match ret.program.body.first() {
+        Some(js::Statement::ImportDeclaration(d)) => (d.span.start, true),
+        // Directives such as "use client" have to stay first.
+        _ => match (ret.program.directives.last(), &ret.program.hashbang) {
+            (Some(d), _) => (line_after(d.span.end), false),
+            (None, Some(h)) => (line_after(h.span.end), false),
+            (None, None) => (0, false),
+        },
+    };
+    let uses = scan
+        .uses
+        .into_iter()
+        .map(|(name, span)| {
+            let call = scan.called.contains(&span);
+            (name, span, call)
         })
         .collect();
     let runtime = library.files.first().map(|(from, span)| (from.clone(), span.end));
-    Ok(Outline { functions, names: library.names.into_iter().collect(), import: library.start, runtime })
+    Ok(Outline {
+        functions,
+        names: library.names.into_iter().collect(),
+        import: library.start,
+        runtime,
+        top,
+        fractions: scan.fractions,
+        uses,
+    })
 }
 
 /// A top-level function, whichever way it was written.
@@ -109,6 +158,7 @@ struct Raw<'b, 'a> {
     ret: Option<&'b js::TSTypeAnnotation<'a>>,
     body: &'b js::FunctionBody<'a>,
     span: Span,
+    exported: bool,
     /// An arrow function without braces, which has no room for a contract.
     expression: bool,
     /// Set when the declaration itself is outside the subset.
@@ -130,6 +180,24 @@ struct Scan {
     bound: Vec<(String, Span)>,
     /// Uses of `Math` other than calling a method, which could replace one.
     math: Vec<Span>,
+    uses: Vec<(String, Span)>,
+    /// Names that are called directly.
+    called: Vec<Span>,
+    fractions: Vec<(String, String)>,
+    numbers: Vec<Span>,
+}
+
+/// The value of a number literal, with or without a sign.
+fn literal(e: &js::Expression) -> Option<f64> {
+    match e.get_inner_expression() {
+        js::Expression::NumericLiteral(n) => Some(n.value),
+        js::Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::UnaryNegation => literal(&u.argument).map(|n| -n),
+            UnaryOperator::UnaryPlus => literal(&u.argument),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn is_math(e: &js::Expression) -> bool {
@@ -142,6 +210,16 @@ impl<'a> Visit<'a> for Scan {
             && CONTRACT.contains(&id.name.as_str())
         {
             self.markers.push(it.span);
+        }
+        if let js::Expression::Identifier(id) = &it.callee {
+            self.called.push(id.span);
+            for a in &it.arguments {
+                if let Some(n) = a.as_expression().and_then(literal)
+                    && n.fract() != 0.0
+                {
+                    self.fractions.push((id.name.to_string(), n.to_string()));
+                }
+            }
         }
         match &it.callee {
             js::Expression::StaticMemberExpression(m) if is_math(&m.object) && PURE_MATH.contains(&m.property.name.as_str()) =>
@@ -178,7 +256,12 @@ impl<'a> Visit<'a> for Scan {
         self.bound.push((it.name.to_string(), it.span));
     }
 
+    fn visit_ts_number_keyword(&mut self, it: &js::TSNumberKeyword) {
+        self.numbers.push(it.span);
+    }
+
     fn visit_identifier_reference(&mut self, it: &js::IdentifierReference<'a>) {
+        self.uses.push((it.name.to_string(), it.span));
         if it.name == "Math" {
             self.math.push(it.span);
         }
@@ -299,6 +382,7 @@ fn top_level<'b, 'a>(
     raws: &mut Vec<Raw<'b, 'a>>,
     library: &mut Library,
 ) -> Res<()> {
+    let before = raws.len();
     match s {
         js::Statement::ImportDeclaration(d) => return import(d, library),
         js::Statement::ExportNamedDeclaration(d) => match &d.declaration {
@@ -314,6 +398,9 @@ fn top_level<'b, 'a>(
         js::Statement::FunctionDeclaration(f) => function(f, raws),
         js::Statement::VariableDeclaration(v) => variables(v, raws),
         _ => {}
+    }
+    if matches!(s, js::Statement::ExportNamedDeclaration(_) | js::Statement::ExportDefaultDeclaration(_)) {
+        raws[before..].iter_mut().for_each(|r| r.exported = true);
     }
     Ok(())
 }
@@ -466,7 +553,7 @@ fn function<'b, 'a>(f: &'b js::Function<'a>, raws: &mut Vec<Raw<'b, 'a>>) {
     } else {
         None
     };
-    raws.push(Raw { name, params: &f.params, ret: f.return_type.as_deref(), body, span: f.span, expression: false, unsupported });
+    raws.push(Raw { name, params: &f.params, ret: f.return_type.as_deref(), body, span: f.span, exported: false, expression: false, unsupported });
 }
 
 fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 'a>>) {
@@ -493,6 +580,7 @@ fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 
                 ret: f.return_type.as_deref(),
                 body: &f.body,
                 span: f.span,
+                exported: false,
                 expression: f.expression,
                 unsupported,
             });
@@ -1067,7 +1155,10 @@ impl Lower<'_> {
             js::Expression::BooleanLiteral(b) => boolean(Kind::Bool(b.value)),
             js::Expression::NumericLiteral(n) => {
                 if n.value.fract() != 0.0 || n.value.abs() > MAX_SAFE as f64 {
-                    return err(span, "only whole numbers in the safe range are supported");
+                    return err(
+                        span,
+                        format!("only whole numbers in the safe range are supported, not {}", n.value),
+                    );
                 }
                 int(Kind::Int(n.value as i64))
             }

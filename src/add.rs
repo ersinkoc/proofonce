@@ -6,7 +6,7 @@
 //! as `draft` for somebody to confirm.
 
 use crate::ast::*;
-use crate::fractions::{Trace, Traces};
+use crate::fractions::{Facts, Trace, Traces};
 use crate::front::{self, Diag};
 use crate::interp::{self, QUICK, Stop, Value};
 use crate::needs::{Need, needs, show};
@@ -95,7 +95,7 @@ impl Other {
 /// The files with types that could be converted, and traces of fractions in
 /// them and in all files that were named.
 fn others(options: &Options, files: &Files) -> Result<(Vec<Other>, Traces), Vec<Diag>> {
-    let mut traces = Traces::default();
+    let mut facts = vec![];
     let this = options.path.map(types::real);
     let named: Vec<PathBuf> = options.named.iter().map(|p| types::real(p)).collect();
     let used = files.used();
@@ -107,14 +107,14 @@ fn others(options: &Options, files: &Files) -> Result<(Vec<Other>, Traces), Vec<
     for given in &used {
         all.entry(types::real(given)).or_insert(given);
     }
-    for (path, given) in all.iter().filter(|p| Some(p.0) != this.as_ref()) {
+    for (path, given) in &all {
         let found = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
-            .and_then(|text| Traces::of_file(path, &text));
+            .and_then(|text| Facts::of_file(path, &text));
         match found {
-            Ok(found) => traces.extend(found, &types::shown(given)),
+            Ok(found) => facts.push((types::shown(given), found)),
             // The user relies on it: a fraction in there would go unnoticed.
-            Err(why) if options.int && named.contains(path) => {
+            Err(why) if options.int && named.contains(path) && this.as_ref() != Some(path) => {
                 let msg = format!("{} cannot be searched for fractions: {why}", types::shown(given));
                 return Err(vec![Diag { span: Span::default(), msg }]);
             }
@@ -122,14 +122,18 @@ fn others(options: &Options, files: &Files) -> Result<(Vec<Other>, Traces), Vec<
         }
     }
     let mut out: Vec<Other> = vec![];
-    for path in used {
-        let real = types::real(&path);
+    for path in &used {
+        let real = types::real(path);
         if !out.iter().any(|o| o.real == real)
-            && let Ok(before) = std::fs::read_to_string(&path)
+            && let Ok(before) = std::fs::read_to_string(path)
         {
             let named = named.contains(&real);
-            out.push(Other { path, real, named, converted: String::new(), before });
+            out.push(Other { path: path.clone(), real, named, converted: String::new(), before });
         }
+    }
+    let mut traces = Traces::of_project(&facts);
+    if let Some(given) = this.and_then(|p| all.get(&p).copied()) {
+        traces = traces.seen_from(&types::shown(given));
     }
     Ok((out, traces))
 }
@@ -184,10 +188,8 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
     let own = prepare(src, &outline, options.library, &everything, false, &disk)?.1;
     let (mut others, more) = others(&options, &disk)?;
     outline = front::outline_with(src, &more)?;
-    let mut traces = more;
-    traces.extend(outline.traces.clone(), &options.path.map(types::shown).unwrap_or_default());
     let library = outline.runtime.as_ref().map_or(options.library, |r| &r.0).to_string();
-    others.retain_mut(|o| o.convert(&traces, options.path, &library));
+    others.retain_mut(|o| o.convert(&more, options.path, &library));
 
     // See what would happen if all numbers were whole, but do not act on it.
     let with = |keep: &dyn Fn(&Other) -> bool| disk.replacing(others.iter().filter(|o| keep(o)).map(Other::text));
@@ -352,7 +354,7 @@ fn prepare(
         edits.push((Span::new(at, at), text.clone()));
     }
     for f in outline.functions.iter().filter(|f| !f.contracted && wanted(f)) {
-        let fraction = outline.traces.of_call(&f.name, f.exported).filter(|_| !f.numbers.is_empty());
+        let fraction = outline.traces.of_call(&f.name).filter(|_| !f.numbers.is_empty());
         if let Some(t @ Trace { file, value }) = fraction {
             skipped.push((f.name.clone(), format!("{file} calls it with {value}, {}", t.certainty())));
             continue;
@@ -367,8 +369,7 @@ fn prepare(
     let mut work = edited(src, edits);
     settle(&mut work, &mut open, &mut skipped, files)?;
     for (name, why) in skipped.iter_mut().filter(|s| s.1.starts_with("`number` may be fractional")) {
-        let exported = outline.functions.iter().any(|f| f.name == *name && f.exported);
-        if let Some(Trace { file, value }) = outline.traces.of_call(name, exported) {
+        if let Some(Trace { file, value }) = outline.traces.of_call(name) {
             why.push_str(&format!("; {file} calls it with {value}"));
         } else if let Some(field) = why.split("the field `").nth(1).and_then(|w| w.split('`').next())
             && let Some(Trace { file, value }) = outline.traces.of_field(field)

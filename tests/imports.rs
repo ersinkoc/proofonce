@@ -414,6 +414,38 @@ export function g(o: O): int {{
     assert_eq!(run(&dir, &["main.ts"]).0, 0);
 }
 
+/// The files between a fraction and a function are looked at as well.
+#[test]
+fn fractions_are_followed_through_files() {
+    let names = ["src/clamp.ts", "src/a.ts", "src/b.ts", "src/c.ts"];
+    let function = "function clamp01(value: number): number { return Math.max(0, Math.min(1, value)); }\n";
+    let direct = format!("export {function}");
+    let through = "import { clamp01 } from \"./clamp\"; export function g(x: number) { return clamp01(x); }";
+    let call = "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(n / 100);";
+    for (i, (clamp, rest, whole)) in [
+        // However it is exported.
+        (format!("{function}export {{ clamp01 }};\n"), ["", "", call], false),
+        (format!("{function}export {{ clamp01 as limit }};\n"), ["", "", "import { limit } from \"./clamp\"; limit(0.5);"], false),
+        (format!("{function}export default clamp01;\n"), ["", "", "import clamp01 from \"./clamp\"; clamp01(0.5);"], false),
+        // In more than one step, whatever the order of the files.
+        (direct.clone(), [through, "", "import { g } from \"./a\"; g(1 / 3);"], false),
+        (direct.clone(), ["import { g } from \"./c\"; g(1 / 3);", "", through], false),
+        (direct.clone(), [through, "import { g } from \"./a\"; export const h = (y: number) => g(y);", "import { h } from \"./b\"; h(0.1);"], false),
+        (direct.clone(), ["export { clamp01 as limit } from \"./clamp\";", "", "import { limit } from \"./a\"; limit(0.5);"], false),
+        // What an imported function gives back is known if its file is.
+        (direct.clone(), ["export const toOne = (v: number) => Math.round(v * 10) / 10;", "", "import { clamp01 } from \"./clamp\"; import { toOne } from \"./a\"; clamp01(toOne(3));"], false),
+        (direct.clone(), ["export const half = (v: number) => v / 2;", "export { half as part } from \"./a\";", "import { clamp01 } from \"./clamp\"; import { part } from \"./b\"; clamp01(part(3));"], false),
+        (direct.clone(), ["export const toOne = (v: number) => Math.round(v);", "", "import { clamp01 } from \"./clamp\"; import { toOne } from \"./a\"; clamp01(toOne(3 / 7));"], true),
+        (direct.clone(), [through, "", "import { g } from \"./a\"; g(3);"], true),
+    ].into_iter().enumerate() {
+        let mut files = vec![("src/clamp.ts", clamp.as_str()), ("src/proofonce.ts", front::RUNTIME)];
+        files.extend(names[1..].iter().copied().zip(rest));
+        let dir = project(&format!("through{i}"), &files);
+        let (_, text) = run(&dir, &[&["add", "--int"][..], &names].concat());
+        assert_eq!(read(&dir, "src/clamp.ts").contains("clamp01(value: int): int"), whole, "{i} {rest:?}\n{text}");
+    }
+}
+
 /// The other file can take types from this one, whose new text counts.
 #[test]
 fn files_that_import_each_other_work() {
@@ -445,6 +477,8 @@ export function twice(n: number): number { return Math.max(n, n + n); }
         "import { clamp01 } from \"./clamp\"; const o = { ratio: 1 / 3 }; export const f = () => clamp01(o.ratio);",
         "import { clamp01 } from \"./clamp\"; function mix(amount: number) { return clamp01(amount); } mix(0.5);",
         "import { clamp01 } from \"./clamp\"; import { limit } from \"./limit\"; export const f = (n = 0.5) => clamp01(limit(n));",
+        // The name proves nothing: this one can round to one decimal.
+        "import { clamp01 } from \"./clamp\"; import { roundTo } from \"./limit\"; export const f = (n: number) => clamp01(roundTo(n / 100));",
         "import { clamp01 } from \"./clamp\"; class C { constructor(a: number) { clamp01(a); } } new C(1 / 3);",
         "import { clamp01 } from \"./clamp\"; const { a: { ratio = 0.5 } } = {} as any; export const f = () => clamp01(ratio);",
         "import { clamp01 } from \"./clamp\"; function half(n: number) { return n / 2; } export const f = (n: number) => clamp01(half(n));",
@@ -458,7 +492,6 @@ export function twice(n: number): number { return Math.max(n, n + n); }
     // Rounded values, and functions that only have the same name, say nothing.
     for (i, using) in [
         "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(Math.round(n / 100)) + clamp01(Math.floor(n * 1.5));",
-        "import { clamp01 } from \"./clamp\"; import { roundTo } from \"./limit\"; export const f = (n: number) => clamp01(roundTo(n / 100));",
         "import { clamp01 } from \"./clamp\"; export function a(n: number) { const x = n / 2; return x; } export function b(x: number) { return clamp01(x); }",
         "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(n > 0.5 ? 1 : 0) + clamp01((n / 2) | 0) + clamp01(10 / 2);",
         "function clamp01(n: number) { return n; } export const f = (n: number) => clamp01(n / 100);",

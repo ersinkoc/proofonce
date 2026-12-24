@@ -2,7 +2,7 @@
 //! not handled here is an error inside a contracted function.
 
 use crate::ast::*;
-use crate::fractions::{CONSTANTS, Traces};
+use crate::fractions::{CONSTANTS, Facts, Traces};
 use crate::types::{self, Files, Type, Types};
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
@@ -130,7 +130,7 @@ pub fn outline_with(src: &str, more: &Traces) -> Result<Outline, Vec<Diag>> {
     }
     let mut scan = Scan::default();
     scan.visit_program(&ret.program);
-    let traces = Traces::find(&ret.program, src, more);
+    let traces = Facts::new(&ret.program, src).solve(more);
     let whole = scan.whole(&traces);
     let functions = raws
         .iter()

@@ -10,7 +10,7 @@ proofonce proves that a TypeScript function meets the contract written inside it
 
 ## Rules
 
-1. **Never make a proof pass by changing what is promised.** Do not delete or loosen an `ensures`, narrow a `requires`, or remove an `assert` or a whole contract, unless the user asked for that. It turns a failing check into a false assurance.
+1. **Never make a proof pass by changing what is promised.** In a function that has a contract, do not delete or loosen an `ensures`, do not add or tighten a `requires`, and do not remove an `assert` or the contract itself, unless the user asked for that. Each of these makes a counterexample disappear without fixing anything.
 2. **Never rename `draft` to `ensures` yourself.** A draft describes what the code does now, which may be the bug. Show it to the user and let them decide.
 3. **If the contract looks wrong, ask.** Show the function, the promise and the counterexample.
 4. **Only `proved` is proved.** Report `not_proved` and `undecided` as they are, and say what the contract promises. A proof is worth as much as its contract.
@@ -38,6 +38,8 @@ Exit code: `0` everything proved, `1` something is not proved, `2` the file coul
 | `not_proved` | No failure was seen, but no proof either | See `not_ruled_out` below |
 | `contradictory_requires` | No input is allowed at all | Ask the user which condition is wrong |
 
+If `fix_applied` is true, the file has already been changed and the entry describes the code before that. Run the check again before you edit anything.
+
 3. Run it again after every change, until the exit code is 0.
 4. Then run the project's own type check. proofonce expects code that passes `tsc --strict`.
 
@@ -58,7 +60,10 @@ Exit code: `0` everything proved, `1` something is not proved, `2` the file coul
 - `unconfirmed_drafts`: list them for the user and ask.
 - `also_satisfied_by`: the contract is so weak that this body would pass too. Mention it.
 - `says_nothing_about_result`: only the absence of failures is proved.
+- `requires_can_be_met` is `null`: the solver could not tell whether any input is allowed. Simplify the conditions.
 - `only_holds_once_proved`: the proof relies on functions that are not proved yet.
+
+Functions in `not_checked`, next to `functions`, have no contract. Nothing is known about them, even when the exit code is 0. Never count them as proved, and say so if one of them used to have a contract.
 
 ## Writing contracts
 

@@ -27,6 +27,7 @@ fn check(name: &str, args: &[&str], code: &str) -> (Value, PathBuf) {
     let mut all: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     assert_eq!(all["schema"], 1);
     assert_eq!(all["exit_code"], exit);
+    assert!(include_str!("../runtime/package.json").contains(all["npm_package"].as_str().unwrap()));
     let file = all["files"][0].take();
     assert_eq!(file["status"], ["proved", "not_proved", "error"][exit as usize]);
     (file, dir)
@@ -92,6 +93,7 @@ function h(a: int): int { return a; }");
 fn other_statuses() {
     let (file, _) = check("contradiction", &[], "function f(a: int): int { requires(a > 0 && a < 0); return a; }");
     assert_eq!(file["functions"][0]["status"], "contradictory_requires");
+    assert_eq!(file["functions"][0]["requires_can_be_met"], false);
     let (file, _) = check("relies", &[], "function g(a: int): int { ensures(r => r > a); return a; }
 function f(a: int): int { ensures(r => r > a); return g(a); }");
     assert_eq!(file["functions"][1]["status"], "proved");

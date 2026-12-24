@@ -361,6 +361,14 @@ fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
 
 /// The runtime that proofs are about, as a source file and as the npm package.
 pub const RUNTIME: &str = include_str!("../runtime/proofonce.ts");
+
+/// Version of the npm package that this verifier accepts.
+pub fn runtime_version() -> String {
+    let json: serde_json::Value =
+        serde_json::from_str(PACKAGE_JSON).expect("the embedded package.json is valid");
+    json["version"].as_str().unwrap_or_default().to_string()
+}
+
 const PACKAGE_JSON: &str = include_str!("../runtime/package.json");
 const PACKAGE_FILES: [(&str, &str); 2] = [
     ("proofonce.js", include_str!("../runtime/proofonce.js")),
@@ -400,7 +408,7 @@ fn check_package(file: &Path) -> Result<(), String> {
     };
     let ours: serde_json::Value =
         serde_json::from_str(PACKAGE_JSON).expect("the embedded package.json is valid");
-    let install = format!("`npm install {PACKAGE}@{}`", ours["version"].as_str().unwrap_or_default());
+    let install = format!("`npm install {PACKAGE}@{}`", runtime_version());
     let folders = || file.ancestors().skip(1);
     // `require` also takes a single file of that name. Stopping there makes the
     // checks below fail, which is right: it is not the package.

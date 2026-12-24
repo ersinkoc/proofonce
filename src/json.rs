@@ -43,6 +43,7 @@ pub fn function(c: &Checked) -> Value {
         "name": f.name,
         "line": position(c.src, f.name_span).0,
         "status": status,
+        "requires_can_be_met": r.feasible,
         // The status is that of the code before an applied fix.
         "fix_applied": matches!(c.applied, Applied::Yes),
         "problems": r.problems.iter().map(|p| problem(c, p)).collect::<Vec<_>>(),

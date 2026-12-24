@@ -141,6 +141,7 @@ fn main() -> ExitCode {
         let all = json!({
             "schema": json::SCHEMA,
             "version": env!("CARGO_PKG_VERSION"),
+            "npm_package": front::runtime_version(),
             "exit_code": worst,
             "files": results,
         });

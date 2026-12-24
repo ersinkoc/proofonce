@@ -6,6 +6,7 @@
 //! files that were named. It goes by names, so it can see a fraction where there
 //! is none. It does not follow elements of arrays and calls of methods.
 
+use crate::types;
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
 use oxc_ast_visit::{Visit, walk};
@@ -44,6 +45,8 @@ enum Node {
     /// The same for a function that this file imports, by its name there.
     Imported(String, usize),
     ImportedResult(String),
+    /// Another value that a file exports, such as a constant.
+    ImportedValue(String),
     /// A type alias that a value is written with.
     Alias(String),
 }
@@ -53,10 +56,24 @@ enum Node {
 pub struct Traces {
     seen: BTreeMap<Node, Trace>,
     /// Functions that were looked at, so that their results are known.
-    functions: HashSet<String>,
+    functions: HashSet<Origin>,
+    /// The real path of the file that these are for, to see what it imports.
+    pub at: Option<PathBuf>,
 }
 
+/// The file that something is imported from, and its name there.
+type Origin = (PathBuf, String);
+
 const THIS: &str = "this file";
+
+/// Every file can have a default export, so that name needs the file with it.
+/// If that is not known, it stands for any of them.
+fn name_in(module: Option<&Path>, name: &str) -> String {
+    match module {
+        Some(path) if name == "default" => format!("default of {}", path.display()),
+        _ => name.to_string(),
+    }
+}
 
 impl Traces {
     /// A fraction that this function is called with.
@@ -94,7 +111,8 @@ impl Traces {
     fn together(files: &[(String, Rc<Facts>)]) -> Traces {
         let mut all = Traces::default();
         for (_, f) in files {
-            all.functions.extend(f.exports.iter().map(|(exported, _)| exported.clone()));
+            let known = f.exports.iter().filter(|e| f.bodies.contains(&e.1));
+            all.functions.extend(known.filter_map(|e| Some((f.path.clone()?, e.0.clone()))));
         }
         // A fraction can go through one file into the next.
         loop {
@@ -102,8 +120,13 @@ impl Traces {
             for (name, f) in files {
                 for (node, trace) in f.solve(&all).seen {
                     let nodes = match node {
-                        Node::Field(_) | Node::Alias(_) | Node::Imported(..) | Node::ImportedResult(_) => {
-                            vec![node]
+                        Node::Field(_)
+                        | Node::Alias(_)
+                        | Node::Imported(..)
+                        | Node::ImportedResult(_)
+                        | Node::ImportedValue(_) => vec![node],
+                        Node::Var(local, FILE) => {
+                            f.exported_as(&local).map(|n| Node::ImportedValue(n.clone())).collect()
                         }
                         Node::Result(local) => {
                             f.exported_as(&local).map(|n| Node::ImportedResult(n.clone())).collect()
@@ -132,7 +155,12 @@ impl Traces {
 /// How values move in one file.
 #[derive(Debug, Default)]
 pub struct Facts {
+    path: Option<PathBuf>,
     flows: Vec<Flow>,
+    /// What is imported, by its name here.
+    imports: HashMap<String, String>,
+    /// Functions of the file whose body is there.
+    bodies: HashSet<String>,
     /// Exported names and what they are called in the file.
     exports: Vec<(String, String)>,
     /// Names that are handed on from another file, and their names there.
@@ -140,7 +168,8 @@ pub struct Facts {
 }
 
 impl Facts {
-    /// Works for any kind of file, also one that cannot be verified.
+    /// Works for any kind of file, also one that cannot be verified. `path` has
+    /// to be the real one.
     pub fn of_file(path: &Path, src: &str) -> Result<Rc<Facts>, String> {
         thread_local! {
             /// With many files named, each of them is asked for once per file.
@@ -156,13 +185,13 @@ impl Facts {
         if ret.panicked || !ret.errors.is_empty() {
             return Err("it has a syntax error".into());
         }
-        let facts = Rc::new(Facts::new(&ret.program, src));
+        let facts = Rc::new(Facts::new(&ret.program, src, Some(path)));
         SEEN.with_borrow_mut(|s| s.insert(path.to_path_buf(), (src.to_string(), facts.clone())));
         Ok(facts)
     }
 
-    pub(crate) fn new(program: &js::Program, src: &str) -> Facts {
-        let mut find = Find { src, ..Find::default() };
+    pub(crate) fn new(program: &js::Program, src: &str, path: Option<&Path>) -> Facts {
+        let mut find = Find { src, path, ..Find::default() };
         find.visit_program(program);
         let place = |n: &Node| find.place(n);
         let flows = find.flows.iter().map(|f| Flow {
@@ -171,7 +200,13 @@ impl Facts {
             otherwise: f.otherwise.iter().map(|(name, from)| (name.clone(), from.iter().map(place).collect())).collect(),
             ..f.clone()
         });
-        Facts { flows: flows.collect(), exports: find.exports.clone(), passed_on: find.passed_on.clone() }
+        let flows = flows.collect();
+        let imports: HashMap<_, _> = find.imports.iter().map(|(local, i)| (local.clone(), i.name.clone())).collect();
+        // What is imported and exported again is the same as `export from`.
+        let (again, exports): (Vec<_>, Vec<_>) = find.exports.into_iter().partition(|e| imports.contains_key(&e.1));
+        let mut passed_on = find.passed_on;
+        passed_on.extend(again.into_iter().map(|(exported, local)| (exported, imports[&local].clone())));
+        Facts { path: path.map(Path::to_path_buf), flows, imports, bodies: find.bodies, exports, passed_on }
     }
 
     fn exported_as(&self, local: &str) -> impl Iterator<Item = &String> {
@@ -192,6 +227,12 @@ impl Facts {
                     let further = self.passed_on.iter().filter(|e| e.1 == *name);
                     further.map(|e| Node::ImportedResult(e.0.clone())).chain([node.clone()]).collect()
                 }
+                Node::ImportedValue(name) => {
+                    let locals = self.imports.iter().filter(|e| e.1 == name).map(|e| Node::Var(e.0.clone(), FILE));
+                    let further = self.passed_on.iter().filter(|e| e.1 == *name);
+                    let further = further.map(|e| Node::ImportedValue(e.0.clone()));
+                    locals.chain(further).chain([node.clone()]).collect()
+                }
                 Node::Field(_) | Node::Alias(_) => vec![node.clone()],
                 _ => vec![],
             };
@@ -202,7 +243,7 @@ impl Facts {
         loop {
             let before = seen.len();
             for f in &self.flows {
-                let unknown = f.otherwise.iter().filter(|(name, _)| !others.functions.contains(name));
+                let unknown = f.otherwise.iter().filter(|(f, _)| !f.as_ref().is_some_and(|f| others.functions.contains(f)));
                 let mut from = f.from.iter().chain(unknown.flat_map(|(_, from)| from));
                 if !seen.contains_key(&f.to) && (f.fraction || from.any(|n| *n == Node::Field(FRACTION.into()) || seen.contains_key(n))) {
                     seen.insert(f.to.clone(), Trace { value: f.value.clone(), file: THIS.into() });
@@ -212,7 +253,7 @@ impl Facts {
                 break;
             }
         }
-        Traces { seen, functions: others.functions.clone() }
+        Traces { seen, functions: others.functions.clone(), at: None }
     }
 }
 
@@ -225,7 +266,7 @@ struct Flow {
     to: Node,
     from: Vec<Node>,
     /// Arguments of imported functions. They count if the function is not known.
-    otherwise: Vec<(String, Vec<Node>)>,
+    otherwise: Vec<(Option<Origin>, Vec<Node>)>,
     fraction: bool,
     value: String,
 }
@@ -234,16 +275,33 @@ struct Flow {
 #[derive(Default)]
 struct Sources {
     nodes: Vec<Node>,
-    otherwise: Vec<(String, Vec<Node>)>,
+    otherwise: Vec<(Option<Origin>, Vec<Node>)>,
 }
+
+#[derive(Clone)]
+struct Import {
+    module: Option<PathBuf>,
+    name: String,
+}
+
+impl Import {
+    fn new(module: Option<PathBuf>, name: &str) -> Import {
+        Import { name: name_in(module.as_deref(), name), module }
+    }
+}
+
+/// The name that a default export without one gets here.
+const DEFAULT: &str = " default";
 
 #[derive(Default)]
 struct Find<'s> {
     src: &'s str,
+    path: Option<&'s Path>,
     flows: Vec<Flow>,
-    /// Imported functions by their name here, and namespaces.
-    imports: HashMap<String, String>,
-    spaces: HashSet<String>,
+    /// What is imported by its name here, and namespaces with their file.
+    imports: HashMap<String, Import>,
+    spaces: HashMap<String, Option<PathBuf>>,
+    bodies: HashSet<String>,
     exports: Vec<(String, String)>,
     passed_on: Vec<(String, String)>,
     declared: HashSet<(String, u32)>,
@@ -309,42 +367,75 @@ impl Find<'_> {
                 CONSTANTS.contains(&m.property.name.as_str())
             }
             e @ (E::StaticMemberExpression(_) | E::ComputedMemberExpression(_)) => {
-                if let Some(name) = e.as_member_expression().and_then(|m| m.static_property_name()) {
-                    from.nodes.push(Node::Field(name.to_string()));
-                }
-                false
+                e.as_member_expression().is_some_and(|m| self.member(m, from))
             }
-            E::CallExpression(c) => {
-                let args: Vec<&E> = c.arguments.iter().filter_map(|a| a.as_expression()).collect();
-                match &c.callee {
-                    E::StaticMemberExpression(m) if is_named(&m.object, "Math") => match m.property.name.as_str() {
-                        "floor" | "ceil" | "trunc" | "round" | "sign" | "imul" | "clz32" => false,
-                        "min" | "max" | "abs" => all(&args),
-                        _ => true,
-                    },
-                    E::StaticMemberExpression(m) => {
-                        matches!(m.property.name.as_str(), "parseFloat")
-                            || is_named(&m.object, "performance") && m.property.name == "now"
-                    }
-                    E::Identifier(id) if id.name == "parseFloat" => true,
-                    E::Identifier(id) if self.imports.contains_key(id.name.as_str()) => {
-                        let name = &self.imports[id.name.as_str()];
-                        from.nodes.push(Node::ImportedResult(name.clone()));
-                        // Most give back a fraction if they get one.
-                        let mut inner = Sources::default();
-                        if args.iter().fold(false, |yes, e| self.fraction(e, &mut inner) | yes) {
-                            inner.nodes.push(Node::Field(FRACTION.into()));
-                        }
-                        from.otherwise.append(&mut inner.otherwise);
-                        from.otherwise.push((name.clone(), inner.nodes));
-                        false
-                    }
-                    E::Identifier(id) => {
-                        from.nodes.push(Node::Result(id.name.to_string()));
-                        false
-                    }
-                    _ => false,
-                }
+            E::CallExpression(c) => self.called(c, from),
+            E::ChainExpression(c) => match &c.expression {
+                js::ChainElement::CallExpression(c) => self.called(c, from),
+                js::ChainElement::TSNonNullExpression(e) => all(&[&e.expression]),
+                c => c.as_member_expression().is_some_and(|m| self.member(m, from)),
+            },
+            _ => false,
+        }
+    }
+
+    /// Reading `o.x`, where `o` can also be a namespace.
+    fn member(&self, m: &js::MemberExpression, from: &mut Sources) -> bool {
+        if let Some(name) = m.static_property_name() {
+            if let Some(import) = self.in_space(m.object(), name) {
+                from.nodes.push(Node::ImportedValue(import.name));
+            }
+            from.nodes.push(Node::Field(name.to_string()));
+        }
+        false
+    }
+
+    /// What `space.name` is, if `space` is a namespace.
+    fn in_space(&self, space: &js::Expression, name: &str) -> Option<Import> {
+        let js::Expression::Identifier(id) = space else { return None };
+        self.spaces.get(id.name.as_str()).map(|module| Import::new(module.clone(), name))
+    }
+
+    /// The imported function that this calls.
+    fn imported(&self, callee: &js::Expression) -> Option<Import> {
+        match callee {
+            js::Expression::Identifier(id) => self.imports.get(id.name.as_str()).cloned(),
+            js::Expression::StaticMemberExpression(m) => self.in_space(&m.object, m.property.name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The same as `fraction` for the result of a call.
+    fn called(&self, c: &js::CallExpression, from: &mut Sources) -> bool {
+        use js::Expression as E;
+        let args = |from: &mut Sources| {
+            let args = c.arguments.iter().filter_map(|a| a.as_expression());
+            args.fold(false, |yes, e| self.fraction(e, from) | yes)
+        };
+        if let Some(import) = self.imported(&c.callee) {
+            from.nodes.push(Node::ImportedResult(import.name.clone()));
+            // Most give back a fraction if they get one.
+            let mut inner = Sources::default();
+            if args(&mut inner) {
+                inner.nodes.push(Node::Field(FRACTION.into()));
+            }
+            from.otherwise.append(&mut inner.otherwise);
+            from.otherwise.push((import.module.map(|m| (m, import.name)), inner.nodes));
+            return false;
+        }
+        match &c.callee {
+            E::StaticMemberExpression(m) if is_named(&m.object, "Math") => match m.property.name.as_str() {
+                "floor" | "ceil" | "trunc" | "round" | "sign" | "imul" | "clz32" => false,
+                "min" | "max" | "abs" => args(from),
+                _ => true,
+            },
+            E::StaticMemberExpression(m) => {
+                m.property.name == "parseFloat" || is_named(&m.object, "performance") && m.property.name == "now"
+            }
+            E::Identifier(id) if id.name == "parseFloat" => true,
+            E::Identifier(id) => {
+                from.nodes.push(Node::Result(id.name.to_string()));
+                false
             }
             _ => false,
         }
@@ -413,12 +504,13 @@ impl Find<'_> {
         }
     }
 
-    fn enter(&mut self, start: u32) {
+    fn enter(&mut self, start: u32, body: bool) {
+        let name = self.next.take();
         if self.depth == 0 {
             self.owner = start;
+            self.bodies.extend(name.clone().filter(|_| body));
         }
         self.depth += 1;
-        let name = self.next.take();
         self.names.push(name);
     }
 
@@ -448,23 +540,32 @@ impl Find<'_> {
     /// The arguments of `f(...)`, `module.f(...)` and `new C(...)`.
     fn call(&mut self, callee: &js::Expression, arguments: &[js::Argument]) {
         for (i, a) in arguments.iter().enumerate() {
-            let to = match callee {
-                js::Expression::Identifier(id) => match self.imports.get(id.name.as_str()) {
-                    Some(name) => Node::Imported(name.clone(), i),
-                    None => Node::Argument(id.name.to_string(), i),
-                },
-                js::Expression::StaticMemberExpression(m) => match &m.object {
-                    js::Expression::Identifier(o) if self.spaces.contains(o.name.as_str()) => {
-                        Node::Imported(m.property.name.to_string(), i)
-                    }
-                    _ => return,
-                },
+            let to = match (self.imported(callee), callee) {
+                (Some(import), _) => Node::Imported(import.name, i),
+                (None, js::Expression::Identifier(id)) => Node::Argument(id.name.to_string(), i),
                 _ => return,
             };
             if let Some(value) = a.as_expression() {
                 self.flow(to, value);
             }
         }
+    }
+
+    fn export(&mut self, exported: &str, local: &str) {
+        for name in self.exported_names(exported) {
+            self.exports.push((name, local.to_string()));
+        }
+    }
+
+    /// Those that files can import it by.
+    fn exported_names(&self, name: &str) -> Vec<String> {
+        let mut out = vec![name_in(self.path, name), name.to_string()];
+        out.dedup();
+        out
+    }
+
+    fn module(&self, from: &str) -> Option<PathBuf> {
+        types::module(self.path?, from)
     }
 
     fn result(&mut self, value: &js::Expression) {
@@ -479,6 +580,10 @@ pub(crate) const CONSTANTS: [&str; 8] = ["E", "LN10", "LN2", "LOG10E", "LOG2E", 
 
 fn is_named(e: &js::Expression, name: &str) -> bool {
     matches!(e, js::Expression::Identifier(id) if id.name == name)
+}
+
+fn is_function(e: &js::Expression) -> bool {
+    matches!(e, js::Expression::ArrowFunctionExpression(_) | js::Expression::FunctionExpression(_))
 }
 
 /// The value of a number literal, with or without a sign.
@@ -513,27 +618,30 @@ fn short(src: &str, span: Span) -> String {
 
 impl<'a> Visit<'a> for Find<'_> {
     fn visit_import_declaration(&mut self, it: &js::ImportDeclaration<'a>) {
+        let module = self.module(it.source.value.as_str());
         for s in it.specifiers.iter().flatten() {
-            match s {
-                js::ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                    self.imports.insert(s.local.name.to_string(), s.imported.name().to_string());
-                }
+            let (local, name) = match s {
+                js::ImportDeclarationSpecifier::ImportSpecifier(s) => (&s.local, s.imported.name()),
+                js::ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (&s.local, "default".into()),
                 js::ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                    self.spaces.insert(s.local.name.to_string());
+                    self.spaces.insert(s.local.name.to_string(), module.clone());
+                    continue;
                 }
-                js::ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                    self.imports.insert(s.local.name.to_string(), s.local.name.to_string());
-                }
-            }
+            };
+            self.imports.insert(local.name.to_string(), Import::new(module.clone(), &name));
         }
     }
 
     fn visit_export_named_declaration(&mut self, it: &js::ExportNamedDeclaration<'a>) {
+        let module = it.source.as_ref().and_then(|s| self.module(s.value.as_str()));
         for s in &it.specifiers {
-            let names = (s.exported.name().to_string(), s.local.name().to_string());
-            match &it.source {
-                Some(_) => self.passed_on.push(names),
-                None => self.exports.push(names),
+            let (exported, local) = (s.exported.name(), s.local.name());
+            if it.source.is_some() {
+                let there = name_in(module.as_deref(), &local);
+                let names = self.exported_names(&exported);
+                self.passed_on.extend(names.into_iter().map(|n| (n, there.clone())));
+            } else {
+                self.export(&exported, &local);
             }
         }
         let mut names = vec![];
@@ -545,34 +653,48 @@ impl<'a> Visit<'a> for Find<'_> {
             Some(js::Declaration::ClassDeclaration(c)) => names.extend(&c.id),
             _ => {}
         }
-        self.exports.extend(names.iter().map(|id| (id.name.to_string(), id.name.to_string())));
+        for id in names {
+            self.export(&id.name, &id.name);
+        }
         walk::walk_export_named_declaration(self, it);
     }
 
-    /// A default import has no name of its own, and mostly keeps this one.
     fn visit_export_default_declaration(&mut self, it: &js::ExportDefaultDeclaration<'a>) {
-        let name = match &it.declaration {
-            js::ExportDefaultDeclarationKind::FunctionDeclaration(f) => f.id.as_ref().map(|id| id.name.to_string()),
-            js::ExportDefaultDeclarationKind::ClassDeclaration(c) => c.id.as_ref().map(|id| id.name.to_string()),
-            js::ExportDefaultDeclarationKind::Identifier(id) => Some(id.name.to_string()),
+        use js::ExportDefaultDeclarationKind as Kind;
+        let value = it.declaration.as_expression().map(|e| e.get_inner_expression());
+        let id = match (&it.declaration, value) {
+            (Kind::FunctionDeclaration(f), _) => f.id.as_ref().map(|id| id.name.as_str()),
+            (Kind::ClassDeclaration(c), _) => c.id.as_ref().map(|id| id.name.as_str()),
+            (_, Some(js::Expression::Identifier(id))) => Some(id.name.as_str()),
             _ => None,
         };
-        self.exports.extend(name.map(|n| (n.clone(), n)));
+        self.export("default", id.unwrap_or(DEFAULT));
+        if id.is_none() {
+            match value {
+                None => self.next = Some(DEFAULT.into()),
+                Some(e) if is_function(e) => self.next = Some(DEFAULT.into()),
+                Some(e) => {
+                    let to = self.declare(DEFAULT);
+                    self.flow(to, e);
+                }
+            }
+        }
         walk::walk_export_default_declaration(self, it);
+        self.next = None;
     }
 
     fn visit_function(&mut self, it: &js::Function<'a>, flags: ScopeFlags) {
         if let Some(id) = &it.id {
             self.next = Some(id.name.to_string());
         }
-        self.enter(it.span.start);
+        self.enter(it.span.start, it.body.is_some());
         self.parameters(&it.params);
         walk::walk_function(self, it, flags);
         self.leave();
     }
 
     fn visit_arrow_function_expression(&mut self, it: &js::ArrowFunctionExpression<'a>) {
-        self.enter(it.span.start);
+        self.enter(it.span.start, true);
         self.parameters(&it.params);
         if it.expression
             && let [js::Statement::ExpressionStatement(e)] = it.body.statements.as_slice()
@@ -595,8 +717,7 @@ impl<'a> Visit<'a> for Find<'_> {
             let to = self.declare(id.name.as_str());
             if let Some(value) = &it.init {
                 self.flow(to.clone(), value);
-                self.next = matches!(value, js::Expression::ArrowFunctionExpression(_) | js::Expression::FunctionExpression(_))
-                    .then(|| id.name.to_string());
+                self.next = is_function(value).then(|| id.name.to_string());
             }
             self.written_with(it.type_annotation.as_deref(), to, it.span);
         } else {
@@ -671,7 +792,7 @@ impl<'a> Visit<'a> for Find<'_> {
     }
 
     fn visit_class(&mut self, it: &js::Class<'a>) {
-        let name = it.id.as_ref().map(|id| id.name.to_string());
+        let name = it.id.as_ref().map(|id| id.name.to_string()).or(self.next.take());
         let outer = std::mem::replace(&mut self.class, name);
         walk::walk_class(self, it);
         self.class = outer;

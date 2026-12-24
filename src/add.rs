@@ -132,6 +132,7 @@ fn others(options: &Options, files: &Files) -> Result<(Vec<Other>, Traces), Vec<
         }
     }
     let mut traces = Traces::of_project(&facts);
+    traces.at = this.clone();
     if let Some(given) = this.and_then(|p| all.get(&p).copied()) {
         traces = traces.seen_from(&types::shown(given));
     }
@@ -189,7 +190,8 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
     let (mut others, more) = others(&options, &disk)?;
     outline = front::outline_with(src, &more)?;
     let library = outline.runtime.as_ref().map_or(options.library, |r| &r.0).to_string();
-    others.retain_mut(|o| o.convert(&more, options.path, &library));
+    // These include the text that was given, which can be newer than the disk.
+    others.retain_mut(|o| o.convert(&outline.traces, options.path, &library));
 
     // See what would happen if all numbers were whole, but do not act on it.
     let with = |keep: &dyn Fn(&Other) -> bool| disk.replacing(others.iter().filter(|o| keep(o)).map(Other::text));

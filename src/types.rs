@@ -426,8 +426,8 @@ pub(crate) fn import_path(by: &Path, file: &Path) -> Option<String> {
 /// Where a name comes from in the end.
 enum Origin {
     Declared(Rc<Module>, String),
-    /// Imported from the library, by the first file.
-    Library(Rc<Module>, String, String),
+    /// It is `int` from the library, imported by this file.
+    Library(Rc<Module>, String),
 }
 
 enum Lost {
@@ -511,9 +511,8 @@ impl Types {
             Declared::Interface { extends, own } => self.interface(extends, own, m, open, left),
             Declared::Import { from, name: there } => match self.find(m, from, there, &mut vec![]) {
                 Ok(Origin::Declared(m, name)) => self.named(&name, &m, open, left),
-                Ok(Origin::Library(by, from, there)) => match self.files.library(&by.path, &from) {
-                    Ok(()) if there == "int" => Type::Plain(Ty::Int),
-                    Ok(()) => unsupported(format!("`{name}` is not a type; {SUPPORTED}")),
+                Ok(Origin::Library(by, from)) => match self.files.library(&by.path, &from) {
+                    Ok(()) => Type::Plain(Ty::Int),
                     Err(why) => unsupported(why),
                 },
                 Err(why) => unsupported(format!("`{name}`: {}", why.why())),
@@ -532,7 +531,11 @@ impl Types {
         seen: &mut Vec<(*const Module, String)>,
     ) -> Result<Origin, Lost> {
         if front::is_library(from) {
-            return Ok(Origin::Library(by.clone(), from.to_string(), name.to_string()));
+            return match name {
+                // The only type in there.
+                "int" => Ok(Origin::Library(by.clone(), from.to_string())),
+                _ => Err(Lost::Missing(format!("proofonce does not export a type `{name}`"))),
+            };
         }
         if !front::is_relative(from) {
             return Err(Lost::Other(format!("types from packages or path aliases, such as `{from}`, are not supported yet")));

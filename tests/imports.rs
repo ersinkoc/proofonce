@@ -103,6 +103,7 @@ fn follows_exports_like_tsc() {
         ("diamond", "export * from \"./b\"; export * from \"./c\";", "one"),
         ("through", "import type { O as A } from \"./one\"; export type O = Readonly<A>;", "one"),
         ("inherited", "import type { O as A } from \"./one\"; export interface O extends A { more: string }", "one"),
+        ("library", &format!("{INT}export * from \"./proofonce.ts\"; export * from \"./one\";"), "one"),
         ("inside", "import type { O as A } from \"./one\"; export interface O { in: A }", "in.one"),
     ] {
         let dir = project(name, &[
@@ -166,6 +167,25 @@ fn what_cannot_be_followed_is_refused() {
         let d = parse(&dir, &format!("{import}\nfunction f(o: O): int {{ ensures(r => true); return 1; }}")).unwrap_err();
         assert!(d[0].msg.contains("not supported yet"), "{d:?}");
     }
+}
+
+/// Files with generated types can be large.
+#[test]
+fn large_files_of_types_are_no_problem() {
+    let mut types = "export interface Line { price: number; count: number }\n".to_string();
+    for i in 0..2000 {
+        types += &format!("export interface T{i} {{ a: number; b: number }}\n");
+    }
+    let main = "import type { Line, T999 } from \"./types\";
+export function f(l: Line, t: T999): number { return Math.max(l.count, t.b); }\n";
+    let dir = project("large", &[("types.ts", &types), ("main.ts", main)]);
+    let start = std::time::Instant::now();
+    assert_eq!(run(&dir, &["add", "--int", "main.ts", "types.ts"]).0, 0);
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    let want = types
+        .replace("price: number; count: number", "price: number; count: int")
+        .replace("T999 { a: number; b: number }", "T999 { a: number; b: int }");
+    assert_eq!(read(&dir, "types.ts"), format!("import type {{ int }} from \"./proofonce.ts\";\n\n{want}"));
 }
 
 /// `int` can come through a file of the project, as long as it is the real one.

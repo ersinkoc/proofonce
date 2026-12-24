@@ -247,31 +247,15 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
 
     // What is left are the fields of object types. Those that no contract needs
     // stay as they were.
-    let mut int_field = false;
-    while let Some(at) = work.find(CONVERTED_TYPE) {
-        let with = |ty: &str| format!("{}{ty}{}", &work[..at], &work[at + CONVERTED_TYPE.len()..]);
-        let before = with("number");
-        work = if front::parse_at(&before, &files).is_ok() {
-            before
-        } else {
-            int_field = true;
-            with("int")
-        };
-    }
-    for o in others.iter_mut().filter(|o| options.int && o.named) {
-        let mut any = false;
-        while let Some(at) = o.converted.find(CONVERTED_TYPE) {
-            let with = |ty: &str| format!("{}{ty}{}", &o.converted[..at], &o.converted[at + CONVERTED_TYPE.len()..]);
-            let before = files.replacing([(o.real.clone(), with("number"))]);
-            let needed = front::parse_at(&work, &before).is_err();
-            any |= needed;
-            o.converted = with(if needed { "int" } else { "number" });
-            files = files.replacing([o.text()]);
-        }
+    let int_field;
+    (work, int_field) = restore(&work, &|text| front::parse_at(text, &files).is_ok());
+    for o in others.iter().filter(|o| options.int && o.named) {
+        let with = |text: &str| files.replacing([(o.real.clone(), text.to_string())]);
+        let (text, any) = restore(&o.converted, &|text| front::parse_at(&work, &with(text)).is_ok());
+        // Without such a field the import is not needed either.
+        files = with(if any { &text } else { &o.before });
         if any {
-            out.others.push((o.path.clone(), o.converted.clone()));
-        } else {
-            files = files.replacing([(o.real.clone(), o.before.clone())]);
+            out.others.push((o.path.clone(), text));
         }
     }
 
@@ -306,6 +290,33 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
         assert!(verify::holds(&prog, i, smt), "the contract of {name} was proved a moment ago");
     }
     Ok(out)
+}
+
+/// Turns every converted type back into `number` where `works` allows it, and
+/// says whether any had to stay. Most can go back, so they are tried together.
+fn restore(text: &str, works: &dyn Fn(&str) -> bool) -> (String, bool) {
+    let parts: Vec<&str> = text.split(CONVERTED_TYPE).collect();
+    let mut stay = vec![true; parts.len() - 1];
+    let build = |stay: &[bool]| {
+        let types = stay.iter().map(|s| if *s { "int" } else { "number" }).chain([""]);
+        parts.iter().zip(types).flat_map(|(part, ty)| [*part, ty]).collect::<String>()
+    };
+    let mut todo = Vec::from_iter([0..stay.len()]);
+    while let Some(range) = todo.pop() {
+        if range.is_empty() {
+            continue;
+        }
+        stay[range.clone()].fill(false);
+        if works(&build(&stay)) {
+            continue;
+        }
+        stay[range.clone()].fill(true);
+        if range.len() > 1 {
+            let middle = range.start + range.len() / 2;
+            todo.extend([range.start..middle, middle..range.end]);
+        }
+    }
+    (build(&stay), stay.contains(&true))
 }
 
 /// Stops a value that is not a whole number at the border.

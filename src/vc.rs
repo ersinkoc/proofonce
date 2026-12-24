@@ -335,11 +335,21 @@ impl Gen<'_> {
                         }
                         None => Some((else_pc, env)),
                     };
-                    if a.is_some() {
-                        self.abstracted |= abstracted;
-                        for (v, name) in inside {
-                            self.remember(v, name);
+                    match (&a, &b) {
+                        (Some(_), Some(_)) => {
+                            self.abstracted |= abstracted;
+                            for (v, then) in inside {
+                                let other = self.state.iter().find(|s| s.0 == v).map(|s| s.1.clone());
+                                let name = match other {
+                                    Some(o) if o != then => self
+                                        .define(self.func.vars[v].ty, format!("(ite {c} {then} {o})")),
+                                    _ => then,
+                                };
+                                self.remember(v, name);
+                            }
                         }
+                        (Some(_), None) => (self.state, self.abstracted) = (inside, abstracted),
+                        (None, _) => {}
                     }
                     (pc, env) = match (a, b) {
                         (Some(a), Some(b)) => self.merge(&c, a, b),

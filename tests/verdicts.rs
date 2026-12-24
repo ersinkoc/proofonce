@@ -209,6 +209,18 @@ fn does_not_choose_between_different_fixes() {
 }
 
 #[test]
+fn fixes_whose_results_were_not_seen_are_not_taken_for_equal() {
+    // Every input runs longer than the sampling allows.
+    let r = repaired(
+        "function f(n: int): int { requires(n >= 1 && n <= 2); ensures(r => r >= 0);
+        let x = -1; let i = 0;
+        while (i < 1000) { invariant(() => i >= 0 && i <= 1000); decreases(() => 1000 - i); i++; }
+        return x; }",
+    );
+    assert!(r.ambiguous, "{r:?}");
+}
+
+#[test]
 fn suggested_requires_names_the_callers_it_breaks() {
     let r = repaired(
         "function f(a: int, b: int): int { ensures(r => true); return idiv(a, b); }

@@ -86,12 +86,14 @@ pub fn repair(src: &str, prog: &Program, index: usize, report: &Report, smt: &mu
         let outputs: Vec<_> = runs.into_iter().map(Result::ok).collect();
         let was_ok = before.iter().filter(|o| o.is_some()).count();
         let same = before.iter().zip(&outputs).filter(|(a, b)| a.is_some() && a == b).count();
-        if !out.body.iter().any(|x| x.outputs == outputs) {
+        // Results that were not observed may differ, so they never count as equal.
+        let observed = !outputs.is_empty() && !outputs.contains(&None);
+        if !observed || !out.body.iter().any(|x| x.outputs == outputs) {
             out.body.push(Fix { edit, kept: (same, was_ok), outputs });
         }
     }
     out.body.sort_by_key(|x| std::cmp::Reverse(x.kept.0));
-    // Equal outputs were merged above, so any tie is a real difference.
+    // Fixes seen to agree were merged above, so a tie is, or may be, a difference.
     out.ambiguous = matches!(&out.body[..], [a, b, ..] if a.kept == b.kept);
     let working: Vec<_> =
         samples.iter().zip(&before).filter(|(_, o)| o.is_some()).map(|(a, _)| a.clone()).collect();

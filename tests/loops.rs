@@ -138,6 +138,19 @@ fn a_missing_invariant_is_not_called_a_bug() {
 }
 
 #[test]
+fn the_reported_state_is_that_of_the_failing_branch() {
+    let r = body("r <= 500", "let x = 0;
+        if (n > 500) {
+          while (x < 3) { invariant(() => x >= 0 && x <= 3); decreases(() => 3 - x); x++; }
+        } else {
+          while (x < n) { invariant(() => x >= 0); decreases(() => n - x); x++; }
+        }
+        return x;");
+    let Verdict::Suspect { args, state, .. } = &r.problems[0].verdict else { panic!("{r:?}") };
+    assert!(args[0] <= 500 && state[0].1 > 500, "{r:?}");
+}
+
+#[test]
 fn an_undefined_ensures_does_not_crash() {
     let r = report("function f(a: int): int { ensures(r => idiv(10, r) >= 0); return 5; }");
     assert_eq!(fails(&r), [Fail::DivByZero]);

@@ -25,13 +25,13 @@ fn err<T>(span: Span, msg: impl Into<String>) -> Res<T> {
     Err(Diag { span, msg: msg.into() })
 }
 
-const CONTRACT: [&str; 5] = ["requires", "ensures", "assert", "invariant", "decreases"];
-const LIBRARY: [&str; 8] =
-    ["requires", "ensures", "assert", "invariant", "decreases", "isInt", "idiv", "int"];
+const CONTRACT: [&str; 6] = ["requires", "ensures", "draft", "assert", "invariant", "decreases"];
+const LIBRARY: [&str; 9] =
+    ["requires", "ensures", "draft", "assert", "invariant", "decreases", "isInt", "idiv", "int"];
 /// Names with a fixed meaning for the verifier; rebinding them would make the
 /// proof talk about different code than the one that runs.
-const RESERVED: [&str; 12] = [
-    "requires", "ensures", "assert", "invariant", "decreases", "isInt", "idiv", "int", "Math", "undefined", "NaN", "Infinity",
+const RESERVED: [&str; 13] = [
+    "requires", "ensures", "draft", "assert", "invariant", "decreases", "isInt", "idiv", "int", "Math", "undefined", "NaN", "Infinity",
 ];
 
 pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
@@ -54,6 +54,54 @@ pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
     lower_program(&ret.program)
 }
 
+/// The functions and imports of a file, whether or not they can be verified.
+pub struct Outline {
+    pub functions: Vec<Shape>,
+    /// Names imported from the library.
+    pub names: Vec<String>,
+    /// Where the first library import that can take another function starts.
+    pub import: Option<u32>,
+    /// Path and end of the first library import of any kind.
+    pub runtime: Option<(String, u32)>,
+}
+
+pub struct Shape {
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
+    /// Byte offset just after the opening brace.
+    pub body_start: u32,
+    pub contracted: bool,
+}
+
+pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
+    let alloc = Allocator::default();
+    let ret = Parser::new(&alloc, src, SourceType::ts()).parse();
+    if ret.panicked || !ret.errors.is_empty() {
+        return Err(parse(src).err().unwrap_or_default());
+    }
+    let (mut raws, mut library) = (vec![], Library::default());
+    for s in &ret.program.body {
+        top_level(s, &mut raws, &mut library).map_err(|d| vec![d])?;
+    }
+    let mut scan = Scan::default();
+    scan.visit_program(&ret.program);
+    let functions = raws
+        .iter()
+        .filter(|r| !r.expression)
+        .map(|r| Shape {
+            name: r.name.name.to_string(),
+            name_span: r.name.span,
+            span: r.span,
+            body_start: r.body.span.start + 1,
+            contracted: !library.names.is_empty()
+                && scan.markers.iter().any(|m| r.span.contains_inclusive(*m)),
+        })
+        .collect();
+    let runtime = library.files.first().map(|(from, span)| (from.clone(), span.end));
+    Ok(Outline { functions, names: library.names.into_iter().collect(), import: library.start, runtime })
+}
+
 /// A top-level function, whichever way it was written.
 struct Raw<'b, 'a> {
     name: &'b js::BindingIdentifier<'a>,
@@ -61,6 +109,8 @@ struct Raw<'b, 'a> {
     ret: Option<&'b js::TSTypeAnnotation<'a>>,
     body: &'b js::FunctionBody<'a>,
     span: Span,
+    /// An arrow function without braces, which has no room for a contract.
+    expression: bool,
     /// Set when the declaration itself is outside the subset.
     unsupported: Option<&'static str>,
 }
@@ -336,7 +386,7 @@ fn check_copy(file: &Path, from: &str) -> Result<(), String> {
     if same_lines(&read(&path)?, RUNTIME) {
         return Ok(());
     }
-    Err("this file differs from the runtime of this verifier; rewrite it with `proofonce init`".into())
+    Err("this file differs from the runtime of this verifier; delete it and run `proofonce init`".into())
 }
 
 /// Finds the installed package the way Node does: in the nearest `node_modules`,
@@ -408,7 +458,7 @@ fn function<'b, 'a>(f: &'b js::Function<'a>, raws: &mut Vec<Raw<'b, 'a>>) {
     } else {
         None
     };
-    raws.push(Raw { name, params: &f.params, ret: f.return_type.as_deref(), body, span: f.span, unsupported });
+    raws.push(Raw { name, params: &f.params, ret: f.return_type.as_deref(), body, span: f.span, expression: false, unsupported });
 }
 
 fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 'a>>) {
@@ -435,6 +485,7 @@ fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 
                 ret: f.return_type.as_deref(),
                 body: &f.body,
                 span: f.span,
+                expression: f.expression,
                 unsupported,
             });
         }
@@ -541,7 +592,7 @@ impl Lower<'_> {
         let (mut requires, mut ensures) = (vec![], vec![]);
         let mut contract_end = r.body.span.start + 1;
         let mut statements = r.body.statements.iter().peekable();
-        while let Some(call) = statements.peek().and_then(|s| annotation(s, &["requires", "ensures"])) {
+        while let Some(call) = statements.peek().and_then(|s| annotation(s, &["requires", "ensures", "draft"])) {
             self.imported(&call.1.callee)?;
             self.in_contract = true;
             match call.0 {
@@ -550,7 +601,7 @@ impl Lower<'_> {
                         requires.push(self.typed(argument(a)?, Ty::Bool)?);
                     }
                 }
-                _ => ensures.push(self.ensures(call.1)?),
+                name => ensures.push(self.ensures(call.1, name == "draft")?),
             }
             self.in_contract = false;
             contract_end = statements.next().expect("peeked").span().end;
@@ -574,7 +625,7 @@ impl Lower<'_> {
         })
     }
 
-    fn ensures(&mut self, c: &js::CallExpression) -> Res<Ensures> {
+    fn ensures(&mut self, c: &js::CallExpression, draft: bool) -> Res<Ensures> {
         let shape = "must have the form `ensures(r => condition)`";
         let [arg] = c.arguments.as_slice() else { return err(c.span, shape) };
         let js::Expression::ArrowFunctionExpression(f) = argument(arg)? else {
@@ -604,7 +655,7 @@ impl Lower<'_> {
         let result = self.bind(id.name.as_str(), self.ret, false, id.span)?;
         let pred = self.typed(&body.expression, Ty::Bool)?;
         self.scopes.pop();
-        Ok(Ensures { result, pred })
+        Ok(Ensures { draft, result, pred })
     }
 
     fn bind(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> Res<VarId> {
@@ -910,8 +961,8 @@ impl Lower<'_> {
                 self.in_contract = false;
                 out.push(Stmt::Assert(a));
             }
-            js::Expression::CallExpression(c) if matches!(callee(c), Some("requires" | "ensures")) => {
-                return err(c.span, "`requires` and `ensures` must come first in the function");
+            js::Expression::CallExpression(c) if matches!(callee(c), Some("requires" | "ensures" | "draft")) => {
+                return err(c.span, "`requires`, `ensures` and `draft` must come first in the function");
             }
             js::Expression::CallExpression(c)
                 if matches!(callee(c), Some("invariant" | "decreases")) =>

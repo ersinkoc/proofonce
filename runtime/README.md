@@ -25,6 +25,7 @@ export function pageCount(items: int, size: int): int {
 |---|---|---|
 | `requires(cond, ...)` | Must hold when the function is called | Throws if it does not |
 | `ensures(r => cond)` | Holds for the returned value `r` | Does nothing |
+| `draft(r => cond)` | An `ensures` written by the verifier that nobody has confirmed yet | Does nothing |
 | `assert(cond)` | Holds at this point | Does nothing |
 | `invariant(() => cond)` | Holds whenever the loop condition is evaluated | Does nothing |
 | `decreases(() => n)` | Shrinks in every iteration and never drops below zero | Does nothing |
@@ -32,7 +33,7 @@ export function pageCount(items: int, size: int): int {
 | `idiv(a, b)` | Integer division, truncating toward zero | Computes the result |
 | `int` | Type of whole numbers within ±(2^53 - 1); an alias of `number` | |
 
-`ensures`, `assert`, `invariant` and `decreases` do nothing on purpose. Without the verifier, nothing checks them.
+`ensures`, `draft`, `assert`, `invariant` and `decreases` do nothing on purpose. Without the verifier, nothing checks them.
 
 ES modules only. No dependencies.
 

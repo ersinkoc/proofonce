@@ -48,7 +48,8 @@ You need Rust 1.93 or newer, CMake, Python 3 and a C++ compiler. The first build
 cargo install --locked --git https://github.com/ersinkoc/proofonce
 
 npm install proofonce       # in your project: requires, ensures and the rest
-proofonce src/pricing.ts    # verify
+proofonce add src/pricing.ts    # write contracts for functions that have none
+proofonce src/pricing.ts        # verify
 proofonce --fix src/pricing.ts
 ```
 
@@ -70,6 +71,7 @@ Exit codes: `0` everything proved, `1` something is not proved, `2` a file could
 |---|---|---|
 | `requires(cond)` | Must hold when the function is called | Checked, because unverified code may call in |
 | `ensures(r => cond)` | Holds for the returned value `r` | Does nothing |
+| `draft(r => cond)` | An `ensures` that nobody has confirmed yet; it is proved, but callers do not rely on it | Does nothing |
 | `assert(cond)` | Holds at this point | Does nothing |
 | `invariant(() => cond)` | Holds whenever the loop condition is evaluated | Does nothing |
 | `decreases(() => n)` | Shrinks in every iteration and never drops below zero, so the loop ends | Does nothing |
@@ -79,6 +81,33 @@ Exit codes: `0` everything proved, `1` something is not proved, `2` a file could
 Without being asked, proofonce also proves that nothing divides by zero, that arithmetic stays within ±(2^53 - 1), that every `throw` is unreachable, and that every path returns.
 
 It warns about branches no input can reach, and about weak contracts: if a body of just `return 0` would pass too, the contract does not say much.
+
+### Letting proofonce write them
+
+`proofonce add` starts from functions without a contract, as long as they use `int` instead of `number`:
+
+```ts
+export function remaining(total: int, used: int): int {
+  if (used >= total) return 0;
+  return total - used;
+}
+```
+
+```ts
+export function remaining(total: int, used: int): int {
+  requires(used >= total || isInt(total - used));
+  draft(r => r >= 0);
+
+  if (used >= total) return 0;
+  return total - used;
+}
+```
+
+- **`requires` is written for you.** It follows from the code: without it some step can fail. It never contains invented limits, and it is not written if it would forbid a sampled call that works today. Since `requires` runs, a call that used to return `NaN` now throws.
+- **`draft` waits for you.** The code only says what it does, not what it should do. If a draft is what you want, rename it to `ensures`. If it surprises you, you may have found a bug.
+- **Loop invariants** that the proof needs are added too.
+
+Functions that cannot be handled are left alone, with the reason.
 
 ### Loops
 
@@ -174,6 +203,7 @@ cargo test    # needs Node 23.6 or newer on the PATH
 | [`src/smt.rs`](src/smt.rs) | Talks to Z3 and remembers proofs |
 | [`src/interp.rs`](src/interp.rs) | Runs functions to confirm counterexamples |
 | [`src/verify.rs`](src/verify.rs) | Combines the answers into a verdict |
+| [`src/add.rs`](src/add.rs), [`src/needs.rs`](src/needs.rs) | Write contracts for functions that have none |
 | [`src/suggest.rs`](src/suggest.rs) | Finds missing loop invariants |
 | [`src/repair.rs`](src/repair.rs) | Finds edits and proves them |
 

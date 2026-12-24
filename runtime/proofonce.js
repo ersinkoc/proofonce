@@ -8,6 +8,8 @@ export function requires(...conditions) {
 }
 /** Postcondition. Proved ahead of time, so it costs nothing here. */
 export function ensures(_predicate) { }
+/** A postcondition that nobody has confirmed yet. Rename it to `ensures` if it is what you want. */
+export function draft(_predicate) { }
 /** A fact that must hold at this point. Proved ahead of time. */
 export function assert(_condition) { }
 /** Holds every time the loop condition is evaluated. Proved ahead of time. */

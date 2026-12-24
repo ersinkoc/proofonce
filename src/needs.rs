@@ -1,0 +1,259 @@
+//! What has to be true of the parameters for each step of a function to work.
+//!
+//! The function is followed along every path with its parameters left open.
+//! Values that cannot be written in terms of the parameters are unknown.
+
+use crate::ast::*;
+
+pub struct Need {
+    pub fail: Fail,
+    pub span: Span,
+    /// Known conditions under which this step is reached.
+    guard: Vec<Expr>,
+    /// Must hold there; `None` if it depends on something unknown.
+    goal: Option<Expr>,
+}
+
+const PATHS: usize = 32;
+const SIZE: usize = 40;
+
+type Env = Vec<Option<Expr>>;
+/// Conditions passed on the way; unknown ones are left out.
+type Guard = Vec<Expr>;
+
+struct Walk<'a> {
+    prog: &'a Program,
+    out: Vec<Need>,
+}
+
+pub fn needs(prog: &Program, index: usize) -> Vec<Need> {
+    let f = &prog.funcs[index];
+    let mut env: Env = vec![None; f.vars.len()];
+    for &p in &f.params {
+        let span = Span::default();
+        env[p] = Some(Expr { kind: Kind::Var(p), ty: f.vars[p].ty, span });
+    }
+    let mut w = Walk { prog, out: vec![] };
+    w.exec(&f.body, vec![(env, vec![])]);
+    w.out
+}
+
+impl Need {
+    /// The condition by itself, which is easier to read but also applies to
+    /// calls that never get to this step.
+    pub fn plain(&self) -> Option<Expr> {
+        let goal = self.goal.clone()?;
+        if matches!(goal.kind, Kind::Bool(false)) { None } else { Some(goal) }
+    }
+
+    /// The condition only for calls that do get to this step.
+    pub fn guarded(&self) -> Option<Expr> {
+        let goal = self.goal.clone()?;
+        let mut parts: Vec<Expr> = self.guard.iter().map(negate).collect();
+        if !matches!(goal.kind, Kind::Bool(false)) {
+            parts.push(goal);
+        }
+        parts.into_iter().reduce(|a, b| boolean(Kind::Or(Box::new(a), Box::new(b))))
+    }
+}
+
+fn boolean(kind: Kind) -> Expr {
+    Expr { kind, ty: Ty::Bool, span: Span::default() }
+}
+
+fn negate(e: &Expr) -> Expr {
+    boolean(match &e.kind {
+        Kind::Bool(b) => Kind::Bool(!b),
+        Kind::Not(a) => return (**a).clone(),
+        Kind::Cmp(op, a, b) => Kind::Cmp(op.negate(), a.clone(), b.clone()),
+        Kind::And(a, b) => Kind::Or(Box::new(negate(a)), Box::new(negate(b))),
+        Kind::Or(a, b) => Kind::And(Box::new(negate(a)), Box::new(negate(b))),
+        _ => Kind::Not(Box::new(e.clone())),
+    })
+}
+
+fn size(e: &Expr) -> usize {
+    1 + e.children().into_iter().map(size).sum::<usize>()
+}
+
+/// Replaces variables; unknown if one of them is.
+fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
+    let sub = |e: &Expr| substitute(e, env).map(Box::new);
+    let all = |v: &[Expr]| v.iter().map(|e| substitute(e, env)).collect::<Option<Vec<_>>>();
+    let kind = match &e.kind {
+        Kind::Var(v) => return env[*v].clone(),
+        Kind::Int(_) | Kind::Bool(_) => e.kind.clone(),
+        Kind::Neg(a) => Kind::Neg(sub(a)?),
+        Kind::Not(a) => Kind::Not(sub(a)?),
+        Kind::Abs(a) => Kind::Abs(sub(a)?),
+        Kind::Arith(op, a, b) => Kind::Arith(*op, sub(a)?, sub(b)?),
+        Kind::Div(op, a, b) => Kind::Div(*op, sub(a)?, sub(b)?),
+        Kind::Cmp(op, a, b) => Kind::Cmp(*op, sub(a)?, sub(b)?),
+        Kind::And(a, b) => Kind::And(sub(a)?, sub(b)?),
+        Kind::Or(a, b) => Kind::Or(sub(a)?, sub(b)?),
+        Kind::Ite(c, a, b) => Kind::Ite(sub(c)?, sub(a)?, sub(b)?),
+        Kind::Min(v) => Kind::Min(all(v)?),
+        Kind::Max(v) => Kind::Max(all(v)?),
+        Kind::IsInt(v) => Kind::IsInt(all(v)?),
+        Kind::Call(..) => return None,
+    };
+    let e = Expr { kind, ty: e.ty, span: Span::default() };
+    (size(&e) <= SIZE).then_some(e)
+}
+
+impl Walk<'_> {
+    fn need(&mut self, fail: Fail, span: Span, guard: &Guard, goal: Option<Expr>) {
+        self.out.push(Need { fail, span, guard: guard.clone(), goal });
+    }
+
+    /// Records what `e` and its parts need, in the order they are computed.
+    fn expr(&mut self, e: &Expr, env: &Env, guard: &Guard) {
+        let given = |c: Option<Expr>| {
+            let mut g = guard.clone();
+            g.extend(c);
+            g
+        };
+        match &e.kind {
+            Kind::And(a, b) => {
+                self.expr(a, env, guard);
+                self.expr(b, env, &given(substitute(a, env)));
+                return;
+            }
+            Kind::Or(a, b) => {
+                self.expr(a, env, guard);
+                self.expr(b, env, &given(substitute(a, env).map(|a| negate(&a))));
+                return;
+            }
+            Kind::Ite(c, a, b) => {
+                self.expr(c, env, guard);
+                let c = substitute(c, env);
+                self.expr(a, env, &given(c.clone()));
+                self.expr(b, env, &given(c.map(|c| negate(&c))));
+                return;
+            }
+            _ => {}
+        }
+        for c in e.children() {
+            self.expr(c, env, guard);
+        }
+        match &e.kind {
+            Kind::Arith(..) => {
+                let goal = substitute(e, env).map(|e| boolean(Kind::IsInt(vec![e])));
+                self.need(Fail::Overflow, e.span, guard, goal);
+            }
+            Kind::Div(_, _, b) => {
+                let zero = Expr { kind: Kind::Int(0), ty: Ty::Int, span: Span::default() };
+                let goal = substitute(b, env)
+                    .map(|b| boolean(Kind::Cmp(Cmp::Ne, Box::new(b), Box::new(zero))));
+                self.need(Fail::DivByZero, e.span, guard, goal);
+            }
+            Kind::Call(i, args) => {
+                let callee = &self.prog.funcs[*i];
+                let mut inner: Env = vec![None; callee.vars.len()];
+                for (&p, a) in callee.params.iter().zip(args) {
+                    inner[p] = substitute(a, env);
+                }
+                for (n, r) in callee.requires.iter().enumerate() {
+                    self.need(Fail::CallRequires(*i, n), e.span, guard, substitute(r, &inner));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Follows every state through the statements; returns those that get to
+    /// the end. Too many paths are cut off, which only makes needs go missing.
+    fn exec(&mut self, stmts: &[Stmt], mut states: Vec<(Env, Guard)>) -> Vec<(Env, Guard)> {
+        for s in stmts {
+            let mut next = vec![];
+            for (mut env, guard) in states {
+                match s {
+                    Stmt::Set(v, e) => {
+                        self.expr(e, &env, &guard);
+                        env[*v] = substitute(e, &env);
+                        next.push((env, guard));
+                    }
+                    Stmt::Return(e) => self.expr(e, &env, &guard),
+                    Stmt::Throw(span) => {
+                        self.need(Fail::Throw, *span, &guard, Some(boolean(Kind::Bool(false))));
+                    }
+                    Stmt::Assert(e) => {
+                        self.need(Fail::Assert, e.span, &guard, substitute(e, &env));
+                        next.push((env, guard));
+                    }
+                    Stmt::Block(b) => next.extend(self.exec(b, vec![(env, guard)])),
+                    Stmt::If(c, then, other, _) => {
+                        self.expr(c, &env, &guard);
+                        let c = substitute(c, &env);
+                        let (mut yes, mut no) = (guard.clone(), guard);
+                        no.extend(c.as_ref().map(negate));
+                        yes.extend(c);
+                        next.extend(self.exec(then, vec![(env.clone(), yes)]));
+                        next.extend(self.exec(other.as_deref().unwrap_or_default(), vec![(env, no)]));
+                    }
+                    Stmt::While(w) => {
+                        let mut inside = guard.clone();
+                        // No iteration happens unless the first one does.
+                        inside.extend(substitute(&w.cond, &env));
+                        let mut changed = vec![];
+                        assigned(&w.body, &mut changed);
+                        for v in changed {
+                            env[v] = None;
+                        }
+                        self.expr(&w.cond, &env, &guard);
+                        self.exec(&w.body, vec![(env.clone(), inside)]);
+                        next.push((env, guard));
+                    }
+                }
+            }
+            next.truncate(PATHS);
+            states = next;
+        }
+        states
+    }
+}
+
+/// Writes an expression over the variables of `f` as source text.
+pub fn show(f: &Func, e: &Expr) -> String {
+    text(f, e, 0)
+}
+
+/// Adds parentheses when the expression binds weaker than `min`.
+fn text(f: &Func, e: &Expr, min: u8) -> String {
+    let list = |v: &[Expr]| v.iter().map(|e| text(f, e, 0)).collect::<Vec<_>>().join(", ");
+    let binary = |op: &str, level: u8, a: &Expr, b: &Expr| {
+        (level, format!("{} {op} {}", text(f, a, level), text(f, b, level + 1)))
+    };
+    let (level, s) = match &e.kind {
+        Kind::Int(n) => (if *n < 0 { 7 } else { 9 }, n.to_string()),
+        Kind::Bool(b) => (9, b.to_string()),
+        Kind::Var(v) => (9, f.vars[*v].name.clone()),
+        Kind::Ite(c, a, b) => {
+            (0, format!("{} ? {} : {}", text(f, c, 1), text(f, a, 1), text(f, b, 1)))
+        }
+        Kind::Or(a, b) => binary("||", 1, a, b),
+        Kind::And(a, b) => binary("&&", 2, a, b),
+        Kind::Cmp(op @ (Cmp::Eq | Cmp::Ne), a, b) => binary(op.text(), 3, a, b),
+        Kind::Cmp(op, a, b) => binary(op.text(), 4, a, b),
+        Kind::Arith(Arith::Add, a, b) => binary("+", 5, a, b),
+        Kind::Arith(Arith::Sub, a, b) => binary("-", 5, a, b),
+        Kind::Arith(Arith::Mul, a, b) => binary("*", 6, a, b),
+        Kind::Div(Div::Rem, a, b) => binary("%", 6, a, b),
+        Kind::Neg(a) => (7, format!("-{}", text(f, a, 8))),
+        Kind::Not(a) => (7, format!("!{}", text(f, a, 8))),
+        Kind::Div(op, a, b) => {
+            let name = match op {
+                Div::Floor => "floor",
+                Div::Ceil => "ceil",
+                _ => "trunc",
+            };
+            (9, format!("Math.{name}({} / {})", text(f, a, 6), text(f, b, 7)))
+        }
+        Kind::Min(v) => (9, format!("Math.min({})", list(v))),
+        Kind::Max(v) => (9, format!("Math.max({})", list(v))),
+        Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),
+        Kind::IsInt(v) => (9, format!("isInt({})", list(v))),
+        Kind::Call(..) => unreachable!("contracts do not contain calls"),
+    };
+    if level < min { format!("({s})") } else { s }
+}

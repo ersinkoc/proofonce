@@ -301,19 +301,19 @@ fn restore(text: &str, works: &dyn Fn(&str) -> bool) -> (String, bool) {
         let types = stay.iter().map(|s| if *s { "int" } else { "number" }).chain([""]);
         parts.iter().zip(types).flat_map(|(part, ty)| [*part, ty]).collect::<String>()
     };
-    let mut todo = Vec::from_iter([0..stay.len()]);
-    while let Some(range) = todo.pop() {
-        if range.is_empty() {
+    let mut todo = vec![(0, stay.len())];
+    while let Some((from, to)) = todo.pop() {
+        if from == to {
             continue;
         }
-        stay[range.clone()].fill(false);
+        stay[from..to].fill(false);
         if works(&build(&stay)) {
             continue;
         }
-        stay[range.clone()].fill(true);
-        if range.len() > 1 {
-            let middle = range.start + range.len() / 2;
-            todo.extend([range.start..middle, middle..range.end]);
+        stay[from..to].fill(true);
+        if to - from > 1 {
+            let middle = from + (to - from) / 2;
+            todo.extend([(from, middle), (middle, to)]);
         }
     }
     (build(&stay), stay.contains(&true))

@@ -232,13 +232,14 @@ const PURE_MATH: [&str; 36] = [
 struct Scan {
     markers: Vec<Span>,
     assigned: Vec<(String, Span)>,
-    /// Every name that is bound, and the part of the file that it is for, unless
-    /// that is all of it.
+    /// Every name that is bound, also as a type, and the part of the file that
+    /// it is for, unless that is all of it.
     bound: Vec<(String, Span, Option<Span>)>,
     /// Functions and blocks around the current place, and whether `var` is for them.
     scopes: Vec<(Span, bool)>,
-    /// Names whose scope is not simply the innermost one.
-    placed: HashMap<Span, Option<Span>>,
+    /// The names among them that exist when the code runs, and their scope. Only
+    /// these can keep an assignment from reaching a function of the file.
+    values: HashMap<Span, Option<Span>>,
     /// Uses of `Math` that could replace one of its functions.
     math: Vec<Span>,
     uses: Vec<(String, Span)>,
@@ -293,6 +294,19 @@ impl Scan {
         self.scopes.pop();
     }
 
+    fn values<'i, 'a: 'i>(&mut self, ids: impl IntoIterator<Item = &'i js::BindingIdentifier<'a>>, scope: Option<Span>) {
+        self.values.extend(ids.into_iter().map(|id| (id.span, scope)));
+    }
+
+    fn parameters(&mut self, params: &js::FormalParameters, function: Span) {
+        for p in &params.items {
+            self.values(p.pattern.get_binding_identifiers(), Some(function));
+        }
+        if let Some(rest) = &params.rest {
+            self.values(rest.rest.argument.get_binding_identifiers(), Some(function));
+        }
+    }
+
     fn scope(&self) -> Option<Span> {
         self.scopes.last().map(|s| s.0)
     }
@@ -300,8 +314,22 @@ impl Scan {
     /// Whether this use of a name means something that is bound around it, and
     /// not the function of the file.
     fn is_local(&self, name: &str, at: Span) -> bool {
-        self.bound.iter().any(|(n, _, scope)| n == name && scope.is_some_and(|s| s.contains_inclusive(at)))
+        self.bound.iter().filter(|b| b.0 == name).any(|(_, binding, _)| {
+            self.values.get(binding).copied().flatten().is_some_and(|s| s.contains_inclusive(at))
+        })
     }
+}
+
+/// Whether the operand of `delete` is `Math.x` in any spelling.
+fn deletes_from_math(e: &js::Expression) -> bool {
+    let member = match e.get_inner_expression() {
+        js::Expression::ChainExpression(c) => match &c.expression {
+            js::ChainElement::TSNonNullExpression(e) => return deletes_from_math(&e.expression),
+            c => c.as_member_expression(),
+        },
+        e => e.as_member_expression(),
+    };
+    member.is_some_and(|m| is_math(m.object()))
 }
 
 fn is_math(e: &js::Expression) -> bool {
@@ -330,25 +358,25 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_unary_expression(&mut self, it: &js::UnaryExpression<'a>) {
-        if it.operator == UnaryOperator::Delete
-            && let Some(m) = it.argument.get_inner_expression().as_member_expression()
-            && is_math(m.object())
-        {
+        if it.operator == UnaryOperator::Delete && deletes_from_math(&it.argument) {
             self.math.push(it.span);
         }
         walk::walk_unary_expression(self, it);
     }
 
     fn visit_function(&mut self, it: &js::Function<'a>, flags: ScopeFlags) {
-        if let Some(id) = &it.id {
+        // Without a body it only describes a function to `tsc`.
+        if it.body.is_some() && !it.declare {
             // The name of a function expression is only for itself.
             let scope = if it.is_expression() { Some(it.span) } else { self.scope() };
-            self.placed.insert(id.span, scope);
+            self.values(&it.id, scope);
+            self.parameters(&it.params, it.span);
         }
         self.within(it.span, false, |s| walk::walk_function(s, it, flags));
     }
 
     fn visit_arrow_function_expression(&mut self, it: &js::ArrowFunctionExpression<'a>) {
+        self.parameters(&it.params, it.span);
         self.within(it.span, false, |s| walk::walk_arrow_function_expression(s, it));
     }
 
@@ -358,9 +386,9 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_class(&mut self, it: &js::Class<'a>) {
-        if let Some(id) = &it.id {
+        if !it.declare {
             let scope = if it.is_expression() { Some(it.span) } else { self.scope() };
-            self.placed.insert(id.span, scope);
+            self.values(&it.id, scope);
         }
         self.within(it.span, false, |s| walk::walk_class(s, it));
     }
@@ -374,10 +402,16 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_switch_statement(&mut self, it: &js::SwitchStatement<'a>) {
-        self.within(it.span, false, |s| walk::walk_switch_statement(s, it));
+        // What is compared does not see the names of the cases.
+        self.visit_expression(&it.discriminant);
+        let cases = Span::new(it.discriminant.span().end, it.span.end);
+        self.within(cases, false, |s| s.visit_switch_cases(&it.cases));
     }
 
     fn visit_catch_clause(&mut self, it: &js::CatchClause<'a>) {
+        if let Some(p) = &it.param {
+            self.values(p.pattern.get_binding_identifiers(), Some(it.span));
+        }
         self.within(it.span, false, |s| walk::walk_catch_clause(s, it));
     }
 
@@ -394,11 +428,12 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_variable_declaration(&mut self, it: &js::VariableDeclaration<'a>) {
-        if it.kind == js::VariableDeclarationKind::Var {
-            let function = self.scopes.iter().rev().find(|s| s.1).map(|s| s.0);
-            for id in it.declarations.iter().flat_map(|d| d.id.get_binding_identifiers()) {
-                self.placed.insert(id.span, function);
-            }
+        if !it.declare {
+            let scope = match it.kind {
+                js::VariableDeclarationKind::Var => self.scopes.iter().rev().find(|s| s.1).map(|s| s.0),
+                _ => self.scope(),
+            };
+            self.values(it.declarations.iter().flat_map(|d| d.id.get_binding_identifiers()), scope);
         }
         walk::walk_variable_declaration(self, it);
     }
@@ -443,7 +478,7 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_binding_identifier(&mut self, it: &js::BindingIdentifier<'a>) {
-        let scope = self.placed.get(&it.span).copied().unwrap_or(self.scope());
+        let scope = self.values.get(&it.span).copied().unwrap_or(self.scope());
         self.bound.push((it.name.to_string(), it.span, scope));
     }
 

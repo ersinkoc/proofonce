@@ -12,8 +12,9 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, UnaryOperator};
 use oxc_syntax::scope::ScopeFlags;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A fraction that ends up somewhere.
 #[derive(Clone, Debug)]
@@ -52,6 +53,20 @@ const THIS: &str = "this file";
 impl Traces {
     /// Looks for them in any kind of file, also one that cannot be verified.
     pub fn of_file(path: &Path, src: &str) -> Result<Traces, String> {
+        thread_local! {
+            /// With many files named, each of them is asked for once per file.
+            static SEEN: RefCell<HashMap<PathBuf, (String, Traces)>> = RefCell::default();
+        }
+        let seen = SEEN.with_borrow(|s| s.get(path).filter(|(text, _)| text == src).map(|(_, t)| t.clone()));
+        if let Some(traces) = seen {
+            return Ok(traces);
+        }
+        let traces = Traces::look(path, src)?;
+        SEEN.with_borrow_mut(|s| s.insert(path.to_path_buf(), (src.to_string(), traces.clone())));
+        Ok(traces)
+    }
+
+    fn look(path: &Path, src: &str) -> Result<Traces, String> {
         let alloc = Allocator::default();
         let kind = SourceType::from_path(path).map_err(|e| e.to_string())?;
         let ret = Parser::new(&alloc, src, kind).parse();

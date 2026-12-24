@@ -15,6 +15,7 @@ use crate::suggest;
 use crate::types::{self, Files};
 use crate::vc;
 use crate::verify;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -98,14 +99,18 @@ fn others(options: &Options, files: &Files) -> Result<(Vec<Other>, Traces), Vec<
     let this = options.path.map(types::real);
     let named: Vec<PathBuf> = options.named.iter().map(|p| types::real(p)).collect();
     let used = files.used();
-    let mut all: Vec<PathBuf> = named.iter().cloned().chain(used.iter().map(|p| types::real(p))).collect();
-    all.sort();
-    all.dedup();
-    for path in all.iter().filter(|p| Some(*p) != this.as_ref()) {
+    // Each file once, with the first spelling of its path.
+    let mut all: BTreeMap<PathBuf, &PathBuf> = BTreeMap::new();
+    for (path, given) in named.iter().cloned().zip(options.named) {
+        all.entry(path).or_insert(given);
+    }
+    for given in &used {
+        all.entry(types::real(given)).or_insert(given);
+    }
+    for (path, given) in all.iter().filter(|p| Some(p.0) != this.as_ref()) {
         let found = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|text| Traces::of_file(path, &text));
-        let given = options.named.iter().chain(&used).find(|p| types::real(p) == *path).unwrap_or(path);
         match found {
             Ok(found) => traces.extend(found, &types::shown(given)),
             // The user relies on it: a fraction in there would go unnoticed.

@@ -210,10 +210,9 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
         }
         Kind::Abs(a) => ev(a)?.checked_abs().ok_or(Stop::TooBig)?,
         Kind::IsInt(v) => {
-            for a in v {
-                ev(a)?;
-            }
-            1
+            let vals = v.iter().map(ev).collect::<Res<Vec<_>>>()?;
+            let max = MAX_SAFE as Value;
+            vals.iter().all(|v| (-max..=max).contains(v)) as Value
         }
         Kind::Call(i, args) => {
             let args = args.iter().map(ev).collect::<Res<Vec<_>>>()?;

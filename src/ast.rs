@@ -76,7 +76,8 @@ pub enum Kind {
     Min(Vec<Expr>),
     Max(Vec<Expr>),
     Abs(Box<Expr>),
-    /// `isInt(...)`: true by construction for anything typed `int`.
+    /// `isInt(...)`: always true for a variable, but a contract can also compute
+    /// something that leaves the safe range.
     IsInt(Vec<Expr>),
     /// Call to another contracted function, by index into [`Program::funcs`].
     Call(usize, Vec<Expr>),

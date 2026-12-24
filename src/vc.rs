@@ -245,10 +245,9 @@ impl Gen<'_> {
                 self.define(Ty::Int, format!("(ite (>= {a} 0) {a} (- {a}))"))
             }
             Kind::IsInt(v) => {
-                for a in v {
-                    self.eval(a, env, pc, mode);
-                }
-                "true".into()
+                let all: Vec<_> =
+                    v.iter().map(|a| safe(&self.eval(a, env, pc, mode))).collect();
+                self.define(Ty::Bool, format!("(and true {})", all.join(" ")))
             }
             Kind::Call(i, args) => {
                 let args: Vec<_> = args.iter().map(|a| self.eval(a, env, pc, mode)).collect();

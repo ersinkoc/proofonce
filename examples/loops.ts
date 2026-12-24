@@ -6,13 +6,8 @@ export function sumTo(n: int): int {
   ensures(r => 2 * r === n * (n + 1));
 
   let total = 0;
-  let i = 0;
-  while (i < n) {
-    invariant(() => i >= 0 && i <= n);
-    invariant(() => 2 * total === i * (i + 1));
-    decreases(() => n - i);
-
-    i += 1;
+  for (let i = 1; i <= n; i++) {
+    invariant(() => 2 * total === i * (i - 1));
     total += i;
   }
   return total;
@@ -24,14 +19,9 @@ export function countThirds(n: int): int {
   ensures(r => r >= 0 && r <= n);
 
   let count = 0;
-  let i = 0;
-  while (i < n) {
-    invariant(() => i >= 0 && i <= n);
+  for (let i = 0; i < n; i++) {
     invariant(() => count >= 0 && count <= i);
-    decreases(() => n - i);
-
     if (i % 3 === 0) count++;
-    i++;
   }
   return count;
 }

@@ -31,6 +31,19 @@ pub enum Cmp {
     Ge,
 }
 
+impl Cmp {
+    /// `a op b` is `b op.flip() a`.
+    pub fn flip(self) -> Self {
+        match self {
+            Cmp::Lt => Cmp::Gt,
+            Cmp::Le => Cmp::Ge,
+            Cmp::Gt => Cmp::Lt,
+            Cmp::Ge => Cmp::Le,
+            Cmp::Eq | Cmp::Ne => self,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Div {
     Trunc,

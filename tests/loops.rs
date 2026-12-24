@@ -171,6 +171,83 @@ fn nested_loops() {
 }
 
 #[test]
+fn counters_need_no_annotations() {
+    for (header, sum) in [
+        ("let i = 0; i < n; i++", "n"),
+        ("let i = 1; i <= n; i++", "n"),
+        ("let i = 0; n > i; i += 1", "n"),
+        ("let i = 0; i < n; i = 1 + i", "n"),
+        ("let i = n; i > 0; i--", "n"),
+        ("let i = n - 1; i >= 0; i -= 1", "n"),
+        ("let i = 0, k = 2 * n; i < k; i++", "2 * n"),
+        ("let i = 0; i < Math.min(n, 9); i++", "Math.min(n, 9)"),
+    ] {
+        let down = header.contains('-') && !header.contains("++");
+        let done = if down { "(i_from - i)" } else { "(i - i_from)" };
+        let from = header.split("let i = ").nth(1).unwrap().split([';', ',']).next().unwrap();
+        let r = body(&format!("r === {sum}"), &format!(
+            "let x = 0; const i_from = {from}; for ({header}) {{ invariant(() => x === {done}); x++; }} return x;"
+        ));
+        assert!(r.ok(), "{header}\n{r:?}");
+    }
+}
+
+#[test]
+fn a_counter_that_starts_beyond_its_bound_never_moves() {
+    let after = |ensures: &str| body(ensures, "let i = 5; for (; i < n; i++) {} return i;");
+    assert!(after("r === Math.max(n, 5)").ok());
+    let r = after("r === n");
+    assert_eq!(fails(&r), [Fail::Ensures(0)]);
+    assert!(matches!(r.problems[0].verdict, Verdict::Refuted(_)), "{r:?}");
+}
+
+#[test]
+fn the_start_is_remembered_even_if_its_source_changes() {
+    let r = body("r === n", "let a = 0; let x = 0; for (let i = a; i < n; i++) { invariant(() => x === i); x++; a = 100; } return x;");
+    assert!(r.ok(), "{r:?}");
+}
+
+#[test]
+fn a_counter_can_still_overflow() {
+    let r = report("function f(n: int): int { requires(n >= 0); ensures(r => true); let x = 0; for (let i = 0; i <= n; i++) { x = 1; } return x; }");
+    assert_eq!(fails(&r), [Fail::Overflow]);
+}
+
+#[test]
+fn a_for_loop_that_is_no_plain_counter_works_with_decreases() {
+    let r = body("r >= n", "let i = 0; for (; i < n; i += 2) { decreases(() => n - i); } return i;");
+    assert!(r.ok(), "{r:?}");
+    let r = body("true", "for (let i = 0; i < n; i++) { decreases(() => n - i); i--; } return 0;");
+    assert!(fails(&r).contains(&Fail::DecreasesStep), "{r:?}");
+}
+
+#[test]
+fn wrong_invariants_in_for_loops_are_caught() {
+    let r = body("r === n", "let x = 0; for (let i = 0; i < n; i++) { invariant(() => x === i); if (i !== 40) x++; } return x;");
+    assert_eq!(fails(&r), [Fail::InvariantStep]);
+}
+
+#[test]
+fn repairs_a_wrong_loop_bound() {
+    let src = format!("{HEAD}function f(n: int): int {{ requires(n >= 0 && n <= 1000); ensures(r => 2 * r === n * (n - 1));
+        let x = 0; for (let i = 0; i <= n; i++) {{ invariant(() => 2 * x === i * (i - 1)); x += i; }} return x; }}");
+    let p = front::parse(&src).unwrap();
+    let mut smt = Smt::new(None);
+    let r = verify(&p, 0, &mut smt);
+    let fixes = proofonce::repair::repair(&src, &p, 0, &r, &mut smt);
+    assert!(fixes.body.iter().any(|f| f.edit.text == "<"), "{fixes:?}");
+}
+
+#[test]
+fn nested_counters() {
+    let r = body("r === n * 3", "let x = 0;
+        for (let i = 0; i < n; i++) { invariant(() => x === i * 3);
+          for (let j = 0; j < 3; j++) { invariant(() => x === i * 3 + j); x++; }
+        } return x;");
+    assert!(r.ok(), "{r:?}");
+}
+
+#[test]
 fn refuses_malformed_loops() {
     let f = |body: &str| format!("function f(n: int): int {{ requires(n > 0); {body} return n; }}");
     for (code, part) in [
@@ -184,7 +261,23 @@ fn refuses_malformed_loops() {
         ("while (n > 1) { decreases(() => n); break; }", "outside the verified subset"),
         ("while (n > 1) { decreases(() => n); continue; }", "outside the verified subset"),
         ("let i = 5; while (n > 1) { decreases(() => i); let i = 3; }", "before its declaration"),
-        ("for (let i = 0; i < n; i++) {}", "only `while`"),
+        ("for (const x of []) {}", "only `while`"),
+        ("for (let i = 0; i < n; i++) n + 1;", "needs braces"),
+        ("let i = 0; for (i = 1; i < n; i++) {}", "with `let`"),
+        ("for (let i = 0; i < n; i++) {} const x = i;", "not a parameter or local"),
+        ("for (let i = i; i < n; i++) {}", "before its declaration"),
+        // Not plain counters: `decreases` stays the author's job.
+        ("for (let i = 0; i < n; i += 2) {}", "does not count with"),
+        ("for (let i = 0; i < n; ) {}", "does not count with"),
+        ("for (let i = 0; i !== n; i++) {}", "does not count towards"),
+        ("for (let i = 0; i < n; i--) {}", "does not count towards"),
+        ("for (let i = n; i > 0; i++) {}", "does not count towards"),
+        ("for (let i = 0; ; i++) {}", "does not compare `i`"),
+        ("for (let i = 0; i < n && i < 5; i++) {}", "does not compare `i`"),
+        ("for (let i = 0; i < n; i++) { i = 0; }", "body changes `i`"),
+        ("for (let i = 0; i < n; i++) { if (n > 5) { i--; } }", "body changes `i`"),
+        ("let m = n; for (let i = 0; i < m; i++) { m++; }", "depends on `m`"),
+        ("for (let i = 1; i < 2 * i; i++) {}", "depends on `i`"),
         ("do {} while (n > 1);", "only `while`"),
     ] {
         let msg = refused(&f(code));

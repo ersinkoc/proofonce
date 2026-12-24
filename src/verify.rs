@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::interp::{self, Stop, Value};
-use crate::smt::{Answer, FULL, QUICK, Smt};
+use crate::smt::{Answer, CANDIDATE, FULL, QUICK, Smt};
 use crate::vc::{self, Obligation, Trivial};
 
 const SAMPLES: usize = 2000;
@@ -50,8 +50,8 @@ impl Report {
 /// Fast yes/no used for repair candidates.
 pub fn holds(prog: &Program, index: usize, smt: &mut Smt) -> bool {
     let vcs = vc::generate(prog, index);
-    smt.check(&vcs.feasible, QUICK) == Answer::Sat
-        && vcs.obligations.iter().all(|o| smt.check(&o.query, QUICK) == Answer::Unsat)
+    smt.check(&vcs.feasible, CANDIDATE) == Answer::Sat
+        && vcs.obligations.iter().all(|o| smt.check(&o.query, CANDIDATE) == Answer::Unsat)
 }
 
 pub fn verify(prog: &Program, index: usize, smt: &mut Smt) -> Report {

@@ -10,7 +10,7 @@ use proofonce::repair::{Edit, Repairs};
 use proofonce::verify::{Problem, Report, Verdict};
 
 pub fn function(c: &Checked) {
-    print_report(c.src, c.prog, c.index, c.report);
+    print_report(c.src, c.prog, c.index, c.report, c.strict);
     if let Some(r) = c.fixes {
         print_repairs(c.src, r);
     }
@@ -57,7 +57,7 @@ pub fn added(path: &str, added: &Added) {
     println!();
 }
 
-fn print_report(src: &str, prog: &Program, index: usize, r: &Report) {
+fn print_report(src: &str, prog: &Program, index: usize, r: &Report, strict: bool) {
     let f = &prog.funcs[index];
     match r.feasible {
         Some(false) => {
@@ -76,16 +76,17 @@ fn print_report(src: &str, prog: &Program, index: usize, r: &Report) {
     for d in &r.dead {
         println!("    warning {}  no input can reach this branch", at(src, *d));
     }
+    let (weak, draft) = if strict { ("error", "error  draft") } else { ("warning", "draft") };
     let drafts = f.ensures.iter().filter(|e| e.draft).count();
     if drafts > 0 {
-        println!("    draft  {drafts} not confirmed: rename `draft` to `ensures` if it is what you want, or delete it");
+        println!("    {draft}  {drafts} not confirmed: rename `draft` to `ensures` if it is what you want, or delete it");
     }
     if r.ok() && f.ensures.is_empty() {
-        println!("    warning  no `ensures`: proved not to fail, but nothing is said about the result");
+        println!("    {weak}  no `ensures`: proved not to fail, but nothing is said about the result");
     }
     let trivial: Vec<_> = explain::trivial(f, r).iter().map(|t| format!("`{t}`")).collect();
     if !trivial.is_empty() {
-        println!("    warning  weak contract: a body of just {} would pass too", trivial.join(" or "));
+        println!("    {weak}  weak contract: a body of just {} would pass too", trivial.join(" or "));
     }
 }
 

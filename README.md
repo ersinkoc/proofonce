@@ -61,6 +61,7 @@ Without the `proofonce` package, `proofonce init src` writes the same functions 
 |---|---|
 | `--fix` | Write proved fixes, missing invariants and their import to the file. Contracts are never changed. If several different fixes are possible, none is written. |
 | `--int` | With `add`: the numbers in these files are whole, so turn `number` into `int`. |
+| `--strict` | For CI: weak contracts and unconfirmed drafts are errors too. |
 | `--no-repair` | Do not look for fixes or invariants. |
 | `--no-cache` | Prove everything again. |
 | `--json` | Print one JSON document instead of text. |
@@ -82,7 +83,7 @@ Exit codes: `0` everything with a contract is proved, `1` something is not, `2` 
 
 Without being asked, proofonce also proves that nothing divides by zero, that arithmetic stays within ±(2^53 - 1), that every `throw` is unreachable, and that every path returns.
 
-It warns about branches no input can reach, and about weak contracts: if a body of just `return 0` would pass too, the contract does not say much.
+It warns about branches no input can reach, and about weak contracts: if a body of just `return 0` would pass too, the contract does not say much. With [`--strict`](#in-ci) weak contracts are errors.
 
 ### Letting proofonce write them
 
@@ -143,6 +144,20 @@ This writes a [skill](agents/SKILL.md) for Claude Code to `.claude/skills/proofo
 The instructions exist mostly for one reason: the shortest way to a passing proof is to weaken the contract. They tell the tool not to do that, not to confirm a `draft` on its own, and to ask when the contract looks wrong. They are instructions, not a guarantee, so review changes to `requires` and `ensures` yourself.
 
 `--json` prints the same results as one JSON document, with the arguments of every counterexample, proved fixes and missing invariants.
+
+### In CI
+
+```sh
+npx proofonce --strict src/pricing.ts src/cart.ts
+```
+
+A proof is only worth as much as its contract. With `--strict`, a proved function fails too if
+
+- it has no `ensures`,
+- its contract is weak, so that a trivial body would pass as well,
+- it has a `draft` that nobody confirmed.
+
+Functions without any contract are listed but do not fail. The cache is not part of the project; to keep it between runs, set `PROOFONCE_CACHE_DIR` and save that folder with the cache of your CI. Do not commit it: whoever can change the cache can fake a proof.
 
 ### Loops
 

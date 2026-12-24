@@ -30,6 +30,7 @@ usage: proofonce [options] <file.ts>...
        proofonce init [directory]   write the runtime file proofonce.ts
        proofonce agents [directory] write instructions for AI coding tools
 
+  --strict     for CI: weak contracts and unconfirmed drafts are errors too
   --fix        write proved fixes and missing invariants to the file; contracts stay as they are
   --no-repair  do not look for fixes or invariants
   --no-cache   ignore earlier proofs
@@ -39,14 +40,15 @@ usage: proofonce [options] <file.ts>...
 environment:
   PROOFONCE_CACHE_DIR  where proofs are remembered (default: the user cache directory)
 
-exit code: 0 everything with a contract is proved, 1 something is not,
-           2 a file could not be verified or no file had a contract";
+exit code: 0 everything with a contract is proved, 1 something is not
+           or is too weak for --strict, 2 a file could not be verified or no file had a contract";
 
 struct Options {
     fix: bool,
     repair: bool,
     json: bool,
     int: bool,
+    strict: bool,
 }
 
 /// What happened to the proved edits for a function.
@@ -67,6 +69,8 @@ struct Checked<'a> {
     fixes: Option<&'a Repairs>,
     invariants: Option<&'a [Edit]>,
     applied: Applied,
+    /// Weak contracts are errors.
+    strict: bool,
 }
 
 /// Outside the project on purpose: a cache that travels with the source would let
@@ -112,7 +116,7 @@ fn main() -> ExitCode {
         _ => {}
     }
     let mut files = vec![];
-    let mut opt = Options { fix: false, repair: true, json: false, int: false };
+    let mut opt = Options { fix: false, repair: true, json: false, int: false, strict: false };
     let mut cache = cache_file();
     for a in args {
         match a.as_str() {
@@ -120,6 +124,8 @@ fn main() -> ExitCode {
             "--no-repair" => opt.repair = false,
             "--no-cache" => cache = None,
             "--json" => opt.json = true,
+            // What `add` writes always waits for someone to confirm it.
+            "--strict" if !adding => opt.strict = true,
             "--int" if adding => opt.int = true,
             _ if a.starts_with('-') => {
                 eprintln!("{USAGE}");
@@ -144,7 +150,9 @@ fn main() -> ExitCode {
             Some(_) => "error",
             None => "no_contracts",
         };
-        out["status"] = json!(status);
+        if out["status"].is_null() {
+            out["status"] = json!(status);
+        }
         results.push(out);
         checked |= code.is_some();
         worst = worst.max(code.unwrap_or(0));
@@ -264,6 +272,7 @@ fn check_source(
     }
     let mut functions = vec![];
     let mut failed = vec![];
+    let mut weak = vec![];
     for i in 0..prog.funcs.len() {
         let report = verify(&prog, i, smt);
         let seen_failing = report.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_)));
@@ -302,6 +311,7 @@ fn check_source(
             fixes: fixes.as_ref(),
             invariants: invariants.as_deref(),
             applied,
+            strict: opt.strict,
         };
         if !opt.json {
             text::function(&checked);
@@ -313,13 +323,19 @@ fn check_source(
             if !report.ok() {
                 failed.push(i);
             }
+            if opt.strict && !explain::too_weak(&prog.funcs[i], &report).is_empty() {
+                weak.push(i);
+            }
             continue;
         };
         src = text;
         prog = front::parse(&src).expect("the edit was parsed before it was proved");
-        if opt.json {
+        if opt.json || opt.strict {
             // Describe the code as it is now; the old one is gone.
             let report = verify(&prog, i, smt);
+            if opt.strict && !explain::too_weak(&prog.funcs[i], &report).is_empty() {
+                weak.push(i);
+            }
             let now = Checked {
                 src: &src,
                 prog: &prog,
@@ -328,8 +344,11 @@ fn check_source(
                 fixes: None,
                 invariants: None,
                 applied,
+                strict: opt.strict,
             };
-            functions.push(json::function(&now));
+            if opt.json {
+                functions.push(json::function(&now));
+            }
             if !report.ok() {
                 failed.push(i);
             }
@@ -356,7 +375,15 @@ fn check_source(
     } else if !prog.skipped.is_empty() {
         println!("  - no contract, not checked: {}", prog.skipped.join(", "));
     }
-    Some(!failed.is_empty() as u8)
+    if !weak.is_empty() {
+        if opt.json && failed.is_empty() {
+            out["status"] = json!("too_weak");
+        } else if !opt.json {
+            let names: Vec<_> = weak.iter().map(|&i| prog.funcs[i].name.as_str()).collect();
+            println!("  ✗ proved, but too weak for --strict: {}", names.join(", "));
+        }
+    }
+    Some(!(failed.is_empty() && weak.is_empty()) as u8)
 }
 
 fn has_loop(stmts: &[Stmt]) -> bool {

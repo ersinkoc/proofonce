@@ -426,3 +426,46 @@ fn files_that_import_each_other_work() {
     assert!(read(&dir, "a.ts").contains("interface A { n: int }"), "{text}");
     assert!(read(&dir, "b.ts").contains("{ a: A; m: int; spare: number }"), "{text}");
 }
+
+/// Found in real projects: the callers show that the numbers are not whole.
+#[test]
+fn calls_with_computed_fractions_are_noticed() {
+    let clamp = "export function clamp01(value: number): number { return Math.max(0, Math.min(1, value)); }
+export function twice(n: number): number { return Math.max(n, n + n); }
+";
+    let named = ["add", "--int", "src/clamp.ts", "src/use.ts"];
+    for (i, using) in [
+        "import { clamp01 } from \"./clamp\"; export const f = (n: { value: number }) => clamp01(n.value / 100);",
+        "import { clamp01 as c } from \"./clamp\"; export const f = (n: number) => c(Math.abs(n / 100));",
+        "import * as u from \"./clamp\"; export const f = (n: number) => u.clamp01(n * 0.5);",
+        "import { clamp01 } from \"./clamp\"; export function f(n: number) { const share = n / 3; const rest = 1 - share; return clamp01(rest); }",
+        "import { clamp01 } from \"./clamp\"; export function f(n: number) { let x = 0; x = n / 3; return clamp01(x); }",
+        "import { clamp01 } from \"./clamp\"; export const f = () => clamp01(Math.random());",
+        "import { clamp01 } from \"./clamp\"; export const f = (n?: number) => clamp01(n ?? 0.5);",
+        "import { clamp01 } from \"./clamp\"; const o = { ratio: 1 / 3 }; export const f = () => clamp01(o.ratio);",
+        "import { clamp01 } from \"./clamp\"; function mix(amount: number) { return clamp01(amount); } mix(0.5);",
+        "import { clamp01 } from \"./clamp\"; import { limit } from \"./limit\"; export const f = (n = 0.5) => clamp01(limit(n));",
+        "import { clamp01 } from \"./clamp\"; class C { constructor(a: number) { clamp01(a); } } new C(1 / 3);",
+        "import { clamp01 } from \"./clamp\"; const { a: { ratio = 0.5 } } = {} as any; export const f = () => clamp01(ratio);",
+        "import { clamp01 } from \"./clamp\"; function half(n: number) { return n / 2; } export const f = (n: number) => clamp01(half(n));",
+    ].into_iter().enumerate() {
+        let dir = project(&format!("computed{i}"), &[("src/clamp.ts", clamp), ("src/use.ts", using), ("src/proofonce.ts", front::RUNTIME)]);
+        let (_, text) = run(&dir, &named);
+        assert!(text.contains("clamp01: left alone, ") && text.contains("which may not be whole"), "{using}\n{text}");
+        let now = read(&dir, "src/clamp.ts");
+        assert!(now.contains("clamp01(value: number): number {") && now.contains("twice(n: int): int {"), "{now}");
+    }
+    // Rounded values, and functions that only have the same name, say nothing.
+    for (i, using) in [
+        "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(Math.round(n / 100)) + clamp01(Math.floor(n * 1.5));",
+        "import { clamp01 } from \"./clamp\"; import { roundTo } from \"./limit\"; export const f = (n: number) => clamp01(roundTo(n / 100));",
+        "import { clamp01 } from \"./clamp\"; export function a(n: number) { const x = n / 2; return x; } export function b(x: number) { return clamp01(x); }",
+        "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(n > 0.5 ? 1 : 0) + clamp01((n / 2) | 0) + clamp01(10 / 2);",
+        "function clamp01(n: number) { return n; } export const f = (n: number) => clamp01(n / 100);",
+        "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(n) / 100;",
+    ].into_iter().enumerate() {
+        let dir = project(&format!("rounded{i}"), &[("src/clamp.ts", clamp), ("src/use.ts", using), ("src/proofonce.ts", front::RUNTIME)]);
+        run(&dir, &named);
+        assert!(read(&dir, "src/clamp.ts").contains("clamp01(value: int): int {"), "{using}");
+    }
+}

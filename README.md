@@ -129,7 +129,7 @@ export function lineTotal(price: int, count: int): int {
 }
 ```
 
-- Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` in the same file. So does a field that the file sets to a fraction, as in `{ weight: 1.5 }`.
+- Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` or `f(x / 100)`, also through variables, fields like `{ weight: 1.5 }`, parameters and results. This goes by names and looks at the files you name, so it can miss a fraction, or see one where there is none.
 - Fields of object types are converted if a function with a new contract reads them. The type may be used elsewhere, so your word covers those places as well.
 - Only the files you name are changed. If a type is in another file, `add` prints the command that names both: `proofonce add --int src/types.ts src/cart.ts`. Name the files that use the type as well, and their fractions are noticed.
 - `requires(isInt(...))` stops other values at the border. It is written where unverified code can call the function at that moment: when it is exported, or used by code in the file that is not verified. If you export a function later, add the line yourself. **Calls with a fraction now throw**, also from files that `add` has not seen.
@@ -278,6 +278,7 @@ cargo test    # needs Node 23.6 or newer on the PATH
 | [`runtime/`](runtime) | The npm package; `proofonce.js` and `proofonce.d.ts` are generated with `tsc -p runtime` |
 | [`npm/`](npm) | The packages of `@proofonce/cli`; built and tried on every system by the [Binaries workflow](.github/workflows/binaries.yml) |
 | [`src/front.rs`](src/front.rs) | TypeScript to the verified subset; rejects everything else |
+| [`src/fractions.rs`](src/fractions.rs) | Signs that a number is not always whole, for `add --int` |
 | [`src/types.rs`](src/types.rs) | Object types, in this file and the ones it imports from |
 | [`src/ast.rs`](src/ast.rs) | The subset itself |
 | [`src/vc.rs`](src/vc.rs) | Turns a function into solver questions |

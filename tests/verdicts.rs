@@ -163,7 +163,7 @@ fn refuses_what_it_cannot_model() {
         ("function f(a: int): int { requires(true); return a; } [(f as any)] = [1];", "cannot be reassigned"),
         ("(Math.valueOf() as any).abs = 1; function f(a: int): int { requires(true); return Math.abs(a); }", "`Math`"),
         ("const m = Math; function f(a: int): int { requires(true); return Math.abs(a); }", "`Math`"),
-        ("function f(a: int): int { requires(true); return a; } { let f = 1; }", "another name"),
+        ("function f(a: int): int { requires(true); return a; } { var f = 1; }", "another name"),
         ("function f(a: int): int { requires(true); const x = 1; { const y = x; const x = 2; return y; } }", "before its declaration"),
         ("function f(a: int): int { requires(true); let a = 5; return a; }", "already declared"),
     ] {
@@ -361,4 +361,61 @@ fn names_from_other_modules_are_not_trusted() {
 fn repair_leaves_assertions_alone() {
     let r = repaired("function f(a: int): int { requires(a > 0 && a < 9); assert(a > 1); return a; }");
     assert!(r.body.iter().all(|f| !f.edit.text.contains(">=")), "{r:?}");
+}
+
+/// One line somewhere else in the file is no reason to refuse all of it.
+#[test]
+fn other_code_does_not_get_in_the_way() {
+    let half = "function half(n: int): int { requires(n >= 0); ensures(r => 2 * r <= n); return idiv(n, 2); }\n";
+    for other in [
+        "const angle = (deg: number) => (deg * Math.PI) / 180 + Math.SQRT2 + Math.atan(Math.E) + Math.tanh(1);",
+        "function other(n: number) { const half = n / 2; return half; }",
+        "function other(half: number) { half = half + 1; return half; }",
+        "function other() { let half = 0; for (let i = 0; i < 3; i++) { half += i; } return half; }",
+        "const other = (xs: number[]) => xs.map(half => half * 2);",
+        "function other() { try { return 1; } catch (half) { return 0; } }",
+        "function other() { { let half = 1; half++; } }",
+        "function other() { for (let half = 0; half < 3; half++) {} }",
+        "function other() { for (const half of [1]) { console.log(half); } }",
+        "function other() { half = 3; var half = 1; return half; }",
+        "class Other { m(half: number) { half = 2; return half; } }",
+        "const other = { half: 1, m() { return this.half; } }; other.half = 2;",
+    ] {
+        assert!(reports(&format!("{half}{other}"))[0].ok(), "{other}");
+    }
+    let used = format!("{half}function f(n: int): int {{ requires(n >= 0); ensures(r => 2 * r <= n); const m = half(n); return m; }}\n");
+    assert!(reports(&used).iter().all(|r| r.ok()));
+    // These do mean the function itself.
+    for (other, why) in [
+        ("function other() { half = null as any; }", "cannot be reassigned"),
+        ("function other() { { let half = 1; } half = null as any; }", "cannot be reassigned"),
+        ("function other(a = (half = null as any)) { var half; }", "cannot be reassigned"),
+        ("function other(a = (half = null as any)) { let half; }", "cannot be reassigned"),
+        ("function other() { (() => { let half = 1; })(); [half] = [null as any]; }", "cannot be reassigned"),
+        ("function other() { for (let half = 0; half < 1; half++) {} half = null as any; }", "cannot be reassigned"),
+        ("function other() { if (true) { half = null as any; } }", "cannot be reassigned"),
+        ("({ half } = { half: null as any });", "cannot be reassigned"),
+        ("for (half of [null as any]) {}", "cannot be reassigned"),
+        ("var half: any;", "use another name here"),
+        ("if (true) { var half: any = null; }", "use another name here"),
+        ("function f(half: int): int { ensures(r => true); return half(1); }", "is not a function"),
+        ("Math.floor = null as any;", "`Math` can only be used"),
+        ("const { PI } = Math;", "`Math` can only be used"),
+        ("const m = Math;", "`Math` can only be used"),
+        ("[(Math.floor as any)] = [null];", "`Math` can only be used"),
+        ("[Math.floor] = [null as any];", "`Math` can only be used"),
+        ("({ f: Math.floor } = { f: null as any });", "`Math` can only be used"),
+        ("({ f: Math.floor = null as any } = {});", "`Math` can only be used"),
+        ("for (Math.floor of [null as any]) {}", "`Math` can only be used"),
+        ("for (Math.floor in {}) {}", "`Math` can only be used"),
+        ("(Math.floor as any)++;", "`Math` can only be used"),
+        ("Math.floor! += 1 as any;", "`Math` can only be used"),
+        ("delete (Math.floor as any);", "`Math` can only be used"),
+        ("delete Math.PI;", "`Math` can only be used"),
+        ("Math[\"floor\"] = null as any;", "`Math` can only be used"),
+        ("Object.assign(Math, {});", "`Math` can only be used"),
+        ("Math.PI.toFixed = null as any; Math.constructor;", "`Math` can only be used"),
+    ] {
+        assert!(refused(&format!("{half}{other}")).contains(why), "{other}: {}", refused(&format!("{half}{other}")));
+    }
 }

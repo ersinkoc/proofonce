@@ -6,7 +6,8 @@
 //! as `draft` for somebody to confirm.
 
 use crate::ast::*;
-use crate::front::{self, Diag, Traces};
+use crate::fractions::{Trace, Traces};
+use crate::front::{self, Diag};
 use crate::interp::{self, QUICK, Stop, Value};
 use crate::needs::{Need, needs, show};
 use crate::smt::{self, Answer, Smt};
@@ -104,11 +105,11 @@ fn others(options: &Options, files: &Files) -> Result<(Vec<Other>, Traces), Vec<
         let found = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|text| Traces::of_file(path, &text));
+        let given = options.named.iter().chain(&used).find(|p| types::real(p) == *path).unwrap_or(path);
         match found {
-            Ok(found) => traces.extend(&found),
+            Ok(found) => traces.extend(found, &types::shown(given)),
             // The user relies on it: a fraction in there would go unnoticed.
             Err(why) if options.int && named.contains(path) => {
-                let given = options.named.iter().find(|p| types::real(p) == *path).unwrap_or(path);
                 let msg = format!("{} cannot be searched for fractions: {why}", types::shown(given));
                 return Err(vec![Diag { span: Span::default(), msg }]);
             }
@@ -179,7 +180,7 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
     let (mut others, more) = others(&options, &disk)?;
     outline = front::outline_with(src, &more)?;
     let mut traces = more;
-    traces.extend(&outline.traces);
+    traces.extend(outline.traces.clone(), &options.path.map(types::shown).unwrap_or_default());
     let library = outline.runtime.as_ref().map_or(options.library, |r| &r.0).to_string();
     others.retain_mut(|o| o.convert(&traces, options.path, &library));
 
@@ -346,9 +347,9 @@ fn prepare(
         edits.push((Span::new(at, at), text.clone()));
     }
     for f in outline.functions.iter().filter(|f| !f.contracted && wanted(f)) {
-        let fraction = outline.fractions.iter().find(|c| c.0 == f.name).filter(|_| !f.numbers.is_empty());
-        if let Some((name, value)) = fraction {
-            skipped.push((name.clone(), format!("this file calls it with {value}, which is not whole")));
+        let fraction = outline.traces.of_call(&f.name, f.exported).filter(|_| !f.numbers.is_empty());
+        if let Some(t @ Trace { file, value }) = fraction {
+            skipped.push((f.name.clone(), format!("{file} calls it with {value}, {}", t.certainty())));
             continue;
         }
         open.push(f.name.clone());
@@ -361,13 +362,14 @@ fn prepare(
     let mut work = edited(src, edits);
     settle(&mut work, &mut open, &mut skipped, files)?;
     for (name, why) in skipped.iter_mut().filter(|s| s.1.starts_with("`number` may be fractional")) {
-        if let Some((_, value)) = outline.fractions.iter().find(|f| f.0 == *name) {
-            why.push_str(&format!("; this file calls it with {value}"));
+        let exported = outline.functions.iter().any(|f| f.name == *name && f.exported);
+        if let Some(Trace { file, value }) = outline.traces.of_call(name, exported) {
+            why.push_str(&format!("; {file} calls it with {value}"));
         } else if let Some(field) = why.split("the field `").nth(1).and_then(|w| w.split('`').next())
-            && let Some(value) = outline.traces.of_field(field)
+            && let Some(Trace { file, value }) = outline.traces.of_field(field)
         {
-            let field = field.to_string();
-            why.push_str(&format!("; this file sets `{field}` to {value}"));
+            let text = format!("; {file} sets `{field}` to {value}");
+            why.push_str(&text);
         }
     }
     Ok((work, open, skipped))

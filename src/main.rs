@@ -1,6 +1,7 @@
 use proofonce::ast::*;
 use proofonce::repair::{Edit, Repairs, repair};
 use proofonce::smt::Smt;
+use proofonce::suggest::suggest;
 use proofonce::vc::Trivial;
 use proofonce::verify::{Problem, Report, Verdict, verify};
 use proofonce::{front, interp};
@@ -12,8 +13,8 @@ const USAGE: &str = "\
 usage: proofonce [options] <file.ts>...
        proofonce init [directory]   write the runtime file proofonce.ts
 
-  --fix        write a proved fix to the file (bodies only, never contracts)
-  --no-repair  do not look for fixes
+  --fix        write proved fixes and missing invariants to the file; contracts stay as they are
+  --no-repair  do not look for fixes or invariants
   --no-cache   ignore earlier proofs
 
 environment:
@@ -132,6 +133,19 @@ fn check_file(path: &str, opt: &Options, smt: &mut Smt) -> u8 {
                 continue;
             }
         }
+        let seen_failing = report.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_)));
+        if opt.repair && !seen_failing && report.feasible == Some(true) && has_loop(&prog.funcs[i].body) {
+            let edits = suggest(&src, &prog, i, smt);
+            print_suggestion(&src, &edits);
+            if opt.fix && !edits.is_empty() {
+                let new = proofonce::suggest::apply(&src, &edits);
+                if write_fix(path, &new) {
+                    src = new;
+                    prog = front::parse(&src).expect("the edits were parsed before they were proved");
+                    continue;
+                }
+            }
+        }
         failed.push(i);
     }
     // A caller's proof rests on its callees' contracts.
@@ -149,6 +163,26 @@ fn check_file(path: &str, opt: &Options, smt: &mut Smt) -> u8 {
         println!("  - no contract, not checked: {}", prog.skipped.join(", "));
     }
     !failed.is_empty() as u8
+}
+
+fn has_loop(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::While(_) => true,
+        Stmt::Block(b) => has_loop(b),
+        Stmt::If(_, t, e, _) => has_loop(t) || e.as_deref().is_some_and(has_loop),
+        _ => false,
+    })
+}
+
+fn print_suggestion(src: &str, edits: &[Edit]) {
+    if edits.is_empty() {
+        println!("    no simple invariant was found that completes the proof");
+        return;
+    }
+    println!("    suggestion (proved): say what stays true in the loop");
+    for e in edits {
+        println!("        {} + {}", at(src, e.span), e.text.trim());
+    }
 }
 
 fn reachable(prog: &Program, from: usize) -> Vec<usize> {
@@ -306,12 +340,18 @@ fn apply(path: &str, src: &str, r: &Repairs) -> Option<String> {
         return None;
     }
     let new = r.body.first()?.edit.apply(src);
-    if let Err(e) = std::fs::write(path, &new) {
-        eprintln!("    --fix could not write the file: {e}");
-        return None;
+    write_fix(path, &new).then_some(new)
+}
+
+fn write_fix(path: &str, text: &str) -> bool {
+    match std::fs::write(path, text) {
+        Ok(()) => println!("    --fix applied"),
+        Err(e) => {
+            eprintln!("    --fix could not write the file: {e}");
+            return false;
+        }
     }
-    println!("    --fix applied");
-    Some(new)
+    true
 }
 
 fn line_of(src: &str, pos: u32) -> usize {

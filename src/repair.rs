@@ -105,17 +105,6 @@ fn slice(src: &str, s: Span) -> &str {
     &src[s.start as usize..s.end as usize]
 }
 
-fn cmp_text(op: Cmp) -> &'static str {
-    match op {
-        Cmp::Eq => "===",
-        Cmp::Ne => "!==",
-        Cmp::Lt => "<",
-        Cmp::Le => "<=",
-        Cmp::Gt => ">",
-        Cmp::Ge => ">=",
-    }
-}
-
 fn arith_text(op: Arith) -> &'static str {
     match op {
         Arith::Add => "+",
@@ -149,7 +138,7 @@ fn body_edits(src: &str, f: &Func) -> Vec<Edit> {
                 };
                 let ops = std::iter::once((0, near)).chain(far.into_iter().map(|o| (1, o)));
                 for (tier, to) in ops {
-                    if let Some((s, t)) = operator(a, b, cmp_text(*op), cmp_text(to)) {
+                    if let Some((s, t)) = operator(a, b, op.text(), to.text()) {
                         put(tier, s, t);
                     }
                 }

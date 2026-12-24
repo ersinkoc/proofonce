@@ -6,7 +6,7 @@ use proofonce::interp::{self, Stop};
 use proofonce::smt::Smt;
 use proofonce::suggest::{apply, suggest};
 use proofonce::verify::{Verdict, verify};
-use proofonce::add::add;
+use proofonce::add::{Options, add};
 use proofonce::front;
 use std::fmt::Write;
 use std::process::Command;
@@ -293,12 +293,20 @@ fn additions(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
         if src.contains("decreases(()") {
             continue;
         }
-        let added = add(&src, &mut smt).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
+        let added = add(&src, Options { int: false, library: "proofonce" }, &mut smt).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
         if added.done.is_empty() {
             assert_eq!(added.source, src);
             continue;
         }
         done += 1;
+        // Writing `number` first and passing `--int` has to give the same.
+        let number = src.replace(": int", ": number");
+        let options = Options { int: true, library: "proofonce" };
+        let converted = add(&number, options, &mut smt).unwrap();
+        let guard = "  requires(isInt(a, b));";
+        assert!(converted.source.contains(guard), "{}", converted.source);
+        assert_eq!(converted.done[0].1[1..], added.done[0].1);
+
         let p = front::parse(&added.source).unwrap();
         assert!(verify(&p, 0, &mut smt).ok(), "{}", added.source);
         let rest: String = added.source.lines().skip(1).map(|l| format!("{l}\n")).collect();

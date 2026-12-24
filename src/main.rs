@@ -14,6 +14,7 @@ mod text;
 
 use proofonce::ast::*;
 use proofonce::front::{self, Diag};
+use proofonce::add;
 use proofonce::repair::{Edit, Repairs, repair};
 use proofonce::smt::Smt;
 use proofonce::suggest::{self, suggest};
@@ -32,6 +33,7 @@ usage: proofonce [options] <file.ts>...
   --fix        write proved fixes and missing invariants to the file; contracts stay as they are
   --no-repair  do not look for fixes or invariants
   --no-cache   ignore earlier proofs
+  --int        with add: the numbers in these files are whole, so turn `number` into `int`
   --json       print one JSON document instead of text
 
 environment:
@@ -44,6 +46,7 @@ struct Options {
     fix: bool,
     repair: bool,
     json: bool,
+    int: bool,
 }
 
 /// What happened to the proved edits for a function.
@@ -109,7 +112,7 @@ fn main() -> ExitCode {
         _ => {}
     }
     let mut files = vec![];
-    let mut opt = Options { fix: false, repair: true, json: false };
+    let mut opt = Options { fix: false, repair: true, json: false, int: false };
     let mut cache = cache_file();
     for a in args {
         match a.as_str() {
@@ -117,6 +120,7 @@ fn main() -> ExitCode {
             "--no-repair" => opt.repair = false,
             "--no-cache" => cache = None,
             "--json" => opt.json = true,
+            "--int" if adding => opt.int = true,
             _ if a.starts_with('-') => {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -178,8 +182,17 @@ fn check_path(path: &str, adding: bool, opt: &Options, smt: &mut Smt, out: &mut 
         Err(e) => return refuse(path, "", &[whole_file(format!("cannot read the file: {e}"))], opt, out),
     };
     if adding {
-        // If this fails, the check below explains what is wrong with the file.
-        if let Ok(added) = proofonce::add::add(&src, smt) {
+        let local = Path::new(path).with_file_name("proofonce.ts").is_file();
+        let library = if local { "./proofonce.ts" } else { "proofonce" };
+        let added = add::add(&src, add::Options { int: opt.int, library }, smt);
+        if let Err(diags) = &added
+            && front::parse(&src).is_ok()
+        {
+            // Otherwise the check below explains what is wrong with the file.
+            let why = diags.first().map_or("", |d| d.msg.as_str());
+            return refuse(path, &src, &[whole_file(format!("no contracts can be added: {why}"))], opt, out);
+        }
+        if let Ok(added) = added {
             if !added.done.is_empty() {
                 // An older runtime lacks functions that the new lines call.
                 let prog = front::parse(&added.source).unwrap_or_default();

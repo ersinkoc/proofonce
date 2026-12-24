@@ -196,7 +196,13 @@ impl Gen<'_> {
                 if mode != Mode::Trusted {
                     self.oblige(Fail::DivByZero, e.span, pc, &format!("(not (= {b} 0))"));
                 }
-                self.division(*op, &a, &b)
+                let r = self.division(*op, &a, &b);
+                if mode == Mode::Code {
+                    // No larger than the dividend, which is safe itself. Telling the
+                    // solver saves it from reasoning about variable divisors.
+                    self.assume(pc, &safe(&r));
+                }
+                r
             }
             Kind::Cmp(op, a, b) => {
                 let a = self.eval(a, env, pc, mode);

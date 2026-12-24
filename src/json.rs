@@ -25,6 +25,7 @@ pub fn added(a: &Added) -> Value {
     json!({
         "functions": done.collect::<Vec<_>>(),
         "left_alone": skipped.collect::<Vec<_>>(),
+        "whole_numbers_unclear": a.unclear,
     })
 }
 

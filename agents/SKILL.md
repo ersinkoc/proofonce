@@ -22,7 +22,8 @@ proofonce proves that a TypeScript function meets the contract written inside it
 |---|---|
 | `proofonce --json <file.ts>...` | Check. Start here and end here. |
 | `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched, and where several fixes behave differently none is written, so it is safe on any file. |
-| `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. |
+| `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. |
+| `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in this file are whole.** |
 
 Exit code: `0` everything with a contract is proved, `1` something is not, `2` a file could not be verified or no file had a contract. If the command is missing, tell the user how to get it: `cargo install --locked --git https://github.com/ersinkoc/proofonce`. Do not fall back to claiming that the code is correct.
 
@@ -99,6 +100,6 @@ export function sumTo(n: int): int {
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
 - Calls to contracted functions in the same file
 
-Not supported: `number`, fractions, strings, arrays, objects, recursion, `break`, `continue`. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, so ask the user first.
+Not supported: `number`, fractions, strings, arrays, objects, recursion, `break`, `continue`. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

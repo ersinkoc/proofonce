@@ -60,6 +60,7 @@ Without npm, `proofonce init src` writes the same functions to `src/proofonce.ts
 | Option | Effect |
 |---|---|
 | `--fix` | Write proved fixes, missing invariants and their import to the file. Contracts are never changed. If several different fixes are possible, none is written. |
+| `--int` | With `add`: the numbers in these files are whole, so turn `number` into `int`. |
 | `--no-repair` | Do not look for fixes or invariants. |
 | `--no-cache` | Prove everything again. |
 | `--json` | Print one JSON document instead of text. |
@@ -85,7 +86,7 @@ It warns about branches no input can reach, and about weak contracts: if a body 
 
 ### Letting proofonce write them
 
-`proofonce add` starts from functions without a contract, as long as they use `int` instead of `number`:
+`proofonce add` starts from functions without a contract:
 
 ```ts
 export function remaining(total: int, used: int): int {
@@ -109,6 +110,27 @@ export function remaining(total: int, used: int): int {
 - **Loop invariants** that the proof needs are added too.
 
 Functions that cannot be handled are left alone, with the reason.
+
+#### From `number` to `int`
+
+Most code says `number`, which may be `9.99`. Only you know whether the numbers in a file are whole, so `add` lists such functions and leaves them alone. If they are whole, say so:
+
+```sh
+proofonce add --int src/cart.ts
+```
+
+```ts
+export function lineTotal(price: int, count: int): int {
+  requires(isInt(price, count));
+  requires(isInt(price * count));
+
+  return price * count;
+}
+```
+
+- Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` in the same file.
+- `requires(isInt(...))` stops other values at the border. It is written where unverified code can call the function at that moment: when it is exported, or used by code in the file that is not verified. If you export a function later, add the line yourself. **Calls with a fraction now throw**, also from files that `add` has not seen.
+- Amounts kept as `9.99` do not fit. Keep cents instead.
 
 ### Using it with AI coding tools
 

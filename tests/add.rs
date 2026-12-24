@@ -1,13 +1,17 @@
 //! Contracts written for functions that have none.
 
-use proofonce::add::{Added, add};
+use proofonce::add::{Added, Options, add};
 use proofonce::front;
 use proofonce::smt::Smt;
 use proofonce::verify::verify;
 
 fn run(src: &str) -> Added {
+    run_with(src, false)
+}
+
+fn run_with(src: &str, int: bool) -> Added {
     let mut smt = Smt::new(None);
-    let a = add(src, &mut smt).unwrap_or_else(|d| panic!("{d:?}"));
+    let a = add(src, Options { int, library: "proofonce" }, &mut smt).unwrap_or_else(|d| panic!("{d:?}"));
     let p = front::parse(&a.source).unwrap_or_else(|d| panic!("{d:?}\n{}", a.source));
     for i in 0..p.funcs.len() {
         assert!(verify(&p, i, &mut smt).ok(), "{}", a.source);
@@ -133,7 +137,7 @@ fn writes_nothing_when_the_runtime_is_an_older_one() {
 
 #[test]
 fn says_why_a_function_is_left_alone() {
-    assert!(why("function f(a: number): int { return 1; }").contains("fractional"));
+    assert!(why("function f(a: number): int { return 1; }").contains("no trace of fractions"));
     assert!(why("function f(a: int): int { return f(a); }").contains("recursion"));
     assert!(why("function f(a: int): int { throw 1; }").contains("no condition"));
     assert!(why("function g(a: number): int { return 1; } function f(a: int): int { return g(a); }").contains("no contract"));
@@ -146,5 +150,101 @@ fn a_file_without_the_library_is_not_changed() {
     let src = "function f(a: number): number { return a; }";
     let a = run(src);
     assert_eq!(a.source, src);
-    assert!(a.skipped[0].1.contains("import `int`"));
+    assert!(a.skipped[0].1.contains("no trace of fractions"));
+    assert_eq!(a.unclear, ["f"]);
+}
+
+/// The lines written into each function with `--int`.
+fn whole(code: &str) -> Vec<(String, Vec<String>)> {
+    run_with(code, true).done
+}
+
+fn guarded(rest: &str) -> bool {
+    let code = format!("function f(a: number): number {{ return Math.max(a, 5); }}\n{rest}");
+    whole(&code).iter().find(|d| d.0 == "f").unwrap().1.contains(&"requires(isInt(a));".to_string())
+}
+
+#[test]
+fn guards_only_what_unverified_code_can_call() {
+    assert!(!guarded("function g(n: number): number { return f(n); }"));
+    assert!(!guarded(""), "nobody calls it");
+    for rest in [
+        "export { f };",
+        "export { f as other };",
+        "export default f;",
+        "class C { m(x: any) { return f(x); } }",
+        "const all = [1.5].map(f);",
+        "const alias = f;",
+        "console.log(f(1));",
+        "function g(s: string): number { return f(s.length); }",
+        "function g(n: number): number { return f(n); } const x = f(3);",
+    ] {
+        assert!(guarded(rest), "{rest}");
+    }
+    let code = "export const f = (a: number): number => { return Math.max(a, 5); };";
+    assert_eq!(whole(code)[0].1[0], "requires(isInt(a));");
+}
+
+#[test]
+fn a_guard_alone_is_a_contract_that_callers_can_use() {
+    let a = run_with("export function g(a: number, b: number): boolean { return f(a, b); }
+        function f(a: number, b: number): boolean { return a < b; }", true);
+    assert!(a.skipped.is_empty(), "{:?}", a.skipped);
+    assert_eq!(a.done.iter().map(|d| d.1.len()).collect::<Vec<_>>(), [1, 1]);
+}
+
+#[test]
+fn fractions_are_never_converted() {
+    let src = "function vat(net: number): number { return net * 1.2; }
+function part(a: number, b: number): number { return a / b; }
+function called(a: number): number { return a - 1; }
+function uses(a: number): number { return vat(a); }
+function list(a: number[]): number { return 1; }
+called(-(9.5));
+";
+    let a = run_with(src, true);
+    assert!(a.done.is_empty(), "{:?}", a.done);
+    assert_eq!(a.source, src, "and the file stays as it is");
+    let why = |f: &str| a.skipped.iter().find(|s| s.0 == f).unwrap().1.clone();
+    assert!(why("vat").contains("not 1.2"));
+    assert!(why("part").contains("fraction"));
+    assert!(why("called").contains("-9.5"));
+}
+
+#[test]
+fn guards_do_not_get_in_the_way_of_verified_callers() {
+    let a = run_with("export function least(a: number, b: number): number { return Math.min(a, b); }
+        export function pages(total: number, size: number): number {
+          return least(Math.floor(total / size), total % size); }", true);
+    let guards = a.done.iter().filter(|d| d.1[0].starts_with("requires(isInt(")).count();
+    assert_eq!((guards, a.skipped.len()), (2, 0));
+}
+
+#[test]
+fn asks_before_converting() {
+    let src = "function whole(a: number): number { return a - 1; }\nfunction vat(a: number): number { return a * 1.2; }\n";
+    let a = run(src);
+    assert_eq!((a.source.as_str(), a.unclear), (src, vec!["whole".to_string()]));
+}
+
+#[test]
+fn the_import_goes_where_it_is_allowed() {
+    let f = "function f(a: number): number { return a % 7; }\n";
+    let import = "import { type int, draft } from \"proofonce\";\n";
+    for (before, after) in [
+        ("", format!("{import}\n")),
+        ("/** About f. */\n", format!("{import}\n/** About f. */\n")),
+        ("\"use client\";\n", format!("\"use client\";\n{import}\n")),
+        ("#!/usr/bin/env node\n", format!("#!/usr/bin/env node\n{import}\n")),
+        ("// License\nimport fs from \"node:fs\";\n", format!("// License\n{import}import fs from \"node:fs\";\n")),
+    ] {
+        let got = run_with(&format!("{before}{f}"), true).source;
+        assert!(got.starts_with(&format!("{after}function f(a: int): int {{\n  draft(")), "{got}");
+    }
+}
+
+#[test]
+fn converts_locals_as_well() {
+    let a = run_with("function f(a: number): number { let x: number = a; const y: number = 2; x = y; return x; }", true);
+    assert!(a.source.contains("let x: int = a; const y: int = 2;"), "{}", a.source);
 }

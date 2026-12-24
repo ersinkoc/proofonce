@@ -17,6 +17,8 @@ pub enum Answer {
 
 /// Deterministic work limit, so that a result does not depend on machine load.
 pub const FULL: u32 = 20_000_000;
+/// For repair candidates. Few survive being run, so each gets a fair attempt.
+pub const CANDIDATE: u32 = 6_000_000;
 /// For speculative queries, where giving up early is fine.
 pub const QUICK: u32 = 1_000_000;
 /// Safety net on top of the deterministic limit.

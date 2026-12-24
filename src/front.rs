@@ -554,9 +554,18 @@ impl Lower<'_> {
 
     /// Opens a scope for these statements, knowing what they will declare.
     fn open<'s, 'a: 's>(&mut self, stmts: impl IntoIterator<Item = &'s js::Statement<'a>>) -> Res<()> {
+        self.hoist(stmts.into_iter().filter_map(|s| match s {
+            js::Statement::VariableDeclaration(v) => Some(&**v),
+            _ => None,
+        }))
+    }
+
+    fn hoist<'s, 'a: 's>(
+        &mut self,
+        declarations: impl IntoIterator<Item = &'s js::VariableDeclaration<'a>>,
+    ) -> Res<()> {
         let mut scope = Scope::new();
-        for s in stmts {
-            let js::Statement::VariableDeclaration(v) = s else { continue };
+        for v in declarations {
             for d in &v.declarations {
                 for id in d.id.get_binding_identifiers() {
                     let name = id.name.as_str();
@@ -608,11 +617,11 @@ impl Lower<'_> {
             js::Statement::VariableDeclaration(v) => self.declare(v, out)?,
             js::Statement::ExpressionStatement(e) => self.expr_stmt(&e.expression, out)?,
             js::Statement::WhileStatement(w) => out.push(self.while_loop(w)?),
+            js::Statement::ForStatement(f) => out.push(self.for_loop(f)?),
             js::Statement::DoWhileStatement(_)
-            | js::Statement::ForStatement(_)
             | js::Statement::ForInStatement(_)
             | js::Statement::ForOfStatement(_) => {
-                return err(s.span(), "only `while` loops are supported so far");
+                return err(s.span(), "only `while` and `for (...; ...; ...)` loops are supported so far");
             }
             _ => return err(s.span(), "this statement is outside the verified subset"),
         }
@@ -621,8 +630,112 @@ impl Lower<'_> {
 
     fn while_loop(&mut self, w: &js::WhileStatement) -> Res<Stmt> {
         let cond = self.typed(&w.test, Ty::Bool)?;
-        let js::Statement::BlockStatement(b) = &w.body else {
-            return err(w.span, "the loop body needs braces");
+        let (invariants, decreases, body) = self.loop_body(&w.body)?;
+        let Some(decreases) = decreases else {
+            return err(
+                Span::new(w.span.start, w.test.span().end + 1),
+                format!("the loop needs {DECREASES}"),
+            );
+        };
+        Ok(Stmt::While(Box::new(While { cond, invariants, decreases, body, span: w.span })))
+    }
+
+    /// Becomes a `while` loop. For a plain counter the range and `decreases` are
+    /// filled in. They are proved like hand-written ones, so a mistake in
+    /// recognising counters could not make a proof wrong.
+    fn for_loop(&mut self, f: &js::ForStatement) -> Res<Stmt> {
+        let mut out = vec![];
+        match &f.init {
+            None => self.hoist([])?,
+            Some(js::ForStatementInit::VariableDeclaration(v)) => {
+                self.hoist([&**v])?;
+                self.declare(v, &mut out)?;
+            }
+            Some(init) => return err(init.span(), "declare the loop variable with `let` here"),
+        }
+        let head = Span::new(f.span.start, f.body.span().start);
+        let cond = match &f.test {
+            Some(c) => self.typed(c, Ty::Bool)?,
+            None => Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: Span::new(head.end, head.end) },
+        };
+        let (written, mut decreases, mut body) = self.loop_body(&f.body)?;
+        let mut update = vec![];
+        if let Some(u) = &f.update {
+            self.expr_stmt(u, &mut update)?;
+        }
+        self.scopes.pop();
+
+        let mut invariants = vec![];
+        match self.counter(&cond, &update, &body) {
+            Ok(c) => {
+                let i = Expr { kind: Kind::Var(c.var), ty: Ty::Int, span: Span::new(head.end, head.end) };
+                // Not a valid name in the source, so nothing can refer to it.
+                let start = self.vars.len();
+                self.vars.push(Var { name: format!("{} at the start", self.vars[c.var].name), ty: Ty::Int });
+                self.mutable.push(false);
+                out.push(Stmt::Set(start, i));
+                invariants.extend(c.range(start, cond.span));
+                decreases.get_or_insert_with(|| c.measure(cond.span));
+            }
+            Err(why) if decreases.is_none() => {
+                return err(head, format!("{why}, so the loop needs {DECREASES}"));
+            }
+            Err(_) => {}
+        }
+        invariants.extend(written);
+        body.extend(update);
+        let decreases = decreases.expect("written, or inferred above");
+        out.push(Stmt::While(Box::new(While { cond, invariants, decreases, body, span: f.span })));
+        Ok(Stmt::Block(out))
+    }
+
+    /// Recognises `i < bound; i++` and its variants, or says what is in the way.
+    fn counter(&self, cond: &Expr, update: &[Stmt], body: &[Stmt]) -> Result<Counter, String> {
+        let is = |e: &Expr, v: VarId| matches!(e.kind, Kind::Var(w) if w == v);
+        let one = |e: &Expr| matches!(e.kind, Kind::Int(1));
+        let step = match update {
+            [Stmt::Set(v, Expr { kind: Kind::Arith(op, a, b), .. })] => match op {
+                Arith::Add if (is(a, *v) && one(b)) || (one(a) && is(b, *v)) => Some((*v, true)),
+                Arith::Sub if is(a, *v) && one(b) => Some((*v, false)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((var, up)) = step else {
+            return Err("this does not count with `i++` or `i--`".into());
+        };
+        let name = &self.vars[var].name;
+        let (op, bound) = match &cond.kind {
+            Kind::Cmp(op, a, b) if is(a, var) => (*op, b),
+            Kind::Cmp(op, a, b) if is(b, var) => (op.flip(), a),
+            _ => return Err(format!("the condition does not compare `{name}` with a bound")),
+        };
+        if !matches!((op, up), (Cmp::Lt | Cmp::Le, true) | (Cmp::Gt | Cmp::Ge, false)) {
+            return Err(format!("`{name}` does not count towards its bound"));
+        }
+        let mut changed = vec![];
+        assigned(body, &mut changed);
+        if changed.contains(&var) {
+            return Err(format!("the loop body changes `{name}`"));
+        }
+        let mut problem = None;
+        bound.walk(&mut |e| match e.kind {
+            Kind::Var(v) if v == var || changed.contains(&v) => {
+                problem = Some(format!("the bound depends on `{}`, which changes", self.vars[v].name));
+            }
+            Kind::Call(..) => problem = Some("the bound calls a function".into()),
+            _ => {}
+        });
+        match problem {
+            Some(p) => Err(p),
+            None => Ok(Counter { var, op, bound: (**bound).clone() }),
+        }
+    }
+
+    /// Annotations at the start of a loop body, and the rest of it.
+    fn loop_body(&mut self, s: &js::Statement) -> Res<(Vec<Expr>, Option<Expr>, Vec<Stmt>)> {
+        let js::Statement::BlockStatement(b) = s else {
+            return err(s.span(), "the loop body needs braces");
         };
         self.open(&b.body)?;
         let (mut invariants, mut decreases) = (vec![], None);
@@ -643,13 +756,7 @@ impl Lower<'_> {
             self.stmt(s, &mut body)?;
         }
         self.scopes.pop();
-        let Some(decreases) = decreases else {
-            return err(
-                Span::new(w.span.start, w.test.span().end + 1),
-                "the loop needs `decreases(() => ...)`: a number that shrinks until the loop ends",
-            );
-        };
-        Ok(Stmt::While(Box::new(While { cond, invariants, decreases, body, span: w.span })))
+        Ok((invariants, decreases, body))
     }
 
     /// The single argument `() => expression` of an annotation.
@@ -988,6 +1095,49 @@ impl Lower<'_> {
             _ => return err(c.span, format!("`Math.{name}` is not supported")),
         };
         Ok(Expr { kind, ty: Ty::Int, span: c.span })
+    }
+}
+
+const DECREASES: &str = "`decreases(() => ...)`: a number that shrinks until the loop ends";
+
+/// A loop variable that moves by one towards a bound the loop does not change.
+struct Counter {
+    var: VarId,
+    /// How the condition compares the variable (on the left) with the bound.
+    op: Cmp,
+    bound: Expr,
+}
+
+impl Counter {
+    /// The values the variable can have when the condition is evaluated: from
+    /// its start up to the first value that ends the loop. It may start beyond
+    /// that value, and then never moves.
+    fn range(&self, start: VarId, span: Span) -> [Expr; 2] {
+        let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span });
+        let cmp = |op, a, b| Expr { kind: Kind::Cmp(op, a, b), ty: Ty::Bool, span };
+        let i = || int(Kind::Var(self.var));
+        let start = || int(Kind::Var(start));
+        let bound = Box::new(self.bound.clone());
+        let last = match self.op {
+            Cmp::Le => int(Kind::Arith(Arith::Add, bound, int(Kind::Int(1)))),
+            Cmp::Ge => int(Kind::Arith(Arith::Sub, bound, int(Kind::Int(1)))),
+            _ => bound,
+        };
+        let (from, to) =
+            if matches!(self.op, Cmp::Lt | Cmp::Le) { (Cmp::Ge, Cmp::Le) } else { (Cmp::Le, Cmp::Ge) };
+        let within = Kind::Or(
+            Box::new(cmp(to, i(), last)),
+            Box::new(cmp(Cmp::Eq, i(), start())),
+        );
+        [cmp(from, i(), start()), Expr { kind: within, ty: Ty::Bool, span }]
+    }
+
+    /// The distance to the bound.
+    fn measure(&self, span: Span) -> Expr {
+        let i = Box::new(Expr { kind: Kind::Var(self.var), ty: Ty::Int, span });
+        let bound = Box::new(self.bound.clone());
+        let (a, b) = if matches!(self.op, Cmp::Lt | Cmp::Le) { (bound, i) } else { (i, bound) };
+        Expr { kind: Kind::Arith(Arith::Sub, a, b), ty: Ty::Int, span }
     }
 }
 

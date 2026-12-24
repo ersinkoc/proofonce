@@ -1,7 +1,7 @@
 //! Random programs. "Proved" must survive execution, and execution must agree
 //! with a real JavaScript engine.
 
-use proofonce::ast::{Program, Stmt, Ty};
+use proofonce::ast::{Fail, Program, Stmt, Ty};
 use proofonce::interp::{self, Stop};
 use proofonce::smt::Smt;
 use proofonce::verify::{Verdict, verify};
@@ -123,6 +123,42 @@ fn looping(r: &mut Rng, name: &str) -> String {
     )
 }
 
+/// A plain counter without `decreases`, in either direction.
+fn counting(r: &mut Rng, name: &str) -> String {
+    let vars = ["a", "b", "x", "i"];
+    let (from, to) = (r.pick(&["0", "1", "a", "b", "-3"]), r.pick(&["b", "b", "b - a", "Math.max(a, b)", "9"]));
+    let header = match r.below(5) {
+        0 => format!("let i = {from}; i < {to}; i++"),
+        1 => format!("let i = {from}; i <= {to}; i++"),
+        2 => format!("let i = {from}; {to} > i; i += 1"),
+        3 => format!("let i = {to}; i > {from}; i--"),
+        _ => format!("let i = {to}; i >= {from}; i--"),
+    };
+    let update = match r.below(6) {
+        0 => "x += 1;".to_string(),
+        1 => "x = Math.max(x, i);".to_string(),
+        2 => format!("if ({}) x++;", cond(r, &vars, 1)),
+        3 => format!("if ({}) return {};", cond(r, &vars, 1), int(r, &vars, 1)),
+        4 => "x = i;".to_string(),
+        _ => format!("x = {};", int(r, &vars, 1)),
+    };
+    let inv = r.pick(&["true", "x >= 0", "x >= a", "x <= 2000", "x >= -200 && x <= 200", "x === i", "i >= 0", "i <= b"]);
+    let ens = r.pick(&["r >= 0", "r >= a", "r <= b", "r <= 5000", "true", "r >= -200 && r <= 200"]);
+    format!(
+        "export function {name}(a: int, b: int): int {{
+  requires(Math.abs(a) <= 100 && b >= 0 && b <= 60);
+  ensures(r => {ens});
+  let x = {};
+  for ({header}) {{
+    invariant(() => {inv});
+    {update}
+  }}
+  return x;
+}}\n",
+        r.pick(&["0", "a", "Math.abs(a)", "b"]),
+    )
+}
+
 /// Drops the invariants, so that wrong ones do not hide what the loop computes.
 fn strip(stmts: &mut [Stmt]) {
     for s in stmts {
@@ -154,6 +190,11 @@ fn soundness(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
         let p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
         // `verify` itself panics if a counterexample does not replay.
         let report = verify(&p, 0, &mut smt);
+        // Inferred annotations must always hold. Hand-written measures go wrong here.
+        if !src.contains("decreases(") {
+            let inferred = [Fail::DecreasesNegative, Fail::DecreasesStep];
+            assert!(!report.problems.iter().any(|p| inferred.contains(&p.fail)), "{src}\n{report:?}");
+        }
         let failing = interp::samples(&p, 0, 2000)
             .into_iter()
             .find(|a| matches!(interp::run(&p, 0, a, 1000), Err(Stop::Fail(..))));
@@ -197,6 +238,15 @@ fn loop_proofs_survive_execution_2() {
     soundness(66, 150, looping);
 }
 
+#[test]
+fn counter_proofs_survive_execution_1() {
+    soundness(7, 150, counting);
+}
+#[test]
+fn counter_proofs_survive_execution_2() {
+    soundness(88, 150, counting);
+}
+
 /// The function's result with its postcondition ignored.
 fn value(p: &Program, i: usize, args: &[i128]) -> Option<i128> {
     interp::run(p, i, args, 1000).ok()
@@ -211,6 +261,7 @@ fn interpreter_agrees_with_node() {
     }
     for i in 300..450 {
         src += &looping(&mut r, &format!("f{i}"));
+        src += &counting(&mut r, &format!("f{}", i + 150));
     }
     let mut p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}"));
     for f in &mut p.funcs {
@@ -230,7 +281,7 @@ fn interpreter_agrees_with_node() {
     }
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     let file = dir.join("node-diff.mts");
-    let fns: Vec<_> = (0..p.funcs.len()).map(|i| format!("f{i}")).collect();
+    let fns: Vec<_> = p.funcs.iter().map(|f| f.name.clone()).collect();
     let driver = format!(
         "{src}\nconst fs = [{}];\nconsole.log([{calls}].map(([i, a, b]) => String(fs[i](a, b))).join(\"\\n\"));\n",
         fns.join(",")
@@ -245,7 +296,7 @@ fn interpreter_agrees_with_node() {
     let loops = want.iter().filter(|w| w.0 >= 300).count();
     assert!(want.len() - loops > 10_000 && loops > 5_000, "only {} comparisons, {loops} with loops", want.len());
     for ((i, args, v), g) in want.iter().zip(got) {
-        assert_eq!(&v.to_string(), g, "f{i}{args:?}");
+        assert_eq!(&v.to_string(), g, "{}{args:?}", fns[*i]);
     }
     println!("{} calls agree, {loops} with loops", want.len());
 }

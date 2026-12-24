@@ -80,7 +80,7 @@ It warns about branches no input can reach, and about weak contracts: if a body 
 
 ### Loops
 
-A loop can run any number of times, so proofonce proves one arbitrary iteration instead. You say what stays true between iterations and which number shrinks. Both go first in the loop body, and `decreases` is mandatory: a loop that never ends would "prove" anything.
+A loop can run any number of times, so proofonce proves one arbitrary iteration instead. You say what stays true between iterations and which number shrinks. Both go first in the loop body. `decreases` cannot be left out unless the loop is a plain counter: a loop that never ends would "prove" anything.
 
 ```ts
 export function sumTo(n: int): int {
@@ -88,16 +88,24 @@ export function sumTo(n: int): int {
   ensures(r => 2 * r === n * (n + 1));
 
   let total = 0;
-  let i = 0;
-  while (i < n) {
-    invariant(() => i >= 0 && i <= n);
-    invariant(() => 2 * total === i * (i + 1));
-    decreases(() => n - i);
-
-    i += 1;
+  for (let i = 1; i <= n; i++) {
+    invariant(() => 2 * total === i * (i - 1));
     total += i;
   }
   return total;
+}
+```
+
+Only the interesting fact is written down. For a plain counter, proofonce works out the range of `i` and the end of the loop by itself, and proves both. A plain counter moves by one towards its bound, and the loop body changes neither the counter nor the bound. Every other loop says it all:
+
+```ts
+while (y !== 0) {
+  invariant(() => x >= 0 && y >= 0);
+  decreases(() => y);
+
+  const t = x % y;
+  x = y;
+  y = t;
 }
 ```
 
@@ -120,12 +128,12 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 - Top-level `function` declarations and `const f = (...) => { ... }`
 - `int` and `boolean` parameters, results and locals
-- `let`, `const`, assignment, `if`, `while`, `return`, `throw`
+- `let`, `const`, assignment, `if`, `while`, `for (...; ...; ...)`, `return`, `throw`
 - `+ - * %`, comparisons, `&& || !`, `?:`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
 - Calls to other contracted functions in the same file
 
-Not yet: `for`, `break` and `continue`, arrays, objects, strings, fractions, recursion, and calls across files.
+Not yet: `break` and `continue`, `for...of`, arrays, objects, strings, fractions, recursion, and calls across files.
 
 ## What "proved" rests on
 

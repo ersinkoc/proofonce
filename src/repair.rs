@@ -183,7 +183,8 @@ fn body_edits(src: &str, f: &Func) -> Vec<Edit> {
                     put(0, e.span, to.to_string());
                 }
             }
-            Kind::Var(v) => {
+            // Zero-width spans mark expressions that are not in the source.
+            Kind::Var(v) if e.span.start < e.span.end => {
                 for (i, w) in f.vars.iter().enumerate() {
                     if i != *v && w.ty == e.ty {
                         put(1, e.span, w.name.clone());

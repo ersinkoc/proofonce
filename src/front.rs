@@ -265,11 +265,15 @@ fn top_level<'b, 'a>(
     Ok(())
 }
 
+/// Name of the npm package, imported without a path.
+const PACKAGE: &str = "proofonce";
+
 fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
     let from = d.source.value.as_str();
     let relative = from.starts_with("./") || from.starts_with("../");
     let file = from.rsplit('/').next().unwrap_or_default();
-    if !relative || !matches!(file, "proofonce" | "proofonce.ts" | "proofonce.js") {
+    let copy = relative && matches!(file, "proofonce" | "proofonce.ts" | "proofonce.js");
+    if from != PACKAGE && !copy {
         return Ok(());
     }
     // Any other spelling may load a different file than the one that is checked.
@@ -278,7 +282,7 @@ fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
         !matches!(s, "" | "." | "..")
             && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     };
-    if file != "proofonce.ts" || !folders.into_iter().all(plain) {
+    if copy && (file != "proofonce.ts" || !folders.into_iter().all(plain)) {
         return err(d.source.span, "import the runtime by its plain path, ending in `/proofonce.ts`");
     }
     library.files.push((from.to_string(), d.source.span));
@@ -288,7 +292,7 @@ fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
         };
         let name = s.imported.name().to_string();
         if !LIBRARY.contains(&name.as_str()) {
-            return err(s.span, format!("proofonce.ts has no `{name}`"));
+            return err(s.span, format!("proofonce has no `{name}`"));
         }
         if name != s.local.name.as_str() {
             return err(s.local.span, format!("`{name}` cannot be imported under another name"));
@@ -299,25 +303,83 @@ fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
     Ok(())
 }
 
-/// The runtime file that proofs are about.
+/// The runtime that proofs are about, as a source file and as the npm package.
 pub const RUNTIME: &str = include_str!("../runtime/proofonce.ts");
+const PACKAGE_JSON: &str = include_str!("../runtime/package.json");
+const PACKAGE_FILES: [(&str, &str); 2] = [
+    ("proofonce.js", include_str!("../runtime/proofonce.js")),
+    ("proofonce.d.ts", include_str!("../runtime/proofonce.d.ts")),
+];
 
 /// A file that merely has the right name could define `idiv` differently, so the
 /// imported file must be the one this verifier was built with.
 pub fn check_runtime(prog: &Program, file: &Path) -> Vec<Diag> {
-    let lines = |s: &str| s.lines().map(str::to_string).collect::<Vec<_>>();
+    // Node resolves imports from the real location of a file, not from a link.
+    let file = &std::fs::canonicalize(file).unwrap_or(file.to_path_buf());
     prog.runtime
         .iter()
         .filter_map(|(from, span)| {
-            let path = file.parent()?.join(from);
-            let msg = match std::fs::read_to_string(&path) {
-                Ok(text) if lines(&text) == lines(RUNTIME) => return None,
-                Ok(_) => "this file differs from the runtime of this verifier; rewrite it with `proofonce init`".into(),
-                Err(e) => format!("cannot read {}: {e}", path.display()),
-            };
-            Some(Diag { span: *span, msg })
+            let checked = if from == PACKAGE { check_package(file) } else { check_copy(file, from) };
+            checked.err().map(|msg| Diag { span: *span, msg })
         })
         .collect()
+}
+
+fn check_copy(file: &Path, from: &str) -> Result<(), String> {
+    let path = file.parent().unwrap_or(Path::new("")).join(from);
+    if same_lines(&read(&path)?, RUNTIME) {
+        return Ok(());
+    }
+    Err("this file differs from the runtime of this verifier; rewrite it with `proofonce init`".into())
+}
+
+/// Finds the installed package the way Node does: in the nearest `node_modules`,
+/// unless the project itself has the package's name.
+fn check_package(file: &Path) -> Result<(), String> {
+    let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap_or_default();
+    let ours = json(PACKAGE_JSON);
+    let install = format!("`npm install {PACKAGE}@{}`", ours["version"].as_str().unwrap_or_default());
+    let folders = || file.ancestors().skip(1);
+    // `require` also takes a single file of that name. Stopping there makes the
+    // checks below fail, which is right: it is not the package.
+    let found = |d: &Path| d.exists() || ["js", "json", "node"].iter().any(|e| d.with_extension(e).exists());
+    let itself = folders().find(|d| d.join("package.json").is_file()).filter(|d| {
+        let project = json(&read(&d.join("package.json")).unwrap_or_default());
+        project["name"] == PACKAGE && !project["exports"].is_null()
+    });
+    let dir = itself
+        .map(Path::to_path_buf)
+        .or_else(|| folders().map(|d| d.join("node_modules").join(PACKAGE)).find(|d| found(d)))
+        .ok_or_else(|| format!("the package is not installed; run {install}"))?;
+    let mut theirs = json(&read(&dir.join("package.json"))?);
+    // Many fields can redirect an import, some for bundlers only, so all of them
+    // must match. Old versions of npm add notes of their own, marked with `_`.
+    if let Some(fields) = theirs.as_object_mut() {
+        fields.retain(|name, _| !name.starts_with('_'));
+    }
+    let mut same = theirs == ours;
+    for (name, text) in PACKAGE_FILES {
+        same &= same_lines(&read(&dir.join(name))?, text);
+    }
+    if same {
+        return Ok(());
+    }
+    Err(format!("{} differs from the runtime of this verifier; run {install}", plain(&dir)))
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", plain(path)))
+}
+
+/// Without the `\\?\` that Windows puts in front of canonical paths.
+fn plain(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
+/// Ignores the kind of line break, which Git may have changed.
+fn same_lines(a: &str, b: &str) -> bool {
+    a.lines().eq(b.lines())
 }
 
 fn function<'b, 'a>(f: &'b js::Function<'a>, raws: &mut Vec<Raw<'b, 'a>>) {
@@ -411,7 +473,7 @@ fn ty(t: &js::TSType, imports: &HashSet<String>) -> Res<Ty> {
                 if imports.contains("int") {
                     Ok(Ty::Int)
                 } else {
-                    err(id.span, "`int` is not imported: `import { type int } from \"./proofonce.ts\"`")
+                    err(id.span, "`int` is not imported: `import { type int } from \"proofonce\"`")
                 }
             }
             _ => err(r.span, "supported types: `int`, `boolean`"),
@@ -885,7 +947,7 @@ impl Lower<'_> {
     fn imported(&self, callee: &js::Expression) -> Res<()> {
         match callee {
             js::Expression::Identifier(id) if !self.imports.contains(id.name.as_str()) => {
-                err(id.span, format!("`{}` is not imported from proofonce.ts", id.name))
+                err(id.span, format!("`{}` is not imported from proofonce", id.name))
             }
             _ => Ok(()),
         }

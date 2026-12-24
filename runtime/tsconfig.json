@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "declaration": true,
+    "module": "nodenext",
+    "target": "es2022",
+    "newLine": "lf",
+    "types": []
+  },
+  "files": ["proofonce.ts"]
+}

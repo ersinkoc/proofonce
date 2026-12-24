@@ -1,0 +1,24 @@
+{
+  "name": "proofonce",
+  "version": "0.1.0",
+  "description": "Contracts for TypeScript functions that the proofonce verifier proves ahead of time",
+  "keywords": ["typescript", "contracts", "design-by-contract", "formal-verification", "proof"],
+  "homepage": "https://github.com/ersinkoc/proofonce#readme",
+  "bugs": "https://github.com/ersinkoc/proofonce/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ersinkoc/proofonce.git",
+    "directory": "runtime"
+  },
+  "license": "MIT",
+  "author": "Ersin KOÇ",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./proofonce.d.ts",
+      "default": "./proofonce.js"
+    }
+  },
+  "files": ["proofonce.js", "proofonce.d.ts"],
+  "sideEffects": false
+}

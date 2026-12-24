@@ -1,0 +1,98 @@
+---
+name: proofonce
+description: Prove TypeScript functions against contracts with the proofonce command instead of writing unit tests. Use when a file imports from "proofonce" or "./proofonce.ts", when code contains requires, ensures, draft, invariant or decreases calls, when the user asks to prove, verify or add contracts to a function, and before saying that a function with a contract works.
+---
+<!-- proofonce:start -->
+
+# proofonce
+
+proofonce proves that a TypeScript function meets the contract written inside it, for every input the contract allows. You change code, it tells you whether the promise still holds.
+
+## Rules
+
+1. **Never make a proof pass by changing what is promised.** Do not delete or loosen an `ensures`, narrow a `requires`, or remove an `assert` or a whole contract, unless the user asked for that. It turns a failing check into a false assurance.
+2. **Never rename `draft` to `ensures` yourself.** A draft describes what the code does now, which may be the bug. Show it to the user and let them decide.
+3. **If the contract looks wrong, ask.** Show the function, the promise and the counterexample.
+4. **Only `proved` is proved.** Report `not_proved` and `undecided` as they are, and say what the contract promises. A proof is worth as much as its contract.
+5. **Leave the library alone.** Do not edit `proofonce.ts` or `node_modules/proofonce`, and do not get around the checker with `any`.
+
+## Commands
+
+| Command | Use |
+|---|---|
+| `proofonce --json <file.ts>...` | Check. Start here and end here. |
+| `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched. |
+| `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. |
+
+Exit code: `0` everything proved, `1` something is not proved, `2` the file could not be verified. If the command is missing, tell the user how to get it: `cargo install --locked --git https://github.com/ersinkoc/proofonce`. Do not fall back to claiming that the code is correct.
+
+## Workflow
+
+1. Run `proofonce --json <file>`.
+2. Look at `files[].functions[]`, and act on `status`:
+
+| `status` | Meaning | What to do |
+|---|---|---|
+| `proved` | Holds for every allowed input | Look at the hints below, then go on |
+| `refuted` | A real failure was executed | Fix the body, using `problems[].evidence.arguments` |
+| `not_proved` | No failure was seen, but no proof either | See `not_ruled_out` below |
+| `contradictory_requires` | No input is allowed at all | Ask the user which condition is wrong |
+
+3. Run it again after every change, until the exit code is 0.
+4. Then run the project's own type check. proofonce expects code that passes `tsc --strict`.
+
+### Evidence
+
+- **`counterexample`:** these arguments make the function fail, and `returned` is what it gave back. Work out why before editing.
+- **`not_ruled_out`:** the solver only knows what the invariants and the contracts of called functions say, and those allow `loop_state`. The code may well be right. Add an `invariant`, or strengthen the `ensures` of the called function if its body supports it. That is allowed: it promises more, not less.
+- **`undecided`:** too hard for the solver. Try smaller steps: name an intermediate value, add an `assert`, or split the function.
+
+### Suggestions in the output
+
+- `fixes.body` holds edits that pass the full proof. If `contract_does_not_say_which` is true, they behave differently from each other. Ask the user which one is meant.
+- `fixes.narrower_requires` moves the problem to the callers. Do not apply it without asking.
+- `missing_invariants` can be added as they are; `--fix` does it.
+
+### Hints on proved functions
+
+- `unconfirmed_drafts`: list them for the user and ask.
+- `also_satisfied_by`: the contract is so weak that this body would pass too. Mention it.
+- `says_nothing_about_result`: only the absence of failures is proved.
+- `only_holds_once_proved`: the proof relies on functions that are not proved yet.
+
+## Writing contracts
+
+```ts
+import { type int, requires, ensures, invariant, decreases, idiv } from "proofonce";
+
+export function sumTo(n: int): int {
+  requires(n >= 0 && n <= 1_000_000);
+  ensures(r => 2 * r === n * (n + 1));
+
+  let total = 0;
+  for (let i = 1; i <= n; i++) {
+    invariant(() => 2 * total === i * (i - 1));
+    total += i;
+  }
+  return total;
+}
+```
+
+- `requires` and `ensures` come first in the function. `requires` also runs, so breaking it throws.
+- `invariant` and `decreases` come first in the loop body and take `() => ...`. An invariant holds before the first iteration, after each one, and when the loop ends.
+- A `for` loop that counts by one needs no `decreases` and no range for its counter. Every other loop needs `decreases`: a number that shrinks and never drops below zero.
+- An exported function can be called with `0.5`, because `int` is only an alias of `number`. `requires(isInt(x))` guards against that; suggest it for functions that unverified code calls.
+- Say what the result means, not how it is computed. `ensures(r => r * size >= items)` is a promise; repeating the body is not.
+- Take limits from the user or from the code. Do not invent `n <= 1_000_000` just to get rid of an overflow; ask what the real limit is.
+
+## What can be verified
+
+- Top-level functions and `const f = (...) => { ... }`, with `int` and `boolean` for parameters, results and locals
+- `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `return`, `throw` (which must be unreachable)
+- `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
+- `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
+- Calls to contracted functions in the same file
+
+Not supported: `number`, fractions, strings, arrays, objects, recursion, `break`, `continue`. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, so ask the user first.
+
+<!-- proofonce:end -->

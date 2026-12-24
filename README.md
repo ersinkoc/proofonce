@@ -62,6 +62,7 @@ Without npm, `proofonce init src` writes the same functions to `src/proofonce.ts
 | `--fix` | Write proved fixes, missing invariants and their import to the file. Contracts are never changed. If several different fixes are possible, none is written. |
 | `--no-repair` | Do not look for fixes or invariants. |
 | `--no-cache` | Prove everything again. |
+| `--json` | Print one JSON document instead of text. |
 
 Exit codes: `0` everything proved, `1` something is not proved, `2` a file could not be verified.
 
@@ -108,6 +109,18 @@ export function remaining(total: int, used: int): int {
 - **Loop invariants** that the proof needs are added too.
 
 Functions that cannot be handled are left alone, with the reason.
+
+### Using it with AI coding tools
+
+```sh
+proofonce agents    # in the root of your project
+```
+
+This writes a [skill](agents/SKILL.md) for Claude Code to `.claude/skills/proofonce/` and adds a [section](agents/AGENTS.md) to `AGENTS.md`, which many other tools read. Run it again after an update; it only touches what it wrote itself.
+
+The instructions exist mostly for one reason: the shortest way to a passing proof is to weaken the contract. They tell the tool not to do that, not to confirm a `draft` on its own, and to ask when the contract looks wrong. They are instructions, not a guarantee, so review changes to `requires` and `ensures` yourself.
+
+`--json` prints the same results as one JSON document, with the arguments of every counterexample, proved fixes and missing invariants.
 
 ### Loops
 
@@ -205,6 +218,8 @@ cargo test    # needs Node 23.6 or newer on the PATH
 | [`src/verify.rs`](src/verify.rs) | Combines the answers into a verdict |
 | [`src/add.rs`](src/add.rs), [`src/needs.rs`](src/needs.rs) | Write contracts for functions that have none |
 | [`src/suggest.rs`](src/suggest.rs) | Finds missing loop invariants |
+| [`src/text.rs`](src/text.rs), [`src/json.rs`](src/json.rs) | Output for people and for programs |
+| [`agents/`](agents) | Instructions for AI coding tools |
 | [`src/repair.rs`](src/repair.rs) | Finds edits and proves them |
 
 ## License

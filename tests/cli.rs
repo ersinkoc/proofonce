@@ -1,0 +1,169 @@
+//! The command as programs and coding agents see it.
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn folder(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("proofonce.ts"), proofonce::front::RUNTIME).unwrap();
+    dir
+}
+
+fn run(dir: &Path, args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_proofonce")).args(args).current_dir(dir).output().unwrap();
+    (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+}
+
+/// Checks `code` with `--json` and returns the entry of the file.
+fn check(name: &str, args: &[&str], code: &str) -> (Value, PathBuf) {
+    let dir = folder(name);
+    let imports = "type int, requires, ensures, draft, invariant, decreases, idiv";
+    std::fs::write(dir.join("a.ts"), format!("import {{ {imports} }} from \"./proofonce.ts\";\n{code}")).unwrap();
+    let args: Vec<&str> = args.iter().copied().chain(["--json", "--no-cache", "a.ts"]).collect();
+    let (exit, text) = run(&dir, &args);
+    let mut all: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    assert_eq!(all["schema"], 1);
+    assert_eq!(all["exit_code"], exit);
+    let file = all["files"][0].take();
+    assert_eq!(file["status"], ["proved", "not_proved", "error"][exit as usize]);
+    (file, dir)
+}
+
+#[test]
+fn a_counterexample_has_arguments_and_result() {
+    let (file, _) = check("refuted", &[], "function f(n: int, up: boolean): int {
+  requires(n >= 0 && n < 9);
+  ensures(r => r >= n);
+  return up ? n : n - 1;
+}");
+    let f = &file["functions"][0];
+    assert_eq!((&f["name"], &f["line"], &f["status"]), (&json!("f"), &json!(2), &json!("refuted")));
+    let p = &f["problems"][0];
+    assert_eq!((&p["kind"], &p["line"], &p["column"]), (&json!("ensures"), &json!(5), &json!(10)));
+    let e = &p["evidence"];
+    assert_eq!(e["type"], "counterexample");
+    assert_eq!(e["arguments"]["up"], false);
+    assert_eq!(e["returned"].as_i64().unwrap(), e["arguments"]["n"].as_i64().unwrap() - 1);
+    assert!(!f["fixes"]["body"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_missing_invariant_is_not_a_counterexample() {
+    let code = "function f(n: int): int {
+  requires(n >= 0);
+  ensures(r => r <= n);
+  let c = 0;
+  for (let i = 0; i < n; i++) {
+    if (i % 2 === 0) c++;
+  }
+  return c;
+}";
+    let (file, _) = check("suspect", &[], code);
+    let f = &file["functions"][0];
+    assert_eq!(f["status"], "not_proved");
+    let e = &f["problems"][0]["evidence"];
+    assert_eq!((&e["type"], &e["runs_fine_with_these_arguments"]), (&json!("not_ruled_out"), &json!(true)));
+    assert!(e["loop_state"]["c"].is_i64());
+    assert_eq!(f["missing_invariants"], json!([{ "line": 6, "column": 32, "insert": "invariant(() => c <= i);" }]));
+
+    let (file, dir) = check("suspect-fix", &["--fix"], code);
+    assert_eq!((&file["status"], &file["functions"][0]["fix_applied"]), (&json!("proved"), &json!(true)));
+    assert!(std::fs::read_to_string(dir.join("a.ts")).unwrap().contains("invariant(() => c <= i);"));
+}
+
+#[test]
+fn hints_on_proved_functions() {
+    let (file, _) = check("hints", &[], "function f(a: int): int { requires(a > 0); ensures(r => r >= 0); draft(r => r > 0); if (a < 0) { return 1; } return a; }
+function g(a: int): int { requires(a > 0); return a; }
+function h(a: int): int { return a; }");
+    let (f, g) = (&file["functions"][0], &file["functions"][1]);
+    assert_eq!(f["status"], "proved");
+    assert_eq!(f["unconfirmed_drafts"], json!(["r > 0"]));
+    assert_eq!(f["also_satisfied_by"], json!(["return 0"]));
+    assert_eq!(f["unreachable_lines"], json!([2]));
+    assert_eq!(g["says_nothing_about_result"], true);
+    assert_eq!(file["not_checked"], json!(["h"]));
+}
+
+#[test]
+fn other_statuses() {
+    let (file, _) = check("contradiction", &[], "function f(a: int): int { requires(a > 0 && a < 0); return a; }");
+    assert_eq!(file["functions"][0]["status"], "contradictory_requires");
+    let (file, _) = check("relies", &[], "function g(a: int): int { ensures(r => r > a); return a; }
+function f(a: int): int { ensures(r => r > a); return g(a); }");
+    assert_eq!(file["functions"][1]["status"], "proved");
+    assert_eq!(file["functions"][1]["only_holds_once_proved"], json!(["g"]));
+}
+
+#[test]
+fn errors_have_a_place_unless_they_concern_the_file() {
+    let (file, _) = check("subset", &[], "function f(a: number): int { requires(true); return 1; }");
+    assert_eq!((&file["errors"][0]["line"], &file["errors"][0]["column"]), (&json!(2), &json!(15)));
+    let (file, _) = check("empty", &[], "");
+    assert_eq!(file["errors"][0]["line"], Value::Null);
+    let (exit, text) = run(&folder("missing"), &["--json", "nothing.ts"]);
+    assert_eq!(exit, 2);
+    let all: Value = serde_json::from_str(&text).unwrap();
+    assert!(all["files"][0]["errors"][0]["message"].as_str().unwrap().contains("cannot read"));
+}
+
+#[test]
+fn add_reports_what_it_wrote() {
+    let (file, dir) = check("add", &["add"], "function f(a: int): int { return a % a; }\nfunction g(a: number): int { return 1; }");
+    assert_eq!(file["status"], "proved");
+    assert_eq!(file["added"]["functions"][0]["lines"][0], "requires(a !== 0);");
+    assert_eq!(file["added"]["left_alone"][0]["name"], "g");
+    assert!(std::fs::read_to_string(dir.join("a.ts")).unwrap().contains("requires(a !== 0);"));
+}
+
+#[test]
+fn agents_installs_and_updates_without_touching_the_rest() {
+    let dir = folder("agents");
+    let (skill, notes) = (dir.join(".claude/skills/proofonce/SKILL.md"), dir.join("AGENTS.md"));
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    std::fs::write(&notes, "# Mine\n\nKeep this.\n").unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 0);
+    assert!(read(&skill).starts_with("---\nname: proofonce\ndescription: "));
+    let first = read(&notes);
+    assert!(first.starts_with("# Mine\n\nKeep this.\n\n<!-- proofonce:start -->"));
+
+    // An older section is replaced where it is.
+    let old = first.replace("## Contracts and proofs (proofonce)", "## Old") + "\nAfter.\n";
+    std::fs::write(&notes, old).unwrap();
+    assert_eq!(run(&dir, &["agents", "."]).0, 0);
+    assert_eq!(read(&notes), first + "\nAfter.\n");
+
+    // Somebody else's files are not overwritten.
+    std::fs::write(&skill, "my own skill").unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 2);
+    assert_eq!(read(&skill), "my own skill");
+}
+
+/// The instructions name fields and values; all of them must exist.
+#[test]
+fn instructions_match_the_output() {
+    let code = [include_str!("../src/json.rs"), include_str!("../src/main.rs")].concat();
+    let skill = include_str!("../agents/SKILL.md");
+    let words = skill.split('`').skip(1).step_by(2).filter(|w| {
+        w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || matches!(c, '_' | '.'))
+    });
+    let mut seen = 0;
+    for word in words {
+        let field = word.rsplit('.').next().unwrap();
+        assert!(code.contains(&format!("\"{field}\"")), "{word}");
+        seen += 1;
+    }
+    assert!(seen > 8);
+}
+
+#[test]
+fn the_example_in_the_skill_is_proved() {
+    let skill = include_str!("../agents/SKILL.md");
+    let example = skill.split("```ts\n").nth(1).unwrap().split("```").next().unwrap();
+    let dir = folder("skill-example");
+    std::fs::write(dir.join("a.ts"), example.replace("\"proofonce\"", "\"./proofonce.ts\"")).unwrap();
+    assert_eq!(run(&dir, &["--no-cache", "a.ts"]).0, 0);
+}

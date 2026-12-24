@@ -116,6 +116,19 @@ fn add_contracts(path: &str, smt: &mut Smt) -> bool {
         // The normal check explains what is wrong with the file.
         Err(_) => return true,
     };
+    // An older runtime lacks functions that the new lines call.
+    let prog = front::parse(&added.source).unwrap_or_default();
+    let diags = front::check_runtime(&prog, Path::new(path));
+    if !added.done.is_empty() && !diags.is_empty() {
+        println!("{path}: nothing written");
+        for d in diags {
+            println!("  ! {}", d.msg);
+        }
+        return false;
+    }
+    if added.done.is_empty() && added.skipped.is_empty() {
+        return true;
+    }
     println!("{path}: contracts");
     for (name, lines) in &added.done {
         println!("  + {name}");
@@ -127,7 +140,7 @@ fn add_contracts(path: &str, smt: &mut Smt) -> bool {
         println!("  - {name}: left alone, {why}");
     }
     if added.done.is_empty() {
-        return !added.skipped.is_empty() || !src.is_empty();
+        return true;
     }
     if let Err(e) = std::fs::write(path, &added.source) {
         eprintln!("{path}: cannot write: {e}");

@@ -295,7 +295,9 @@ fn choose(
     with: impl Fn(&Expr) -> Program,
     index: usize,
 ) -> Option<Expr> {
-    [need.plain(), need.guarded()].into_iter().flatten().find(|c| {
+    // With no working call to look at, nothing speaks for the shorter form.
+    let plain = need.plain().filter(|_| !working.is_empty());
+    [plain, need.guarded()].into_iter().flatten().find(|c| {
         let p = with(c);
         !working.iter().any(|a| interp::run(&p, index, a, QUICK) == Err(Stop::Precondition))
     })

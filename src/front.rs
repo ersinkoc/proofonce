@@ -386,7 +386,7 @@ fn check_copy(file: &Path, from: &str) -> Result<(), String> {
     if same_lines(&read(&path)?, RUNTIME) {
         return Ok(());
     }
-    Err("this file differs from the runtime of this verifier; rewrite it with `proofonce init`".into())
+    Err("this file differs from the runtime of this verifier; delete it and run `proofonce init`".into())
 }
 
 /// Finds the installed package the way Node does: in the nearest `node_modules`,

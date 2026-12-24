@@ -99,6 +99,39 @@ fn adds_an_import_next_to_a_type_import() {
 }
 
 #[test]
+fn does_not_guess_when_no_call_was_seen_working() {
+    // Every call runs longer than the sampling allows.
+    let got = lines("function f(a: int, b: int): int {
+        for (let i = 0; i < 1000; i++) {}
+        if (a > b) return a - b;
+        return 0; }");
+    assert_eq!(got[0], "requires(a <= b || isInt(a - b));");
+}
+
+#[test]
+fn writes_nothing_when_the_runtime_is_an_older_one() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("add-stale");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("code.ts");
+    let src = "import { type int } from \"./proofonce.ts\";\nfunction f(a: int): int { return a % a; }\n";
+    let run = |runtime: &str| {
+        std::fs::write(&file, src).unwrap();
+        std::fs::write(dir.join("proofonce.ts"), runtime).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofonce"))
+            .args(["add", "--no-cache"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        (out.status.code(), std::fs::read_to_string(&file).unwrap())
+    };
+    let old = front::RUNTIME.replace("export function draft", "function draft");
+    assert_eq!(run(&old), (Some(2), src.to_string()));
+    let (code, text) = run(front::RUNTIME);
+    assert_eq!(code, Some(0));
+    assert!(text.contains("requires(a !== 0);"));
+}
+
+#[test]
 fn says_why_a_function_is_left_alone() {
     assert!(why("function f(a: number): int { return 1; }").contains("fractional"));
     assert!(why("function f(a: int): int { return f(a); }").contains("recursion"));

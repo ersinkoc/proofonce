@@ -199,6 +199,14 @@ fn body_edits(src: &str, f: &Func) -> Vec<Edit> {
         if !is_return {
             tiers[1].push(Edit { span: e.span, text: format!("!({text})") });
         } else if e.ty == Ty::Int {
+            if !matches!(e.kind, Kind::Arith(..) | Kind::Int(_)) {
+                for step in ["+ 1", "- 1"] {
+                    // Only `?:` binds weaker than a sum.
+                    let whole =
+                        if matches!(e.kind, Kind::Ite(..)) { format!("({text})") } else { text.into() };
+                    tiers[0].push(Edit { span: e.span, text: format!("{whole} {step}") });
+                }
+            }
             for l in &limits {
                 tiers[1].push(Edit { span: e.span, text: l.to_string() });
                 for m in ["max", "min"] {

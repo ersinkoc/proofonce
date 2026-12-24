@@ -219,6 +219,17 @@ fn does_not_edit_code_that_was_not_seen_failing() {
 }
 
 #[test]
+fn repairs_a_result_that_is_one_off() {
+    let r = repaired(
+        "function f(index: int, size: int): int {
+        requires(index >= 0 && index <= 1_000_000); requires(size >= 1 && size <= 100);
+        ensures(r => (r - 1) * size <= index); ensures(r => index < r * size);
+        return idiv(index, size); }",
+    );
+    assert_eq!(r.body[0].edit.text, "idiv(index, size) + 1");
+}
+
+#[test]
 fn does_not_choose_between_different_fixes() {
     let r = repaired(
         "function f(x: int, lo: int, hi: int): int { requires(lo <= hi);

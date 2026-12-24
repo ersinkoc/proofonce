@@ -25,11 +25,15 @@ fn check(name: &str, args: &[&str], code: &str) -> (Value, PathBuf) {
     let args: Vec<&str> = args.iter().copied().chain(["--json", "--no-cache", "a.ts"]).collect();
     let (exit, text) = run(&dir, &args);
     let mut all: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-    assert_eq!(all["schema"], 1);
+    assert_eq!(all["schema"], 2);
     assert_eq!(all["exit_code"], exit);
     assert!(include_str!("../runtime/package.json").contains(all["npm_package"].as_str().unwrap()));
     let file = all["files"][0].take();
-    assert_eq!(file["status"], ["proved", "not_proved", "error"][exit as usize]);
+    if file["status"] == "no_contracts" {
+        assert_eq!(exit, 2);
+    } else {
+        assert_eq!(file["status"], ["proved", "not_proved", "error"][exit as usize]);
+    }
     (file, dir)
 }
 
@@ -71,7 +75,11 @@ fn a_missing_invariant_is_not_a_counterexample() {
     assert_eq!(f["missing_invariants"], json!([{ "line": 6, "column": 32, "insert": "invariant(() => c <= i);" }]));
 
     let (file, dir) = check("suspect-fix", &["--fix"], code);
-    assert_eq!((&file["status"], &file["functions"][0]["fix_applied"]), (&json!("proved"), &json!(true)));
+    let f = &file["functions"][0];
+    assert_eq!((&file["status"], &f["fix_applied"]), (&json!("proved"), &json!(true)));
+    // The entry describes the file as it is now, hints included.
+    assert_eq!((&f["status"], &f["problems"]), (&json!("proved"), &json!([])));
+    assert_eq!(f["also_satisfied_by"], json!(["return 0", "return n"]));
     assert!(std::fs::read_to_string(dir.join("a.ts")).unwrap().contains("invariant(() => c <= i);"));
 }
 
@@ -104,12 +112,22 @@ function f(a: int): int { ensures(r => r > a); return g(a); }");
 fn errors_have_a_place_unless_they_concern_the_file() {
     let (file, _) = check("subset", &[], "function f(a: number): int { requires(true); return 1; }");
     assert_eq!((&file["errors"][0]["line"], &file["errors"][0]["column"]), (&json!(2), &json!(15)));
-    let (file, _) = check("empty", &[], "");
-    assert_eq!(file["errors"][0]["line"], Value::Null);
     let (exit, text) = run(&folder("missing"), &["--json", "nothing.ts"]);
     assert_eq!(exit, 2);
     let all: Value = serde_json::from_str(&text).unwrap();
-    assert!(all["files"][0]["errors"][0]["message"].as_str().unwrap().contains("cannot read"));
+    let e = &all["files"][0]["errors"][0];
+    assert!(e["message"].as_str().unwrap().contains("cannot read") && e["line"].is_null());
+}
+
+#[test]
+fn files_without_contracts_do_not_hide_the_others() {
+    let (file, dir) = check("no-contracts", &[], "function g(a: int): int { return a; }");
+    assert_eq!((&file["status"], &file["not_checked"]), (&json!("no_contracts"), &json!(["g"])));
+    let import = "import { type int, requires } from \"./proofonce.ts\";\n";
+    std::fs::write(dir.join("b.ts"), format!("{import}function f(a: int): int {{ requires(a > 0); return a; }}")).unwrap();
+    assert_eq!(run(&dir, &["--no-cache", "a.ts", "b.ts"]).0, 0);
+    let (exit, text) = run(&dir, &["--no-cache", "a.ts"]);
+    assert!(exit == 2 && text.contains("nothing was verified"));
 }
 
 #[test]

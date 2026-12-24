@@ -64,7 +64,7 @@ Without npm, `proofonce init src` writes the same functions to `src/proofonce.ts
 | `--no-cache` | Prove everything again. |
 | `--json` | Print one JSON document instead of text. |
 
-Exit codes: `0` everything proved, `1` something is not proved, `2` a file could not be verified.
+Exit codes: `0` everything with a contract is proved, `1` something is not, `2` a file could not be verified or no file had a contract.
 
 ## Contracts
 

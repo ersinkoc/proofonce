@@ -87,7 +87,7 @@ fn problem(c: &Checked, p: &Problem) -> Value {
         Verdict::Suspect { args: a, state, survived } => json!({
             "type": "not_ruled_out",
             "arguments": args(a),
-            "loop_state": values(explain::gather(f, state.iter().copied())),
+            "loop_state": values(explain::state(f, state)),
             "runs_fine_with_these_arguments": survived,
         }),
         Verdict::Unknown | Verdict::Proved => json!({ "type": "undecided" }),

@@ -165,6 +165,9 @@ pub struct Func {
     /// supported type, called `object.field`. Fields that have no name in the
     /// function, because `{ a }: T` leaves them out, have a space in theirs.
     pub params: Vec<VarId>,
+    /// How to show each of [`Self::params`] in a call: like its name, but with
+    /// the field it really is, and `argument 1` for an object without a name.
+    pub shown: Vec<String>,
     /// Names of parameters that are objects.
     pub objects: Vec<String>,
     pub ret: Ty,

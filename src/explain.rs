@@ -79,13 +79,16 @@ pub enum Shown {
 pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(String, Shown)> {
     let f = &prog.funcs[index];
     let relevant = prog.relevant_params(index);
-    gather(f, f.params.iter().zip(args).zip(relevant).filter(|a| a.1).map(|((&p, &a), _)| (p, a)))
+    gather((0..args.len()).filter(|&i| relevant[i]).map(|i| (&f.shown[i], f.vars[f.params[i]].ty, args[i])))
 }
 
-pub fn gather(f: &Func, vars: impl Iterator<Item = (VarId, interp::Value)>) -> Vec<(String, Shown)> {
+pub fn state(f: &Func, vars: &[(VarId, interp::Value)]) -> Vec<(String, Shown)> {
+    gather(vars.iter().map(|&(v, x)| (&f.vars[v].name, f.vars[v].ty, x)))
+}
+
+fn gather<'a>(vars: impl Iterator<Item = (&'a String, Ty, interp::Value)>) -> Vec<(String, Shown)> {
     let mut out = vec![];
-    for (v, x) in vars {
-        let Var { name, ty } = &f.vars[v];
+    for (name, ty, x) in vars {
         let mut at = &mut out;
         let mut path = name.split('.');
         let last = path.next_back().unwrap_or_default();
@@ -97,7 +100,7 @@ pub fn gather(f: &Func, vars: impl Iterator<Item = (VarId, interp::Value)>) -> V
             let Shown::Object(fields) = &mut at[i].1 else { unreachable!("a value has no fields") };
             at = fields;
         }
-        at.push((last.to_string(), Shown::Plain(*ty, x)));
+        at.push((last.to_string(), Shown::Plain(ty, x)));
     }
     out
 }

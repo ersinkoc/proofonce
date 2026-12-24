@@ -67,8 +67,8 @@ pub struct Outline {
     pub top: (u32, bool),
     /// Functions that this file calls with a fraction, and that fraction.
     pub fractions: Vec<(String, String)>,
-    /// Every `number` in an object type or type alias of this file, unless a
-    /// field of that name is set to a fraction somewhere in it.
+    /// Every `number` in an object type or type alias of this file, unless
+    /// there is a trace of fractions.
     pub type_numbers: Vec<Span>,
     /// Fields that this file sets to a fraction, and that fraction.
     pub fraction_fields: Vec<(String, String)>,
@@ -96,7 +96,7 @@ pub struct Shape {
     pub body_start: u32,
     pub contracted: bool,
     pub exported: bool,
-    /// Every `number` written as a type in this function.
+    /// Every `number` written as a type in this function, except for fields.
     pub numbers: Vec<Span>,
 }
 
@@ -112,6 +112,12 @@ pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
     }
     let mut scan = Scan::default();
     scan.visit_program(&ret.program);
+    for (name, i) in std::mem::take(&mut scan.fraction_places) {
+        for r in raws.iter().filter(|r| r.name.name == name.as_str()) {
+            scan.fraction_with(r.params.items.get(i).and_then(|p| p.type_annotation.as_deref()));
+        }
+    }
+    let whole = scan.whole();
     let functions = raws
         .iter()
         .filter(|r| !r.expression)
@@ -123,9 +129,15 @@ pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
             contracted: !library.names.is_empty()
                 && scan.markers.iter().any(|m| r.span.contains_inclusive(*m)),
             exported: r.exported,
-            numbers: scan.whole().filter(|n| r.span.contains_inclusive(*n)).collect(),
+            numbers: whole
+                .iter()
+                .filter(|n| r.span.contains_inclusive(n.0) && !matches!(n.1, Owner::Field(_)))
+                .map(|n| n.0)
+                .collect(),
         })
         .collect();
+    // The types of parameters can be written in place.
+    let in_place = raws.iter().map(|r| r.span);
     let types: Vec<Span> = ret
         .program
         .body
@@ -139,8 +151,15 @@ pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
         })
         .map(|d| d.span())
         .collect();
-    let type_numbers =
-        scan.whole().filter(|n| types.iter().any(|t| t.contains_inclusive(*n))).collect();
+    let inside = |mut of: Box<dyn Iterator<Item = Span> + '_>, n: Span| of.any(|t| t.contains_inclusive(n));
+    let type_numbers = whole
+        .iter()
+        .filter(|(span, owner)| {
+            inside(Box::new(types.iter().copied()), *span)
+                || matches!(owner, Owner::Field(_)) && inside(Box::new(in_place.clone()), *span)
+        })
+        .map(|n| n.0)
+        .collect();
     let line_after = |at: u32| src[at as usize..].find('\n').map_or(src.len() as u32, |i| at + i as u32 + 1);
     let top = match ret.program.body.first() {
         Some(js::Statement::ImportDeclaration(d)) => (d.span.start, true),
@@ -206,22 +225,57 @@ struct Scan {
     /// Names that are called directly.
     called: Vec<Span>,
     fractions: Vec<(String, String)>,
-    /// Every `number`, and the field of an object type it belongs to.
-    numbers: Vec<(Span, Option<String>)>,
-    /// The field whose type is being visited.
-    field: Option<String>,
+    /// The same calls, with the position of the argument.
+    fraction_places: Vec<(String, usize)>,
+    /// Every `number`, and what it is the type of.
+    numbers: Vec<(Span, Owner)>,
+    /// Every use of a type by its name, and what it is the type of.
+    named: Vec<(Owner, String)>,
+    /// What the type being visited belongs to.
+    owner: Owner,
+    /// Type aliases that a fraction is used with.
+    fraction_aliases: Vec<String>,
     fraction_fields: Vec<(String, String)>,
 }
 
+/// What a type is written for.
+#[derive(Clone, Default, PartialEq)]
+enum Owner {
+    #[default]
+    Other,
+    /// A field of an object type.
+    Field(String),
+    /// A type alias, unless it is for a field of the object it stands for.
+    Alias(String),
+}
+
 impl Scan {
-    /// Every `number` that is not the type of a field set to a fraction.
-    fn whole(&self) -> impl Iterator<Item = Span> {
-        self.numbers
-            .iter()
-            .filter(|(_, field)| {
-                field.as_ref().is_none_or(|f| !self.fraction_fields.iter().any(|g| g.0 == *f))
-            })
-            .map(|(span, _)| *span)
+    /// Every `number` without a trace of fractions, and what it is the type of.
+    fn whole(&self) -> Vec<(Span, Owner)> {
+        let mut fractional: Vec<Owner> =
+            self.fraction_fields.iter().map(|f| Owner::Field(f.0.clone())).collect();
+        fractional.extend(self.fraction_aliases.iter().cloned().map(Owner::Alias));
+        // An alias shares the fate of the fields it is used for.
+        let mut i = 0;
+        while i < fractional.len() {
+            for (owner, name) in &self.named {
+                let alias = Owner::Alias(name.clone());
+                if *owner == fractional[i] && !fractional.contains(&alias) {
+                    fractional.push(alias);
+                }
+            }
+            i += 1;
+        }
+        self.numbers.iter().filter(|n| !fractional.contains(&n.1)).cloned().collect()
+    }
+
+    /// Remembers that a value written with this type is a fraction.
+    fn fraction_with(&mut self, t: Option<&js::TSTypeAnnotation>) {
+        if let Some(js::TSType::TSTypeReference(r)) = t.map(|t| &t.type_annotation)
+            && let js::TSTypeName::IdentifierReference(id) = &r.type_name
+        {
+            self.fraction_aliases.push(id.name.to_string());
+        }
     }
 
     fn set_field(&mut self, name: &str, value: &js::Expression) {
@@ -257,11 +311,12 @@ impl<'a> Visit<'a> for Scan {
         }
         if let js::Expression::Identifier(id) = &it.callee {
             self.called.push(id.span);
-            for a in &it.arguments {
+            for (i, a) in it.arguments.iter().enumerate() {
                 if let Some(n) = a.as_expression().and_then(literal)
                     && n.fract() != 0.0
                 {
                     self.fractions.push((id.name.to_string(), n.to_string()));
+                    self.fraction_places.push((id.name.to_string(), i));
                 }
             }
         }
@@ -301,13 +356,34 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_ts_number_keyword(&mut self, it: &js::TSNumberKeyword) {
-        self.numbers.push((it.span, self.field.clone()));
+        self.numbers.push((it.span, self.owner.clone()));
+    }
+
+    fn visit_ts_type_reference(&mut self, it: &js::TSTypeReference<'a>) {
+        if let js::TSTypeName::IdentifierReference(id) = &it.type_name {
+            self.named.push((self.owner.clone(), id.name.to_string()));
+        }
+        walk::walk_ts_type_reference(self, it);
+    }
+
+    fn visit_ts_type_alias_declaration(&mut self, it: &js::TSTypeAliasDeclaration<'a>) {
+        let outer = std::mem::replace(&mut self.owner, Owner::Alias(it.id.name.to_string()));
+        walk::walk_ts_type_alias_declaration(self, it);
+        self.owner = outer;
+    }
+
+    fn visit_variable_declarator(&mut self, it: &js::VariableDeclarator<'a>) {
+        if it.init.as_ref().and_then(literal).is_some_and(|n| n.fract() != 0.0) {
+            self.fraction_with(it.type_annotation.as_deref());
+        }
+        walk::walk_variable_declarator(self, it);
     }
 
     fn visit_ts_property_signature(&mut self, it: &js::TSPropertySignature<'a>) {
-        let outer = std::mem::replace(&mut self.field, it.key.static_name().map(|n| n.to_string()));
+        let field = Owner::Field(it.key.static_name().unwrap_or_default().to_string());
+        let outer = std::mem::replace(&mut self.owner, field);
         walk::walk_ts_property_signature(self, it);
-        self.field = outer;
+        self.owner = outer;
     }
 
     fn visit_object_property(&mut self, it: &js::ObjectProperty<'a>) {
@@ -318,8 +394,8 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_assignment_expression(&mut self, it: &js::AssignmentExpression<'a>) {
-        if let js::AssignmentTarget::StaticMemberExpression(m) = &it.left {
-            self.set_field(m.property.name.as_str(), &it.right);
+        if let Some(name) = it.left.as_member_expression().and_then(|m| m.static_property_name()) {
+            self.set_field(name, &it.right);
         }
         walk::walk_assignment_expression(self, it);
     }
@@ -971,17 +1047,23 @@ struct Lower<'c, 'b, 'a> {
 
 impl<'b, 'a> Lower<'_, 'b, 'a> {
     fn func(mut self, r: &Raw<'b, 'a>, sig: &Sig) -> Res<Func> {
-        let mut params = vec![];
+        let (mut params, mut shown) = (vec![], vec![]);
+        let mut item_number = 0;
         for (item, (ty, _)) in r.params.items.iter().zip(&sig.params) {
+            item_number += 1;
             match &item.pattern {
                 js::BindingPattern::BindingIdentifier(id) => {
                     let bound = self.parameter(id.name.as_str(), ty, &mut params);
                     self.scopes[0].insert(id.name.to_string(), Some(bound));
+                    shown.extend(params[shown.len()..].iter().map(|&p| self.vars[p].name.clone()));
                 }
                 js::BindingPattern::ObjectPattern(p) => {
                     // A name with a space cannot be meant by anything in the
                     // source. Fields that are taken out get a better one.
                     let bound = self.parameter(" ", ty, &mut params);
+                    let place = format!("argument {}", item_number);
+                    let new = &params[shown.len()..];
+                    shown.extend(new.iter().map(|&p| self.vars[p].name.replacen(' ', &place, 1)));
                     for (id, bound) in self.take_apart(p, &bound)? {
                         self.rename(&bound, id.name.as_str());
                         self.scopes[0].insert(id.name.to_string(), Some(bound));
@@ -1021,6 +1103,7 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
                 .collect(),
             vars: self.vars,
             params,
+            shown,
             ret: sig.ret,
             requires,
             ensures,

@@ -117,7 +117,7 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
             } else {
                 println!(
                     "      the invariants and contracts do not rule out: {}{}",
-                    list(explain::gather(f, state.iter().copied())),
+                    list(explain::state(f, state)),
                     if args.is_empty() { String::new() } else { format!("  (with {})", call(args)) }
                 );
             }

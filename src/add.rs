@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const PLACEHOLDER: &str = "/*proofonce*/ensures(r => true);";
 /// `int` in place of a `number` that may have to come back.
 const CONVERTED: &str = "int/*proofonce*/";
+/// The same in an object type or type alias, which functions share.
+const CONVERTED_TYPE: &str = "int/*proofonce:type*/";
 /// Names a contract can need, as they are imported.
 const NAMES: [(&str, &str); 6] = [
     ("int", "type int"),
@@ -113,8 +115,8 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
     // What is left are the fields of object types. Those that no contract needs
     // stay as they were.
     let mut int_field = false;
-    while let Some(at) = work.find(CONVERTED) {
-        let with = |ty: &str| format!("{}{ty}{}", &work[..at], &work[at + CONVERTED.len()..]);
+    while let Some(at) = work.find(CONVERTED_TYPE) {
+        let with = |ty: &str| format!("{}{ty}{}", &work[..at], &work[at + CONVERTED_TYPE.len()..]);
         let before = with("number");
         work = if front::parse(&before).is_ok() {
             before
@@ -193,7 +195,7 @@ fn prepare(
         edits.extend(f.numbers.iter().map(|n| (*n, CONVERTED)));
     }
     if types {
-        edits.extend(outline.type_numbers.iter().map(|n| (*n, CONVERTED)));
+        edits.extend(outline.type_numbers.iter().map(|n| (*n, CONVERTED_TYPE)));
     }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
     let mut work = src.to_string();
@@ -201,8 +203,10 @@ fn prepare(
         work.replace_range(span.start as usize..span.end as usize, text);
     }
     settle(&mut work, &mut open, &mut skipped)?;
-    if let Some((field, value)) = outline.fraction_fields.first() {
-        for (_, why) in skipped.iter_mut().filter(|s| s.1.starts_with("`number` may be fractional")) {
+    for (name, why) in skipped.iter_mut().filter(|s| s.1.starts_with("`number` may be fractional")) {
+        if let Some((_, value)) = outline.fractions.iter().find(|f| f.0 == *name) {
+            why.push_str(&format!("; this file calls it with {value}"));
+        } else if let Some((field, value)) = outline.fraction_fields.first() {
             why.push_str(&format!("; this file sets `{field}` to {value}"));
         }
     }
@@ -538,7 +542,8 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
     }
     kept.truncate(MAX_DRAFTS);
     let taken = |n: &str| f.objects.iter().any(|o| o == n) || f.params.iter().any(|&p| f.vars[p].name == n);
-    let r = ["r", "result", "returned"].into_iter().find(|n| !taken(n)).unwrap_or("r_");
+    let names = ["r", "result", "returned"].map(String::from).into_iter();
+    let r = names.chain((1..).map(|i| format!("r{i}"))).find(|n| !taken(n)).expect("there is no end of names");
     kept.iter()
         .map(|(op, x)| {
             let x = match x {

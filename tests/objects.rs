@@ -194,6 +194,37 @@ export function name(line: Line): string { return line.name; }
     assert_eq!(unclear, ["free", "pack", "total"]);
 }
 
+/// Types written in place follow the same rules.
+#[test]
+fn fields_that_are_not_read_stay_as_they_are() {
+    let f = "export function f(o: { used: number; unused: number }, n: number): number { return Math.max(o.used, n); }\n";
+    let added = whole(f);
+    assert!(added.source.contains("f(o: { used: int; unused: number }, n: int): int {"), "{}", added.source);
+    let f = "import { type int } from \"proofonce\";
+export function f(o: { used: int; unused: number }): int { return Math.max(o.used, 0); }\n";
+    let plain = add(f, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    assert_eq!((plain.done.len(), plain.unclear.len()), (1, 0));
+}
+
+/// A guard would make each of these calls throw.
+#[test]
+fn traces_of_fractions_are_seen_through_aliases() {
+    let field = "type Amount = number; type Price = Amount; interface O { price: Price }\nexport function f(o: O): boolean { return o.price > 0; }\n";
+    for code in [
+        "type N = number;\nexport function f(x: N): boolean { return x > 0; }\nf(1.5);\n".to_string(),
+        "type N = number;\nconst half: N = 0.5;\nexport function f(x: N): boolean { return x > 0; }\nf(half);\n".to_string(),
+        format!("{field}const sample: O = {{ price: 1.5 }};\nf(sample);\n"),
+        format!("{field}const sample: O = {{ \"price\": -1.5 }};\nf(sample);\n"),
+        format!("{field}const sample: O = {{ price: 0 }};\nsample[\"price\"] = 1.5;\nf(sample);\n"),
+        format!("{field}const sample: O = {{ price: 0 }};\n(sample as O).price = 1.5;\nf(sample);\n"),
+    ] {
+        let added = whole(&code);
+        assert!(added.done.is_empty(), "{}", added.source);
+        assert_eq!(added.source, code);
+    }
+    assert_eq!(whole(field).done.len(), 1);
+}
+
 /// One function that cannot be handled must not keep the others from it, and
 /// types that nobody needs changed stay as they are.
 #[test]
@@ -273,4 +304,10 @@ export function g(r: { s: string }, n: int): int { return Math.max(n, 0); }
     let added = add(code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
     assert!(added.source.contains("draft(result => result >= r.a);"), "{}", added.source);
     assert_eq!(added.done.len(), 2);
+    let all = "import { type int } from \"proofonce\";
+interface O { a: int }
+export function f(r: O, result: O, returned: O, r1: O): int { return Math.max(r.a, result.a, returned.a, r1.a); }
+";
+    let added = add(all, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    assert!(added.source.contains("draft(r2 => r2 >= r1.a);"), "{}", added.source);
 }

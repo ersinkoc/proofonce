@@ -453,7 +453,7 @@ impl Gen<'_> {
                 (Trivial::Bool(false), "false".to_string()),
             ],
         };
-        for &p in &func.params {
+        for &p in func.params.iter().filter(|p| !func.vars[**p].name.contains(' ')) {
             if func.vars[p].ty == func.ret {
                 options.push((Trivial::Param(p), env[p].clone()));
             }

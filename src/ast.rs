@@ -2,6 +2,7 @@
 //! cannot translate into these types is rejected, never ignored.
 
 pub use oxc_span::Span;
+use std::collections::HashMap;
 
 pub const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
@@ -160,7 +161,15 @@ pub struct Func {
     pub name: String,
     pub vars: Vec<Var>,
     /// Parameters are never reassigned, so contracts can refer to them freely.
+    /// An object is represented by one variable for each field that has a
+    /// supported type, called `object.field`. Fields that have no name in the
+    /// function, because `{ a }: T` leaves them out, have a space in theirs.
     pub params: Vec<VarId>,
+    /// How to show each of [`Self::params`] in a call: like its name, but with
+    /// the field it really is, and `argument 1` for an object without a name.
+    pub shown: Vec<String>,
+    /// Names of parameters that are objects.
+    pub objects: Vec<String>,
     pub ret: Ty,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Ensures>,
@@ -267,6 +276,83 @@ pub fn assigned(stmts: &[Stmt], out: &mut Vec<VarId>) {
             Stmt::While(w) => assigned(&w.body, out),
             Stmt::Return(_) | Stmt::Throw(_) | Stmt::Assert(_) => {}
         }
+    }
+}
+
+/// Calls `f` on every expression, proof annotations included.
+fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
+    for s in stmts {
+        match s {
+            Stmt::Set(_, e) | Stmt::Return(e) | Stmt::Assert(e) => f(e),
+            Stmt::If(c, t, e, _) => {
+                f(c);
+                each_expr(t, f);
+                each_expr(e.as_deref().unwrap_or_default(), f);
+            }
+            Stmt::Block(b) => each_expr(b, f),
+            Stmt::While(w) => {
+                f(&w.cond);
+                w.invariants.iter().for_each(&mut *f);
+                f(&w.decreases);
+                each_expr(&w.body, f);
+            }
+            Stmt::Throw(_) => {}
+        }
+    }
+}
+
+impl Program {
+    /// The parameters that matter for a function: all plain ones, and the
+    /// fields it reads, also when a function it calls does that.
+    pub fn relevant_params(&self, index: usize) -> Vec<bool> {
+        self.relevance(index, &mut HashMap::new())
+    }
+
+    /// `known` keeps functions that are called a lot from being looked at again.
+    fn relevance(&self, index: usize, known: &mut HashMap<usize, Vec<bool>>) -> Vec<bool> {
+        let f = &self.funcs[index];
+        let mut read = vec![false; f.vars.len()];
+        let mut note = |e: &Expr| self.reads(e, &mut read, known);
+        f.requires.iter().for_each(&mut note);
+        f.ensures.iter().for_each(|e| note(&e.pred));
+        each_expr(&f.body, &mut note);
+        f.params.iter().map(|&p| read[p] || !f.vars[p].is_field()).collect()
+    }
+
+    fn reads(&self, e: &Expr, read: &mut [bool], known: &mut HashMap<usize, Vec<bool>>) {
+        match &e.kind {
+            Kind::Var(v) => read[*v] = true,
+            Kind::Call(i, args) => {
+                if !known.contains_key(i) {
+                    let relevant = self.relevance(*i, known);
+                    known.insert(*i, relevant);
+                }
+                for (n, a) in args.iter().enumerate() {
+                    if known[i][n] {
+                        self.reads(a, read, known);
+                    }
+                }
+            }
+            _ => e.children().into_iter().for_each(|c| self.reads(c, read, known)),
+        }
+    }
+
+    /// How the whole numbers among the relevant parameters are written.
+    pub fn int_params(&self, index: usize) -> Vec<&str> {
+        let f = &self.funcs[index];
+        let relevant = self.relevant_params(index);
+        f.params
+            .iter()
+            .zip(relevant)
+            .filter(|&(&p, relevant)| relevant && f.vars[p].ty == Ty::Int)
+            .map(|(&p, _)| f.vars[p].name.as_str())
+            .collect()
+    }
+}
+
+impl Var {
+    pub fn is_field(&self) -> bool {
+        self.name.contains(['.', ' '])
     }
 }
 

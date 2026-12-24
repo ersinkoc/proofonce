@@ -1,0 +1,338 @@
+//! Parameters that are objects.
+
+use proofonce::add::{Added, Options, add};
+use proofonce::front;
+use proofonce::smt::Smt;
+use proofonce::verify::{Report, verify};
+
+const HEAD: &str = "import { type int, requires, ensures, invariant } from \"./proofonce.ts\";\n";
+
+fn reports(code: &str) -> Vec<Report> {
+    let p = front::parse(&format!("{HEAD}{code}")).unwrap_or_else(|d| panic!("{d:?}\n{code}"));
+    let mut smt = Smt::new(None);
+    (0..p.funcs.len()).map(|i| verify(&p, i, &mut smt)).collect()
+}
+
+fn proved(code: &str) {
+    for r in reports(code) {
+        assert!(r.ok(), "{r:?}\n{code}");
+    }
+}
+
+fn refused(code: &str, why: &str) {
+    match front::parse(&format!("{HEAD}{code}")) {
+        Ok(_) => panic!("accepted: {code}"),
+        Err(d) => assert!(d.iter().any(|d| d.msg.contains(why)), "{d:?}\n{code}"),
+    }
+}
+
+fn whole(code: &str) -> Added {
+    add(code, Options { int: true, library: "proofonce" }, &mut Smt::new(None)).unwrap()
+}
+
+#[test]
+fn fields_are_read_in_every_form() {
+    proved("interface P { age: int } interface O { price: int; count: int; who: P }
+function a(o: O): int { ensures(r => r === o.price); return o.price; }
+function b({ price: p, who: { age } }: O): boolean { ensures(r => r === (p > age)); return p > age; }
+function c({ who }: O): int { ensures(r => r === who.age); return d(who); }
+function d(p: Readonly<P>): int { ensures(r => r === p.age); const { age } = p; return age; }
+function e(o: { deep: { x: int } }): int { ensures(r => r === o.deep.x); let { x } = o.deep; return (o.deep).x; }
+type Yes = boolean;
+function f(o: { yes: Yes }): boolean { ensures(r => r === !o.yes); return !o.yes; }");
+}
+
+/// The order of fields says nothing, and neither does the name of the type.
+#[test]
+fn objects_are_passed_on_by_field_name() {
+    let types = "interface A { x: int; y: int; name: string } interface B { y: int; z: boolean; x: int; name: string }\n";
+    let minus = "function minus(a: A): int { requires(a.x === 5 && a.y === 3); ensures(r => r === a.x - a.y); return a.x - a.y; }\n";
+    let call = |x: &str| format!("{types}{minus}function f(b: B): int {{ requires(b.x === {x} && b.y === 3); ensures(r => r === 2); return minus(b); }}");
+    proved(&call("5"));
+    assert!(!reports(&call("3"))[1].ok());
+    refused(
+        "interface A { x: int } interface B { x: boolean } function g(a: A): int { ensures(r => r === a.x); return a.x; }
+function f(b: B): int { ensures(r => true); return g(b); }",
+        "`b.x` has another type here",
+    );
+    refused(
+        "interface A { x: int } interface B { x: number } function g(a: A): int { ensures(r => r === a.x); return a.x; }
+function f(b: B): int { ensures(r => true); return g(b); }",
+        "`b.x`: `number` may be fractional",
+    );
+    refused(
+        "interface A { x: int } interface B { y: int } function g(a: A): int { ensures(r => r === a.x); return a.x; }
+function f(b: B): int { ensures(r => true); return g(b); }",
+        "`b.x` does not exist here",
+    );
+}
+
+/// An unsupported field is only a problem for those who use it.
+#[test]
+fn unsupported_fields_can_be_around() {
+    let ty = "class C { x = 1 } enum E { A } interface Node { next: Node; v: int } interface Twice { a: int } interface Twice { b: int }
+type G<T> = { a: T };
+interface O { ok: int; name: string; list: int[]; note?: int; n: number; un: int | boolean; c: C; e: E; node: Node; g: G<int>; twice: Twice; f(): int; __proto__: int; get got(): int; other: Elsewhere }\n";
+    proved(&format!("{ty}function f(o: O): int {{ ensures(r => r === o.ok); return o.ok; }}
+function g(o: O): int {{ ensures(r => r === o.node.v); return f(o) === o.ok ? o.node.v : o.node.v; }}"));
+    for (field, why) in [
+        ("name", "supported types"),
+        ("list", "supported types"),
+        ("note", "optional fields"),
+        ("n", "`number` may be fractional"),
+        ("un", "supported types"),
+        ("c.x", "`C` is not a plain object type"),
+        ("e", "`E` is not a plain object type"),
+        ("node.next.v", "`Node` contains itself"),
+        ("g.a", "generic types"),
+        ("twice.a", "declared more than once"),
+        ("got", "methods and accessors"),
+        ("__proto__", "called `__proto__`"),
+        ("other.x", "`Elsewhere` is not declared in this file"),
+        ("missing", "no field `missing`"),
+        ("ok.x", "only objects have fields"),
+    ] {
+        refused(&format!("{ty}function f(o: O): int {{ ensures(r => true); return o.{field}; }}"), why);
+    }
+}
+
+#[test]
+fn inherited_fields_can_be_replaced() {
+    let ty = "interface Base { a: int; b: string } interface O extends Base { b: int }\n";
+    proved(&format!("{ty}function f(o: O): int {{ requires(o.a < 5 && o.b < 5 && o.a > 0 && o.b > 0); ensures(r => r === o.a + o.b); return o.a + o.b; }}"));
+    refused("interface O extends Missing { b: int } function f(o: O): int { ensures(r => true); return o.b; }", "`Missing` is not declared");
+    refused("class Base { b: int = 1 } interface O extends Base { a: int } function f(o: O): int { ensures(r => true); return o.a; }", "not a plain object type");
+}
+
+/// Two parameters may be the same object, so a write to one would be seen
+/// through the other.
+#[test]
+fn objects_are_never_written_to() {
+    let f = |body: &str| format!("interface O {{ a: int; p: {{ x: int }} }} function f(o: O, q: O): int {{ ensures(r => true); {body} return o.a; }}");
+    for write in ["q.a = 1;", "q.a += 1;", "q.a++;", "--q.p.x;"] {
+        refused(&f(write), "fields cannot be changed");
+    }
+    for (body, why) in [
+        ("o = q;", "cannot be reassigned"),
+        ("const c = o.p;", "can only be passed on"),
+        ("const { p } = o;", "only supported as a parameter"),
+        ("const { a = 1 } = o;", "default values"),
+        ("const { a, ...rest } = o;", "`...`"),
+        ("const { [\"a\"]: b } = o;", "computed"),
+        ("if (o === q) { return 1; }", "can only be passed on"),
+        ("if (o[\"a\"] === 1) { return 1; }", "outside the verified subset"),
+        ("if (o?.a === 1) { return 1; }", "outside the verified subset"),
+        ("if (true) { const o = 1; }", "is an object parameter"),
+        ("const { a: q } = o;", "already declared"),
+        ("delete o.a;", "not supported"),
+    ] {
+        refused(&f(body), why);
+    }
+    refused("interface O { a: int } function g(o: O): int { ensures(r => r === o.a); return o.a; } function f(a: int): int { ensures(r => true); return g({ a }); }", "can be passed on so far");
+    refused("interface O { a: int } function f(o: O): O { ensures(r => true); return o; }", "only supported as a parameter");
+    refused("interface O { a: int } function f({ a }: O, a: int): int { ensures(r => true); return a; }", "duplicate");
+}
+
+/// A name written into the source has to mean the parameter there.
+#[test]
+fn loops_over_a_field_get_their_invariants() {
+    let code = format!("{HEAD}interface O {{ size: int; name: string }}
+function f(o: O): int {{
+  requires(o.size >= 0);
+  ensures(r => r === o.size);
+  let n = 0;
+  for (let i = 0; i < o.size; i++) {{
+    n += 1;
+  }}
+  return n;
+}}");
+    let p = front::parse(&code).unwrap();
+    let mut smt = Smt::new(None);
+    let edits = proofonce::suggest::suggest(&code, &p, 0, &mut smt);
+    assert!(!edits.is_empty());
+    let fixed = proofonce::suggest::apply(&code, &edits);
+    assert!(verify(&front::parse(&fixed).unwrap(), 0, &mut smt).ok(), "{fixed}");
+}
+
+#[test]
+fn whole_numbers_are_converted_where_they_are_used() {
+    let code = "export interface Line { price: number; count: number; name: string; weight: number; spare: number }
+interface Other { a: number }
+type Cents = number;
+const sample = { weight: 1.5 };
+export function total(line: Line): number { return line.price * line.count; }
+export function free(r: Line): boolean { return r.price === 0; }
+export function heavy(line: Line): boolean { return line.weight > 10; }
+function pack({ count }: Line, size: Cents): number { return Math.floor(count / size); }
+export function name(line: Line): string { return line.name; }
+";
+    let added = whole(code);
+    let s = &added.source;
+    for line in [
+        "{ price: int; count: int; name: string; weight: number; spare: number }",
+        "interface Other { a: number }",
+        "type Cents = int;",
+        "requires(isInt(line.price, line.count));",
+        "requires(isInt(line.price * line.count));",
+        "requires(isInt(r.price));",
+        "requires(size !== 0);",
+        "import { type int, requires, isInt } from",
+    ] {
+        assert!(s.contains(line), "{line}\n{s}");
+    }
+    // Only code in this file could call it, and nothing does.
+    assert!(!s.contains("isInt(count"), "{s}");
+    let why = |name: &str| &added.skipped.iter().find(|f| f.0 == name).unwrap().1;
+    assert!(why("heavy").ends_with("this file sets `weight` to 1.5"), "{}", why("heavy"));
+    assert!(why("name").contains("supported types"));
+
+    // Without the word of the user nothing changes, but it is offered.
+    let asked = add(code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    assert_eq!(asked.source, code);
+    let mut unclear = asked.unclear.clone();
+    unclear.sort();
+    assert_eq!(unclear, ["free", "pack", "total"]);
+}
+
+/// Types written in place follow the same rules.
+#[test]
+fn fields_that_are_not_read_stay_as_they_are() {
+    let f = "export function f(o: { used: number; unused: number }, n: number): number { return Math.max(o.used, n); }\n";
+    let added = whole(f);
+    assert!(added.source.contains("f(o: { used: int; unused: number }, n: int): int {"), "{}", added.source);
+    let f = "import { type int } from \"proofonce\";
+export function f(o: { used: int; unused: number }): int { return Math.max(o.used, 0); }\n";
+    let plain = add(f, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    assert_eq!((plain.done.len(), plain.unclear.len()), (1, 0));
+}
+
+/// A guard would make each of these calls throw.
+#[test]
+fn traces_of_fractions_are_seen_through_aliases() {
+    let field = "type Amount = number; type Price = Amount; interface O { price: Price }\nexport function f(o: O): boolean { return o.price > 0; }\n";
+    for code in [
+        "type N = number;\nexport function f(x: N): boolean { return x > 0; }\nf(1.5);\n".to_string(),
+        "type N = number;\nconst half: N = 0.5;\nexport function f(x: N): boolean { return x > 0; }\nf(half);\n".to_string(),
+        format!("{field}const sample: O = {{ price: 1.5 }};\nf(sample);\n"),
+        format!("{field}const sample: O = {{ \"price\": -1.5 }};\nf(sample);\n"),
+        format!("{field}const sample: O = {{ price: 0 }};\nsample[\"price\"] = 1.5;\nf(sample);\n"),
+        format!("{field}const sample: O = {{ price: 0 }};\n(sample as O).price = 1.5;\nf(sample);\n"),
+    ] {
+        let added = whole(&code);
+        assert!(added.done.is_empty(), "{}", added.source);
+        assert_eq!(added.source, code);
+    }
+    assert_eq!(whole(field).done.len(), 1);
+}
+
+/// One function that cannot be handled must not keep the others from it, and
+/// types that nobody needs changed stay as they are.
+#[test]
+fn types_do_not_get_in_the_way_of_other_functions() {
+    let code = "interface L { price: number; tag: string }
+export function tag(l: L): string { return l.tag; }
+export function price(l: L): number { return l.price / 3; }
+export function half(a: number, b: number): number { return Math.floor(a / b); }
+";
+    let added = whole(code);
+    assert_eq!(added.done.len(), 1);
+    assert!(added.source.contains("interface L { price: number; tag: string }"), "{}", added.source);
+    let typed = "import { type int } from \"proofonce\";
+interface L { price: number }
+export function price(l: L): boolean { return l.price > 3; }
+export function half(a: int, b: int): int { return Math.floor(a / b); }
+";
+    let plain = add(typed, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    assert_eq!((plain.done.len(), &plain.unclear[..]), (1, &["price".to_string()][..]));
+    assert!(plain.source.contains("price: number"));
+}
+
+/// An import can give a well-known name another meaning.
+#[test]
+fn imported_types_are_not_taken_for_others() {
+    let f = "interface O { a: int }\nfunction f(o: Readonly<O>): int { ensures(r => r === o.a); return o.a; }";
+    proved(f);
+    refused(&format!("import type {{ Readonly }} from \"./types.ts\";\n{f}"), "generic types");
+    let g = "function f(o: O): int { ensures(r => r === o.a); return o.a; }";
+    refused(&format!("import {{ type P as O }} from \"./types.ts\";\n{g}"), "`O` is not a plain object type of this file");
+    refused(&format!("import O from \"./types.ts\";\ninterface O {{ a: int }}\n{g}"), "declared more than once");
+}
+
+/// Small files must not take forever.
+#[test]
+fn types_and_calls_that_multiply_end_soon() {
+    let mut empty = "interface E0 {}\n".to_string();
+    let mut deep = "interface D0 { a: int }\n".to_string();
+    let mut calls = "interface O { a: int }\nfunction f0(o: O): int { ensures(r => true); return o.a; }\n".to_string();
+    for i in 1..40 {
+        let j = i - 1;
+        empty += &format!("interface L{i} extends E{j} {{}} interface R{i} extends E{j} {{}} interface E{i} extends L{i}, R{i} {{}}\n");
+        deep += &format!("interface D{i} {{ x: D{j}; y: D{j} }}\n");
+        calls += &format!("function f{i}(o: O): int {{ ensures(r => true); return f{j}(o) > 0 ? f{j}(o) : f{j}(o); }}\n");
+    }
+    refused(&format!("{empty}function f(e: E39): int {{ ensures(r => true); return 1; }}"), "of this size");
+    front::parse(&format!("{HEAD}{deep}function f(d: D39): int {{ ensures(r => true); return 1; }}")).ok();
+    let p = front::parse(&format!("{HEAD}{calls}")).unwrap();
+    assert_eq!(p.relevant_params(39), [true]);
+}
+
+/// Conditions could not be written with such names.
+#[test]
+fn field_names_that_are_not_plain_are_refused() {
+    let head = "import { type int } from \"proofonce\";\n";
+    for (ty, take) in [
+        ("{ \"my field\": int }", "\"my field\": x"),
+        ("{ \"a.b\": int; a: { b: int } }", "\"a.b\": x"),
+        ("{ 1: int }", "1: x"),
+        ("{ \"a²\": int }", "\"a²\": x"),
+        ("{ \"\": int }", "\"\": x"),
+    ] {
+        let code = format!("{head}type O = {ty};\nexport function f(o: O): int {{ const {{ {take} }} = o; return x * 2; }}
+export function g({{ {take} }}: O): int {{ return x * 2; }}\nexport function h(n: int): int {{ return n * 2; }}\n");
+        let added = add(&code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+        assert_eq!(added.done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["h"]);
+        assert!(added.skipped.iter().all(|s| s.1.contains("not a plain name")), "{:?}", added.skipped);
+    }
+}
+
+#[test]
+fn field_names_can_use_letters_of_any_language() {
+    let code = "import { type int } from \"proofonce\";
+interface Ürün { ücret: int; şişe2: int; \"a²\": int }
+function g(ü: Ürün): int { return Math.floor(ü.ücret / ü.şişe2); }
+export function f(ü: Ürün): int { return g(ü); }
+";
+    let added = add(code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    assert_eq!(added.source.matches("requires(ü.şişe2 !== 0);").count(), 2, "{}", added.source);
+}
+
+#[test]
+fn the_field_that_was_the_reason_is_named() {
+    let code = "interface O { weight: number; price: number; size: number }
+const sample = { weight: 1.5, price: 2.5 };
+export function f(o: O): boolean { return o.price > 0; }
+export function g(o: O): boolean { return o.size > 0; }
+";
+    let added = whole(code);
+    assert_eq!(added.done.len(), 1);
+    assert!(added.skipped[0].1.ends_with("the field `price`; this file sets `price` to 2.5"), "{:?}", added.skipped);
+}
+
+/// The usual name for the result can be taken by an object.
+#[test]
+fn drafts_do_not_reuse_the_name_of_an_object() {
+    let code = "import { type int } from \"proofonce\";
+interface O { a: int; s: string }
+export function f(r: O): int { return Math.max(r.a, 0); }
+export function g(r: { s: string }, n: int): int { return Math.max(n, 0); }
+";
+    let added = add(code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    assert!(added.source.contains("draft(result => result >= r.a);"), "{}", added.source);
+    assert_eq!(added.done.len(), 2);
+    let all = "import { type int } from \"proofonce\";
+interface O { a: int }
+export function f(r: O, result: O, returned: O, r1: O): int { return Math.max(r.a, result.a, returned.a, r1.a); }
+";
+    let added = add(all, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    assert!(added.source.contains("draft(r2 => r2 >= r1.a);"), "{}", added.source);
+}

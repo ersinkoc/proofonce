@@ -3,11 +3,12 @@
 
 use proofonce::ast::{Fail, Program, Stmt, Ty};
 use proofonce::interp::{self, Stop};
-use proofonce::smt::Smt;
+use proofonce::smt::{Answer, QUICK, Smt};
 use proofonce::suggest::{apply, suggest};
 use proofonce::verify::{Verdict, verify};
 use proofonce::add::{Options, add};
 use proofonce::front;
+use proofonce::vc;
 use std::fmt::Write;
 use std::process::Command;
 
@@ -394,4 +395,173 @@ fn interpreter_agrees_with_node() {
         assert_eq!(&v.to_string(), g, "{}{args:?}", fns[*i]);
     }
     println!("{} calls agree, {loops} with loops", want.len());
+}
+
+/// The body of a random function, with its parameters under other names.
+fn renamed(f: &str, a: &str, b: &str) -> String {
+    let body = &f[f.find('{').unwrap() + 1..];
+    let mut out = String::new();
+    for word in body.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let name = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let new = match name {
+            "a" => a,
+            "b" => b,
+            other => other,
+        };
+        out += new;
+        out += &word[name.len()..];
+    }
+    out
+}
+
+/// A function that takes its two numbers from an object, in one of several
+/// ways, and a caller that knows the object by a type with another order.
+fn with_objects(r: &mut Rng, i: usize) -> String {
+    let f = function(r, "f");
+    let (head, body) = match i % 4 {
+        0 => ("o: T", renamed(&f, "o.a", "o.b")),
+        1 => ("{ b, a }: T", renamed(&f, "a", "b")),
+        2 => ("{ a: b, b: a }: Readonly<T>", renamed(&f, "b", "a")),
+        _ => {
+            let body = renamed(&f, "o.a", "o.b");
+            let at = body.find("  let x").unwrap();
+            let rest = renamed(&format!("{{{}", &body[at..]).replace("o.a", "a").replace("o.b", "b"), "p", "q");
+            ("o: { b: int; a: int }", format!("{}  const {{ b: q, a: p }} = o;\n{rest}", &body[..at]))
+        }
+    };
+    format!(
+        "{f}\nexport function g{i}({head}): int {{{body}\nexport function h{i}(w: W): int {{\n  ensures(r => true);\n  return g{i}(w.deep.t);\n}}\n",
+    )
+    .replacen("function f(", &format!("function f{i}("), 1)
+}
+
+fn at(p: &Program, name: String) -> usize {
+    p.funcs.iter().position(|f| f.name == name).unwrap()
+}
+
+/// Every question about a function has to get the same answer in either form.
+#[test]
+fn objects_are_verified_like_their_fields() {
+    let (mut r, mut smt) = (Rng(6), Smt::new(None));
+    let (mut yes, mut no, mut open) = (0, 0, 0);
+    // Products and quotients are slow to decide, and no different in objects.
+    let linear = |f: &String| !["*", "/", "%", "idiv"].iter().any(|op| f.contains(op));
+    let functions: Vec<_> = (0..4000).map(|i| (i, with_objects(&mut r, i))).filter(|f| linear(&f.1)).take(60).collect();
+    for (i, f) in functions {
+        let src = head("./proofonce.ts") + TYPES + &f;
+        let p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
+        let [f, g] = ["f", "g"].map(|n| vc::generate(&p, at(&p, format!("{n}{i}"))).obligations);
+        assert_eq!(f.len(), g.len(), "{src}");
+        for (f, g) in f.iter().zip(&g) {
+            assert_eq!(f.fail, g.fail, "{src}");
+            match (smt.check(&f.query, QUICK), smt.check(&g.query, QUICK)) {
+                (Answer::Unsat, Answer::Unsat) => yes += 1,
+                (Answer::Sat, Answer::Sat) => no += 1,
+                (Answer::Unknown, _) | (_, Answer::Unknown) => open += 1,
+                differ => panic!("{:?}: {differ:?}\n{src}", f.fail),
+            }
+        }
+    }
+    println!("{yes} proved and {no} refuted in both forms, {open} undecided");
+    assert!(yes > 100 && no > 20 && open < yes / 2);
+}
+
+const TYPES: &str = "interface T { a: int; flag: boolean; b: int; label?: string }
+interface Base { b: int; other: int }
+interface U extends Base { flag: boolean; a: int }
+type W = { count: int; deep: { t: U; b: int }; a: int };
+";
+
+/// The JavaScript value for one object, from the names of its variables.
+fn object(p: &Program, i: usize, of: &str, args: &[i128]) -> String {
+    let f = &p.funcs[i];
+    let mut lines = String::from("(() => { const o = {};");
+    for (&v, x) in f.params.iter().zip(args) {
+        let Some(name) = f.vars[v].name.strip_prefix(&format!("{of}.")) else { continue };
+        let path: Vec<&str> = name.split('.').collect();
+        // A path without its last step is an object that has to exist.
+        for n in 1..path.len() {
+            write!(lines, " o.{0} ??= {{}};", path[..n].join(".")).unwrap();
+        }
+        let x = if f.vars[v].ty == Ty::Bool { (*x != 0).to_string() } else { x.to_string() };
+        write!(lines, " o.{} = {x};", path.join(".")).unwrap();
+    }
+    lines + " return o; })()"
+}
+
+/// Runs the source in Node with one more line, and returns what it prints.
+fn node(name: &str, src: &str, last: &str) -> Vec<String> {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("run.mts"), format!("{src}\n{last}\n")).unwrap();
+    std::fs::write(dir.join("proofonce.ts"), front::RUNTIME).unwrap();
+    let out = Command::new("node").arg(dir.join("run.mts")).output().expect("this test needs Node 23.6 or newer");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect()
+}
+
+/// Several objects in one call, next to plain values and in another order.
+#[test]
+fn objects_in_one_call_are_not_mixed_up() {
+    let small = |o: &str| format!("Math.abs({o}.a) <= 10 && Math.abs({o}.b) <= 10");
+    let src = head("./proofonce.ts") + TYPES + &format!("
+function mix(n: int, o: T, {{ b: y, flag, a: x }}: U, yes: boolean, p: {{ deep: {{ b: int }} }}): int {{
+  requires({}); requires(Math.abs(n) <= 10 && Math.abs(x) <= 10 && Math.abs(y) <= 10 && Math.abs(p.deep.b) <= 10);
+  const {{ a, b }} = o;
+  return n + 100 * a + 10000 * b + 1000000 * x + 100000000 * y + 10000000000 * p.deep.b + (flag ? 1000000000000 : 0) + (yes ? 2000000000000 : 0) + (o.flag ? 4000000000000 : 0);
+}}
+function call(v: W, yes: boolean, w: W, n: int): int {{
+  requires({}); requires({}); requires(Math.abs(n) <= 10 && Math.abs(v.deep.b) <= 10);
+  return mix(n, w.deep.t, v.deep.t, yes, v);
+}}", small("o"), small("v.deep.t"), small("w.deep.t"));
+    let p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
+    assert!((0..2).all(|i| verify(&p, i, &mut Smt::new(None)).ok()));
+    let f = at(&p, "call".into());
+    let (mut calls, mut want) = (String::new(), vec![]);
+    for args in interp::samples(&p, f, 300) {
+        let plain = |name: &str| args[p.funcs[f].params.iter().position(|&v| p.funcs[f].vars[v].name == name).unwrap()];
+        let [v, w] = ["v", "w"].map(|o| object(&p, f, o, &args));
+        writeln!(calls, "call({v}, {}, {w}, {}),", plain("yes") != 0, plain("n")).unwrap();
+        want.push(value(&p, f, &args).unwrap().to_string());
+    }
+    assert!(want.len() > 100, "only {}", want.len());
+    assert_eq!(node("objects-mixed", &src, &format!("console.log([{calls}].join(\"\\n\"));")), want);
+}
+
+#[test]
+fn objects_behave_like_their_fields() {
+    let mut r = Rng(5);
+    let mut src = head("./proofonce.ts") + TYPES;
+    for i in 0..200 {
+        src += &with_objects(&mut r, i);
+    }
+    let mut p = front::parse(&src).unwrap_or_else(|d| panic!("{:?}\n{src}", &d[..1]));
+    for f in &mut p.funcs {
+        f.ensures.clear();
+    }
+    let (mut calls, mut want) = (String::new(), vec![]);
+    for i in 0..200 {
+        let (f, h) = (at(&p, format!("f{i}")), at(&p, format!("h{i}")));
+        let field = |name: &str| {
+            p.funcs[h].params.iter().position(|&v| p.funcs[h].vars[v].name == name).unwrap()
+        };
+        let (a, b) = (field("w.deep.t.a"), field("w.deep.t.b"));
+        for args in interp::samples(&p, h, 400) {
+            let direct = value(&p, f, &[args[a], args[b]]);
+            assert_eq!(value(&p, h, &args), direct, "{i}: {args:?}");
+            if let Some(v) = direct {
+                writeln!(calls, "[{i}, {}],", object(&p, h, "w", &args)).unwrap();
+                want.push(v);
+            }
+        }
+    }
+    let list: Vec<String> = (0..200).map(|i| format!("h{i}")).collect();
+    let last = format!(
+        "const hs = [{}];\nconsole.log([{calls}].map(([i, w]) => String((hs as any)[i as number](w))).join(\"\\n\"));",
+        list.join(",")
+    );
+    let got = node("objects", &src, &last);
+    assert!(want.len() > 3000, "only {} comparisons", want.len());
+    assert_eq!(got, want.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+    println!("{} calls agree", want.len());
 }

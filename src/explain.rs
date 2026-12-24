@@ -69,6 +69,42 @@ pub fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<
     interp::run(&p, index, args, interp::PATIENT).ok()
 }
 
+/// A value as it is shown: fields are gathered into their object again.
+pub enum Shown {
+    Plain(Ty, interp::Value),
+    Object(Vec<(String, Shown)>),
+}
+
+/// The arguments of a call. Fields that make no difference are left out.
+pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(String, Shown)> {
+    let f = &prog.funcs[index];
+    let relevant = prog.relevant_params(index);
+    gather((0..args.len()).filter(|&i| relevant[i]).map(|i| (&f.shown[i], f.vars[f.params[i]].ty, args[i])))
+}
+
+pub fn state(f: &Func, vars: &[(VarId, interp::Value)]) -> Vec<(String, Shown)> {
+    gather(vars.iter().map(|&(v, x)| (&f.vars[v].name, f.vars[v].ty, x)))
+}
+
+fn gather<'a>(vars: impl Iterator<Item = (&'a String, Ty, interp::Value)>) -> Vec<(String, Shown)> {
+    let mut out = vec![];
+    for (name, ty, x) in vars {
+        let mut at = &mut out;
+        let mut path = name.split('.');
+        let last = path.next_back().unwrap_or_default();
+        for step in path {
+            let i = at.iter().position(|(n, _)| n == step).unwrap_or_else(|| {
+                at.push((step.to_string(), Shown::Object(vec![])));
+                at.len() - 1
+            });
+            let Shown::Object(fields) = &mut at[i].1 else { unreachable!("a value has no fields") };
+            at = fields;
+        }
+        at.push((last.to_string(), Shown::Plain(ty, x)));
+    }
+    out
+}
+
 /// Line and column, both counted from one.
 pub fn position(src: &str, s: Span) -> (usize, usize) {
     let start = src[..s.start as usize].rfind('\n').map_or(0, |i| i + 1);

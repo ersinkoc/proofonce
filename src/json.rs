@@ -1,7 +1,7 @@
 //! Output for programs, coding agents above all. Fields may be added; existing
 //! ones only change together with `schema`.
 
-use crate::explain::{self, position};
+use crate::explain::{self, Shown, position};
 use crate::{Applied, Checked};
 use proofonce::add::Added;
 use proofonce::ast::*;
@@ -77,7 +77,7 @@ fn problem(c: &Checked, p: &Problem) -> Value {
         Fail::DecreasesNegative => "decreases_negative",
         Fail::DecreasesStep => "decreases_not_smaller",
     };
-    let args = |args: &[interp::Value]| values(f, f.params.iter().copied().zip(args.iter().copied()));
+    let args = |args: &[interp::Value]| values(explain::arguments(c.prog, c.index, args));
     let evidence = match &p.verdict {
         Verdict::Refuted(a) => json!({
             "type": "counterexample",
@@ -87,7 +87,7 @@ fn problem(c: &Checked, p: &Problem) -> Value {
         Verdict::Suspect { args: a, state, survived } => json!({
             "type": "not_ruled_out",
             "arguments": args(a),
-            "loop_state": values(f, state.iter().copied()),
+            "loop_state": values(explain::state(f, state)),
             "runs_fine_with_these_arguments": survived,
         }),
         Verdict::Unknown | Verdict::Proved => json!({ "type": "undecided" }),
@@ -129,10 +129,12 @@ fn insertion(src: &str, e: &Edit) -> Value {
     json!({ "line": line, "column": column, "insert": e.text.trim() })
 }
 
-fn values(f: &Func, vars: impl Iterator<Item = (VarId, interp::Value)>) -> Value {
-    Value::Object(
-        vars.map(|(v, x)| (f.vars[v].name.clone(), value(f.vars[v].ty, x))).collect::<Map<_, _>>(),
-    )
+fn values(vars: Vec<(String, Shown)>) -> Value {
+    let one = |x| match x {
+        Shown::Plain(ty, x) => value(ty, x),
+        Shown::Object(fields) => values(fields),
+    };
+    Value::Object(vars.into_iter().map(|(name, x)| (name, one(x))).collect::<Map<_, _>>())
 }
 
 fn value(ty: Ty, v: interp::Value) -> Value {

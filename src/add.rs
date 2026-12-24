@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const PLACEHOLDER: &str = "/*proofonce*/ensures(r => true);";
 /// `int` in place of a `number` that may have to come back.
 const CONVERTED: &str = "int/*proofonce*/";
+/// The same in an object type or type alias, which functions share.
+const CONVERTED_TYPE: &str = "int/*proofonce:type*/";
 /// Names a contract can need, as they are imported.
 const NAMES: [(&str, &str); 6] = [
     ("int", "type int"),
@@ -56,19 +58,29 @@ pub struct Options<'a> {
 pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag>> {
     let outline = front::outline(src)?;
     let mut out = Added { source: src.to_string(), ..Added::default() };
-    let numeric = |name: &str| outline.functions.iter().any(|f| f.name == name && !f.numbers.is_empty());
+    // See what would happen, but do not act on it.
+    let (_, all, skipped) = prepare(src, &outline, options.library, &|_| true, true)?;
+    // Some functions do not say `number` themselves, but read such a field.
+    let via_types: Vec<String> = if outline.type_numbers.is_empty() {
+        vec![]
+    } else {
+        let without = prepare(src, &outline, options.library, &|_| true, false)?.1;
+        all.iter().filter(|n| !without.contains(n)).cloned().collect()
+    };
+    let numeric = |name: &str| {
+        via_types.iter().any(|n| n == name)
+            || outline.functions.iter().any(|f| f.name == name && !f.numbers.is_empty())
+    };
     if !options.int {
-        // See what would happen, but do not act on it.
-        let (_, open, skipped) = prepare(src, &outline, options.library, &|_| true)?;
         out.skipped.extend(skipped.into_iter().filter(|s| numeric(&s.0)));
-        for name in open.into_iter().filter(|n| numeric(n)) {
+        for name in all.into_iter().filter(|n| numeric(n)) {
             let why = "it uses `number`, with no trace of fractions";
             out.skipped.push((name.clone(), why.into()));
             out.unclear.push(name);
         }
     }
-    let wanted = |f: &front::Shape| options.int || f.numbers.is_empty();
-    let (mut work, mut open, skipped) = prepare(src, &outline, options.library, &wanted)?;
+    let wanted = |f: &front::Shape| options.int || !numeric(&f.name);
+    let (mut work, mut open, skipped) = prepare(src, &outline, options.library, &wanted, options.int)?;
     out.skipped.extend(skipped);
     let import = import_text(src, &outline, options.library, &|_| true);
 
@@ -81,7 +93,7 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
             .expect("recursion was rejected");
         let name = open.remove(next);
         let i = index(&name);
-        let result = contract(&work, &prog, i, smt).or_else(|e| match (e, guard(&prog.funcs[i])) {
+        let result = contract(&work, &prog, i, smt).or_else(|e| match (e, guard(&prog, i)) {
             // The guard is a contract too, and callers need one.
             (Failure::NothingToSay, Some(g)) if numeric(&name) => {
                 Ok((replace_placeholder(&work, &name, &format!("\n  {g}\n")), vec![g]))
@@ -100,12 +112,26 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
         }
     }
 
+    // What is left are the fields of object types. Those that no contract needs
+    // stay as they were.
+    let mut int_field = false;
+    while let Some(at) = work.find(CONVERTED_TYPE) {
+        let with = |ty: &str| format!("{}{ty}{}", &work[..at], &work[at + CONVERTED_TYPE.len()..]);
+        let before = with("number");
+        work = if front::parse(&before).is_ok() {
+            before
+        } else {
+            int_field = true;
+            with("int")
+        };
+    }
+
     // Only now is it known which callers are verified. A stronger condition on
     // the parameters cannot make a proof fail, and verified callers meet it.
     let (mut now, prog) = (front::outline(&work)?, front::parse(&work)?);
     for (name, lines) in out.done.iter_mut().filter(|d| numeric(&d.0)) {
-        let f = prog.funcs.iter().find(|f| f.name == *name).expect("was just written");
-        let Some(g) = guard(f).filter(|g| !lines.contains(g)) else { continue };
+        let i = prog.funcs.iter().position(|f| f.name == *name).expect("was just written");
+        let Some(g) = guard(&prog, i).filter(|g| !lines.contains(g)) else { continue };
         if now.open_to_unverified_code(name) {
             let shape = now.functions.iter().find(|f| f.name == *name).expect("was just written");
             work.insert_str(shape.body_start as usize, &format!("\n  {g}"));
@@ -115,7 +141,7 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
     }
 
     let used = |n: &str| match n {
-        "int" => out.done.iter().any(|d| numeric(&d.0)),
+        "int" => int_field || out.done.iter().any(|d| numeric(&d.0)),
         n => out.done.iter().flat_map(|d| &d.1).any(|l| l.contains(&format!("{n}("))),
     };
     out.source = match import {
@@ -134,21 +160,22 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
 }
 
 /// Stops a value that is not a whole number at the border.
-fn guard(f: &Func) -> Option<String> {
-    let ints: Vec<&str> =
-        f.params.iter().filter(|&&p| f.vars[p].ty == Ty::Int).map(|&p| f.vars[p].name.as_str()).collect();
+fn guard(prog: &Program, index: usize) -> Option<String> {
+    let ints = prog.int_params(index);
     (!ints.is_empty()).then(|| format!("requires(isInt({}));", ints.join(", ")))
 }
 
 type Skipped = Vec<(String, String)>;
 
 /// The source with every name imported and a placeholder in the functions to
-/// work on, those functions, and the ones that cannot be handled.
+/// work on, those functions, and the ones that cannot be handled. With `types`,
+/// fields of object types are converted as well.
 fn prepare(
     src: &str,
     outline: &front::Outline,
     library: &str,
     wanted: &dyn Fn(&front::Shape) -> bool,
+    types: bool,
 ) -> Result<(String, Vec<String>, Skipped), Vec<Diag>> {
     let (mut open, mut skipped) = (vec![], vec![]);
     let import = import_text(src, outline, library, &|_| true);
@@ -167,12 +194,22 @@ fn prepare(
         edits.push((Span::new(f.body_start, f.body_start), PLACEHOLDER));
         edits.extend(f.numbers.iter().map(|n| (*n, CONVERTED)));
     }
+    if types {
+        edits.extend(outline.type_numbers.iter().map(|n| (*n, CONVERTED_TYPE)));
+    }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
     let mut work = src.to_string();
     for (span, text) in edits {
         work.replace_range(span.start as usize..span.end as usize, text);
     }
     settle(&mut work, &mut open, &mut skipped)?;
+    for (name, why) in skipped.iter_mut().filter(|s| s.1.starts_with("`number` may be fractional")) {
+        if let Some((_, value)) = outline.fractions.iter().find(|f| f.0 == *name) {
+            why.push_str(&format!("; this file calls it with {value}"));
+        } else if let Some((field, value)) = outline.fraction_fields.iter().find(|f| why.ends_with(&format!("the field `{}`", f.0))) {
+            why.push_str(&format!("; this file sets `{field}` to {value}"));
+        }
+    }
     Ok((work, open, skipped))
 }
 
@@ -438,8 +475,9 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
     if f.ret != Ty::Int || seen.is_empty() {
         return vec![];
     }
+    let relevant = prog.relevant_params(index);
     let mut operands: Vec<Operand> = (0..f.params.len())
-        .filter(|&i| f.vars[f.params[i]].ty == Ty::Int)
+        .filter(|&i| relevant[i] && f.vars[f.params[i]].ty == Ty::Int)
         .map(Operand::Param)
         .collect();
     operands.push(Operand::Const(0));
@@ -503,8 +541,9 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
         }
     }
     kept.truncate(MAX_DRAFTS);
-    let taken = |n: &str| f.params.iter().any(|&p| f.vars[p].name == n);
-    let r = ["r", "result", "returned"].into_iter().find(|n| !taken(n)).unwrap_or("r_");
+    let taken = |n: &str| f.objects.iter().any(|o| o == n) || f.params.iter().any(|&p| f.vars[p].name == n);
+    let names = ["r", "result", "returned"].map(String::from).into_iter();
+    let r = names.chain((1..).map(|i| format!("r{i}"))).find(|n| !taken(n)).expect("there is no end of names");
     kept.iter()
         .map(|(op, x)| {
             let x = match x {

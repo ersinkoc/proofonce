@@ -67,6 +67,8 @@ If `fix_applied` is true, the file was changed and the entry describes it as it 
 
 With `--strict`, `too_weak` lists which of these hints made the check fail, and a file with no other failure has the status `too_weak`. Making it pass is not your decision: propose a stronger `ensures` that says what the user wants, or ask about the draft. Never write an `ensures` only to satisfy `--strict`.
 
+Objects appear in `arguments` as objects. Fields that the function never reads are left out, so add them when you call it yourself. A parameter without a name, as in `{ a }: T`, is called `argument 1` after its position.
+
 Functions in `not_checked`, next to `functions`, have no contract. Nothing is known about them, even when the exit code is 0. Never count them as proved, and say so if one of them used to have a contract.
 
 ## Writing contracts
@@ -98,11 +100,12 @@ export function sumTo(n: int): int {
 ## What can be verified
 
 - Top-level functions and `const f = (...) => { ... }`, with `int` and `boolean` for parameters, results and locals
+- Parameters that are objects of an `interface` or `type` in the same file: read their fields, take them apart, pass them on
 - `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `return`, `throw` (which must be unreachable)
 - `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
 - Calls to contracted functions in the same file
 
-Not supported: `number`, fractions, strings, arrays, objects, recursion, `break`, `continue`. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
+Not supported: `number`, fractions, strings, arrays, returning or changing objects, types from other files, recursion, `break`, `continue`. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

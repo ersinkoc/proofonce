@@ -21,6 +21,7 @@ proofonce proves that a TypeScript function meets the contract written inside it
 | Command | Use |
 |---|---|
 | `proofonce --json <file.ts>...` | Check. Start here and end here. |
+| `proofonce --strict --json <file.ts>` | For CI: weak contracts and unconfirmed drafts are errors too. |
 | `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched, and where several fixes behave differently none is written, so it is safe on any file. |
 | `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. |
 | `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in this file are whole.** |
@@ -63,6 +64,8 @@ If `fix_applied` is true, the file was changed and the entry describes it as it 
 - `says_nothing_about_result`: only the absence of failures is proved.
 - `requires_can_be_met` is `null`: the solver could not tell whether any input is allowed. Simplify the conditions.
 - `only_holds_once_proved`: the proof relies on functions that are not proved yet.
+
+With `--strict`, `too_weak` lists which of these hints made the check fail, and a file with no other failure has the status `too_weak`. Making it pass is not your decision: propose a stronger `ensures` that says what the user wants, or ask about the draft. Never write an `ensures` only to satisfy `--strict`.
 
 Functions in `not_checked`, next to `functions`, have no contract. Nothing is known about them, even when the exit code is 0. Never count them as proved, and say so if one of them used to have a contract.
 

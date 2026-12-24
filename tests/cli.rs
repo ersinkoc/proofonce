@@ -97,6 +97,73 @@ function h(a: int): int { return a; }");
     assert_eq!(file["not_checked"], json!(["h"]));
 }
 
+/// A proof of a contract that nobody confirmed, or that says nothing, is no
+/// reason for CI to be green.
+#[test]
+fn strict_rejects_contracts_that_say_too_little() {
+    let head = "import { type int, requires, ensures, draft, idiv } from \"./proofonce.ts\";\n";
+    let half = "function half(n: int): int { requires(n >= 0); ensures(r => 2 * r <= n && n < 2 * r + 2); return idiv(n, 2); }\n";
+    let silent = "function silent(n: int): int { requires(n >= 0); return n; }\n";
+    let trivial = "function trivial(n: int): int { requires(n > 5); ensures(r => r >= 0); return n - 1; }\n";
+    let drafted = "function drafted(n: int): int { requires(n >= 0); ensures(r => 2 * r <= n && n < 2 * r + 2); draft(r => r <= n); return idiv(n, 2); }\n";
+    let wrong = "function wrong(n: int): int { requires(n >= 0); ensures(r => r === n + 1); draft(r => r >= 0); return idiv(n, 2); }\n";
+    let dir = folder("strict");
+    let run_on = |code: &[&str], args: &[&str]| {
+        std::fs::write(dir.join("a.ts"), format!("{head}{}", code.concat())).unwrap();
+        run(&dir, &[args, &["--no-cache", "a.ts"]].concat())
+    };
+    let json_of = |code: &[&str]| {
+        let (exit, text) = run_on(code, &["--strict", "--json"]);
+        let mut all: Value = serde_json::from_str(&text).unwrap();
+        (exit, all["files"][0].take())
+    };
+
+    assert_eq!(run_on(&[half, silent, trivial, drafted], &[]).0, 0);
+    assert_eq!(run_on(&[half], &["--strict"]).0, 0);
+    let (exit, file) = json_of(&[half]);
+    assert_eq!((exit, &file["status"], &file["functions"][0]["too_weak"]), (0, &json!("proved"), &json!([])));
+
+    for (code, why) in [
+        (silent, "says_nothing_about_result"),
+        (trivial, "also_satisfied_by"),
+        (drafted, "unconfirmed_drafts"),
+    ] {
+        let (exit, text) = run_on(&[half, code], &["--strict"]);
+        let name = code["function ".len()..].split('(').next().unwrap();
+        assert_eq!(exit, 1, "{text}");
+        assert!(text.contains(&format!("too weak for --strict: {name}\n")), "{text}");
+        assert!(!text.contains("warning"), "{text}");
+        let (exit, file) = json_of(&[half, code]);
+        assert_eq!((exit, &file["status"]), (1, &json!("too_weak")));
+        assert_eq!(file["functions"][1]["status"], "proved");
+        assert_eq!(file["functions"][1]["too_weak"], json!([why]));
+    }
+
+    // A failure is the more important news.
+    let (exit, file) = json_of(&[silent, wrong]);
+    assert_eq!((exit, &file["status"]), (1, &json!("not_proved")));
+    assert_eq!(file["functions"][1]["too_weak"], json!([]));
+    assert_eq!(run_on(&[half], &["--strict", "--int"]).0, 2);
+    assert_eq!(run(&dir, &["add", "--strict", "a.ts"]).0, 2);
+}
+
+/// After a fix, the new code is what counts.
+#[test]
+fn strict_looks_at_the_fixed_code() {
+    let code = "import { type int, requires, ensures, draft } from \"./proofonce.ts\";
+function next(n: int): int { requires(n >= 0 && n < 9); ensures(r => r === n + 1); DRAFT return n - 1; }\n";
+    for (draft, exit) in [("", 0), ("draft(r => r > 0);", 1)] {
+        for json in [&["--json"][..], &[]] {
+            let dir = folder("strict_fix");
+            std::fs::write(dir.join("a.ts"), code.replace("DRAFT", draft)).unwrap();
+            let args = [&["--strict", "--fix", "--no-cache", "a.ts"], json].concat();
+            let (got, text) = run(&dir, &args);
+            assert_eq!(got, exit, "{text}");
+            assert!(std::fs::read_to_string(dir.join("a.ts")).unwrap().contains("return n + 1"), "{text}");
+        }
+    }
+}
+
 #[test]
 fn other_statuses() {
     let (file, _) = check("contradiction", &[], "function f(a: int): int { requires(a > 0 && a < 0); return a; }");

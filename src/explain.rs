@@ -48,6 +48,16 @@ pub fn trivial(f: &Func, r: &Report) -> Vec<String> {
         .collect()
 }
 
+/// Why the contract of a proved function says too little for `--strict`.
+pub fn too_weak(f: &Func, r: &Report) -> Vec<&'static str> {
+    let reasons = [
+        (f.ensures.is_empty(), "says_nothing_about_result"),
+        (f.ensures.iter().any(|e| e.draft), "unconfirmed_drafts"),
+        (!r.trivial.is_empty(), "also_satisfied_by"),
+    ];
+    reasons.into_iter().filter(|(yes, _)| r.ok() && *yes).map(|(_, why)| why).collect()
+}
+
 /// The value a function returns for a counterexample to its `ensures`.
 pub fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<interp::Value> {
     let ran = interp::run(prog, index, args, interp::PATIENT);

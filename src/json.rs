@@ -40,7 +40,7 @@ pub fn function(c: &Checked) -> Value {
         _ => "not_proved",
     };
     let drafts = f.ensures.iter().filter(|e| e.draft);
-    json!({
+    let mut out = json!({
         "name": f.name,
         "line": position(c.src, f.name_span).0,
         "status": status,
@@ -54,7 +54,11 @@ pub fn function(c: &Checked) -> Value {
         "says_nothing_about_result": f.ensures.is_empty(),
         "also_satisfied_by": explain::trivial(f, r),
         "unreachable_lines": r.dead.iter().map(|d| position(c.src, *d).0).collect::<Vec<_>>(),
-    })
+    });
+    if c.strict {
+        out["too_weak"] = json!(explain::too_weak(f, r));
+    }
+    out
 }
 
 fn problem(c: &Checked, p: &Problem) -> Value {

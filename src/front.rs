@@ -164,7 +164,8 @@ fn lower_program(program: &js::Program) -> Result<Program, Vec<Diag>> {
 
     let mut index = HashMap::new();
     let mut names = HashSet::new();
-    let mut out = Program { runtime: library.files, ..Program::default() };
+    let import = library.start.map(|at| (imports.iter().cloned().collect(), at));
+    let mut out = Program { runtime: library.files, import, ..Program::default() };
     let (contracted, rest): (Vec<_>, Vec<_>) = raws.iter().partition(|r| has_contract(r));
     for r in contracted.iter().chain(&rest) {
         if !names.insert(r.name.name.as_str()) {
@@ -237,6 +238,8 @@ struct Library {
     names: HashSet<String>,
     spans: Vec<Span>,
     files: Vec<(String, Span)>,
+    /// Where the first import that can take another function starts.
+    start: Option<u32>,
 }
 
 /// Collects functions and library imports. Other declarations need no handling:
@@ -298,6 +301,9 @@ fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
             return err(s.local.span, format!("`{name}` cannot be imported under another name"));
         }
         library.names.insert(name);
+        if !d.import_kind.is_type() {
+            library.start.get_or_insert(d.span.start);
+        }
         library.spans.push(s.local.span);
     }
     Ok(())
@@ -699,14 +705,21 @@ impl Lower<'_> {
 
     fn while_loop(&mut self, w: &js::WhileStatement) -> Res<Stmt> {
         let cond = self.typed(&w.test, Ty::Bool)?;
-        let (invariants, decreases, body) = self.loop_body(&w.body)?;
+        let LoopBody { invariants, decreases, body, annotations_end } = self.loop_body(&w.body)?;
         let Some(decreases) = decreases else {
             return err(
                 Span::new(w.span.start, w.test.span().end + 1),
                 format!("the loop needs {DECREASES}"),
             );
         };
-        Ok(Stmt::While(Box::new(While { cond, invariants, decreases, body, span: w.span })))
+        Ok(Stmt::While(Box::new(While {
+            cond,
+            invariants,
+            decreases,
+            body,
+            annotations_end,
+            span: w.span,
+        })))
     }
 
     /// Becomes a `while` loop. For a plain counter the range and `decreases` are
@@ -727,7 +740,8 @@ impl Lower<'_> {
             Some(c) => self.typed(c, Ty::Bool)?,
             None => Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: Span::new(head.end, head.end) },
         };
-        let (written, mut decreases, mut body) = self.loop_body(&f.body)?;
+        let LoopBody { invariants: written, mut decreases, mut body, annotations_end } =
+            self.loop_body(&f.body)?;
         let mut update = vec![];
         if let Some(u) = &f.update {
             self.expr_stmt(u, &mut update)?;
@@ -754,7 +768,14 @@ impl Lower<'_> {
         invariants.extend(written);
         body.extend(update);
         let decreases = decreases.expect("written, or inferred above");
-        out.push(Stmt::While(Box::new(While { cond, invariants, decreases, body, span: f.span })));
+        out.push(Stmt::While(Box::new(While {
+            cond,
+            invariants,
+            decreases,
+            body,
+            annotations_end,
+            span: f.span,
+        })));
         Ok(Stmt::Block(out))
     }
 
@@ -802,12 +823,13 @@ impl Lower<'_> {
     }
 
     /// Annotations at the start of a loop body, and the rest of it.
-    fn loop_body(&mut self, s: &js::Statement) -> Res<(Vec<Expr>, Option<Expr>, Vec<Stmt>)> {
+    fn loop_body(&mut self, s: &js::Statement) -> Res<LoopBody> {
         let js::Statement::BlockStatement(b) = s else {
             return err(s.span(), "the loop body needs braces");
         };
         self.open(&b.body)?;
         let (mut invariants, mut decreases) = (vec![], None);
+        let mut annotations_end = b.span.start + 1;
         let mut statements = b.body.iter().peekable();
         while let Some((name, c)) =
             statements.peek().and_then(|s| annotation(s, &["invariant", "decreases"]))
@@ -818,14 +840,14 @@ impl Lower<'_> {
             } else if decreases.replace(self.thunk(c, Ty::Int)?).is_some() {
                 return err(c.span, "a loop takes one `decreases`");
             }
-            statements.next();
+            annotations_end = statements.next().expect("peeked").span().end;
         }
         let mut body = vec![];
         for s in statements {
             self.stmt(s, &mut body)?;
         }
         self.scopes.pop();
-        Ok((invariants, decreases, body))
+        Ok(LoopBody { invariants, decreases, body, annotations_end })
     }
 
     /// The single argument `() => expression` of an annotation.
@@ -1168,6 +1190,14 @@ impl Lower<'_> {
 }
 
 const DECREASES: &str = "`decreases(() => ...)`: a number that shrinks until the loop ends";
+
+/// A loop body with its annotations taken out.
+struct LoopBody {
+    invariants: Vec<Expr>,
+    decreases: Option<Expr>,
+    body: Vec<Stmt>,
+    annotations_end: u32,
+}
 
 /// A loop variable that moves by one towards a bound the loop does not change.
 struct Counter {

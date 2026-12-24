@@ -58,8 +58,8 @@ Without npm, `proofonce init src` writes the same functions to `src/proofonce.ts
 
 | Option | Effect |
 |---|---|
-| `--fix` | Write a proved fix to the file. Contracts are never changed. If several different fixes are possible, nothing is written. |
-| `--no-repair` | Do not look for fixes. |
+| `--fix` | Write proved fixes, missing invariants and their import to the file. Contracts are never changed. If several different fixes are possible, none is written. |
+| `--no-repair` | Do not look for fixes or invariants. |
 | `--no-cache` | Prove everything again. |
 
 Exit codes: `0` everything proved, `1` something is not proved, `2` a file could not be verified.
@@ -111,7 +111,17 @@ while (y !== 0) {
 }
 ```
 
-If the code is right but an invariant says too little, proofonce tells you so and shows the situation the invariants fail to rule out, instead of calling it a bug. It never edits code that it has not seen failing.
+Often you do not have to write invariants either. When the proof only lacks simple ones, proofonce finds them, and `--fix` adds them to the loop:
+
+```text
+    suggestion (proved): say what stays true in the loop
+        8:32 + invariant(() => count >= 0);
+        8:32 + invariant(() => count <= i);
+```
+
+They become part of the source, so a later change that breaks one is easy to understand. Simple means comparing two variables, or a variable with a constant. A formula like the one above is yours to write.
+
+If the code is right but an invariant says too little, proofonce shows the situation the invariants fail to rule out, instead of calling it a bug. It never edits code that it has not seen failing.
 
 ## Why "once"
 
@@ -164,6 +174,7 @@ cargo test    # needs Node 23.6 or newer on the PATH
 | [`src/smt.rs`](src/smt.rs) | Talks to Z3 and remembers proofs |
 | [`src/interp.rs`](src/interp.rs) | Runs functions to confirm counterexamples |
 | [`src/verify.rs`](src/verify.rs) | Combines the answers into a verdict |
+| [`src/suggest.rs`](src/suggest.rs) | Finds missing loop invariants |
 | [`src/repair.rs`](src/repair.rs) | Finds edits and proves them |
 
 ## License

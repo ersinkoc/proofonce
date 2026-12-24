@@ -42,6 +42,17 @@ impl Cmp {
             Cmp::Eq | Cmp::Ne => self,
         }
     }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Cmp::Eq => "===",
+            Cmp::Ne => "!==",
+            Cmp::Lt => "<",
+            Cmp::Le => "<=",
+            Cmp::Gt => ">",
+            Cmp::Ge => ">=",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,6 +114,8 @@ pub struct While {
     /// Never negative while the loop runs, and smaller after every iteration.
     pub decreases: Expr,
     pub body: Vec<Stmt>,
+    /// Byte offset just after the last annotation (or the opening brace).
+    pub annotations_end: u32,
     pub span: Span,
 }
 
@@ -142,6 +155,8 @@ pub struct Program {
     pub skipped: Vec<String>,
     /// Import paths of the runtime library.
     pub runtime: Vec<(String, Span)>,
+    /// Names imported from the library, and where that import starts.
+    pub import: Option<(Vec<String>, u32)>,
 }
 
 /// Everything that can go wrong at a program point.

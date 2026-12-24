@@ -1,0 +1,255 @@
+//! Looks for loop invariants that complete a proof.
+//!
+//! Simple candidates are added to every loop, those that turn out wrong are
+//! dropped until the rest prove each other, and then everything unnecessary is
+//! removed. The result becomes part of the source or is shown, but never used
+//! silently: an invariant that nobody can see in the code would make a later
+//! failure impossible to understand.
+
+use crate::ast::*;
+use crate::front;
+use crate::interp::{self, QUICK, Stop};
+use crate::repair::Edit;
+use crate::smt::{self, Answer, Smt};
+use crate::vc;
+use crate::verify;
+use std::time::{Duration, Instant};
+
+/// Safety net; the limits on candidates and solver work are what normally ends
+/// the search.
+const BUDGET: Duration = Duration::from_secs(20);
+const PER_LOOP: usize = 80;
+
+struct Candidate {
+    /// Which loop of the function, outer loops first.
+    place: usize,
+    expr: Expr,
+    text: String,
+}
+
+/// Edits that add invariants, and possibly their import, and with which the
+/// function is proved.
+pub fn suggest(src: &str, prog: &Program, index: usize, smt: &mut Smt) -> Vec<Edit> {
+    let deadline = Instant::now() + BUDGET;
+    let mut found = candidates(&prog.funcs[index]);
+    drop_refuted(prog, index, &mut found);
+    loop {
+        let trial = with(prog, index, &found);
+        let failed: Vec<Span> = vc::generate(&trial, index)
+            .obligations
+            .iter()
+            .filter(|o| matches!(o.fail, Fail::InvariantInit | Fail::InvariantStep))
+            .filter(|o| found.iter().any(|c| c.expr.span == o.span))
+            .filter(|o| smt.check(&o.query, smt::QUICK) != Answer::Unsat)
+            .map(|o| o.span)
+            .collect();
+        if failed.is_empty() {
+            break;
+        }
+        // The others were proved with these assumed, so they need another look.
+        found.retain(|c| !failed.contains(&c.expr.span));
+        if Instant::now() > deadline {
+            return vec![];
+        }
+    }
+    if found.is_empty() || !verify::holds(&with(prog, index, &found), index, smt) {
+        return vec![];
+    }
+
+    // Large pieces first, and the least telling candidates before the others.
+    let mut size = found.len().div_ceil(2);
+    loop {
+        let mut end = found.len();
+        while end > 0 && Instant::now() < deadline {
+            let start = end.saturating_sub(size);
+            let removed: Vec<_> = found.drain(start..end).collect();
+            if !verify::holds(&with(prog, index, &found), index, smt) {
+                found.splice(start..start, removed);
+            }
+            end = start;
+        }
+        if size == 1 {
+            break;
+        }
+        size = size.div_ceil(2);
+    }
+    // The same fact about nested loops holds itself up: neither copy can go alone.
+    let mut texts: Vec<String> = found.iter().rev().map(|c| c.text.clone()).collect();
+    texts.dedup();
+    for text in texts {
+        if Instant::now() > deadline {
+            break;
+        }
+        let (same, rest): (Vec<_>, Vec<_>) = found.into_iter().partition(|c| c.text == text);
+        found = rest;
+        if !verify::holds(&with(prog, index, &found), index, smt) {
+            found.extend(same);
+        }
+    }
+    found.sort_by_key(|c| std::cmp::Reverse(c.expr.span.start));
+
+    // What counts is the program the user would get, so prove exactly that.
+    let edits = edits(src, prog, index, &found);
+    let ok = front::parse(&apply(src, &edits)).is_ok_and(|p| verify::holds(&p, index, smt));
+    if ok { edits } else { vec![] }
+}
+
+/// Applies edits that are sorted by position.
+pub fn apply(src: &str, edits: &[Edit]) -> String {
+    edits.iter().rev().fold(src.to_string(), |s, e| e.apply(&s))
+}
+
+fn edits(src: &str, prog: &Program, index: usize, found: &[Candidate]) -> Vec<Edit> {
+    let mut out = vec![];
+    if let Some((names, start)) = &prog.import
+        && !names.iter().any(|n| n == "invariant")
+        && let Some(brace) = src[*start as usize..].find('{')
+    {
+        let at = start + brace as u32 + 1;
+        out.push(Edit { span: Span::new(at, at), text: " invariant,".into() });
+    }
+    let mut place = 0;
+    each_loop(&mut prog.funcs[index].body.clone(), &mut vec![], &mut |w, _| {
+        for c in found.iter().filter(|c| c.place == place) {
+            let at = Span::new(w.annotations_end, w.annotations_end);
+            out.push(Edit { span: at, text: format!("\n    invariant(() => {});", c.text) });
+        }
+        place += 1;
+    });
+    out
+}
+
+fn with(prog: &Program, index: usize, extra: &[Candidate]) -> Program {
+    let mut prog = prog.clone();
+    let mut place = 0;
+    each_loop(&mut prog.funcs[index].body, &mut vec![], &mut |w, _| {
+        w.invariants.extend(extra.iter().filter(|c| c.place == place).map(|c| c.expr.clone()));
+        place += 1;
+    });
+    prog
+}
+
+/// Running the function is the cheapest way to get rid of wrong guesses.
+fn drop_refuted(prog: &Program, index: usize, found: &mut Vec<Candidate>) {
+    let mut trial = with(prog, index, found);
+    for args in interp::samples(prog, index, 200) {
+        while let Err(Stop::Fail(Fail::InvariantInit | Fail::InvariantStep, span)) =
+            interp::run(&trial, index, &args, QUICK)
+        {
+            let before = found.len();
+            found.retain(|c| c.expr.span != span);
+            if found.len() == before {
+                break;
+            }
+            trial = with(prog, index, found);
+        }
+    }
+}
+
+/// Calls `f` for every loop, outer loops first, with the variables that exist
+/// where the loop starts.
+fn each_loop(
+    stmts: &mut [Stmt],
+    visible: &mut Vec<VarId>,
+    f: &mut dyn FnMut(&mut While, &[VarId]),
+) {
+    let outside = visible.len();
+    for s in stmts {
+        match s {
+            Stmt::Set(v, _) => {
+                if !visible.contains(v) {
+                    visible.push(*v);
+                }
+            }
+            Stmt::If(_, then, other, _) => {
+                each_loop(then, visible, f);
+                each_loop(other.as_deref_mut().unwrap_or_default(), visible, f);
+            }
+            Stmt::Block(b) => each_loop(b, visible, f),
+            Stmt::While(w) => {
+                f(w, visible);
+                each_loop(&mut w.body, visible, f);
+            }
+            Stmt::Return(_) | Stmt::Throw(_) | Stmt::Assert(_) => {}
+        }
+    }
+    visible.truncate(outside);
+}
+
+fn candidates(func: &Func) -> Vec<Candidate> {
+    let mut constants = vec![];
+    let mut note = |e: &Expr| {
+        if let Kind::Int(n) = e.kind
+            && n != 0
+            && !constants.contains(&n)
+            && constants.len() < 6
+        {
+            constants.push(n);
+        }
+    };
+    func.ensures.iter().for_each(|e| e.pred.walk(&mut note));
+    func.requires.iter().for_each(|r| r.walk(&mut note));
+    walk_stmts(&func.body, &mut note);
+
+    let mut out: Vec<Candidate> = vec![];
+    let mut place = 0;
+    each_loop(&mut func.body.clone(), &mut func.params.clone(), &mut |w, visible| {
+        let mut changed = vec![];
+        assigned(&w.body, &mut changed);
+        // Of two variables with one name only the inner one can be written, and
+        // names with spaces are not in the source at all.
+        let ints: Vec<VarId> = visible
+            .iter()
+            .enumerate()
+            .filter(|(i, v)| {
+                let var = &func.vars[**v];
+                var.ty == Ty::Int
+                    && !var.name.contains(' ')
+                    && !visible[i + 1..].iter().any(|u| func.vars[*u].name == var.name)
+            })
+            .map(|(_, v)| *v)
+            .collect();
+        let (moving, still): (Vec<_>, Vec<_>) = ints.iter().partition(|v| changed.contains(v));
+        let first = out.len();
+        let mut add = |op: Cmp, v: VarId, kind: Kind, text: String| {
+            if out.len() - first == PER_LOOP {
+                return;
+            }
+            // Beyond the end of any file, to tell candidates from real code.
+            let at = u32::MAX - out.len() as u32;
+            let span = Span::new(at, at);
+            let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span });
+            let kind = Kind::Cmp(op, int(Kind::Var(v)), int(kind));
+            let text = format!("{} {} {text}", func.vars[v].name, op.text());
+            out.push(Candidate { place, expr: Expr { kind, ty: Ty::Bool, span }, text });
+        };
+        // Roughly from the most to the least telling.
+        for (i, &v) in moving.iter().enumerate() {
+            for &u in &moving[i + 1..] {
+                add(Cmp::Eq, v, Kind::Var(u), func.vars[u].name.clone());
+            }
+        }
+        for &v in &moving {
+            add(Cmp::Ge, v, Kind::Int(0), "0".into());
+            for &u in moving.iter().filter(|u| **u != v) {
+                add(Cmp::Le, v, Kind::Var(u), func.vars[u].name.clone());
+            }
+        }
+        for &v in &moving {
+            for &u in &still {
+                for op in [Cmp::Eq, Cmp::Le, Cmp::Ge, Cmp::Lt, Cmp::Gt] {
+                    add(op, v, Kind::Var(u), func.vars[u].name.clone());
+                }
+            }
+        }
+        for &v in &moving {
+            add(Cmp::Le, v, Kind::Int(0), "0".into());
+            for &n in &constants {
+                add(Cmp::Le, v, Kind::Int(n), n.to_string());
+                add(Cmp::Ge, v, Kind::Int(n), n.to_string());
+            }
+        }
+        place += 1;
+    });
+    out
+}

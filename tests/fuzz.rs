@@ -4,6 +4,7 @@
 use proofonce::ast::{Fail, Program, Stmt, Ty};
 use proofonce::interp::{self, Stop};
 use proofonce::smt::Smt;
+use proofonce::suggest::{apply, suggest};
 use proofonce::verify::{Verdict, verify};
 use proofonce::front;
 use std::fmt::Write;
@@ -245,6 +246,35 @@ fn counter_proofs_survive_execution_1() {
 #[test]
 fn counter_proofs_survive_execution_2() {
     soundness(88, 150, counting);
+}
+
+#[test]
+fn suggested_invariants_survive_execution() {
+    let mut r = Rng(4321);
+    let mut smt = Smt::new(None);
+    let (mut asked, mut found) = (0, 0);
+    for _ in 0..80 {
+        let src = head("./proofonce.ts") + &counting(&mut r, "f");
+        let p = front::parse(&src).unwrap();
+        let report = verify(&p, 0, &mut smt);
+        if report.ok() || report.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))) {
+            continue;
+        }
+        asked += 1;
+        let edits = suggest(&src, &p, 0, &mut smt);
+        if edits.is_empty() {
+            continue;
+        }
+        found += 1;
+        let new = apply(&src, &edits);
+        let p = front::parse(&new).unwrap();
+        assert!(verify(&p, 0, &mut smt).ok(), "{new}");
+        for a in interp::samples(&p, 0, 500) {
+            assert!(!matches!(interp::run(&p, 0, &a, 1000), Err(Stop::Fail(..))), "{a:?}\n{new}");
+        }
+    }
+    println!("suggestions completed {found} of {asked} proofs");
+    assert!(found > 0);
 }
 
 /// The function's result with its postcondition ignored.

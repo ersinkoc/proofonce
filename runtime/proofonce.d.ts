@@ -4,6 +4,8 @@ export type int = number;
 export declare function requires(...conditions: boolean[]): void;
 /** Postcondition. Proved ahead of time, so it costs nothing here. */
 export declare function ensures(_predicate: (result: any) => boolean): void;
+/** A postcondition that nobody has confirmed yet. Rename it to `ensures` if it is what you want. */
+export declare function draft(_predicate: (result: any) => boolean): void;
 /** A fact that must hold at this point. Proved ahead of time. */
 export declare function assert(_condition: boolean): void;
 /** Holds every time the loop condition is evaluated. Proved ahead of time. */

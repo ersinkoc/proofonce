@@ -25,13 +25,13 @@ fn err<T>(span: Span, msg: impl Into<String>) -> Res<T> {
     Err(Diag { span, msg: msg.into() })
 }
 
-const CONTRACT: [&str; 5] = ["requires", "ensures", "assert", "invariant", "decreases"];
-const LIBRARY: [&str; 8] =
-    ["requires", "ensures", "assert", "invariant", "decreases", "isInt", "idiv", "int"];
+const CONTRACT: [&str; 6] = ["requires", "ensures", "draft", "assert", "invariant", "decreases"];
+const LIBRARY: [&str; 9] =
+    ["requires", "ensures", "draft", "assert", "invariant", "decreases", "isInt", "idiv", "int"];
 /// Names with a fixed meaning for the verifier; rebinding them would make the
 /// proof talk about different code than the one that runs.
-const RESERVED: [&str; 12] = [
-    "requires", "ensures", "assert", "invariant", "decreases", "isInt", "idiv", "int", "Math", "undefined", "NaN", "Infinity",
+const RESERVED: [&str; 13] = [
+    "requires", "ensures", "draft", "assert", "invariant", "decreases", "isInt", "idiv", "int", "Math", "undefined", "NaN", "Infinity",
 ];
 
 pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
@@ -541,7 +541,7 @@ impl Lower<'_> {
         let (mut requires, mut ensures) = (vec![], vec![]);
         let mut contract_end = r.body.span.start + 1;
         let mut statements = r.body.statements.iter().peekable();
-        while let Some(call) = statements.peek().and_then(|s| annotation(s, &["requires", "ensures"])) {
+        while let Some(call) = statements.peek().and_then(|s| annotation(s, &["requires", "ensures", "draft"])) {
             self.imported(&call.1.callee)?;
             self.in_contract = true;
             match call.0 {
@@ -550,7 +550,7 @@ impl Lower<'_> {
                         requires.push(self.typed(argument(a)?, Ty::Bool)?);
                     }
                 }
-                _ => ensures.push(self.ensures(call.1)?),
+                name => ensures.push(self.ensures(call.1, name == "draft")?),
             }
             self.in_contract = false;
             contract_end = statements.next().expect("peeked").span().end;
@@ -574,7 +574,7 @@ impl Lower<'_> {
         })
     }
 
-    fn ensures(&mut self, c: &js::CallExpression) -> Res<Ensures> {
+    fn ensures(&mut self, c: &js::CallExpression, draft: bool) -> Res<Ensures> {
         let shape = "must have the form `ensures(r => condition)`";
         let [arg] = c.arguments.as_slice() else { return err(c.span, shape) };
         let js::Expression::ArrowFunctionExpression(f) = argument(arg)? else {
@@ -604,7 +604,7 @@ impl Lower<'_> {
         let result = self.bind(id.name.as_str(), self.ret, false, id.span)?;
         let pred = self.typed(&body.expression, Ty::Bool)?;
         self.scopes.pop();
-        Ok(Ensures { result, pred })
+        Ok(Ensures { draft, result, pred })
     }
 
     fn bind(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> Res<VarId> {
@@ -910,8 +910,8 @@ impl Lower<'_> {
                 self.in_contract = false;
                 out.push(Stmt::Assert(a));
             }
-            js::Expression::CallExpression(c) if matches!(callee(c), Some("requires" | "ensures")) => {
-                return err(c.span, "`requires` and `ensures` must come first in the function");
+            js::Expression::CallExpression(c) if matches!(callee(c), Some("requires" | "ensures" | "draft")) => {
+                return err(c.span, "`requires`, `ensures` and `draft` must come first in the function");
             }
             js::Expression::CallExpression(c)
                 if matches!(callee(c), Some("invariant" | "decreases")) =>

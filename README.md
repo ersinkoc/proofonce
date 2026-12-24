@@ -70,6 +70,7 @@ Exit codes: `0` everything proved, `1` something is not proved, `2` a file could
 |---|---|---|
 | `requires(cond)` | Must hold when the function is called | Checked, because unverified code may call in |
 | `ensures(r => cond)` | Holds for the returned value `r` | Does nothing |
+| `draft(r => cond)` | An `ensures` that nobody has confirmed yet; it is proved, but callers do not rely on it | Does nothing |
 | `assert(cond)` | Holds at this point | Does nothing |
 | `invariant(() => cond)` | Holds whenever the loop condition is evaluated | Does nothing |
 | `decreases(() => n)` | Shrinks in every iteration and never drops below zero, so the loop ends | Does nothing |

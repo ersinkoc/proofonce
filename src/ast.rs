@@ -127,6 +127,8 @@ pub struct Var {
 
 #[derive(Clone, Debug)]
 pub struct Ensures {
+    /// Written as `draft`: proved, but callers and people should not rely on it.
+    pub draft: bool,
     pub result: VarId,
     pub pred: Expr,
 }

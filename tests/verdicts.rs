@@ -6,7 +6,7 @@ use proofonce::verify::{Report, Verdict, verify};
 use proofonce::{front, repair};
 
 const HEAD: &str =
-    "import { type int, requires, ensures, assert, invariant, decreases, isInt, idiv } from \"./proofonce.ts\";\n";
+    "import { type int, requires, ensures, draft, assert, invariant, decreases, isInt, idiv } from \"./proofonce.ts\";\n";
 
 fn reports(code: &str) -> Vec<Report> {
     let p = front::parse(&format!("{HEAD}{code}")).unwrap_or_else(|d| panic!("{d:?}"));
@@ -60,6 +60,18 @@ fn finds_each_kind_of_failure() {
 fn intermediate_overflow_is_not_hidden_by_a_small_result() {
     let code = "function f(a: int, b: int): int { requires(b === 100); ensures(r => r === a); return idiv(a * b, b); }";
     assert_eq!(fails(code), [Fail::Overflow]);
+}
+
+#[test]
+fn a_draft_is_proved_but_not_relied_on() {
+    assert_eq!(fails("function f(a: int): int { requires(a > 0); draft(r => r > 1); return a; }"), [Fail::Ensures(0)]);
+    let code = |kind: &str| format!(
+        "function g(a: int): int {{ {kind}(r => r >= 0); return Math.abs(a); }}
+        function f(a: int): int {{ ensures(r => r >= 0); return g(a); }}"
+    );
+    assert!(reports(&code("ensures")).iter().all(|r| r.ok()));
+    let r = reports(&code("draft"));
+    assert!(r[0].ok() && !r[1].ok());
 }
 
 #[test]

@@ -269,7 +269,7 @@ impl Gen<'_> {
         }
         self.abstracted = true;
         let result = self.fresh(callee.ret);
-        for e in &callee.ensures {
+        for e in callee.ensures.iter().filter(|e| !e.draft) {
             env[e.result] = result.clone();
             let t = self.eval(&e.pred, &env, pc, Mode::Trusted);
             self.assume(pc, &t);
@@ -437,7 +437,7 @@ impl Gen<'_> {
 
     fn trivial(&mut self, env: &Env) -> Vec<(Trivial, String)> {
         let func = self.func;
-        if func.ensures.is_empty() {
+        if func.ensures.iter().all(|e| e.draft) {
             return vec![];
         }
         let mut options = match func.ret {
@@ -460,6 +460,7 @@ impl Gen<'_> {
                 let all: Vec<_> = func
                     .ensures
                     .iter()
+                    .filter(|c| !c.draft)
                     .map(|c| {
                         env[c.result] = term.clone();
                         self.eval(&c.pred, &env, "true", Mode::Trusted)

@@ -216,6 +216,10 @@ fn print_report(src: &str, prog: &Program, index: usize, r: &Report) {
     for d in &r.dead {
         println!("    warning {}  no input can reach this branch", at(src, *d));
     }
+    let drafts = f.ensures.iter().filter(|e| e.draft).count();
+    if drafts > 0 {
+        println!("    draft  {drafts} not confirmed: rename `draft` to `ensures` if it is what you want, or delete it");
+    }
     if r.ok() && f.ensures.is_empty() {
         println!("    warning  no `ensures`: proved not to fail, but nothing is said about the result");
     }
@@ -242,7 +246,11 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
             let c = &prog.funcs[c];
             format!("`{}` requires `{}`, which may not hold", c.name, text(src, c.requires[n].span))
         }
-        Fail::Ensures(n) => format!("`ensures {}` does not hold", text(src, f.ensures[n].pred.span)),
+        Fail::Ensures(n) => {
+            let e = &f.ensures[n];
+            let name = if e.draft { "draft" } else { "ensures" };
+            format!("`{name} {}` does not hold", text(src, e.pred.span))
+        }
         Fail::Assert => "`assert` does not hold".to_string(),
         Fail::Throw => "this `throw` should be unreachable but can run".to_string(),
         Fail::InvariantInit => format!("`{}` does not hold when the loop starts", text(src, p.span)),

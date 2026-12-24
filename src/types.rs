@@ -366,12 +366,15 @@ fn locate(path: &Path, from: &str) -> Result<PathBuf, String> {
     let text = path.to_str().ok_or("this path is not supported")?;
     let folder = from.ends_with('/') || matches!(from.rsplit('/').next(), Some("." | ".."));
     let ends = |all: &[&str]| all.iter().find_map(|e| text.strip_suffix(e));
-    let found = if folder {
+    let found = if folder || ends(&[".d.mts", ".d.cts"]).is_some() {
         None
+    } else if let Some(stem) = ends(&[".js", ".d.ts"]) {
+        // A source file goes before its declarations, even if they are named.
+        with(stem, &[".ts", ".tsx", ".d.ts"])
     } else if ends(&[".ts", ".tsx", ".mts", ".cts"]).is_some() {
         with(text, &[""])
-    } else if let Some(stem) = ends(&[".js", ".jsx"]) {
-        with(stem, &[".ts", ".tsx", ".d.ts"])
+    } else if let Some(stem) = ends(&[".jsx"]) {
+        with(stem, &[".tsx", ".ts", ".d.ts"])
     } else if let Some(stem) = ends(&[".mjs"]) {
         with(stem, &[".mts", ".d.mts"])
     } else if let Some(stem) = ends(&[".cjs"]) {

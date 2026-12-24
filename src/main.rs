@@ -200,6 +200,15 @@ fn check_path(
     };
     if adding {
         let at = Path::new(path);
+        if at.extension().is_some_and(|e| e == "tsx" || e == "jsx") {
+            // Named for its fractions, which matter to the other files.
+            if opt.json {
+                out["functions"] = json!([]);
+            } else {
+                println!("{path}\n  - contracts in files with JSX are not supported yet");
+            }
+            return None;
+        }
         let named: Vec<PathBuf> = named.iter().map(PathBuf::from).collect();
         let options =
             add::Options { int: opt.int, library: add::library_for(at), path: Some(at), named: &named };

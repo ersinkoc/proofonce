@@ -92,32 +92,40 @@ impl Other {
 
 /// The files with types that could be converted, and traces of fractions in
 /// them and in all files that were named.
-fn others(options: &Options, files: &Files) -> (Vec<Other>, Traces) {
+fn others(options: &Options, files: &Files) -> Result<(Vec<Other>, Traces), Vec<Diag>> {
     let mut traces = Traces::default();
     let this = options.path.map(types::real);
-    let read = |path: &Path| {
-        let text = std::fs::read_to_string(path).ok()?;
-        front::outline(&text).ok().map(|o| (text, o))
-    };
     let named: Vec<PathBuf> = options.named.iter().map(|p| types::real(p)).collect();
     let used = files.used();
     let mut all: Vec<PathBuf> = named.iter().cloned().chain(used.iter().map(|p| types::real(p))).collect();
     all.sort();
     all.dedup();
-    for (_, o) in all.iter().filter(|p| Some(*p) != this.as_ref()).filter_map(|p| read(p)) {
-        traces.extend(&o.traces);
+    for path in all.iter().filter(|p| Some(*p) != this.as_ref()) {
+        let found = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| Traces::of_file(path, &text));
+        match found {
+            Ok(found) => traces.extend(&found),
+            // The user relies on it: a fraction in there would go unnoticed.
+            Err(why) if options.int && named.contains(path) => {
+                let given = options.named.iter().find(|p| types::real(p) == *path).unwrap_or(path);
+                let msg = format!("{} cannot be searched for fractions: {why}", types::shown(given));
+                return Err(vec![Diag { span: Span::default(), msg }]);
+            }
+            Err(_) => {}
+        }
     }
     let mut out: Vec<Other> = vec![];
     for path in used {
         let real = types::real(&path);
         if !out.iter().any(|o| o.real == real)
-            && let Some((before, _)) = read(&path)
+            && let Ok(before) = std::fs::read_to_string(&path)
         {
             let named = named.contains(&real);
             out.push(Other { path, real, named, converted: String::new(), before });
         }
     }
-    (out, traces)
+    Ok((out, traces))
 }
 
 impl Other {
@@ -168,7 +176,7 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
     let everything = |_: &front::Shape| true;
     // The functions that work without touching any type.
     let own = prepare(src, &outline, options.library, &everything, false, &disk)?.1;
-    let (mut others, more) = others(&options, &disk);
+    let (mut others, more) = others(&options, &disk)?;
     outline = front::outline_with(src, &more)?;
     let mut traces = more;
     traces.extend(&outline.traces);

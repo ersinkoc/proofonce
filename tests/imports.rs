@@ -61,6 +61,30 @@ fn finds_the_file_that_tsc_reads() {
             refused(&dir, "./types.js", "x", "`./types.js` was not found");
         }
     }
+    // A name with an ending: which of the files that exist is read.
+    for (i, (from, exist, field)) in [
+        ("types.jsx", &["ts", "tsx", "d.ts"][..], "tsx"),
+        ("types.jsx", &["ts", "d.ts"], "ts"),
+        ("types.d.ts", &["ts", "tsx", "d.ts"], "ts"),
+        ("types.d.ts", &["tsx", "d.ts"], "tsx"),
+        ("types.d.ts", &["d.ts"], "d_ts"),
+        ("types.tsx", &["ts", "tsx"], "tsx"),
+        ("types.ts", &["ts", "tsx", "d.ts"], "ts"),
+        ("types.mjs", &["mts", "d.mts", "ts"], "mts"),
+        ("types.mjs", &["d.mts", "ts"], "d_mts"),
+        ("types.cjs", &["cts", "d.cts", "ts"], "cts"),
+        ("types.cjs", &["d.cts", "ts"], "d_cts"),
+        ("types.mts", &["mts", "ts"], "mts"),
+        ("types.cts", &["cts", "ts"], "cts"),
+    ].into_iter().enumerate() {
+        let texts: Vec<_> = exist
+            .iter()
+            .map(|e| (format!("types.{e}"), format!("{INT}export interface O {{ {}: int }}", e.replace('.', "_"))))
+            .collect();
+        let files: Vec<_> = texts.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect();
+        let dir = project(&format!("ending{i}"), &files);
+        reads(&dir, &format!("./{from}"), field).unwrap_or_else(|e| panic!("{from} {exist:?}: {e}"));
+    }
     let dir = project("folder", &[("types/index.ts", ""), ("types/package.json", "{}")]);
     refused(&dir, "./types", "x", "is a folder with a `package.json`");
 }
@@ -302,6 +326,72 @@ fn fractions_are_seen_in_every_named_file() {
         assert!(cart.contains("isInt(line.price") && !cart.contains("isInt(line.weight"), "{cart}");
         assert_eq!(read(&dir, "src/use.ts"), using);
     }
+}
+
+/// JSX is not verified, but a component can use the types.
+#[test]
+fn fractions_are_seen_in_jsx() {
+    let library = [("src/proofonce.ts", front::RUNTIME), ("src/model/proofonce.ts", front::RUNTIME)];
+    let named = ["add", "--int", "src/model/types.ts", "src/cart.ts", "src/App.tsx"];
+    for (name, app) in [
+        ("jsx_value", "export const App = () => <p title=\"x\">{show({ weight: 1.5 })}</p>;"),
+        ("jsx_attribute", "export const App = () => <Line weight={1.5} />;"),
+    ] {
+        let mut files = vec![("src/model/types.ts", LINE), ("src/cart.ts", CART), ("src/App.tsx", app)];
+        files.extend(library);
+        let dir = project(name, &files);
+        let (code, text) = run(&dir, &named);
+        assert_eq!(code, 0, "{text}");
+        assert!(read(&dir, "src/model/types.ts").contains("price: int; count: int; name: string; weight: number"));
+    }
+    // What cannot be searched must not pass for a file without fractions.
+    for (name, app) in [("jsx_broken", Some("export const App = <p>;")), ("jsx_missing", None)] {
+        let mut files = vec![("src/model/types.ts", LINE), ("src/cart.ts", CART)];
+        files.extend(app.map(|a| ("src/App.tsx", a)));
+        files.extend(library);
+        let dir = project(name, &files);
+        let (code, text) = run(&dir, &named);
+        assert_eq!(code, 2);
+        assert!(text.contains("src/App.tsx cannot be searched for fractions"), "{text}");
+        assert_eq!((read(&dir, "src/cart.ts"), read(&dir, "src/model/types.ts")), (CART.into(), LINE.into()));
+    }
+}
+
+/// The printed command is meant to be copied into a shell.
+#[test]
+fn no_command_is_made_of_odd_file_names() {
+    let cart = CART.replace("./model/types", "./a $(b)/types");
+    let dir = project("odd names", &[("a $(b)/types.ts", LINE), ("my cart.ts", &cart)]);
+    let library = [("a $(b)/proofonce.ts", front::RUNTIME)];
+    std::fs::write(dir.join(library[0].0), library[0].1).unwrap();
+    let (_, text) = run(&dir, &["add", "my cart.ts"]);
+    assert!(text.contains("use `proofonce add --int` with \"a $(b)/types.ts\", \"my cart.ts\"\n"), "{text}");
+    assert!(text.contains("is not noticed, and will throw"), "{text}");
+}
+
+#[test]
+fn fix_works_with_imported_types() {
+    let main = format!("{HEAD}import type {{ O }} from \"./types\";
+export function f(o: O): int {{
+  requires(o.n >= 0 && o.n < 100);
+  ensures(r => r === o.n + 1);
+  return o.n - 1;
+}}
+export function g(o: O): int {{
+  requires(o.n >= 0);
+  ensures(r => r === o.n);
+  let n = 0;
+  for (let i = 0; i < o.n; i++) {{
+    n += 1;
+  }}
+  return n;
+}}
+");
+    let dir = project("fix_command", &[("types.ts", &format!("{INT}export interface O {{ n: int }}")), ("main.ts", &main)]);
+    let (_, text) = run(&dir, &["--fix", "main.ts"]);
+    let fixed = read(&dir, "main.ts");
+    assert!(fixed.contains("return o.n + 1;") && fixed.contains("invariant("), "{text}");
+    assert_eq!(run(&dir, &["main.ts"]).0, 0);
 }
 
 /// The other file can take types from this one, whose new text counts.

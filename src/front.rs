@@ -89,6 +89,24 @@ pub struct Outline {
 }
 
 impl Traces {
+    /// Looks for them in any kind of file, also one that cannot be verified.
+    pub fn of_file(path: &Path, src: &str) -> Result<Traces, String> {
+        let alloc = Allocator::default();
+        let kind = SourceType::from_path(path).map_err(|e| e.to_string())?;
+        let ret = Parser::new(&alloc, src, kind).parse();
+        if ret.panicked || !ret.errors.is_empty() {
+            return Err("it has a syntax error".into());
+        }
+        let mut raws = vec![];
+        for s in &ret.program.body {
+            // What is wrong with an import does not matter here.
+            let _ = top_level(s, &mut raws, &mut Library::default());
+        }
+        let mut scan = Scan::default();
+        scan.visit_program(&ret.program);
+        Ok(scan.traces(&raws))
+    }
+
     pub fn extend(&mut self, other: &Traces) {
         self.fields.extend(other.fields.iter().cloned());
         self.aliases.extend(other.aliases.iter().cloned());
@@ -149,12 +167,7 @@ pub fn outline_with(src: &str, more: &Traces) -> Result<Outline, Vec<Diag>> {
     }
     let mut scan = Scan::default();
     scan.visit_program(&ret.program);
-    for (name, i) in std::mem::take(&mut scan.fraction_places) {
-        for r in raws.iter().filter(|r| r.name.name == name.as_str()) {
-            scan.fraction_with(r.params.items.get(i).and_then(|p| p.type_annotation.as_deref()));
-        }
-    }
-    let traces = Traces { fields: scan.fraction_fields.clone(), aliases: scan.fraction_aliases.clone() };
+    let traces = scan.traces(&raws);
     scan.fraction_fields.extend(more.fields.iter().cloned());
     scan.fraction_aliases.extend(more.aliases.iter().cloned());
     let whole = scan.whole();
@@ -309,6 +322,16 @@ impl Scan {
         self.numbers.iter().filter(|n| !fractional.contains(&n.1)).cloned().collect()
     }
 
+    /// Call this once, when the whole file was visited.
+    fn traces(&mut self, raws: &[Raw]) -> Traces {
+        for (name, i) in std::mem::take(&mut self.fraction_places) {
+            for r in raws.iter().filter(|r| r.name.name == name.as_str()) {
+                self.fraction_with(r.params.items.get(i).and_then(|p| p.type_annotation.as_deref()));
+            }
+        }
+        Traces { fields: self.fraction_fields.clone(), aliases: self.fraction_aliases.clone() }
+    }
+
     /// Remembers that a value written with this type is a fraction.
     fn fraction_with(&mut self, t: Option<&js::TSTypeAnnotation>) {
         if let Some(js::TSType::TSTypeReference(r)) = t.map(|t| &t.type_annotation)
@@ -431,6 +454,16 @@ impl<'a> Visit<'a> for Scan {
             self.set_field(&name, &it.value);
         }
         walk::walk_object_property(self, it);
+    }
+
+    fn visit_jsx_attribute(&mut self, it: &js::JSXAttribute<'a>) {
+        if let (js::JSXAttributeName::Identifier(name), Some(js::JSXAttributeValue::ExpressionContainer(e))) =
+            (&it.name, &it.value)
+            && let Some(value) = e.expression.as_expression()
+        {
+            self.set_field(name.name.as_str(), value);
+        }
+        walk::walk_jsx_attribute(self, it);
     }
 
     fn visit_assignment_expression(&mut self, it: &js::AssignmentExpression<'a>) {

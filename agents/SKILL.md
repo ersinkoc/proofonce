@@ -24,7 +24,7 @@ proofonce proves that a TypeScript function meets the contract written inside it
 | `proofonce --strict --json <file.ts>` | For CI: weak contracts and unconfirmed drafts are errors too. |
 | `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched, and where several fixes behave differently none is written, so it is safe on any file. |
 | `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. `added.whole_numbers_unclear_in` lists other files with types that they need. |
-| `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in these files are whole.** Name the files from `whole_numbers_unclear_in` too, and ask about them; other files are never changed. |
+| `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in these files are whole.** Name the files from `whole_numbers_unclear_in` too, and ask about them; other files are never changed. `added.types_changed_in` lists the files whose types were changed; tell the user. |
 
 Exit code: `0` everything with a contract is proved, `1` something is not, `2` a file could not be verified or no file had a contract. The command usually comes from npm, so run it as `npx proofonce ...` in the project. If it is missing, tell the user how to get it: `npm install --save-dev @proofonce/cli`. Do not fall back to claiming that the code is correct.
 

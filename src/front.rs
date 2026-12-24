@@ -2,6 +2,7 @@
 //! not handled here is an error inside a contracted function.
 
 use crate::ast::*;
+use crate::types::{self, Files, Type, Types};
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
 use oxc_ast_visit::{Visit, walk};
@@ -35,6 +36,18 @@ const RESERVED: [&str; 13] = [
 ];
 
 pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
+    parse_at(src, &Files::default())
+}
+
+impl Program {
+    /// Parses a changed version of the same file.
+    pub fn parse_again(&self, src: &str) -> Result<Program, Vec<Diag>> {
+        parse_at(src, &self.files)
+    }
+}
+
+/// Parses a file that may take types from the ones around it.
+pub fn parse_at(src: &str, files: &Files) -> Result<Program, Vec<Diag>> {
     let alloc = Allocator::default();
     let ret = Parser::new(&alloc, src, SourceType::ts()).parse();
     if ret.panicked || !ret.errors.is_empty() {
@@ -51,7 +64,7 @@ pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
             })
             .collect());
     }
-    lower_program(&ret.program)
+    lower_program(&ret.program, files)
 }
 
 /// The functions and imports of a file, whether or not they can be verified.
@@ -70,10 +83,21 @@ pub struct Outline {
     /// Every `number` in an object type or type alias of this file, unless
     /// there is a trace of fractions.
     pub type_numbers: Vec<Span>,
-    /// Fields that this file sets to a fraction, and that fraction.
-    pub fraction_fields: Vec<(String, String)>,
+    pub traces: Traces,
     /// Uses of names: where, and whether it is a plain call.
     uses: Vec<(String, Span, bool)>,
+}
+
+impl Traces {
+    pub fn extend(&mut self, other: &Traces) {
+        self.fields.extend(other.fields.iter().cloned());
+        self.aliases.extend(other.aliases.iter().cloned());
+    }
+
+    /// The fraction that a field of this name is set to.
+    pub fn of_field(&self, name: &str) -> Option<&str> {
+        self.fields.iter().find(|f| f.0 == name).map(|f| f.1.as_str())
+    }
 }
 
 impl Outline {
@@ -100,7 +124,20 @@ pub struct Shape {
     pub numbers: Vec<Span>,
 }
 
+/// Signs in one file that a number can be a fraction. Names are all there is to
+/// go by, so these count for every field and alias of that name.
+#[derive(Clone, Default)]
+pub struct Traces {
+    fields: Vec<(String, String)>,
+    aliases: Vec<String>,
+}
+
 pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
+    outline_with(src, &Traces::default())
+}
+
+/// `more` are traces from other files that use the same types.
+pub fn outline_with(src: &str, more: &Traces) -> Result<Outline, Vec<Diag>> {
     let alloc = Allocator::default();
     let ret = Parser::new(&alloc, src, SourceType::ts()).parse();
     if ret.panicked || !ret.errors.is_empty() {
@@ -117,6 +154,9 @@ pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
             scan.fraction_with(r.params.items.get(i).and_then(|p| p.type_annotation.as_deref()));
         }
     }
+    let traces = Traces { fields: scan.fraction_fields.clone(), aliases: scan.fraction_aliases.clone() };
+    scan.fraction_fields.extend(more.fields.iter().cloned());
+    scan.fraction_aliases.extend(more.aliases.iter().cloned());
     let whole = scan.whole();
     let functions = raws
         .iter()
@@ -187,7 +227,7 @@ pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
         top,
         fractions: scan.fractions,
         type_numbers,
-        fraction_fields: scan.fraction_fields,
+        traces,
         uses,
     })
 }
@@ -408,7 +448,7 @@ impl<'a> Visit<'a> for Scan {
     }
 }
 
-fn lower_program<'b, 'a>(program: &'b js::Program<'a>) -> Result<Program, Vec<Diag>> {
+fn lower_program(program: &js::Program, files: &Files) -> Result<Program, Vec<Diag>> {
     let mut raws = vec![];
     let mut library = Library::default();
     let mut diags = vec![];
@@ -438,7 +478,7 @@ fn lower_program<'b, 'a>(program: &'b js::Program<'a>) -> Result<Program, Vec<Di
     let mut index = HashMap::new();
     let mut names = HashSet::new();
     let import = library.start.map(|at| (imports.iter().cloned().collect(), at));
-    let mut out = Program { runtime: library.files, import, ..Program::default() };
+    let mut out = Program { runtime: library.files, import, files: files.clone(), ..Program::default() };
     let (contracted, rest): (Vec<_>, Vec<_>) = raws.iter().partition(|r| has_contract(r));
     for r in contracted.iter().chain(&rest) {
         if !names.insert(r.name.name.as_str()) {
@@ -472,7 +512,7 @@ fn lower_program<'b, 'a>(program: &'b js::Program<'a>) -> Result<Program, Vec<Di
         diags.push(Diag { span: *span, msg: "`Math` can only be used to call one of its functions".into() });
     }
 
-    let types = Types::new(program, &imports);
+    let types = Types::new(program, files, imports.contains("int"));
     let mut sigs = vec![];
     for r in &contracted {
         match signature(r, &types) {
@@ -488,6 +528,7 @@ fn lower_program<'b, 'a>(program: &'b js::Program<'a>) -> Result<Program, Vec<Di
             index: &index,
             sigs: &sigs,
             types: &types,
+            imports: &imports,
             skipped: &out.skipped,
             vars: vec![],
             mutable: vec![],
@@ -551,21 +592,10 @@ const PACKAGE: &str = "proofonce";
 
 fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
     let from = d.source.value.as_str();
-    let relative = from.starts_with("./") || from.starts_with("../");
-    let file = from.rsplit('/').next().unwrap_or_default();
-    let copy = relative && matches!(file, "proofonce" | "proofonce.ts" | "proofonce.js");
-    if from != PACKAGE && !copy {
+    if !is_library(from) {
         return Ok(());
     }
-    // Any other spelling may load a different file than the one that is checked.
-    let folders = from.trim_start_matches("./").trim_start_matches("../").split('/');
-    let plain = |s: &str| {
-        !matches!(s, "" | "." | "..")
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    };
-    if copy && (file != "proofonce.ts" || !folders.into_iter().all(plain)) {
-        return err(d.source.span, "import the runtime by its plain path, ending in `/proofonce.ts`");
-    }
+    plain_library(from).map_err(|msg| Diag { span: d.source.span, msg })?;
     library.files.push((from.to_string(), d.source.span));
     for s in d.specifiers.iter().flatten() {
         let js::ImportDeclarationSpecifier::ImportSpecifier(s) = s else {
@@ -587,6 +617,28 @@ fn import(d: &js::ImportDeclaration, library: &mut Library) -> Res<()> {
     Ok(())
 }
 
+pub(crate) fn is_relative(from: &str) -> bool {
+    from.starts_with("./") || from.starts_with("../") || matches!(from, "." | "..")
+}
+
+pub(crate) fn is_library(from: &str) -> bool {
+    let file = from.rsplit('/').next().unwrap_or_default();
+    from == PACKAGE || is_relative(from) && matches!(file, "proofonce" | "proofonce.ts" | "proofonce.js")
+}
+
+/// Any other spelling may load a different file than the one that is checked.
+fn plain_library(from: &str) -> Result<(), String> {
+    let mut folders = from.trim_start_matches("./").trim_start_matches("../").split('/');
+    let plain = |s: &str| {
+        !matches!(s, "" | "." | "..")
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    if from == PACKAGE || from.ends_with("/proofonce.ts") && folders.all(plain) {
+        return Ok(());
+    }
+    Err("import the runtime by its plain path, ending in `/proofonce.ts`".into())
+}
+
 /// The runtime that proofs are about, as a source file and as the npm package.
 pub const RUNTIME: &str = include_str!("../runtime/proofonce.ts");
 
@@ -606,15 +658,18 @@ const PACKAGE_FILES: [(&str, &str); 2] = [
 /// A file that merely has the right name could define `idiv` differently, so the
 /// imported file must be the one this verifier was built with.
 pub fn check_runtime(prog: &Program, file: &Path) -> Vec<Diag> {
-    // Node resolves imports from the real location of a file, not from a link.
-    let file = &std::fs::canonicalize(file).unwrap_or(file.to_path_buf());
     prog.runtime
         .iter()
-        .filter_map(|(from, span)| {
-            let checked = if from == PACKAGE { check_package(file) } else { check_copy(file, from) };
-            checked.err().map(|msg| Diag { span: *span, msg })
-        })
+        .filter_map(|(from, span)| check_library(file, from).err().map(|msg| Diag { span: *span, msg }))
         .collect()
+}
+
+/// Whether this import, written in `file`, leads to the real library.
+pub(crate) fn check_library(file: &Path, from: &str) -> Result<(), String> {
+    plain_library(from)?;
+    // Node resolves imports from the real location of a file, not from a link.
+    let file = &types::real(file);
+    if from == PACKAGE { check_package(file) } else { check_copy(file, from) }
 }
 
 fn check_copy(file: &Path, from: &str) -> Result<(), String> {
@@ -769,244 +824,12 @@ fn signature(r: &Raw, types: &Types) -> Res<Sig> {
     Ok(Sig { params, ret: ty(&ret.type_annotation, types)? })
 }
 
-/// A type as far as it matters here.
-#[derive(Clone, Debug)]
-enum Type {
-    Plain(Ty),
-    /// Every field once, whether or not its type is supported.
-    Object(Vec<(String, Type)>),
-    /// Values of this type can be around, but not be used. The text says why.
-    Unsupported(String),
-}
-
-fn unsupported(why: impl Into<String>) -> Type {
-    Type::Unsupported(why.into())
-}
-
-/// The types that a file declares at the top level.
-struct Types<'b, 'a> {
-    declared: HashMap<&'b str, Vec<Declared<'b, 'a>>>,
-    imports: &'b HashSet<String>,
-}
-
-#[derive(Clone, Copy)]
-enum Declared<'b, 'a> {
-    Interface(&'b js::TSInterfaceDeclaration<'a>),
-    Alias(&'b js::TSTypeAliasDeclaration<'a>),
-    /// Anything else that takes the name, such as a class.
-    Other,
-}
-
-/// Fields and names of types that are looked at for one parameter. More would
-/// only slow everything down.
-const MAX_SIZE: usize = 300;
-const TOO_LARGE: &str = "a type of this size is not supported";
-
-impl<'b, 'a> Types<'b, 'a> {
-    fn new(program: &'b js::Program<'a>, imports: &'b HashSet<String>) -> Self {
-        let mut declared: HashMap<&str, Vec<Declared>> = HashMap::new();
-        let mut add = |id: &'b js::BindingIdentifier<'a>, d| declared.entry(id.name.as_str()).or_default().push(d);
-        for s in &program.body {
-            let d = match s {
-                js::Statement::ImportDeclaration(d) => {
-                    for s in d.specifiers.iter().flatten() {
-                        add(s.local(), Declared::Other);
-                    }
-                    None
-                }
-                js::Statement::ExportNamedDeclaration(d) => d.declaration.as_ref(),
-                js::Statement::ExportDefaultDeclaration(d) => {
-                    match &d.declaration {
-                        js::ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => {
-                            add(&i.id, Declared::Interface(i));
-                        }
-                        js::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-                            if let Some(id) = &c.id {
-                                add(id, Declared::Other);
-                            }
-                        }
-                        _ => {}
-                    }
-                    None
-                }
-                s => s.as_declaration(),
-            };
-            match d {
-                Some(js::Declaration::TSInterfaceDeclaration(i)) => add(&i.id, Declared::Interface(i)),
-                Some(js::Declaration::TSTypeAliasDeclaration(t)) => add(&t.id, Declared::Alias(t)),
-                Some(js::Declaration::ClassDeclaration(c)) => {
-                    if let Some(id) = &c.id {
-                        add(id, Declared::Other);
-                    }
-                }
-                Some(js::Declaration::TSEnumDeclaration(e)) => add(&e.id, Declared::Other),
-                Some(js::Declaration::TSImportEqualsDeclaration(i)) => add(&i.id, Declared::Other),
-                _ => {}
-            }
-        }
-        Types { declared, imports }
-    }
-
-    fn resolve(&self, t: &'b js::TSType<'a>) -> Type {
-        self.within(t, &mut vec![], &mut MAX_SIZE.clone())
-    }
-
-    /// `open` are the names being resolved, `left` what remains of [`MAX_SIZE`].
-    fn within(&self, t: &'b js::TSType<'a>, open: &mut Vec<&'b str>, left: &mut usize) -> Type {
-        match t {
-            js::TSType::TSBooleanKeyword(_) => Type::Plain(Ty::Bool),
-            js::TSType::TSNumberKeyword(_) => unsupported(FRACTIONAL),
-            js::TSType::TSParenthesizedType(p) => self.within(&p.type_annotation, open, left),
-            js::TSType::TSTypeLiteral(l) => self.fields(&l.members, vec![], open, left),
-            js::TSType::TSTypeReference(r) => {
-                let js::TSTypeName::IdentifierReference(id) = &r.type_name else {
-                    return unsupported(SUPPORTED);
-                };
-                let name = id.name.as_str();
-                match &r.type_arguments {
-                    None if name == "int" => match self.imports.contains("int") {
-                        true => Type::Plain(Ty::Int),
-                        false => unsupported("`int` is not imported: `import { type int } from \"proofonce\"`"),
-                    },
-                    None => self.named(name, open, left),
-                    // Fields are never written to anyway.
-                    Some(args) if name == "Readonly" && !self.declared.contains_key(name) => {
-                        match args.params.as_slice() {
-                            [t] => self.within(t, open, left),
-                            _ => unsupported(SUPPORTED),
-                        }
-                    }
-                    Some(_) => unsupported("generic types are not supported"),
-                }
-            }
-            _ => unsupported(SUPPORTED),
-        }
-    }
-
-    fn named(&self, name: &'b str, open: &mut Vec<&'b str>, left: &mut usize) -> Type {
-        let Some(all) = self.declared.get(name) else {
-            return unsupported(format!("`{name}` is not declared in this file; {SUPPORTED}"));
-        };
-        let [one] = all.as_slice() else {
-            return unsupported(format!("`{name}` is declared more than once, which is not supported"));
-        };
-        if !spend(left) {
-            return unsupported(TOO_LARGE);
-        }
-        if open.contains(&name) {
-            return unsupported(format!("`{name}` contains itself, which is not supported"));
-        }
-        open.push(name);
-        let out = match one {
-            Declared::Other => unsupported(format!(
-                "`{name}` is not a plain object type of this file, which is not supported yet"
-            )),
-            Declared::Alias(t) if t.type_parameters.is_some() => unsupported("generic types are not supported"),
-            Declared::Interface(i) if i.type_parameters.is_some() => unsupported("generic types are not supported"),
-            Declared::Alias(t) => self.within(&t.type_annotation, open, left),
-            Declared::Interface(i) => self.interface(i, open, left),
-        };
-        open.pop();
-        out
-    }
-
-    fn interface(&self, i: &'b js::TSInterfaceDeclaration<'a>, open: &mut Vec<&'b str>, left: &mut usize) -> Type {
-        let mut inherited: Vec<(String, Type)> = vec![];
-        for e in &i.extends {
-            let base = match (&e.expression, &e.type_arguments) {
-                (js::Expression::Identifier(id), None) => self.named(id.name.as_str(), open, left),
-                _ => unsupported("this form of `extends` is not supported"),
-            };
-            match base {
-                Type::Object(fields) => {
-                    for f in fields {
-                        inherited.retain(|g| g.0 != f.0);
-                        inherited.push(f);
-                    }
-                }
-                Type::Unsupported(why) => return Type::Unsupported(why),
-                Type::Plain(_) => return unsupported("this form of `extends` is not supported"),
-            }
-        }
-        self.fields(&i.body.body, inherited, open, left)
-    }
-
-    /// Adds these members to `out`, in place of inherited ones.
-    fn fields(
-        &self,
-        members: &'b [js::TSSignature<'a>],
-        mut out: Vec<(String, Type)>,
-        open: &mut Vec<&'b str>,
-        left: &mut usize,
-    ) -> Type {
-        let mut own = HashSet::new();
-        for m in members {
-            let (key, computed, ty) = match m {
-                js::TSSignature::TSPropertySignature(p) => {
-                    let ty = match &p.type_annotation {
-                        _ if p.optional => unsupported("optional fields are not supported yet"),
-                        Some(t) => self.within(&t.type_annotation, open, left),
-                        None => unsupported("the field has no type"),
-                    };
-                    (&p.key, p.computed, ty)
-                }
-                js::TSSignature::TSMethodSignature(m) => {
-                    (&m.key, m.computed, unsupported("methods and accessors of objects are not supported"))
-                }
-                // Reading a field that only these allow finds nothing.
-                _ => continue,
-            };
-            let Some(name) = key.static_name().filter(|_| !computed) else { continue };
-            if !spend(left) {
-                return unsupported(TOO_LARGE);
-            }
-            let ty = match &*name {
-                // `{ __proto__: 5 }` does not make a field with the value 5.
-                "__proto__" => unsupported("a field called `__proto__` is not supported"),
-                // Conditions are written as `object.field`.
-                n if !plain_name(n) => unsupported(format!("`{n}` is not a plain name, which is not supported")),
-                // Two declarations of one name are overloads or a mistake.
-                _ if !own.insert(name.to_string()) => unsupported("the field is declared twice"),
-                n => match ty {
-                    Type::Unsupported(why) if why == FRACTIONAL => {
-                        unsupported(format!("`number` may be fractional; use `int` for the field `{n}`"))
-                    }
-                    ty => ty,
-                },
-            };
-            out.retain(|f| f.0 != name);
-            out.push((name.to_string(), ty));
-        }
-        Type::Object(out)
-    }
-}
-
-fn spend(left: &mut usize) -> bool {
-    let some = *left > 0;
-    *left -= some as usize;
-    some
-}
-
-/// Whether `object.name` can be written. What counts as a letter beyond ASCII
-/// is for the parser to say.
-fn plain_name(name: &str) -> bool {
-    let alloc = Allocator::default();
-    let read = || Parser::new(&alloc, alloc.alloc_str(&format!("o.{name}")), SourceType::ts()).parse();
-    !name.is_empty()
-        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && (name.is_ascii() || matches!(read(), r if !r.panicked && r.errors.is_empty()))
-}
-
-const FRACTIONAL: &str = "`number` may be fractional; use `int` for verified code";
-const SUPPORTED: &str = "supported types: `int`, `boolean`, and object types of this file";
-
 /// The type of a single value.
-fn ty<'b, 'a>(t: &'b js::TSType<'a>, types: &Types<'b, 'a>) -> Res<Ty> {
+fn ty(t: &js::TSType, types: &Types) -> Res<Ty> {
     match types.resolve(t) {
         Type::Plain(ty) => Ok(ty),
         Type::Object(_) => err(t.span(), "an object is only supported as a parameter so far"),
-        Type::Unsupported(why) if why == SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`"),
+        Type::Unsupported(why) if why == types::SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`"),
         Type::Unsupported(why) => err(t.span(), why),
     }
 }
@@ -1045,10 +868,11 @@ enum Bound {
     Unsupported(String),
 }
 
-struct Lower<'c, 'b, 'a> {
+struct Lower<'c> {
     index: &'c HashMap<String, usize>,
     sigs: &'c [Sig],
-    types: &'c Types<'b, 'a>,
+    types: &'c Types,
+    imports: &'c HashSet<String>,
     skipped: &'c [String],
     vars: Vec<Var>,
     mutable: Vec<bool>,
@@ -1057,8 +881,8 @@ struct Lower<'c, 'b, 'a> {
     in_contract: bool,
 }
 
-impl<'b, 'a> Lower<'_, 'b, 'a> {
-    fn func(mut self, r: &Raw<'b, 'a>, sig: &Sig) -> Res<Func> {
+impl Lower<'_> {
+    fn func(mut self, r: &Raw, sig: &Sig) -> Res<Func> {
         let (mut params, mut shown) = (vec![], vec![]);
         let mut item_number = 0;
         for (item, (ty, _)) in r.params.items.iter().zip(&sig.params) {
@@ -1126,7 +950,7 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
         })
     }
 
-    fn ensures(&mut self, c: &'b js::CallExpression<'a>, draft: bool) -> Res<Ensures> {
+    fn ensures(&mut self, c: &js::CallExpression, draft: bool) -> Res<Ensures> {
         let shape = "must have the form `ensures(r => condition)`";
         let [arg] = c.arguments.as_slice() else { return err(c.span, shape) };
         let js::Expression::ArrowFunctionExpression(f) = argument(arg)? else {
@@ -1293,16 +1117,16 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
     }
 
     /// Opens a scope for these statements, knowing what they will declare.
-    fn open(&mut self, stmts: impl IntoIterator<Item = &'b js::Statement<'a>>) -> Res<()> {
+    fn open<'s, 'a: 's>(&mut self, stmts: impl IntoIterator<Item = &'s js::Statement<'a>>) -> Res<()> {
         self.hoist(stmts.into_iter().filter_map(|s| match s {
             js::Statement::VariableDeclaration(v) => Some(&**v),
             _ => None,
         }))
     }
 
-    fn hoist(
+    fn hoist<'s, 'a: 's>(
         &mut self,
-        declarations: impl IntoIterator<Item = &'b js::VariableDeclaration<'a>>,
+        declarations: impl IntoIterator<Item = &'s js::VariableDeclaration<'a>>,
     ) -> Res<()> {
         let mut scope = Scope::new();
         for v in declarations {
@@ -1321,7 +1145,7 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
         Ok(())
     }
 
-    fn block(&mut self, s: &'b js::Statement<'a>) -> Res<Vec<Stmt>> {
+    fn block(&mut self, s: &js::Statement) -> Res<Vec<Stmt>> {
         let mut out = vec![];
         match s {
             js::Statement::BlockStatement(b) => {
@@ -1339,7 +1163,7 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
         Ok(out)
     }
 
-    fn stmt(&mut self, s: &'b js::Statement<'a>, out: &mut Vec<Stmt>) -> Res<()> {
+    fn stmt(&mut self, s: &js::Statement, out: &mut Vec<Stmt>) -> Res<()> {
         match s {
             js::Statement::EmptyStatement(_) => {}
             js::Statement::BlockStatement(_) => out.push(Stmt::Block(self.block(s)?)),
@@ -1368,7 +1192,7 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
         Ok(())
     }
 
-    fn while_loop(&mut self, w: &'b js::WhileStatement<'a>) -> Res<Stmt> {
+    fn while_loop(&mut self, w: &js::WhileStatement) -> Res<Stmt> {
         let cond = self.typed(&w.test, Ty::Bool)?;
         let LoopBody { invariants, decreases, body, annotations_end } = self.loop_body(&w.body)?;
         let Some(decreases) = decreases else {
@@ -1390,7 +1214,7 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
     /// Becomes a `while` loop. For a plain counter the range and `decreases` are
     /// filled in. They are proved like hand-written ones, so a mistake in
     /// recognising counters could not make a proof wrong.
-    fn for_loop(&mut self, f: &'b js::ForStatement<'a>) -> Res<Stmt> {
+    fn for_loop(&mut self, f: &js::ForStatement) -> Res<Stmt> {
         let mut out = vec![];
         match &f.init {
             None => self.hoist([])?,
@@ -1488,7 +1312,7 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
     }
 
     /// Annotations at the start of a loop body, and the rest of it.
-    fn loop_body(&mut self, s: &'b js::Statement<'a>) -> Res<LoopBody> {
+    fn loop_body(&mut self, s: &js::Statement) -> Res<LoopBody> {
         let js::Statement::BlockStatement(b) = s else {
             return err(s.span(), "the loop body needs braces");
         };
@@ -1537,7 +1361,7 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
         Ok(e)
     }
 
-    fn declare(&mut self, v: &'b js::VariableDeclaration<'a>, out: &mut Vec<Stmt>) -> Res<()> {
+    fn declare(&mut self, v: &js::VariableDeclaration, out: &mut Vec<Stmt>) -> Res<()> {
         let mutable = match v.kind {
             js::VariableDeclarationKind::Const => false,
             js::VariableDeclarationKind::Let => true,
@@ -1658,7 +1482,7 @@ impl<'b, 'a> Lower<'_, 'b, 'a> {
 
     fn imported(&self, callee: &js::Expression) -> Res<()> {
         match callee {
-            js::Expression::Identifier(id) if !self.types.imports.contains(id.name.as_str()) => {
+            js::Expression::Identifier(id) if !self.imports.contains(id.name.as_str()) => {
                 err(id.span, format!("`{}` is not imported from proofonce", id.name))
             }
             _ => Ok(()),

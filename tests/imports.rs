@@ -1,0 +1,318 @@
+//! Types that come from other files.
+
+use proofonce::front::{self, Diag};
+use proofonce::repair::repair;
+use proofonce::smt::Smt;
+use proofonce::suggest::{apply, suggest};
+use proofonce::types::Files;
+use proofonce::verify::verify;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const HEAD: &str = "import { type int, requires, ensures, invariant } from \"./proofonce.ts\";\n";
+const INT: &str = "import type { int } from \"./proofonce.ts\";\n";
+
+/// A new folder with the library and these files.
+fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("imports").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (path, text) in files.iter().chain(&[("proofonce.ts", front::RUNTIME)]) {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+fn parse(dir: &Path, code: &str) -> Result<proofonce::ast::Program, Vec<Diag>> {
+    front::parse_at(&format!("{HEAD}{code}"), &Files::around(&dir.join("main.ts")))
+}
+
+
+/// Reads the field `field` of the imported type `O`.
+fn reads(dir: &Path, from: &str, field: &str) -> Result<(), String> {
+    let code = format!("import type {{ O }} from \"{from}\";\nfunction f(o: O): int {{ ensures(r => r === o.{field}); return o.{field}; }}");
+    parse(dir, &code).map(|_| ()).map_err(|d| d.iter().map(|d| d.msg.clone()).collect::<Vec<_>>().join("; "))
+}
+
+fn refused(dir: &Path, from: &str, field: &str, why: &str) {
+    let got = reads(dir, from, field).expect_err("it is accepted");
+    assert!(got.contains(why), "{got}");
+}
+
+/// What `tsc` 7.1.2 reads in each of these cases, with `bundler` as well as
+/// `nodenext`. Every candidate declares the type with another field.
+#[test]
+fn finds_the_file_that_tsc_reads() {
+    let all = ["types.ts", "types.tsx", "types.d.ts", "types/index.ts"];
+    let field = |file: &str| file.replace(['.', '/'], "_");
+    for skip in 0..all.len() {
+        let texts: Vec<(&str, String)> = all[skip..]
+            .iter()
+            .map(|f| (*f, format!("import type {{ int }} from \"{}/proofonce.ts\";\nexport interface O {{ {}: int }}", if f.contains('/') { ".." } else { "." }, field(f))))
+            .collect();
+        let files: Vec<(&str, &str)> = texts.iter().map(|(f, t)| (*f, t.as_str())).collect();
+        let dir = project(&format!("order{skip}"), &files);
+        reads(&dir, "./types", &field(all[skip])).unwrap();
+        if skip < 3 {
+            reads(&dir, "./types.js", &field(all[skip])).unwrap();
+        } else {
+            refused(&dir, "./types.js", "x", "`./types.js` was not found");
+        }
+    }
+    let dir = project("folder", &[("types/index.ts", ""), ("types/package.json", "{}")]);
+    refused(&dir, "./types", "x", "is a folder with a `package.json`");
+}
+
+#[test]
+fn follows_exports_like_tsc() {
+    let o = |field: &str| format!("{INT}export interface O {{ {field}: int }}");
+    let (one, two) = (o("one"), o("two"));
+    for (name, types, field) in [
+        ("named", "export { O } from \"./one\"; export * from \"./two\";", "one"),
+        ("renamed", "export type { P as O } from \"./p\";", "p"),
+        ("imported", "import type { P as Q } from \"./p\"; export type { Q as O };", "p"),
+        // The name inside the file means something else.
+        ("hidden", &format!("{INT}interface O {{ local: int }} interface P {{ p: int }} export {{ P as O }};"), "p"),
+        ("own", &format!("{INT}export * from \"./one\"; export interface O {{ own: int }}"), "own"),
+        ("diamond", "export * from \"./b\"; export * from \"./c\";", "one"),
+        ("through", "import type { O as A } from \"./one\"; export type O = Readonly<A>;", "one"),
+        ("inherited", "import type { O as A } from \"./one\"; export interface O extends A { more: string }", "one"),
+        ("inside", "import type { O as A } from \"./one\"; export interface O { in: A }", "in.one"),
+    ] {
+        let dir = project(name, &[
+            ("types.ts", types),
+            ("one.ts", &one),
+            ("two.ts", &two),
+            ("p.ts", &format!("{INT}export interface P {{ p: int }}")),
+            ("b.ts", "export * from \"./one\"; export * from \"./types\";"),
+            ("c.ts", "export * from \"./one\";"),
+        ]);
+        reads(&dir, "./types", field).unwrap_or_else(|e| panic!("{name}: {e}"));
+        refused(&dir, "./types", "other", "no field `other`");
+    }
+}
+
+/// Not finding a type is only a problem for those who use it.
+#[test]
+fn what_cannot_be_followed_is_refused() {
+    let field = |ty: &str| format!("{INT}export interface O {{ ok: int; x: {ty} }}");
+    let one = format!("{INT}export interface O {{ one: int }}");
+    for (name, types, why) in [
+        ("two", "export * from \"./one\"; export * from \"./two\";".to_string(), "exports `O` from more than one file"),
+        ("star_package", "export * from \"./one\"; export * from \"zod\";".into(), "such as `zod`"),
+        ("private", format!("{INT}interface O {{ x: int }}"), "does not export `O`"),
+        ("syntax", "export interface O {".into(), "types.ts has a syntax error"),
+        ("package", "export type { O } from \"zod\";".into(), "such as `zod`"),
+        ("alias", "export type { O } from \"@/types\";".into(), "such as `@/types`"),
+        ("gone", "export type { O } from \"./gone\";".into(), "`./gone` was not found"),
+        ("circle", "export type { O } from \"./circle\";".into(), "does not export `O`"),
+        ("default", "export { default as O } from \"./one\";".into(), "default exports"),
+        ("class", "export class O { x = 1 }".into(), "`O` is not a plain object type"),
+        ("generic", format!("{INT}export interface O<T> {{ x: int }}"), "generic types"),
+        ("itself", field("O"), "`O` contains itself"),
+        ("mutual", format!("{INT}import type {{ P }} from \"./back\"; export interface O {{ x: P }}"), "`O` contains itself"),
+        ("own_int", "type int = string; export interface O { x: int }".into(), "supported types"),
+        ("no_int", "export interface O { x: int }".into(), "`int` is not declared in "),
+        ("other_int", "import type { int } from \"./one\"; export interface O { x: int }".into(), "does not export `int`"),
+        ("number", field("number"), "use `int` for the field `x` in "),
+        ("missing", field("Missing"), "`Missing` is not declared in "),
+        ("namespace", "import type * as N from \"./one\"; export interface O { x: N.O }".into(), "names such as `a.b`"),
+        ("fake", "import type { int } from \"./fake/proofonce.ts\"; export interface O { x: int }".into(), "differs from the runtime"),
+        ("not_installed", "import type { int } from \"proofonce\"; export interface O { x: int }".into(), "proofonce"),
+    ] {
+        let dir = project(name, &[
+            ("types.ts", &types),
+            ("one.ts", &one),
+            ("two.ts", &one),
+            ("circle.ts", "export type { O } from \"./types\";"),
+            ("back.ts", &format!("{INT}import type {{ O }} from \"./types\"; export interface P {{ x: O; y: int }}")),
+            ("fake/proofonce.ts", "export type int = string;"),
+        ]);
+        // Nested types are only refused where they are read.
+        let at = if name == "mutual" { "x.x.y" } else if name == "itself" { "x.ok" } else { "x" };
+        refused(&dir, "./types", at, why);
+        if types.contains("ok: int") {
+            reads(&dir, "./types", "ok").unwrap();
+        }
+    }
+    let dir = project("forms", &[("types.ts", &one)]);
+    for import in ["import type O from \"./types\";", "import type * as O from \"./types\";"] {
+        let d = parse(&dir, &format!("{import}\nfunction f(o: O): int {{ ensures(r => true); return 1; }}")).unwrap_err();
+        assert!(d[0].msg.contains("not supported yet"), "{d:?}");
+    }
+}
+
+/// `int` can come through a file of the project, as long as it is the real one.
+#[test]
+fn int_is_followed_to_the_library() {
+    let dir = project("int", &[
+        ("types.ts", "import type { int as Whole } from \"./common\"; export interface O { x: Whole }"),
+        ("common.ts", "export type { int } from \"./proofonce.ts\";"),
+    ]);
+    reads(&dir, "./types", "x").unwrap();
+}
+
+/// Fixes and invariants are tried on a changed text, which has to find the same
+/// types again.
+#[test]
+fn fixes_and_invariants_work_with_imported_types() {
+    let dir = project("fix", &[("types.ts", &format!("{INT}export interface O {{ n: int; s: string }}"))]);
+    let mut smt = Smt::new(None);
+    let wrong = format!("{HEAD}import type {{ O }} from \"./types\";
+function f(o: O): int {{
+  requires(o.n >= 0 && o.n < 100);
+  ensures(r => r === o.n + 1);
+  return o.n - 1;
+}}");
+    let files = Files::around(&dir.join("main.ts"));
+    let p = front::parse_at(&wrong, &files).unwrap();
+    let report = verify(&p, 0, &mut smt);
+    assert!(!repair(&wrong, &p, 0, &report, &mut smt).body.is_empty());
+    let looping = format!("{HEAD}import type {{ O }} from \"./types\";
+function f(o: O): int {{
+  requires(o.n >= 0);
+  ensures(r => r === o.n);
+  let n = 0;
+  for (let i = 0; i < o.n; i++) {{
+    n += 1;
+  }}
+  return n;
+}}");
+    let p = front::parse_at(&looping, &files).unwrap();
+    let edits = suggest(&looping, &p, 0, &mut smt);
+    assert!(!edits.is_empty());
+    assert!(verify(&p.parse_again(&apply(&looping, &edits)).unwrap(), 0, &mut smt).ok());
+}
+
+fn run(dir: &Path, args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_proofonce"))
+        .args(args)
+        .current_dir(dir)
+        .env("PROOFONCE_CACHE_DIR", dir.join("cache"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(!err.contains("panicked"), "{err}");
+    (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+}
+
+/// Remembered proofs must not outlive the types they are about.
+#[test]
+fn a_changed_type_is_noticed() {
+    let ty = |a: &str| format!("{INT}export interface O {{ a: {a}; b: boolean }}");
+    let main = format!("{HEAD}import type {{ O }} from \"./types\";\nexport function f(o: O): int {{ requires(o.b); ensures(r => r === 1); return o.b ? 1 : 0; }}
+export function g(o: O): int {{ ensures(r => r === o.a); return o.a; }}");
+    let dir = project("changed", &[("types.ts", &ty("int")), ("main.ts", &main)]);
+    assert_eq!(run(&dir, &["main.ts"]).0, 0);
+    std::fs::write(dir.join("types.ts"), ty("number")).unwrap();
+    let (code, text) = run(&dir, &["main.ts"]);
+    assert_eq!(code, 2);
+    assert!(text.contains("use `int` for the field `a` in types.ts"), "{text}");
+    std::fs::write(dir.join("types.ts"), ty("int").replace("b: boolean", "b: int")).unwrap();
+    assert_eq!(run(&dir, &["main.ts"]).0, 2);
+}
+
+const LINE: &str = "export interface Line { price: number; count: number; name: string; weight: number }
+export interface Other { size: number }
+";
+const CART: &str = "import type { Line } from \"./model/types\";
+export function total(line: Line): number { return line.price * line.count; }
+export function heavy(line: Line): boolean { return line.weight > 10; }
+export function name(line: Line): string { return line.name; }
+";
+
+fn read(dir: &Path, file: &str) -> String {
+    std::fs::read_to_string(dir.join(file)).unwrap()
+}
+
+#[test]
+fn only_named_files_are_changed() {
+    let files = [("src/model/types.ts", LINE), ("src/cart.ts", CART), ("src/proofonce.ts", front::RUNTIME)];
+    let dir = project("unnamed", &files);
+    for args in [&["add", "src/cart.ts"][..], &["add", "--int", "src/cart.ts"]] {
+        let (_, text) = run(&dir, args);
+        assert!(text.contains(": proofonce add --int src/model/types.ts src/cart.ts\n"), "{text}");
+        assert_eq!((read(&dir, "src/cart.ts"), read(&dir, "src/model/types.ts")), (CART.into(), LINE.into()));
+    }
+    let (_, text) = run(&dir, &["add", "--int", "--json", "src/cart.ts"]);
+    let all: Value = serde_json::from_str(&text).unwrap();
+    let added = &all["files"][0]["added"];
+    assert_eq!(added["whole_numbers_unclear_in"], json!(["src/model/types.ts"]));
+    assert_eq!(added["whole_numbers_unclear"], json!(["total", "heavy"]));
+    // The copy of the library is one folder up from the types.
+    assert_eq!(run(&dir, &["add", "--int", "src/model/types.ts", "src/cart.ts"]).0, 0);
+    let types = read(&dir, "src/model/types.ts");
+    assert!(types.starts_with("import type { int } from \"../proofonce.ts\";\n\n"), "{types}");
+}
+
+/// Without the library neither file may be written.
+#[test]
+fn writes_all_files_or_none() {
+    let dir = project("no_library", &[("src/model/types.ts", LINE), ("src/cart.ts", CART)]);
+    let (_, text) = run(&dir, &["add", "--int", "src/model/types.ts", "src/cart.ts"]);
+    assert!(text.contains("total: left alone") && text.contains("package"), "{text}");
+    assert_eq!((read(&dir, "src/cart.ts"), read(&dir, "src/model/types.ts")), (CART.into(), LINE.into()));
+}
+
+/// The command that is suggested, in any order and spelling.
+#[test]
+fn named_files_are_converted_together() {
+    let library = ("src/proofonce.ts", front::RUNTIME);
+    let other = ("src/model/proofonce.ts", front::RUNTIME);
+    let mut results = vec![];
+    for (i, args) in [
+        &["src/model/types.ts", "src/cart.ts"][..],
+        &["src/cart.ts", "src/model/types.ts"],
+        &["./src/cart.ts", "src/../src/model/types.ts"],
+    ].iter().enumerate() {
+        let dir = project(&format!("named{i}"), &[("src/model/types.ts", LINE), ("src/cart.ts", CART), library, other]);
+        let (code, text) = run(&dir, &[&["add", "--int"], *args].concat());
+        assert_eq!(code, 0, "{text}");
+        results.push((read(&dir, "src/cart.ts"), read(&dir, "src/model/types.ts")));
+        // Both files are fine on their own afterwards.
+        assert_eq!(run(&dir, &["src/cart.ts"]).0, 0);
+        assert!(run(&dir, args).0 == 0);
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
+    let (cart, types) = &results[0];
+    assert_eq!(*types, format!("import type {{ int }} from \"./proofonce.ts\";\n\n{}", LINE
+        .replace("price: number; count: number", "price: int; count: int")
+        .replace("weight: number", "weight: int")));
+    assert!(cart.contains("requires(isInt(line.price * line.count));"), "{cart}");
+}
+
+/// A fraction in any named file counts, and in the file with the type.
+#[test]
+fn fractions_are_seen_in_every_named_file() {
+    let sample = "export const sample = { weight: 1.5 };\n";
+    let library = [("src/proofonce.ts", front::RUNTIME), ("src/model/proofonce.ts", front::RUNTIME)];
+    for (name, types, using) in [
+        ("by_use", LINE.to_string(), sample),
+        ("by_type", format!("{LINE}{sample}"), ""),
+    ] {
+        let mut files = vec![("src/model/types.ts", types.as_str()), ("src/cart.ts", CART), ("src/use.ts", using)];
+        files.extend(library);
+        let dir = project(name, &files);
+        run(&dir, &["add", "--int", "src/cart.ts", "src/model/types.ts", "src/use.ts"]);
+        let (cart, types) = (read(&dir, "src/cart.ts"), read(&dir, "src/model/types.ts"));
+        assert!(types.contains("price: int; count: int; name: string; weight: number"), "{types}");
+        assert!(cart.contains("isInt(line.price") && !cart.contains("isInt(line.weight"), "{cart}");
+        assert_eq!(read(&dir, "src/use.ts"), using);
+    }
+}
+
+/// The other file can take types from this one, whose new text counts.
+#[test]
+fn files_that_import_each_other_work() {
+    let dir = project("each_other", &[
+        ("a.ts", "import type { B } from \"./b\";\nexport interface A { n: number }\nexport function f(b: B): number { return Math.max(b.a.n, b.m); }\n"),
+        ("b.ts", "import type { A } from \"./a\";\nexport interface B { a: A; m: number; spare: number }\n"),
+    ]);
+    let (code, text) = run(&dir, &["add", "--int", "a.ts", "b.ts"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(read(&dir, "a.ts").contains("interface A { n: int }"), "{text}");
+    assert!(read(&dir, "b.ts").contains("{ a: A; m: int; spare: number }"), "{text}");
+}

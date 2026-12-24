@@ -7,6 +7,7 @@ use proofonce::ast::*;
 use proofonce::front::Diag;
 use proofonce::interp;
 use proofonce::repair::{Edit, Repairs};
+use proofonce::types::shown as shown_path;
 use proofonce::verify::{Problem, Report, Verdict};
 
 pub fn function(c: &Checked) {
@@ -48,8 +49,17 @@ pub fn added(path: &str, added: &Added) {
     for (name, why) in &added.skipped {
         println!("  - {name}: left alone, {why}");
     }
+    for (other, _) in &added.others {
+        println!("  {}: `number` is `int` now in the types that these functions read", shown_path(other));
+    }
     if !added.unclear.is_empty() {
-        println!("  if the numbers in this file are whole, such as cents or counts: proofonce add --int {path}");
+        let mut files: Vec<_> = added.unclear_in.iter().map(|p| shown_path(p)).collect();
+        let these = if files.is_empty() { "this file" } else { "these files" };
+        files.push(path.to_string());
+        println!(
+            "  if the numbers in {these} are whole, such as cents or counts: proofonce add --int {}",
+            files.join(" ")
+        );
     }
     if added.done.iter().any(|d| d.1.iter().any(|l| l.starts_with("requires("))) {
         println!("  note: `requires` is checked when the code runs, so calls that break it now throw");

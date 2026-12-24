@@ -294,7 +294,7 @@ fn additions(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
         if src.contains("decreases(()") {
             continue;
         }
-        let added = add(&src, Options { int: false, library: "proofonce" }, &mut smt).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
+        let added = add(&src, Options::default(), &mut smt).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
         if added.done.is_empty() {
             assert_eq!(added.source, src);
             continue;
@@ -302,7 +302,7 @@ fn additions(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
         done += 1;
         // Writing `number` first and passing `--int` has to give the same.
         let number = src.replace(": int", ": number");
-        let options = Options { int: true, library: "proofonce" };
+        let options = Options { int: true, ..Options::default() };
         let converted = add(&number, options, &mut smt).unwrap();
         let guard = "  requires(isInt(a, b));";
         assert!(converted.source.contains(guard), "{}", converted.source);

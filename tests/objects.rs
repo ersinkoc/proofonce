@@ -27,7 +27,7 @@ fn refused(code: &str, why: &str) {
 }
 
 fn whole(code: &str) -> Added {
-    add(code, Options { int: true, library: "proofonce" }, &mut Smt::new(None)).unwrap()
+    add(code, Options { int: true, ..Options::default() }, &mut Smt::new(None)).unwrap()
 }
 
 #[test]
@@ -187,7 +187,7 @@ export function name(line: Line): string { return line.name; }
     assert!(why("name").contains("supported types"));
 
     // Without the word of the user nothing changes, but it is offered.
-    let asked = add(code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    let asked = add(code, Options::default(), &mut Smt::new(None)).unwrap();
     assert_eq!(asked.source, code);
     let mut unclear = asked.unclear.clone();
     unclear.sort();
@@ -202,7 +202,7 @@ fn fields_that_are_not_read_stay_as_they_are() {
     assert!(added.source.contains("f(o: { used: int; unused: number }, n: int): int {"), "{}", added.source);
     let f = "import { type int } from \"proofonce\";
 export function f(o: { used: int; unused: number }): int { return Math.max(o.used, 0); }\n";
-    let plain = add(f, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    let plain = add(f, Options::default(), &mut Smt::new(None)).unwrap();
     assert_eq!((plain.done.len(), plain.unclear.len()), (1, 0));
 }
 
@@ -242,7 +242,7 @@ interface L { price: number }
 export function price(l: L): boolean { return l.price > 3; }
 export function half(a: int, b: int): int { return Math.floor(a / b); }
 ";
-    let plain = add(typed, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    let plain = add(typed, Options::default(), &mut Smt::new(None)).unwrap();
     assert_eq!((plain.done.len(), &plain.unclear[..]), (1, &["price".to_string()][..]));
     assert!(plain.source.contains("price: number"));
 }
@@ -254,7 +254,7 @@ fn imported_types_are_not_taken_for_others() {
     proved(f);
     refused(&format!("import type {{ Readonly }} from \"./types.ts\";\n{f}"), "generic types");
     let g = "function f(o: O): int { ensures(r => r === o.a); return o.a; }";
-    refused(&format!("import {{ type P as O }} from \"./types.ts\";\n{g}"), "`O` is not a plain object type of this file");
+    refused(&format!("import {{ type P as O }} from \"./types.ts\";\n{g}"), "`O`: types from other files cannot be looked up here");
     refused(&format!("import O from \"./types.ts\";\ninterface O {{ a: int }}\n{g}"), "declared more than once");
 }
 
@@ -289,7 +289,7 @@ fn field_names_that_are_not_plain_are_refused() {
     ] {
         let code = format!("{head}type O = {ty};\nexport function f(o: O): int {{ const {{ {take} }} = o; return x * 2; }}
 export function g({{ {take} }}: O): int {{ return x * 2; }}\nexport function h(n: int): int {{ return n * 2; }}\n");
-        let added = add(&code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+        let added = add(&code, Options::default(), &mut Smt::new(None)).unwrap();
         assert_eq!(added.done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["h"]);
         assert!(added.skipped.iter().all(|s| s.1.contains("not a plain name")), "{:?}", added.skipped);
     }
@@ -302,7 +302,7 @@ interface Ürün { ücret: int; şişe2: int; \"a²\": int }
 function g(ü: Ürün): int { return Math.floor(ü.ücret / ü.şişe2); }
 export function f(ü: Ürün): int { return g(ü); }
 ";
-    let added = add(code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    let added = add(code, Options::default(), &mut Smt::new(None)).unwrap();
     assert_eq!(added.source.matches("requires(ü.şişe2 !== 0);").count(), 2, "{}", added.source);
 }
 
@@ -326,13 +326,13 @@ interface O { a: int; s: string }
 export function f(r: O): int { return Math.max(r.a, 0); }
 export function g(r: { s: string }, n: int): int { return Math.max(n, 0); }
 ";
-    let added = add(code, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    let added = add(code, Options::default(), &mut Smt::new(None)).unwrap();
     assert!(added.source.contains("draft(result => result >= r.a);"), "{}", added.source);
     assert_eq!(added.done.len(), 2);
     let all = "import { type int } from \"proofonce\";
 interface O { a: int }
 export function f(r: O, result: O, returned: O, r1: O): int { return Math.max(r.a, result.a, returned.a, r1.a); }
 ";
-    let added = add(all, Options { int: false, library: "proofonce" }, &mut Smt::new(None)).unwrap();
+    let added = add(all, Options::default(), &mut Smt::new(None)).unwrap();
     assert!(added.source.contains("draft(r2 => r2 >= r1.a);"), "{}", added.source);
 }

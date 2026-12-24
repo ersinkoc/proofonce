@@ -11,7 +11,7 @@ fn run(src: &str) -> Added {
 
 fn run_with(src: &str, int: bool) -> Added {
     let mut smt = Smt::new(None);
-    let a = add(src, Options { int, library: "proofonce" }, &mut smt).unwrap_or_else(|d| panic!("{d:?}"));
+    let a = add(src, Options { int, ..Options::default() }, &mut smt).unwrap_or_else(|d| panic!("{d:?}"));
     let p = front::parse(&a.source).unwrap_or_else(|d| panic!("{d:?}\n{}", a.source));
     for i in 0..p.funcs.len() {
         assert!(verify(&p, i, &mut smt).ok(), "{}", a.source);

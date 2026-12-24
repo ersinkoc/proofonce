@@ -1,0 +1,628 @@
+//! Types as far as verified code can use them, in the file that is verified and
+//! in the files that it imports them from.
+//!
+//! Whatever cannot be followed becomes [`Type::Unsupported`]. That is only a
+//! problem for a function that uses it.
+
+use crate::ast::Ty;
+use crate::front;
+use oxc_allocator::Allocator;
+use oxc_ast::ast as js;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+
+/// A type with everything it refers to looked up.
+#[derive(Clone, Debug)]
+pub(crate) enum Type {
+    Plain(Ty),
+    /// Every field once, whether or not its type is supported.
+    Object(Vec<(String, Type)>),
+    /// Values of this type can be around, but not be used. The text says why.
+    Unsupported(String),
+}
+
+fn unsupported(why: impl Into<String>) -> Type {
+    Type::Unsupported(why.into())
+}
+
+pub(crate) const FRACTIONAL: &str = "`number` may be fractional; use `int` for";
+pub(crate) const SUPPORTED: &str = "supported types: `int`, `boolean`, and object types";
+const GENERIC: &str = "generic types are not supported";
+const TOO_LARGE: &str = "a type of this size is not supported";
+/// Fields and names of types that are looked at for one parameter. More would
+/// only slow everything down.
+const MAX_SIZE: usize = 300;
+/// The same for files that are looked at to find one name.
+const MAX_STEPS: usize = 100;
+
+/// A type as it is written.
+#[derive(Clone, Debug)]
+enum Shape {
+    Bool,
+    Number,
+    Name(String),
+    Readonly(Box<Shape>),
+    Object(Vec<(String, Shape)>),
+    Unsupported(String),
+}
+
+impl Shape {
+    fn new(t: &js::TSType) -> Shape {
+        let no = |why: &str| Shape::Unsupported(why.into());
+        match t {
+            js::TSType::TSBooleanKeyword(_) => Shape::Bool,
+            js::TSType::TSNumberKeyword(_) => Shape::Number,
+            js::TSType::TSParenthesizedType(p) => Shape::new(&p.type_annotation),
+            js::TSType::TSTypeLiteral(l) => Shape::Object(fields(&l.members)),
+            js::TSType::TSTypeReference(r) => match (&r.type_name, &r.type_arguments) {
+                (js::TSTypeName::IdentifierReference(id), None) => Shape::Name(id.name.to_string()),
+                (js::TSTypeName::IdentifierReference(id), Some(args)) if id.name == "Readonly" => {
+                    match args.params.as_slice() {
+                        [t] => Shape::Readonly(Box::new(Shape::new(t))),
+                        _ => no(SUPPORTED),
+                    }
+                }
+                (_, Some(_)) => no(GENERIC),
+                _ => no("names such as `a.b` are not supported for types"),
+            },
+            _ => no(SUPPORTED),
+        }
+    }
+}
+
+fn fields(members: &[js::TSSignature]) -> Vec<(String, Shape)> {
+    let mut out: Vec<(String, Shape)> = vec![];
+    for m in members {
+        let no = |why: &str| Shape::Unsupported(why.into());
+        let (key, computed, shape) = match m {
+            js::TSSignature::TSPropertySignature(p) => {
+                let shape = match &p.type_annotation {
+                    _ if p.optional => no("optional fields are not supported yet"),
+                    Some(t) => Shape::new(&t.type_annotation),
+                    None => no("the field has no type"),
+                };
+                (&p.key, p.computed, shape)
+            }
+            js::TSSignature::TSMethodSignature(m) => {
+                (&m.key, m.computed, no("methods and accessors of objects are not supported"))
+            }
+            // Reading a field that only these allow finds nothing.
+            _ => continue,
+        };
+        let Some(name) = key.static_name().filter(|_| !computed) else { continue };
+        let earlier = out.iter().position(|f| f.0 == name);
+        let shape = match &*name {
+            // `{ __proto__: 5 }` does not make a field with the value 5.
+            "__proto__" => no("a field called `__proto__` is not supported"),
+            // Conditions are written as `object.field`.
+            n if !plain_name(n) => no(&format!("`{n}` is not a plain name, which is not supported")),
+            // Two declarations of one name are overloads or a mistake.
+            _ if earlier.is_some() => no("the field is declared twice"),
+            _ => shape,
+        };
+        match earlier {
+            Some(i) => out[i].1 = shape,
+            None => out.push((name.to_string(), shape)),
+        }
+    }
+    out
+}
+
+/// Whether `object.name` can be written. What counts as a letter beyond ASCII
+/// is for the parser to say.
+fn plain_name(name: &str) -> bool {
+    let alloc = Allocator::default();
+    let read = || Parser::new(&alloc, alloc.alloc_str(&format!("o.{name}")), SourceType::ts()).parse();
+    !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && (name.is_ascii() || matches!(read(), r if !r.panicked && r.errors.is_empty()))
+}
+
+/// What a name stands for in a file.
+#[derive(Clone, Debug)]
+enum Declared {
+    Interface { extends: Vec<Shape>, own: Vec<(String, Shape)> },
+    Alias(Shape),
+    Import { from: String, name: String },
+    Unsupported(&'static str),
+}
+
+const NOT_PLAIN: &str = "is not a plain object type";
+const FORM: &str = "is imported in a way that is not supported yet; use `import type { Name } from`";
+
+/// The types of one file.
+#[derive(Debug, Default)]
+pub(crate) struct Module {
+    /// As it is reached from the file that is verified.
+    path: PathBuf,
+    declared: HashMap<String, Vec<Declared>>,
+    /// Exported names: the file they come from, if another, and the name there.
+    exports: HashMap<String, (Option<String>, String)>,
+    /// `export * from`.
+    stars: Vec<String>,
+}
+
+impl Module {
+    pub(crate) fn new(program: &js::Program, path: PathBuf) -> Module {
+        let mut m = Module { path, ..Module::default() };
+        for s in &program.body {
+            match s {
+                js::Statement::ImportDeclaration(d) => {
+                    for s in d.specifiers.iter().flatten() {
+                        let declared = match s {
+                            js::ImportDeclarationSpecifier::ImportSpecifier(s) => Declared::Import {
+                                from: d.source.value.to_string(),
+                                name: s.imported.name().to_string(),
+                            },
+                            _ => Declared::Unsupported(FORM),
+                        };
+                        m.declare(s.local(), declared);
+                    }
+                }
+                js::Statement::ExportNamedDeclaration(d) => {
+                    if let Some(name) = d.declaration.as_ref().and_then(|d| m.declaration(d)) {
+                        m.exports.insert(name.clone(), (None, name));
+                    }
+                    let from = d.source.as_ref().map(|s| s.value.to_string());
+                    for s in &d.specifiers {
+                        m.exports.insert(s.exported.name().to_string(), (from.clone(), s.local.name().to_string()));
+                    }
+                }
+                js::Statement::ExportAllDeclaration(d) if d.exported.is_none() => {
+                    m.stars.push(d.source.value.to_string());
+                }
+                js::Statement::ExportDefaultDeclaration(d) => match &d.declaration {
+                    js::ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => m.interface(i),
+                    js::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        if let Some(id) = &c.id {
+                            m.declare(id, Declared::Unsupported(NOT_PLAIN));
+                        }
+                    }
+                    _ => {}
+                },
+                s => {
+                    if let Some(d) = s.as_declaration() {
+                        m.declaration(d);
+                    }
+                }
+            }
+        }
+        m
+    }
+
+    fn declare(&mut self, id: &js::BindingIdentifier, d: Declared) {
+        self.declared.entry(id.name.to_string()).or_default().push(d);
+    }
+
+    /// Returns the name if this declares a type.
+    fn declaration(&mut self, d: &js::Declaration) -> Option<String> {
+        let id = match d {
+            js::Declaration::TSInterfaceDeclaration(i) => {
+                self.interface(i);
+                return Some(i.id.name.to_string());
+            }
+            js::Declaration::TSTypeAliasDeclaration(t) => {
+                let d = match &t.type_parameters {
+                    Some(_) => Declared::Alias(Shape::Unsupported(GENERIC.into())),
+                    None => Declared::Alias(Shape::new(&t.type_annotation)),
+                };
+                self.declare(&t.id, d);
+                return Some(t.id.name.to_string());
+            }
+            js::Declaration::ClassDeclaration(c) => c.id.as_ref()?,
+            js::Declaration::TSEnumDeclaration(e) => &e.id,
+            js::Declaration::TSImportEqualsDeclaration(i) => &i.id,
+            _ => return None,
+        };
+        self.declare(id, Declared::Unsupported(NOT_PLAIN));
+        Some(id.name.to_string())
+    }
+
+    fn interface(&mut self, i: &js::TSInterfaceDeclaration) {
+        let extends = i.extends.iter().map(|e| match (&e.expression, &e.type_arguments) {
+            (js::Expression::Identifier(id), None) => Shape::Name(id.name.to_string()),
+            _ => Shape::Unsupported("this form of `extends` is not supported".into()),
+        });
+        let d = match &i.type_parameters {
+            Some(_) => Declared::Alias(Shape::Unsupported(GENERIC.into())),
+            None => Declared::Interface { extends: extends.collect(), own: fields(&i.body.body) },
+        };
+        self.declare(&i.id, d);
+    }
+
+    pub(crate) fn name(&self) -> String {
+        shown(&self.path)
+    }
+}
+
+/// A path the way it is written in an import.
+pub fn shown(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+/// Where the verified file is, and what is known about the files around it. All
+/// copies share this, so that a file is read once and stays the same.
+#[derive(Clone, Default)]
+pub struct Files(Option<Rc<Place>>);
+
+struct Place {
+    main: PathBuf,
+    /// What stands in for files on the disk, by real path.
+    texts: HashMap<PathBuf, String>,
+    seen: RefCell<Seen>,
+}
+
+#[derive(Clone, Default)]
+struct Seen {
+    modules: HashMap<PathBuf, Result<Rc<Module>, String>>,
+    found: HashMap<(PathBuf, String), Result<PathBuf, String>>,
+    libraries: HashMap<(PathBuf, String), Result<(), String>>,
+}
+
+impl fmt::Debug for Files {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Files({:?})", self.0.as_ref().map(|p| &p.main))
+    }
+}
+
+/// Two spellings of one file have the same real path.
+pub fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or(path.to_path_buf())
+}
+
+impl Files {
+    pub fn around(main: &Path) -> Files {
+        let main = main.to_path_buf();
+        Files(Some(Rc::new(Place { main, texts: HashMap::new(), seen: RefCell::default() })))
+    }
+
+    /// The same files, with other texts for some of them, by real path.
+    pub fn replacing(&self, texts: impl IntoIterator<Item = (PathBuf, String)>) -> Files {
+        let Some(place) = &self.0 else { return Files::default() };
+        let mut all = place.texts.clone();
+        let mut seen = place.seen.borrow().clone();
+        for (path, text) in texts {
+            seen.modules.retain(|p, _| real(p) != path);
+            all.insert(path, text);
+        }
+        Files(Some(Rc::new(Place { main: place.main.clone(), texts: all, seen: RefCell::new(seen) })))
+    }
+
+    pub(crate) fn main(&self) -> PathBuf {
+        self.0.as_ref().map(|p| p.main.clone()).unwrap_or_default()
+    }
+
+    /// Files that types were taken from so far.
+    pub fn used(&self) -> Vec<PathBuf> {
+        let Some(place) = &self.0 else { return vec![] };
+        let seen = place.seen.borrow();
+        let mut out: Vec<_> = seen.modules.iter().filter(|m| m.1.is_ok()).map(|m| m.0.clone()).collect();
+        out.sort();
+        out
+    }
+
+    fn load(&self, path: &Path, main: &Rc<Module>) -> Result<Rc<Module>, String> {
+        let place = self.0.as_ref().expect("a file was found");
+        if real(path) == real(&place.main) {
+            return Ok(main.clone());
+        }
+        if let Some(m) = place.seen.borrow().modules.get(path) {
+            return m.clone();
+        }
+        let text = match place.texts.get(&real(path)) {
+            Some(t) => Ok(t.clone()),
+            None => std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", shown(path))),
+        };
+        let module = text.and_then(|text| {
+            let alloc = Allocator::default();
+            let ret = Parser::new(&alloc, &text, SourceType::from_path(path).unwrap_or(SourceType::ts())).parse();
+            if ret.panicked || !ret.errors.is_empty() {
+                return Err(format!("{} has a syntax error", shown(path)));
+            }
+            Ok(Rc::new(Module::new(&ret.program, path.to_path_buf())))
+        });
+        place.seen.borrow_mut().modules.insert(path.to_path_buf(), module.clone());
+        module
+    }
+
+    /// The file that `tsc` reads for this import.
+    fn find(&self, by: &Path, from: &str) -> Result<PathBuf, String> {
+        let Some(place) = &self.0 else {
+            return Err("types from other files cannot be looked up here".into());
+        };
+        let key = (by.to_path_buf(), from.to_string());
+        if let Some(found) = place.seen.borrow().found.get(&key) {
+            return found.clone();
+        }
+        let found = locate(&by.parent().unwrap_or(Path::new("")).join(from), from);
+        place.seen.borrow_mut().found.insert(key, found.clone());
+        found
+    }
+
+    /// Whether `from` is the library when imported by this file.
+    fn library(&self, by: &Path, from: &str) -> Result<(), String> {
+        let Some(place) = &self.0 else { return Err("the library cannot be checked here".into()) };
+        let key = (by.to_path_buf(), from.to_string());
+        if let Some(ok) = place.seen.borrow().libraries.get(&key) {
+            return ok.clone();
+        }
+        let ok = front::check_library(by, from).map_err(|e| format!("{}: {e}", shown(by)));
+        place.seen.borrow_mut().libraries.insert(key, ok.clone());
+        ok
+    }
+}
+
+fn locate(path: &Path, from: &str) -> Result<PathBuf, String> {
+    let path = &tidy(path);
+    let with = |stem: &str, ends: &[&str]| {
+        ends.iter().map(|e| PathBuf::from(format!("{stem}{e}"))).find(|p| p.is_file())
+    };
+    let text = path.to_str().ok_or("this path is not supported")?;
+    let folder = from.ends_with('/') || matches!(from.rsplit('/').next(), Some("." | ".."));
+    let ends = |all: &[&str]| all.iter().find_map(|e| text.strip_suffix(e));
+    let found = if folder {
+        None
+    } else if ends(&[".ts", ".tsx", ".mts", ".cts"]).is_some() {
+        with(text, &[""])
+    } else if let Some(stem) = ends(&[".js", ".jsx"]) {
+        with(stem, &[".ts", ".tsx", ".d.ts"])
+    } else if let Some(stem) = ends(&[".mjs"]) {
+        with(stem, &[".mts", ".d.mts"])
+    } else if let Some(stem) = ends(&[".cjs"]) {
+        with(stem, &[".cts", ".d.cts"])
+    } else {
+        with(text, &[".ts", ".tsx", ".d.ts"])
+    };
+    if let Some(found) = found {
+        return Ok(found);
+    }
+    if path.join("package.json").exists() {
+        return Err(format!("`{from}` is a folder with a `package.json`, which is not supported"));
+    }
+    with(text, &["/index.ts", "/index.tsx", "/index.d.ts"])
+        .map(|p| tidy(&p))
+        .ok_or_else(|| format!("`{from}` was not found, or is not TypeScript"))
+}
+
+/// Without `.` and, where possible, `..`.
+pub(crate) fn tidy(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// How `by` imports `file`, if both are written from the same folder.
+pub(crate) fn import_path(by: &Path, file: &Path) -> Option<String> {
+    let (by, file) = (tidy(by), tidy(file));
+    let from: Vec<_> = by.parent()?.components().collect();
+    let to: Vec<_> = file.components().collect();
+    let same = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    // Above a common folder there are only `..`, which have no names.
+    if from[same..].iter().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let up = if from.len() == same { "./".to_string() } else { "../".repeat(from.len() - same) };
+    let down: Vec<_> = to[same..].iter().map(|c| c.as_os_str().to_str()).collect::<Option<_>>()?;
+    Some(up + &down.join("/"))
+}
+
+/// Where a name comes from in the end.
+enum Origin {
+    Declared(Rc<Module>, String),
+    /// Imported from the library, by the first file.
+    Library(Rc<Module>, String, String),
+}
+
+enum Lost {
+    /// The file does not export the name.
+    Missing(String),
+    Other(String),
+}
+
+impl Lost {
+    fn why(self) -> String {
+        match self {
+            Lost::Missing(why) | Lost::Other(why) => why,
+        }
+    }
+}
+
+/// Looks up the types that the verified file uses.
+pub(crate) struct Types {
+    files: Files,
+    main: Rc<Module>,
+    /// Whether the verified file imports `int` from the library.
+    int: bool,
+}
+
+/// Names being resolved, to notice types that contain themselves.
+type Open = Vec<(*const Module, String)>;
+
+impl Types {
+    pub(crate) fn new(program: &js::Program, files: &Files, int: bool) -> Types {
+        Types { files: files.clone(), main: Rc::new(Module::new(program, files.main())), int }
+    }
+
+    pub(crate) fn resolve(&self, t: &js::TSType) -> Type {
+        self.within(&Shape::new(t), &self.main, &mut vec![], &mut MAX_SIZE.clone())
+    }
+
+    /// `left` is what remains of [`MAX_SIZE`].
+    fn within(&self, s: &Shape, m: &Rc<Module>, open: &mut Open, left: &mut usize) -> Type {
+        match s {
+            Shape::Bool => Type::Plain(Ty::Bool),
+            Shape::Number => unsupported(format!("{FRACTIONAL} verified code{}", self.place(m))),
+            Shape::Name(name) => self.named(name, m, open, left),
+            // Fields are never written to anyway.
+            Shape::Readonly(s) if !m.declared.contains_key("Readonly") => self.within(s, m, open, left),
+            Shape::Readonly(_) => unsupported(GENERIC),
+            Shape::Object(own) => self.object(vec![], own, m, open, left),
+            Shape::Unsupported(why) => unsupported(why.clone()),
+        }
+    }
+
+    /// Says which file is meant, if it is not the verified one.
+    fn place(&self, m: &Rc<Module>) -> String {
+        if Rc::ptr_eq(m, &self.main) { String::new() } else { format!(" in {}", m.name()) }
+    }
+
+    fn named(&self, name: &str, m: &Rc<Module>, open: &mut Open, left: &mut usize) -> Type {
+        let main = Rc::ptr_eq(m, &self.main);
+        if main && name == "int" {
+            return match self.int {
+                true => Type::Plain(Ty::Int),
+                false => unsupported("`int` is not imported: `import { type int } from \"proofonce\"`"),
+            };
+        }
+        let here = if main { "this file".to_string() } else { m.name() };
+        if !spend(left) {
+            return unsupported(TOO_LARGE);
+        }
+        let one = match m.declared.get(name).map(Vec::as_slice) {
+            None => return unsupported(format!("`{name}` is not declared in {here}; {SUPPORTED}")),
+            Some([one]) => one,
+            Some(_) => return unsupported(format!("`{name}` is declared more than once, which is not supported")),
+        };
+        let id = (Rc::as_ptr(m), name.to_string());
+        if open.contains(&id) {
+            return unsupported(format!("`{name}` contains itself, which is not supported"));
+        }
+        open.push(id);
+        let out = match one {
+            Declared::Unsupported(why) => unsupported(format!("`{name}` {why}")),
+            Declared::Alias(s) => self.within(s, m, open, left),
+            Declared::Interface { extends, own } => self.interface(extends, own, m, open, left),
+            Declared::Import { from, name: there } => match self.find(m, from, there, &mut vec![]) {
+                Ok(Origin::Declared(m, name)) => self.named(&name, &m, open, left),
+                Ok(Origin::Library(by, from, there)) => match self.files.library(&by.path, &from) {
+                    Ok(()) if there == "int" => Type::Plain(Ty::Int),
+                    Ok(()) => unsupported(format!("`{name}` is not a type; {SUPPORTED}")),
+                    Err(why) => unsupported(why),
+                },
+                Err(why) => unsupported(format!("`{name}`: {}", why.why())),
+            },
+        };
+        open.pop();
+        out
+    }
+
+    /// Follows an import or a re-export to the file with the declaration.
+    fn find(
+        &self,
+        by: &Rc<Module>,
+        from: &str,
+        name: &str,
+        seen: &mut Vec<(*const Module, String)>,
+    ) -> Result<Origin, Lost> {
+        if front::is_library(from) {
+            return Ok(Origin::Library(by.clone(), from.to_string(), name.to_string()));
+        }
+        if !front::is_relative(from) {
+            return Err(Lost::Other(format!("types from packages or path aliases, such as `{from}`, are not supported yet")));
+        }
+        let path = self.files.find(&by.path, from).map_err(Lost::Other)?;
+        let m = self.files.load(&path, &self.main).map_err(Lost::Other)?;
+        let missing = || Lost::Missing(format!("{} does not export `{name}`", m.name()));
+        if name == "default" {
+            return Err(Lost::Other("default exports are not supported yet".into()));
+        }
+        // `export *` can lead back to a file, which adds nothing.
+        let step = (Rc::as_ptr(&m), name.to_string());
+        if seen.contains(&step) {
+            return Err(missing());
+        }
+        if seen.len() == MAX_STEPS {
+            return Err(Lost::Other("it is re-exported through too many files".into()));
+        }
+        seen.push(step);
+        match m.exports.get(name) {
+            Some((Some(from), name)) => return self.find(&m, from, name, seen),
+            Some((None, local)) => {
+                return match m.declared.get(local).map(Vec::as_slice) {
+                    Some([Declared::Import { from, name }]) => self.find(&m, from, name, seen),
+                    _ => Ok(Origin::Declared(m.clone(), local.clone())),
+                };
+            }
+            None => {}
+        }
+        let mut found: Option<Origin> = None;
+        for from in &m.stars {
+            match self.find(&m, from, name, seen) {
+                Ok(_) if found.is_some() => {
+                    return Err(Lost::Other(format!("{} exports `{name}` from more than one file", m.name())));
+                }
+                Ok(o) => found = Some(o),
+                Err(Lost::Missing(_)) => {}
+                // It could be in there as well.
+                Err(other) => return Err(other),
+            }
+        }
+        found.ok_or_else(missing)
+    }
+
+    fn interface(
+        &self,
+        extends: &[Shape],
+        own: &[(String, Shape)],
+        m: &Rc<Module>,
+        open: &mut Open,
+        left: &mut usize,
+    ) -> Type {
+        let mut inherited: Vec<(String, Type)> = vec![];
+        for base in extends {
+            match self.within(base, m, open, left) {
+                Type::Object(fields) => {
+                    let names: HashSet<String> = fields.iter().map(|f| f.0.clone()).collect();
+                    inherited.retain(|g| !names.contains(&g.0));
+                    inherited.extend(fields);
+                }
+                Type::Unsupported(why) => return Type::Unsupported(why),
+                Type::Plain(_) => return unsupported("this form of `extends` is not supported"),
+            }
+        }
+        self.object(inherited, own, m, open, left)
+    }
+
+    /// Adds these fields to `out`, in place of inherited ones.
+    fn object(
+        &self,
+        mut out: Vec<(String, Type)>,
+        own: &[(String, Shape)],
+        m: &Rc<Module>,
+        open: &mut Open,
+        left: &mut usize,
+    ) -> Type {
+        for (name, shape) in own {
+            if !spend(left) {
+                return unsupported(TOO_LARGE);
+            }
+            let ty = match shape {
+                Shape::Number => unsupported(format!("{FRACTIONAL} the field `{name}`{}", self.place(m))),
+                shape => self.within(shape, m, open, left),
+            };
+            out.retain(|f| f.0 != *name);
+            out.push((name.clone(), ty));
+        }
+        Type::Object(out)
+    }
+}
+
+fn spend(left: &mut usize) -> bool {
+    let some = *left > 0;
+    *left -= some as usize;
+    some
+}

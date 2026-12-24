@@ -8,6 +8,7 @@ use proofonce::ast::*;
 use proofonce::front::Diag;
 use proofonce::interp;
 use proofonce::repair::{Edit, Repairs};
+use proofonce::types::shown;
 use proofonce::verify::{Problem, Verdict};
 use serde_json::{Map, Value, json};
 
@@ -26,6 +27,9 @@ pub fn added(a: &Added) -> Value {
         "functions": done.collect::<Vec<_>>(),
         "left_alone": skipped.collect::<Vec<_>>(),
         "whole_numbers_unclear": a.unclear,
+        // To be named together with the file, if their numbers are whole too.
+        "whole_numbers_unclear_in": a.unclear_in.iter().map(|p| shown(p)).collect::<Vec<_>>(),
+        "types_changed_in": a.others.iter().map(|o| shown(&o.0)).collect::<Vec<_>>(),
     })
 }
 

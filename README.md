@@ -15,7 +15,7 @@ When a function is wrong, proofonce looks for a small edit that fixes it and onl
 ## Example
 
 ```ts
-import { type int, requires, ensures, idiv } from "./proofonce.ts";
+import { type int, requires, ensures, idiv } from "proofonce";
 
 export function pageCount(items: int, size: int): int {
   requires(items >= 0 && items <= 1_000_000);
@@ -47,12 +47,14 @@ You need Rust 1.93 or newer, CMake, Python 3 and a C++ compiler. The first build
 ```sh
 cargo install --locked --git https://github.com/ersinkoc/proofonce
 
-proofonce init src          # writes src/proofonce.ts, the small runtime file
+npm install proofonce       # in your project: requires, ensures and the rest
 proofonce src/pricing.ts    # verify
 proofonce --fix src/pricing.ts
 ```
 
-The runtime must be imported by its plain path, `./proofonce.ts`. For that, `tsconfig.json` needs `rewriteRelativeImportExtensions`, or `allowImportingTsExtensions` if `tsc` only checks types.
+The two parts share a name: the npm package makes contracts runnable, and the command proves them. The command only accepts the package it was built with, because a different `idiv` would make its proofs meaningless.
+
+Without npm, `proofonce init src` writes the same functions to `src/proofonce.ts`. Import that file by its plain path, `./proofonce.ts`. `tsconfig.json` then needs `rewriteRelativeImportExtensions`, or `allowImportingTsExtensions` if `tsc` only checks types.
 
 | Option | Effect |
 |---|---|
@@ -141,6 +143,7 @@ Not yet: `break` and `continue`, `for...of`, arrays, objects, strings, fractions
 - **`tsc`.** The file is expected to pass a strict type check.
 - **Integers at the border.** `int` is an alias of `number`. If unverified code calls in, guard the function with `requires(isInt(x))`.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
+- **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere.
 - **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.
 
 Proofs replace unit tests of pure logic. They do not replace tests of databases, networks or user interfaces.
@@ -153,6 +156,7 @@ cargo test    # needs Node 23.6 or newer on the PATH
 
 | File | Role |
 |---|---|
+| [`runtime/`](runtime) | The npm package; `proofonce.js` and `proofonce.d.ts` are generated with `tsc -p runtime` |
 | [`src/front.rs`](src/front.rs) | TypeScript to the verified subset; rejects everything else |
 | [`src/ast.rs`](src/ast.rs) | The subset itself |
 | [`src/vc.rs`](src/vc.rs) | Turns a function into solver questions |

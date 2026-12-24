@@ -266,6 +266,53 @@ fn the_imported_runtime_must_be_the_real_one() {
 }
 
 #[test]
+fn the_installed_package_must_be_the_real_one() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("package-test");
+    let _ = std::fs::remove_dir_all(&root);
+    let package = root.join("node_modules/proofonce");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
+    let p = front::parse("import { type int, requires } from \"proofonce\";
+        export function f(a: int): int { requires(true); return a; }").unwrap();
+    let check = || front::check_runtime(&p, &root.join("src/deep/code.ts")).pop().map(|d| d.msg);
+    std::fs::create_dir_all(root.join("src/deep/node_modules")).unwrap();
+    std::fs::write(root.join("src/deep/code.ts"), "").unwrap();
+    assert!(check().unwrap().contains("npm install proofonce@"));
+
+    std::fs::create_dir_all(&package).unwrap();
+    let files = ["package.json", "proofonce.js", "proofonce.d.ts"];
+    let text = |f: &str| std::fs::read_to_string(source.join(f)).unwrap();
+    for f in files {
+        std::fs::write(package.join(f), text(f)).unwrap();
+    }
+    assert_eq!(check(), None);
+    for (f, from, to) in [
+        ("proofonce.js", "/ b", "* b"),
+        ("proofonce.d.ts", "int = number", "int = any"),
+        ("package.json", "./proofonce.js", "./other.js"),
+        ("package.json", "\"license\"", "\"browser\": \"./other.js\", \"license\""),
+    ] {
+        assert!(text(f).contains(from));
+        std::fs::write(package.join(f), text(f).replace(from, to)).unwrap();
+        assert!(check().unwrap().contains("differs"), "{f}");
+        std::fs::write(package.join(f), text(f)).unwrap();
+    }
+    // A project with the same name imports itself, not the installed package.
+    std::fs::write(root.join("package.json"), r#"{ "name": "proofonce", "exports": "./x.js" }"#).unwrap();
+    assert!(check().is_some());
+    std::fs::write(root.join("package.json"), r#"{ "name": "proofonce", "exports": "./x.js", "n": 1e999 }"#).unwrap();
+    assert!(check().unwrap().contains("cannot parse"));
+    std::fs::write(root.join("package.json"), r#"{ "name": "app", "exports": "./x.js" }"#).unwrap();
+    assert_eq!(check(), None);
+    let shadow = root.join("src/deep/node_modules/proofonce.js");
+    std::fs::write(&shadow, "").unwrap();
+    assert!(check().unwrap().contains("cannot read"));
+    std::fs::remove_file(&shadow).unwrap();
+    // The nearest copy is the one Node loads.
+    std::fs::create_dir_all(root.join("src/node_modules/proofonce")).unwrap();
+    assert!(check().unwrap().contains("cannot read"));
+}
+
+#[test]
 fn names_from_other_modules_are_not_trusted() {
     let code = "import { type int, requires, idiv } from \"evil/proofonce\";
         function f(a: int): int { requires(true); return a; }";

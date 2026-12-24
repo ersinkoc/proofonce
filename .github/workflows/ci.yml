@@ -41,4 +41,6 @@ jobs:
         with:
           path: ${{ github.workspace }}/../proofonce-cache
           key: proofs-${{ github.sha }}
-      - run: npx --yes -p typescript@7 tsc -p .
+      - run: npx --yes -p typescript@7.1.2 tsc -p .
+      # The package's generated files must match their source.
+      - run: npx --yes -p typescript@7.1.2 tsc -p runtime && git diff --exit-code runtime

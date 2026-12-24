@@ -15,6 +15,12 @@ export function ensures(_predicate: (result: any) => boolean): void {}
 /** A fact that must hold at this point. Proved ahead of time. */
 export function assert(_condition: boolean): void {}
 
+/** Holds every time the loop condition is evaluated. Proved ahead of time. */
+export function invariant(_condition: () => boolean): void {}
+
+/** Gets smaller in every iteration and never drops below zero, so the loop ends. */
+export function decreases(_measure: () => int): void {}
+
 /** True for whole numbers in the safe range; use in `requires` at untyped boundaries. */
 export function isInt(...values: number[]): boolean {
   return values.every(Number.isSafeInteger);

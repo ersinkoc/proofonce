@@ -123,7 +123,7 @@ fn check_file(path: &str, opt: &Options, smt: &mut Smt) -> u8 {
         if report.ok() {
             continue;
         }
-        if opt.repair && !report.problems.is_empty() {
+        if opt.repair && report.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))) {
             let fixes = repair(&src, &prog, i, &report, smt);
             print_repairs(&src, &fixes);
             if opt.fix && let Some(new) = apply(path, &src, &fixes) {
@@ -211,22 +211,32 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
         Fail::Ensures(n) => format!("`ensures {}` does not hold", text(src, f.ensures[n].pred.span)),
         Fail::Assert => "`assert` does not hold".to_string(),
         Fail::Throw => "this `throw` should be unreachable but can run".to_string(),
+        Fail::InvariantInit => format!("`{}` does not hold when the loop starts", text(src, p.span)),
+        Fail::InvariantStep => {
+            format!("`{}` can hold before an iteration but not after it", text(src, p.span))
+        }
+        Fail::DecreasesNegative => {
+            format!("`decreases {}` can be negative while the loop still runs", text(src, p.span))
+        }
+        Fail::DecreasesStep => {
+            format!("`decreases {}` does not get smaller in every iteration", text(src, p.span))
+        }
         Fail::MissingReturn => "a path ends without returning a value".to_string(),
     };
     println!("    {}  {what}", at(src, p.span));
     show(src, p.span);
+    let list = |vars: &mut dyn Iterator<Item = (VarId, interp::Value)>| {
+        vars.map(|(v, x)| format!("{} = {}", f.vars[v].name, value(f.vars[v].ty, x)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let call = |args: &[interp::Value]| {
-        let args: Vec<_> = f
-            .params
-            .iter()
-            .zip(args)
-            .map(|(&p, v)| format!("{} = {}", f.vars[p].name, value(f.vars[p].ty, *v)))
-            .collect();
-        if args.is_empty() { "every call".to_string() } else { args.join(", ") }
+        let args = list(&mut f.params.iter().copied().zip(args.iter().copied()));
+        if args.is_empty() { "every call".to_string() } else { args }
     };
     match &p.verdict {
         Verdict::Refuted(args) => {
-            let result = match interp::run(prog, index, args) {
+            let result = match interp::run(prog, index, args, interp::PATIENT) {
                 Err(interp::Stop::Fail(Fail::Ensures(_), _)) => returned(prog, index, args)
                     .map(|v| format!("  ->  returns {}", value(f.ret, v)))
                     .unwrap_or_default(),
@@ -234,10 +244,20 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
             };
             println!("      counterexample (executed): {}{result}", call(args));
         }
-        Verdict::WeakCallee(args) => println!(
-            "      the code is fine for {}, but the `ensures` of a function it calls is too weak to prove that",
-            call(args)
-        ),
+        Verdict::Suspect { args, state, survived } => {
+            if *survived {
+                println!("      not a failure that was seen: the code runs fine for {}", call(args));
+            }
+            if state.is_empty() {
+                println!("      the `ensures` of a function it calls is too weak to rule this out");
+            } else {
+                println!(
+                    "      the invariants and contracts do not rule out: {}{}",
+                    list(&mut state.iter().copied()),
+                    if args.is_empty() { String::new() } else { format!("  (with {})", call(args)) }
+                );
+            }
+        }
         Verdict::Unknown => println!("      undecided: found neither a proof nor a counterexample"),
         Verdict::Proved => {}
     }
@@ -247,7 +267,7 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
 fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<interp::Value> {
     let mut p = prog.clone();
     p.funcs[index].ensures.clear();
-    interp::run(&p, index, args).ok()
+    interp::run(&p, index, args, interp::PATIENT).ok()
 }
 
 fn value(ty: Ty, v: interp::Value) -> String {
@@ -262,7 +282,10 @@ fn print_repairs(src: &str, r: &Repairs) {
     }
     let best = r.body.first().map(|f| f.kept);
     for (n, f) in r.body.iter().take_while(|f| Some(f.kept) == best).take(3).enumerate() {
-        println!("      {}. same result on {} of {} inputs that already worked", n + 1, f.kept.0, f.kept.1);
+        match f.kept {
+            (_, 0) => println!("      {}. none of the sampled inputs worked before", n + 1),
+            (same, all) => println!("      {}. same result on {same} of {all} inputs that already worked", n + 1),
+        }
         diff(src, &f.edit);
     }
     if let Some((edit, cond, callers)) = &r.requires {

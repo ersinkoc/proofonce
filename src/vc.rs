@@ -13,6 +13,11 @@ pub struct Obligation {
     pub span: Span,
     /// Unsatisfiable exactly when the obligation holds.
     pub query: String,
+    /// The query describes some values by their contract or invariant only, so
+    /// a solution need not be something the code can really do.
+    pub abstracted: bool,
+    /// SMT names of those values that belong to a variable of this function.
+    pub state: Vec<(VarId, String)>,
 }
 
 pub struct Vcs {
@@ -54,11 +59,22 @@ struct Gen<'a> {
     next: usize,
     out: Vec<Obligation>,
     branches: Vec<(Span, String)>,
+    abstracted: bool,
+    state: Vec<(VarId, String)>,
 }
 
 pub fn generate(prog: &Program, index: usize) -> Vcs {
     let func = &prog.funcs[index];
-    let mut g = Gen { prog, func, text: String::new(), next: 0, out: vec![], branches: vec![] };
+    let mut g = Gen {
+        prog,
+        func,
+        text: String::new(),
+        next: 0,
+        out: vec![],
+        branches: vec![],
+        abstracted: false,
+        state: vec![],
+    };
     let mut env = vec!["unbound".to_string(); func.vars.len()];
     let mut params = vec![];
     for &p in &func.params {
@@ -73,10 +89,14 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
 
     // Definedness of `ensures` for an arbitrary result; the clauses themselves
     // must not leak into the facts, so the text is rolled back afterwards.
+    g.abstracted = true;
     for e in &func.ensures {
         env[e.result] = g.fresh(func.ret);
+        g.state = vec![(e.result, env[e.result].clone())];
         g.eval(&e.pred, &env, "true", Mode::Spec);
     }
+    g.abstracted = false;
+    g.state.clear();
     g.text.truncate(feasible.len());
 
     let trivial = g.trivial(&env);
@@ -133,7 +153,13 @@ impl Gen<'_> {
     /// mistake is reported once.
     fn oblige(&mut self, fail: Fail, span: Span, pc: &str, goal: &str) {
         let query = format!("{}(assert {pc})\n(assert (not {goal}))\n", self.text);
-        self.out.push(Obligation { fail, span, query });
+        self.out.push(Obligation {
+            fail,
+            span,
+            query,
+            abstracted: self.abstracted,
+            state: self.state.clone(),
+        });
         self.assume(pc, goal);
     }
 
@@ -242,6 +268,7 @@ impl Gen<'_> {
             let t = self.eval(r, &env, pc, Mode::Trusted);
             self.oblige(Fail::CallRequires(index, n), span, pc, &t);
         }
+        self.abstracted = true;
         let result = self.fresh(callee.ret);
         for e in &callee.ensures {
             env[e.result] = result.clone();
@@ -276,6 +303,7 @@ impl Gen<'_> {
                     let t = self.eval(e, &env, &pc, Mode::Spec);
                     self.oblige(Fail::Assert, e.span, &pc, &t);
                 }
+                Stmt::While(w) => (pc, env) = self.while_loop(w, pc, env),
                 Stmt::Throw(span) => {
                     self.oblige(Fail::Throw, *span, &pc, "false");
                     return None;
@@ -295,7 +323,11 @@ impl Gen<'_> {
                     let not_c = self.define(Ty::Bool, format!("(not {c})"));
                     let (then_pc, else_pc) = (self.and(&pc, &c), self.and(&pc, &not_c));
                     self.branch(then, &then_pc);
+                    let outside = (self.abstracted, self.state.clone());
                     let a = self.exec(then, then_pc, env.clone());
+                    // What `then` abstracted says nothing about `else`.
+                    let inside = std::mem::replace(&mut self.state, outside.1);
+                    let abstracted = std::mem::replace(&mut self.abstracted, outside.0);
                     let b = match other {
                         Some(o) => {
                             self.branch(o, &else_pc);
@@ -303,6 +335,22 @@ impl Gen<'_> {
                         }
                         None => Some((else_pc, env)),
                     };
+                    match (&a, &b) {
+                        (Some(_), Some(_)) => {
+                            self.abstracted |= abstracted;
+                            for (v, then) in inside {
+                                let other = self.state.iter().find(|s| s.0 == v).map(|s| s.1.clone());
+                                let name = match other {
+                                    Some(o) if o != then => self
+                                        .define(self.func.vars[v].ty, format!("(ite {c} {then} {o})")),
+                                    _ => then,
+                                };
+                                self.remember(v, name);
+                            }
+                        }
+                        (Some(_), None) => (self.state, self.abstracted) = (inside, abstracted),
+                        (None, _) => {}
+                    }
                     (pc, env) = match (a, b) {
                         (Some(a), Some(b)) => self.merge(&c, a, b),
                         (one, other) => one.or(other)?,
@@ -311,6 +359,58 @@ impl Gen<'_> {
             }
         }
         Some((pc, env))
+    }
+
+    fn remember(&mut self, v: VarId, name: String) {
+        self.state.retain(|s| s.0 != v);
+        self.state.push((v, name));
+    }
+
+    fn invariants(&mut self, w: &While, env: &Env, pc: &str, fail: Fail) {
+        for i in &w.invariants {
+            let t = self.eval(i, env, pc, Mode::Spec);
+            self.oblige(fail, i.span, pc, &t);
+        }
+    }
+
+    /// Proves one arbitrary iteration instead of all of them.
+    fn while_loop(&mut self, w: &While, pc: String, mut env: Env) -> (String, Env) {
+        self.invariants(w, &env, &pc, Fail::InvariantInit);
+
+        // From here on the state is that of any iteration: whatever the body can
+        // change is unknown except for the invariants. Everything else keeps its
+        // value and what is known about it.
+        let mut changed = vec![];
+        assigned(&w.body, &mut changed);
+        for v in changed {
+            // Variables declared inside the body do not exist yet.
+            if env[v] != "unbound" {
+                env[v] = self.fresh(self.func.vars[v].ty);
+                self.remember(v, env[v].clone());
+            }
+        }
+        self.abstracted = true;
+        for i in &w.invariants {
+            let t = self.eval(i, &env, &pc, Mode::Trusted);
+            self.assume(&pc, &t);
+        }
+
+        let c = self.eval(&w.cond, &env, &pc, Mode::Code);
+        let not_c = self.define(Ty::Bool, format!("(not {c})"));
+        let (inside, after) = (self.and(&pc, &c), self.and(&pc, &not_c));
+        self.branch(&w.body, &inside);
+
+        let before = self.eval(&w.decreases, &env, &inside, Mode::Spec);
+        let span = w.decreases.span;
+        self.oblige(Fail::DecreasesNegative, span, &inside, &format!("(>= {before} 0)"));
+        let head = self.state.clone();
+        if let Some((end, env)) = self.exec(&w.body, inside, env.clone()) {
+            self.invariants(w, &env, &end, Fail::InvariantStep);
+            let now = self.eval(&w.decreases, &env, &end, Mode::Spec);
+            self.oblige(Fail::DecreasesStep, span, &end, &format!("(< {now} {before})"));
+        }
+        self.state = head;
+        (after, env)
     }
 
     fn merge(&mut self, c: &str, a: (String, Env), b: (String, Env)) -> (String, Env) {
@@ -379,6 +479,7 @@ fn first_span(body: &[Stmt]) -> Option<Span> {
         Stmt::Set(_, e) | Stmt::Return(e) | Stmt::Assert(e) => Some(e.span),
         Stmt::If(_, _, _, s) => Some(*s),
         Stmt::Block(b) => first_span(b),
+        Stmt::While(w) => Some(w.span),
         Stmt::Throw(_) => None,
     }
 }

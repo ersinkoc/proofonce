@@ -25,12 +25,13 @@ fn err<T>(span: Span, msg: impl Into<String>) -> Res<T> {
     Err(Diag { span, msg: msg.into() })
 }
 
-const CONTRACT: [&str; 3] = ["requires", "ensures", "assert"];
-const LIBRARY: [&str; 6] = ["requires", "ensures", "assert", "isInt", "idiv", "int"];
+const CONTRACT: [&str; 5] = ["requires", "ensures", "assert", "invariant", "decreases"];
+const LIBRARY: [&str; 8] =
+    ["requires", "ensures", "assert", "invariant", "decreases", "isInt", "idiv", "int"];
 /// Names with a fixed meaning for the verifier; rebinding them would make the
 /// proof talk about different code than the one that runs.
-const RESERVED: [&str; 10] = [
-    "requires", "ensures", "assert", "isInt", "idiv", "int", "Math", "undefined", "NaN", "Infinity",
+const RESERVED: [&str; 12] = [
+    "requires", "ensures", "assert", "invariant", "decreases", "isInt", "idiv", "int", "Math", "undefined", "NaN", "Infinity",
 ];
 
 pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
@@ -465,7 +466,7 @@ impl Lower<'_> {
         let (mut requires, mut ensures) = (vec![], vec![]);
         let mut contract_end = r.body.span.start + 1;
         let mut statements = r.body.statements.iter().peekable();
-        while let Some(call) = statements.peek().and_then(|s| contract_call(s)) {
+        while let Some(call) = statements.peek().and_then(|s| annotation(s, &["requires", "ensures"])) {
             self.imported(&call.1.callee)?;
             self.in_contract = true;
             match call.0 {
@@ -606,16 +607,71 @@ impl Lower<'_> {
             }
             js::Statement::VariableDeclaration(v) => self.declare(v, out)?,
             js::Statement::ExpressionStatement(e) => self.expr_stmt(&e.expression, out)?,
-            js::Statement::WhileStatement(_)
-            | js::Statement::DoWhileStatement(_)
+            js::Statement::WhileStatement(w) => out.push(self.while_loop(w)?),
+            js::Statement::DoWhileStatement(_)
             | js::Statement::ForStatement(_)
             | js::Statement::ForInStatement(_)
             | js::Statement::ForOfStatement(_) => {
-                return err(s.span(), "loops are not supported yet");
+                return err(s.span(), "only `while` loops are supported so far");
             }
             _ => return err(s.span(), "this statement is outside the verified subset"),
         }
         Ok(())
+    }
+
+    fn while_loop(&mut self, w: &js::WhileStatement) -> Res<Stmt> {
+        let cond = self.typed(&w.test, Ty::Bool)?;
+        let js::Statement::BlockStatement(b) = &w.body else {
+            return err(w.span, "the loop body needs braces");
+        };
+        self.open(&b.body)?;
+        let (mut invariants, mut decreases) = (vec![], None);
+        let mut statements = b.body.iter().peekable();
+        while let Some((name, c)) =
+            statements.peek().and_then(|s| annotation(s, &["invariant", "decreases"]))
+        {
+            self.imported(&c.callee)?;
+            if name == "invariant" {
+                invariants.push(self.thunk(c, Ty::Bool)?);
+            } else if decreases.replace(self.thunk(c, Ty::Int)?).is_some() {
+                return err(c.span, "a loop takes one `decreases`");
+            }
+            statements.next();
+        }
+        let mut body = vec![];
+        for s in statements {
+            self.stmt(s, &mut body)?;
+        }
+        self.scopes.pop();
+        let Some(decreases) = decreases else {
+            return err(
+                Span::new(w.span.start, w.test.span().end + 1),
+                "the loop needs `decreases(() => ...)`: a number that shrinks until the loop ends",
+            );
+        };
+        Ok(Stmt::While(Box::new(While { cond, invariants, decreases, body, span: w.span })))
+    }
+
+    /// The single argument `() => expression` of an annotation.
+    fn thunk(&mut self, c: &js::CallExpression, ty: Ty) -> Res<Expr> {
+        let shape = "must have the form `(() => expression)`";
+        let [arg] = c.arguments.as_slice() else { return err(c.span, shape) };
+        let js::Expression::ArrowFunctionExpression(f) = argument(arg)? else {
+            return err(c.span, shape);
+        };
+        let ([], [js::Statement::ExpressionStatement(body)], None, true, false) = (
+            f.params.items.as_slice(),
+            f.body.statements.as_slice(),
+            &f.params.rest,
+            f.expression,
+            f.r#async,
+        ) else {
+            return err(c.span, shape);
+        };
+        self.in_contract = true;
+        let e = self.typed(&body.expression, ty)?;
+        self.in_contract = false;
+        Ok(e)
     }
 
     fn declare(&mut self, v: &js::VariableDeclaration, out: &mut Vec<Stmt>) -> Res<()> {
@@ -658,6 +714,11 @@ impl Lower<'_> {
             }
             js::Expression::CallExpression(c) if matches!(callee(c), Some("requires" | "ensures")) => {
                 return err(c.span, "`requires` and `ensures` must come first in the function");
+            }
+            js::Expression::CallExpression(c)
+                if matches!(callee(c), Some("invariant" | "decreases")) =>
+            {
+                return err(c.span, "`invariant` and `decreases` must come first in a loop body");
             }
             js::Expression::AssignmentExpression(a) => {
                 let js::AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
@@ -944,9 +1005,13 @@ fn callee<'b>(c: &'b js::CallExpression) -> Option<&'b str> {
     }
 }
 
-fn contract_call<'b, 'a>(s: &'b js::Statement<'a>) -> Option<(&'b str, &'b js::CallExpression<'a>)> {
+/// The call in a statement like `requires(...);`, if it is to one of `names`.
+fn annotation<'b, 'a>(
+    s: &'b js::Statement<'a>,
+    names: &[&str],
+) -> Option<(&'b str, &'b js::CallExpression<'a>)> {
     let js::Statement::ExpressionStatement(e) = s else { return None };
     let js::Expression::CallExpression(c) = &e.expression else { return None };
     let name = callee(c)?;
-    matches!(name, "requires" | "ensures").then_some((name, c))
+    names.contains(&name).then_some((name, c))
 }

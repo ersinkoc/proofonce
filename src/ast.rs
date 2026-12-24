@@ -78,6 +78,18 @@ pub enum Stmt {
     Return(Expr),
     Throw(Span),
     Assert(Expr),
+    While(Box<While>),
+}
+
+#[derive(Clone, Debug)]
+pub struct While {
+    pub cond: Expr,
+    /// Hold whenever the condition is about to be evaluated.
+    pub invariants: Vec<Expr>,
+    /// Never negative while the loop runs, and smaller after every iteration.
+    pub decreases: Expr,
+    pub body: Vec<Stmt>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +142,13 @@ pub enum Fail {
     Assert,
     Throw,
     MissingReturn,
+    /// An invariant is false when the loop is reached.
+    InvariantInit,
+    /// An iteration makes an invariant false.
+    InvariantStep,
+    DecreasesNegative,
+    /// An iteration does not make `decreases` smaller.
+    DecreasesStep,
 }
 
 impl Expr {
@@ -169,7 +188,31 @@ pub fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
                 }
             }
             Stmt::Block(b) => walk_stmts(b, f),
+            Stmt::While(w) => {
+                w.cond.walk(f);
+                walk_stmts(&w.body, f);
+            }
             Stmt::Throw(_) | Stmt::Assert(_) => {}
+        }
+    }
+}
+
+/// Every variable these statements may change, at any depth.
+pub fn assigned(stmts: &[Stmt], out: &mut Vec<VarId>) {
+    for s in stmts {
+        match s {
+            Stmt::Set(v, _) => {
+                if !out.contains(v) {
+                    out.push(*v);
+                }
+            }
+            Stmt::If(_, t, e, _) => {
+                assigned(t, out);
+                assigned(e.as_deref().unwrap_or_default(), out);
+            }
+            Stmt::Block(b) => assigned(b, out),
+            Stmt::While(w) => assigned(&w.body, out),
+            Stmt::Return(_) | Stmt::Throw(_) | Stmt::Assert(_) => {}
         }
     }
 }

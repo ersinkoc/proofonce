@@ -3,7 +3,7 @@
 use crate::ast::*;
 use crate::interp::{self, Stop, Value};
 use crate::smt::{Answer, FULL, QUICK, Smt};
-use crate::vc::{self, Trivial};
+use crate::vc::{self, Obligation, Trivial};
 
 const SAMPLES: usize = 2000;
 
@@ -12,9 +12,15 @@ pub enum Verdict {
     Proved,
     /// These arguments make the function fail when it is actually run.
     Refuted(Vec<Value>),
-    /// The solver found an input, but the real code survives it: some callee
-    /// promises less than it does.
-    WeakCallee(Vec<Value>),
+    /// The contracts and invariants allow this, but no real run was seen doing
+    /// it: probably the code is fine and one of them says too little.
+    Suspect {
+        args: Vec<Value>,
+        /// Loop variables (or the result, inside `ensures`) in that situation.
+        state: Vec<(VarId, Value)>,
+        /// Running the function with `args` succeeded.
+        survived: bool,
+    },
     Unknown,
 }
 
@@ -70,11 +76,15 @@ pub fn verify(prog: &Program, index: usize, smt: &mut Smt) -> Report {
                 report.proved += 1;
                 continue;
             }
-            Answer::Sat => match smt.model(&o.query, &params) {
-                Some(args) => replay(prog, index, args, o.fail, o.span),
-                None => search(prog, index, o.fail, o.span),
-            },
-            Answer::Unknown => search(prog, index, o.fail, o.span),
+            Answer::Sat => {
+                let mut names = params.clone();
+                names.extend(o.state.iter().map(|(v, n)| (n.clone(), f.vars[*v].ty)));
+                match smt.model(&o.query, &names) {
+                    Some(values) => replay(prog, index, values, o),
+                    None => search(prog, index, o),
+                }
+            }
+            Answer::Unknown => search(prog, index, o),
         };
         report.problems.push(Problem { fail: o.fail, span: o.span, verdict });
     }
@@ -84,25 +94,38 @@ pub fn verify(prog: &Program, index: usize, smt: &mut Smt) -> Report {
     report
 }
 
-fn replay(prog: &Program, index: usize, args: Vec<Value>, fail: Fail, span: Span) -> Verdict {
-    match interp::run(prog, index, &args) {
-        Err(Stop::Fail(..)) => Verdict::Refuted(args),
-        Ok(_) => match search(prog, index, fail, span) {
-            Verdict::Unknown if !prog.funcs[index].callees().is_empty() => Verdict::WeakCallee(args),
-            Verdict::Unknown => {
+/// Runs the solver's input for real before calling it a counterexample.
+fn replay(prog: &Program, index: usize, mut values: Vec<Value>, o: &Obligation) -> Verdict {
+    let state = values.split_off(prog.funcs[index].params.len());
+    let args = values;
+    let ran = interp::run(prog, index, &args, interp::PATIENT);
+    if ran == Err(Stop::Fail(o.fail, o.span)) {
+        return Verdict::Refuted(args);
+    }
+    if !o.abstracted {
+        return match ran {
+            Err(Stop::Fail(..)) => Verdict::Refuted(args),
+            Err(_) => Verdict::Unknown,
+            Ok(_) => {
                 unreachable!("solver and interpreter disagree on {args:?}; this is a bug in proofonce")
             }
-            found => found,
+        };
+    }
+    match search(prog, index, o) {
+        Verdict::Unknown => Verdict::Suspect {
+            args,
+            state: o.state.iter().map(|s| s.0).zip(state).collect(),
+            survived: ran.is_ok(),
         },
-        Err(_) => Verdict::Unknown,
+        found => found,
     }
 }
 
 /// Looks for a concrete failure of one obligation without the solver.
-fn search(prog: &Program, index: usize, fail: Fail, span: Span) -> Verdict {
+fn search(prog: &Program, index: usize, o: &Obligation) -> Verdict {
     interp::samples(prog, index, SAMPLES)
         .into_iter()
-        .find(|a| interp::run(prog, index, a) == Err(Stop::Fail(fail, span)))
+        .find(|a| interp::run(prog, index, a, interp::QUICK) == Err(Stop::Fail(o.fail, o.span)))
         .map_or(Verdict::Unknown, Verdict::Refuted)
 }
 
@@ -125,7 +148,7 @@ fn lint(prog: &Program, index: usize, vcs: &vc::Vcs, smt: &mut Smt, report: &mut
                     args[f.params.iter().position(|q| q == p).expect("a parameter")]
                 }
             };
-            interp::run(prog, index, args) != Ok(trivial)
+            matches!(interp::run(prog, index, args, interp::QUICK), Ok(v) if v != trivial)
         });
         if differs && smt.check(query, QUICK) == Answer::Unsat {
             report.trivial.push(*what);

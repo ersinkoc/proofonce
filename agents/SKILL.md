@@ -109,13 +109,13 @@ export function sumTo(n: int): int {
 - `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `break` and `continue` without labels, `return`, `throw` (which must be unreachable)
 - `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
 - Top-level `const` with a whole number, a boolean or a text, such as `24 * 60`, in the same file or imported by name
-- Lists as parameters: `length`, `every`, `some` and `filter(...).length`, with a condition written in place such as `s => s.size > 0`, which in code can call contracted functions, and sums with `reduce((sum, i) => sum + i.price, 0)`, also in contracts
+- Lists as parameters: `length`, `every`, `some` and `filter(...).length`, with a condition written in place such as `s => s.size > 0`, which in code can call contracted functions, and sums with `reduce((sum, i) => sum + i.price, 0)`, also in contracts. Also `find(...)`, whose result may be missing, `findIndex(...)`, and for lists of plain values `indexOf(x)` and `includes(x)`
 - `for (const item of list) { ... }` over such a list. Sums, counts, largest values, flags and searches need no `invariant`. A sum needs limits in `requires`: for `list.length`, and with `every` for what each item adds
 - `list[i]` and `list[i].price`, if the place is proved to be in the list: guard with `if (list.length === 0) ...` or `requires(i >= 0 && i < list.length)`. `list[i]!` is fine as well. A loop with `let i = 0`, `i < ...` and `i++` that reads `list[i]` needs no `invariant` for the same things. In other loops, say what holds so far with `list.slice(0, i)`, as in `invariant(() => xs.slice(0, i).every(x => x <= max))`; no other `slice` is supported
 - Constant objects and lists: `RATES.gold`, `RATES[tier]` if the type of `tier` lists the keys, `ORDER.indexOf(x)`, `ORDER.includes(x)`, `ORDER.length`, `ORDER[0]`. If something else in the file uses the object, or it is exported, wrap it in `Object.freeze({ ... })`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`; default values of parameters that are constants
 - Calls to contracted functions, in the same file or imported by name from another file of the project; those are proved as well and listed under `called_in_other_files`
 
-Not supported: `number`, fractions, other uses of strings, `map`, `find`, making or returning lists, changing objects, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
+Not supported: `number`, fractions, other uses of strings, `map`, making or returning lists, changing objects, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

@@ -351,6 +351,17 @@ fn listing(r: &mut Rng, name: &str) -> String {
             2 | 3 => format!("{list}.some({arrow} => {p})"),
             4 => format!("({list}.filter({arrow} => {p}).length {} {})", r.pick(&["===", "<", ">=", "!=="]), r.pick(&["0", "1", "xs.length", "os.length", "a"])),
             5 => format!("({list}.length {} {})", r.pick(&["===", "<", ">=", "!=="]), r.pick(&["0", "1", "2", "a"])),
+            _ if r.below(2) == 0 => {
+                let word = r.pick(&["findIndex", "find"]);
+                let what = r.pick(&["a", "1", "0", "xs.length", "Math.abs(a)", "a - 1"]);
+                match (r.below(5), word) {
+                    (0, _) => format!("xs.includes({what})"),
+                    (1, _) => format!("(xs.indexOf({what}) {} {})", r.pick(&["===", "<", ">="]), r.pick(&["0", "1", "-1", "a"])),
+                    (_, "find") if item == 0 => format!("(xs.find(x => {p}) {} {})", r.pick(&["===", "!=="]), r.pick(&["undefined", "a", "1"])),
+                    (_, "find") => format!("({list}.find({arrow} => {p})?.{} {} {})", r.pick(&["n", "n"]), r.pick(&["===", "!=="]), r.pick(&["undefined", "a", "1", "0"])),
+                    _ => format!("({list}.findIndex({arrow} => {p}) {} {})", r.pick(&["===", "<", ">=", "!=="]), r.pick(&["0", "1", "-1", "a", "xs.length - 1"])),
+                }
+            }
             _ => r.pick(&["(a > 1)", "xs.every(small)", "xs.some(small)", "near(a, 1)"]).to_string(),
         }
     }
@@ -407,7 +418,10 @@ fn missing(r: &mut Rng, name: &str) -> String {
                 _ => format!("({m} ?? {other})"),
             };
         }
-        match r.below(16) {
+        match r.below(19) {
+            16 => format!("(os.find(o => {}){} ?? {other})", item(r), r.pick(&["?.d", "?.v", "?.i?.v", "?.i?.d"])),
+            17 => format!("Math.max(os.findIndex(o => {}), {other})", item(r)),
+            18 => format!("{}(os.find(o => {}){})", r.pick(&["opt", "opt"]), item(r), r.pick(&["?.d", "?.v"])),
             14 => format!("({} ? u{}.c : {other})", object(r), r.pick(&["", "!"])).replace("u.c", "u!.c"),
             15 => format!("({} ? inner(u!.i) : {other})", object(r)),
             0..=2 => format!("({m} ?? {other})"),
@@ -415,7 +429,7 @@ fn missing(r: &mut Rng, name: &str) -> String {
             4 => format!("({m} == null ? {other} : Math.max({m}!, {other}))"),
             5 => format!("({} ? {m}! : {other})", test(r, depth - 1)),
             6 => format!("opt({})", r.pick(&["p.d", "b", "q", "", "undefined", &other])),
-            7 => format!("pass({})", r.pick(&["p", "{ v: 1 }", "{ ...p, v: 2 }", "{ ...p, d: undefined }", "{ v: a, d: b }", "{ v: 0, t: p.t, d: q }", "w"])),
+            7 => format!("pass({})", r.pick(&["p", "{ v: 1 }", "{ ...p, v: 2 }", "{ ...p, d: undefined }", "{ v: a, d: b }", "{ v: 0, t: p.t, d: q }", "v"])),
             8 => format!("pass({{ v: {other}, d: {m} }})").replace("d: n", "d: 1"),
             9 => format!("({} ? 1 : {other})", test(r, depth - 1)),
             10 => format!("os.filter(o => {}).length", item(r)),
@@ -426,7 +440,9 @@ fn missing(r: &mut Rng, name: &str) -> String {
     fn test(r: &mut Rng, depth: usize) -> String {
         let m = r.pick(&["p.d", "p.d", "b", "q"]);
         let x = number(r, depth.min(1));
-        match r.below(19) {
+        match r.below(21) {
+            19 => format!("{}os.find(o => {})", r.pick(&["!", "!!"]), item(r)),
+            20 => format!("os.find(o => {})?.d {} {x}", item(r), r.pick(&["===", "!=="])),
             15 => object(r),
             16 => format!("u?.i?.d {} {x}", r.pick(&["===", "!=="])),
             17 => format!("u?.c {} {}", r.pick(&["===", "!=="]), r.pick(&["undefined", "a", "p.d", "n"])),
@@ -461,8 +477,19 @@ fn missing(r: &mut Rng, name: &str) -> String {
     };
     let body = r.pick(&["if (o.d !== undefined) s = Math.max(s, o.d);", "if (o.d === undefined) continue; s += o.d;", "s += o.d ?? 0;", "if (o.d === p.d) s += 1;", "if (o.t !== undefined && o.d! > 0) s += 1;", "if (o.d === undefined) return 1;", "if (o.i && o.i.v > s) s = o.i.v;", "const i = o.i; if (!i) continue; s += i.v;", "s += o.i?.v ?? 0;"]);
     let the_loop = if r.below(2) == 0 { "let s = 0;\n".into() } else { format!("let s = 0;\n  for (const o of os) {{ {body} }}\n") };
-    let value = if the_loop.len() > 20 { format!("Math.max(s, {value})") } else { value };
-    let claim = match r.below(11) {
+    let look = item(r);
+    let (the_loop, value) = match r.below(5) {
+        0 => (format!("const w = os.find(o => {look});\n  "), format!("(w ? {} : {value})", r.pick(&["w.v", "w.d ?? 1", "inner(w.i)", "pass(w)", "w.d!"]))),
+        1 => (format!("for (let i = 0; i < os.length; i++) {{ const o = os[i]; if ({look}) return i; }}\n"), "-1".to_string()),
+        _ => (the_loop, value),
+    };
+    let same = [look.contains("pass"), look.contains("opt"), look.contains("inner")].iter().any(|x| *x);
+    let value = if the_loop.contains("let s = 0") && the_loop.len() > 20 { format!("Math.max(s, {value})") } else { value };
+    let claim = match r.below(13) {
+        11 if !same => format!("r === os.findIndex(o => {look}) || r > -99"),
+        11 | 12 if !same && the_loop.contains("return i;") => format!("r === os.findIndex(o => {look})"),
+        12 if !same && the_loop.contains("w.") => format!("os.some(o => {look}) || r > -99"),
+        11 | 12 => "r > -999".into(),
         9 => "u !== null || r >= -9".into(),
         10 => "r >= (u?.i?.v ?? 0) || p.i === undefined".into(),
         0 => "r >= 0".into(),
@@ -484,7 +511,7 @@ export function {name}(a: int, p: Q, n: int | null, b: int | undefined, os: Q[],
   requires({}, {}, n === null || (n > -9 && n < 9), os.every(o => {}));
   requires(p.i === undefined || (p.i.v > -9 && p.i.v < 9), !u || (u.c > -9 && u.c < 9), !u || !u.i || (u.i.v > -9 && u.i.v < 9), !u || !u.i || u.i.d === undefined || (u.i.d > -9 && u.i.d < 9), os.every(o => !o.i || (o.i.v > -9 && o.i.v < 9)));
   ensures(r => {claim});
-  const w = p;
+  const v = p;
   const {{ d: q }} = p;
 {early}  {the_loop}  return {value};
 }}

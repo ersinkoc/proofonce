@@ -186,6 +186,8 @@ pub enum Kind {
     Every(VarId, Box<Expr>, VarId, Box<Expr>),
     /// For how many of those items it holds.
     Count(VarId, Box<Expr>, VarId, Box<Expr>),
+    /// The place of the first of those items for which it holds, or -1.
+    First(VarId, Box<Expr>, VarId, Box<Expr>),
     Sum(Box<Sum>),
     Abs(Box<Expr>),
     /// `isInt(...)`: always true for a variable, but a contract can also compute
@@ -416,7 +418,7 @@ impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         match &self.kind {
             Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => vec![],
-            Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) => vec![n, p],
+            Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) | Kind::First(_, n, _, p) => vec![n, p],
             Kind::Sum(s) => match &s.step {
                 Some(step) => vec![&s.upto, &step.start, &step.value],
                 None => vec![&s.upto, &s.term],

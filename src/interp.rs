@@ -320,6 +320,18 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             }
             sum
         }
+        Kind::First(_, length, place, holds) => {
+            let length = ev(length)?;
+            m.look(length)?;
+            let mut env = env.to_vec();
+            for i in 0..length {
+                env[*place] = i;
+                if eval(m, holds, &env, mode)? != 0 {
+                    return Ok(i);
+                }
+            }
+            -1
+        }
         Kind::Every(_, length, place, holds) | Kind::Count(_, length, place, holds) => {
             let length = ev(length)?;
             m.look(length)?;

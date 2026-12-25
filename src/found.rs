@@ -60,7 +60,7 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
         Kind::Max(v) => Kind::Max(all(v)?),
         Kind::IsInt(v) => Kind::IsInt(all(v)?),
         Kind::Call(i, args, n) => Kind::Call(*i, all(args)?, *n),
-        Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => return None,
+        Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) => return None,
     };
     Some(Expr { kind, ty: e.ty, span: e.span })
 }
@@ -87,7 +87,7 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
                 }
             }
             Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v, _) => v.iter_mut().for_each(|e| go(e, at)),
-            Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) => {
+            Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) | Kind::First(_, n, _, p) => {
                 go(n, at);
                 go(p, at);
             }

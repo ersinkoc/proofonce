@@ -101,7 +101,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Max(v) => Kind::Max(all(v)?),
         Kind::IsInt(v) => Kind::IsInt(all(v)?),
         // The names in there are only for the list.
-        Kind::Call(..) | Kind::At(..) | Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => return None,
+        Kind::Call(..) | Kind::At(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => return None,
         Kind::Item(..) | Kind::Upto(..) => return None,
     };
     let e = Expr { kind, ty: e.ty, span: Span::default() };
@@ -335,7 +335,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::IsInt(v) => (9, format!("isInt({})", list(v))),
         Kind::Needs(_, a) => return text(f, a, min),
         Kind::Call(..) => unreachable!("contracts do not contain calls"),
-        Kind::At(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
+        Kind::At(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
     };
     if level < min { format!("({s})") } else { s }
 }

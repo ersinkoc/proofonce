@@ -209,7 +209,12 @@ fn other_objects_with_the_same_methods_are_noticed() {
         "(Object as any).freeze = (x: any) => x;", "Array.prototype.includes = () => true;", "Object[\"freeze\"] = 1;", "Reflect.set(Array.prototype, \"indexOf\", 1);", "[Object.freeze] = [1 as any];",
         "delete (Array.prototype as any).indexOf;", "class A { p = Array.prototype; }", "const { prototype } = Array;", "(Object) = 1;", "patch(Array);", "eval(\"LIST.push(9)\");", "(0, eval)(\"1\");", "const e = eval;",
     ] {
-        for code in [format!("{frozen}{patch} {RATE}"), format!("{patch} {local}")] {
+        let lists = [
+            "return xs.every(x => x > 1) ? 1 : 0;", "return xs.slice(0, 0).some(x => x > 1) ? 1 : 0;", "return xs.filter(x => x > 1).length;", "return xs.find(x => x > 1) ?? 1;",
+            "return xs.indexOf(1);", "return xs.includes(1) ? 1 : 0;", "for (const x of xs) { if (x > 1) return 1; } return 0;", "return xs.reduce((s, x) => s + (x > 1 ? 1 : 0), 0);",
+        ];
+        let lists = lists.map(|l| format!("{patch} function f(xs: int[]): int {{ ensures(r => true); {l} }}"));
+        for code in [format!("{frozen}{patch} {RATE}"), format!("{patch} {local}")].into_iter().chain(lists) {
             let msg = refused(&code);
             assert!(msg.contains("may replace a part"), "{code}\n{msg}");
         }

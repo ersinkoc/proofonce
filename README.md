@@ -237,7 +237,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - `int` and `boolean`
 - [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
 - [Objects](#objects) as parameters, results and locals
-- [Lists](#lists) as parameters: `items[i]`, `length`, `every`, `some`, `filter(...).length`, and sums with `reduce`
+- [Lists](#lists) as parameters: `items[i]`, `length`, `find`, `includes`, `every`, `some`, `filter(...).length`, and sums with `reduce`
 - [Values that may be missing](#missing-values): optional fields and parameters, `int | null`, `User | undefined`, with `??` and `?.`
 - [Constants](#constants), and [constant objects and lists](#constant-objects-and-lists) such as `PRICES[plan]`, also from other files
 
@@ -245,7 +245,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`.
 
-Not yet: `map`, `find` and making lists, changing objects, lists that may be missing, other uses of strings, fractions, and recursion.
+Not yet: `map` and making lists, changing objects, lists that may be missing, other uses of strings, fractions, and recursion.
 
 ### Calls
 
@@ -421,7 +421,23 @@ export function remaining(ships: Ship[]): int {
 - In code, the condition can call contracted functions: `ships.some(s => sameShip(s, ship))`, or `ships.every(isValid)` if `isValid` takes one item. What such a function promises with `ensures` is all that is known about it.
 - A list can be passed on to a contracted function, but not be changed, made or returned.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
-- Not yet: `find`, `map`, and lists in lists.
+- Not yet: `map`, lists in lists, and looking through one list for each item of another.
+
+`find`, `findIndex`, `indexOf` and `includes` work too. What `find` gives [may be missing](#missing-values), and is the first item that fits:
+
+```ts
+interface Product { id: int; price: int }
+
+export function priceOf(products: Product[], id: int): int {
+  ensures(r => r === 0 || products.some(p => p.id === id && p.price === r));
+
+  const p = products.find(p => p.id === id);
+  if (!p) return 0;
+  return p.price;
+}
+```
+
+`indexOf` and `includes` are for lists of numbers, booleans and texts. With objects they compare whether it is the same object, so use `findIndex` or `some` there.
 
 `list[i]` is proved to exist. In JavaScript, a place outside the list gives `undefined`, which the type does not mention:
 

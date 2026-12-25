@@ -224,6 +224,7 @@ impl<'a> Ranges<'a> {
             Kind::Int(n) => (*n as i128, *n as i128),
             Kind::Var(v) | Kind::At(v, _) | Kind::Item(_, v, _) => self.1.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
             Kind::Needs(_, value) => of(value),
+            Kind::First(..) => (-1, MAX_LENGTH as i128 - 1),
             Kind::Neg(a) => (-of(a).1, -of(a).0),
             Kind::Abs(a) => {
                 let (l, h) = of(a);
@@ -397,10 +398,12 @@ impl Gen<'_> {
 
     /// The answer to a question about the items of a list before a place.
     fn quantified(&mut self, e: &Expr, env: &Env, pc: &str, mode: Mode) -> String {
-        let (Kind::Every(list, upto, place, holds) | Kind::Count(list, upto, place, holds)) = &e.kind else {
+        let (Kind::Every(list, upto, place, holds)
+        | Kind::Count(list, upto, place, holds)
+        | Kind::First(list, upto, place, holds)) = &e.kind
+        else {
             unreachable!("only for lists")
         };
-        let every = matches!(e.kind, Kind::Every(..));
         let list = env[*list].clone();
         let upto = self.eval(upto, env, pc, mode);
         if mode != Mode::Trusted {
@@ -416,7 +419,36 @@ impl Gen<'_> {
         }
         // What is found for a few places need not be true for a real list.
         self.abstracted = true;
-        let key = format!("{every} {list} {upto} {}", asked(holds, env, *place));
+        match e.kind {
+            Kind::First(..) => self.first(&list, &upto, *place, holds, env),
+            _ => self.ask(matches!(e.kind, Kind::Every(..)), &list, &upto, *place, holds, env),
+        }
+    }
+
+    /// The first item for which something holds: there is one unless it holds for
+    /// none, and it does not hold for those before it.
+    fn first(&mut self, list: &str, upto: &str, place: VarId, holds: &Expr, env: &Env) -> String {
+        let key = format!("first {list} {upto} {}", asked(holds, env, place));
+        if let Some(name) = self.lists.known.get(&key) {
+            return name.clone();
+        }
+        let not = Expr { kind: Kind::Not(Box::new(holds.clone())), ty: Ty::Bool, span: holds.span };
+        let none = self.ask(true, list, upto, place, &not, env);
+        let name = self.anywhere(list);
+        self.lists.known.insert(key, name.clone());
+        let there = self.item(holds, env, place, &name);
+        let before = self.ask(true, list, &name, place, &not, env);
+        let inside = below(&name, upto);
+        writeln!(
+            self.text,
+            "(assert (=> {none} (= {name} (- 1))))\n(assert (=> (not {none}) (and {inside} {there} {before})))"
+        )
+        .unwrap();
+        name
+    }
+
+    fn ask(&mut self, every: bool, list: &str, upto: &str, place: VarId, holds: &Expr, env: &Env) -> String {
+        let key = format!("{every} {list} {upto} {}", asked(holds, env, place));
         if let Some(name) = self.lists.known.get(&key) {
             return name.clone();
         }
@@ -424,17 +456,17 @@ impl Gen<'_> {
             self.declare(Ty::Bool)
         } else {
             let one = |n| Box::new(Expr { kind: Kind::Int(n), ty: Ty::Int, span: holds.span });
-            let term = Expr { kind: Kind::Ite(holds.clone(), one(1), one(0)), ty: Ty::Int, span: holds.span };
-            self.sum(&list, &upto, *place, &term, env)
+            let term = Expr { kind: Kind::Ite(Box::new(holds.clone()), one(1), one(0)), ty: Ty::Int, span: holds.span };
+            self.sum(list, upto, place, &term, env)
         };
         self.lists.known.insert(key, name.clone());
         let q = Rc::new(Quantified {
             every,
             name: name.clone(),
-            list: list.clone(),
-            upto: upto.clone(),
-            place: *place,
-            holds: (**holds).clone(),
+            list: list.to_string(),
+            upto: upto.to_string(),
+            place,
+            holds: holds.clone(),
             env: env.clone(),
         });
         self.lists.all.push(q.clone());
@@ -445,10 +477,10 @@ impl Gen<'_> {
         }
         // If it is not so for all of them, there is one that shows it.
         let example = |g: &mut Self, when: String, holds: bool| {
-            let w = g.anywhere(&list);
+            let w = g.anywhere(list);
             let there = g.holds_at(&q, &w);
             let there = if holds { there } else { format!("(not {there})") };
-            writeln!(g.text, "(assert (=> {when} (and {} {there})))", below(&w, &upto)).unwrap();
+            writeln!(g.text, "(assert (=> {when} (and {} {there})))", below(&w, upto)).unwrap();
         };
         if every {
             example(self, format!("(not {name})"), false);
@@ -737,7 +769,7 @@ impl Gen<'_> {
                 });
                 self.define(e.ty, term)
             }
-            Kind::Every(..) | Kind::Count(..) => self.quantified(e, env, pc, mode),
+            Kind::Every(..) | Kind::Count(..) | Kind::First(..) => self.quantified(e, env, pc, mode),
             Kind::Sum(s) => {
                 let list = env[s.list].clone();
                 let upto = self.eval(&s.upto, env, pc, mode);
@@ -1199,7 +1231,7 @@ fn asked(e: &Expr, env: &Env, place: VarId) -> String {
         Kind::Abs(_) => "abs".into(),
         Kind::IsInt(_) => "isint".into(),
         Kind::Call(i, _, n) => format!("call {i} {n}"),
-        Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("refused for items"),
+        Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) => unreachable!("refused for items"),
     };
     let inside: Vec<_> = e.children().into_iter().map(|c| asked(c, env, place)).collect();
     format!("({what} {})", inside.join(" "))

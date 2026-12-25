@@ -302,14 +302,17 @@ fn whole_without_calls(c: &str) -> String {
         let (a, b) = out[i + 5..end].split_once(", ").unwrap();
         out = format!("{}({a} >= {b} - 1 && {a} <= {b} + 1){}", &out[..i], &out[end + 1..]);
     }
-    if out.contains("half") || out.contains("small") { "true".into() } else { out }
+    if ["half", "small", "next"].iter().any(|f| out.contains(f)) { "true".into() } else { out }
 }
 
 /// Questions about lists, in every position where a condition can be.
 fn listing(r: &mut Rng, name: &str) -> String {
     fn about(r: &mut Rng, item: usize) -> String {
         let number = ["x", "n", "o.n"][item];
-        let one = match (r.below(7), item) {
+        let one = match (r.below(9), item) {
+            // Its promise ties the result to an argument that may be too large.
+            (7, _) => format!("next({number} {}) > {}", r.pick(&["+ 1", "- 1", "* 2", "+ a"]), r.pick(&["0", "a", number])),
+            (8, _) => format!("next(a * {}) !== {number}", r.pick(&["a", "2", "1000000"])),
             (5, _) => format!("near({number}, a)"),
             (6, _) => format!("half({number}) {} 1", r.pick(&["<", ">", "==="])),
             (0, 1) => "up".to_string(),
@@ -354,7 +357,7 @@ fn listing(r: &mut Rng, name: &str) -> String {
     // Contracts cannot call functions.
     let plain = |r: &mut Rng| loop {
         let c = whole(r, 1);
-        if !["near", "half", "small"].iter().any(|f| c.contains(f)) {
+        if !["near", "half", "small", "next"].iter().any(|f| c.contains(f)) {
             return c;
         }
     };
@@ -382,9 +385,10 @@ fn listing(r: &mut Rng, name: &str) -> String {
 }}
 function near(a: int, b: int): boolean {{ requires(b > -99 && b < 99); ensures(r => r === (a >= b - 1 && a <= b + 1)); return a >= b - 1 && b + 1 >= a; }}
 function half(a: int): int {{ requires(a > -9007199254740991); ensures(r => 2 * r <= a && a <= 2 * r + 1); return Math.floor(a / 2); }}
+function next(a: int): int {{ ensures(r => r === a); return a; }}
 function small(a: int): boolean {{ ensures(r => !r || a < 9); return a < 5; }}\n"
     )
-    .replace("near(", &format!("near_{name}(")).replace("half(", &format!("half_{name}(")).replace("small", &format!("small_{name}"))
+    .replace("near(", &format!("near_{name}(")).replace("half(", &format!("half_{name}(")).replace("next(", &format!("next_{name}(")).replace("small", &format!("small_{name}"))
 }
 
 /// A list as it is written in JavaScript.

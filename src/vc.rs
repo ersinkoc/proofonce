@@ -811,7 +811,12 @@ impl Gen<'_> {
             env[p] = a;
         }
         // Without an obligation, nothing is known about calls that are not allowed.
+        // That goes for numbers beyond the safe range too: the function was never
+        // proved for them, and its promises may be impossible to keep there.
         let mut allowed = "true".to_string();
+        for &p in callee.params.iter().filter(|p| callee.vars[**p].ty == Ty::Int) {
+            allowed = self.and(&allowed, &safe(&env[p]));
+        }
         for (n, r) in callee.requires.iter().enumerate() {
             let t = self.eval(r, &env, pc, Mode::Trusted);
             if mode == Mode::Trusted {

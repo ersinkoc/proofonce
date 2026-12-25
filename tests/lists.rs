@@ -143,6 +143,23 @@ fn functions_are_called_for_each_item() {
         let r = reports(&format!("{SAME}{code}")).pop().unwrap();
         assert!(r.problems.iter().any(|p| p.fail == fail), "{code}\n{r:?}");
     }
+    // The promise of `cap` cannot be kept for a number that is too large. That
+    // must not become a fact about `n` when the call never happens.
+    let cap = "function cap(a: int): int { ensures(r => r >= a); return a; }";
+    for code in [
+        "function f(xs: int[], n: int): boolean { requires(xs.length === 0); ensures(r => r); const none = xs.every(x => cap(n * n) > x); return none && n < 100_000_000; }",
+        "function f(xs: int[], n: int): boolean { requires(xs.length === 0); ensures(r => r); for (const x of xs) { if (cap(n * n) > x) return false; } return n < 100_000_000; }",
+        "function f(xs: int[], n: int): boolean { requires(xs.length === 0); ensures(r => r); let s = 0; for (const x of xs) { s += cap(n * n * n); } return n < 100_000_000; }",
+        "function f(xs: int[], n: int): boolean { requires(xs.length === 0); ensures(r => r); const s = xs.reduce((s, x) => s + cap(n * n), 0); return s === 0 && n < 100_000_000; }",
+        // Nor can it hide that the argument is too large.
+        "function f(xs: int[]): int { ensures(r => r >= 0); let m = 0; for (const x of xs) { m = Math.max(m, cap(x + 1)); } return m; }",
+        "function f(xs: int[]): int { ensures(r => true); for (const x of xs) { if (cap(x + 1) === 5) return 1; } return 0; }",
+        "function f(xs: int[]): int { requires(xs.length < 9); ensures(r => true); return xs.reduce((a, x) => a + (cap(x + 1) > 0 ? 1 : 0), 0); }",
+        "function f(xs: int[], n: int): int { ensures(r => r === 0); const b = n < 9007199254740991 && xs.every(x => cap(n + 1) > x); return n === 9007199254740991 ? 1 : 0; }",
+    ] {
+        let r = reports(&format!("{cap}{code}")).pop().unwrap();
+        assert!(!r.ok() && r.feasible == Some(true), "{code}\n{r:?}");
+    }
     // A call that is not allowed says nothing, and cannot help a proof.
     let r = reports(&format!("{SAME}function f(xs: int[]): boolean {{ ensures(r => r); return !xs.some(x => ratio(x, 0) > 1000); }}")).pop().unwrap();
     assert!(!r.ok());

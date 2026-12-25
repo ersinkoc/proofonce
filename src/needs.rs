@@ -141,11 +141,19 @@ impl Walk<'_> {
                 let goal = substitute(e, env).map(|e| boolean(Kind::IsInt(vec![e])));
                 self.need(Fail::Overflow, e.span, guard, goal);
             }
-            Kind::Div(_, _, b) => {
+            Kind::Div(op, a, b) => {
                 let zero = Expr { kind: Kind::Int(0), ty: Ty::Int, span: Span::default() };
                 let goal = substitute(b, env)
                     .map(|b| boolean(Kind::Cmp(Cmp::Ne, Box::new(b), Box::new(zero))));
                 self.need(Fail::DivByZero, e.span, guard, goal);
+                if *op == Div::Round {
+                    let two = Expr { kind: Kind::Int(2), ty: Ty::Int, span: Span::default() };
+                    let goal = substitute(a, env).map(|a| {
+                        let twice = Kind::Arith(Arith::Mul, Box::new(two), Box::new(a));
+                        boolean(Kind::IsInt(vec![Expr { kind: twice, ty: Ty::Int, span: Span::default() }]))
+                    });
+                    self.need(Fail::Round, e.span, guard, goal);
+                }
             }
             Kind::Call(i, args) => {
                 let callee = &self.prog.funcs[*i];
@@ -251,6 +259,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
             let name = match op {
                 Div::Floor => "floor",
                 Div::Ceil => "ceil",
+                Div::Round => "round",
                 _ => "trunc",
             };
             (9, format!("Math.{name}({} / {})", text(f, a, 6), text(f, b, 7)))

@@ -70,6 +70,7 @@ fn problem(c: &Checked, p: &Problem) -> Value {
     let kind = match p.fail {
         Fail::DivByZero => "division_by_zero",
         Fail::Overflow => "unsafe_integer",
+        Fail::Round => "inexact_rounding",
         Fail::CallRequires(..) => "requires_of_callee",
         Fail::Ensures(n) if f.ensures[n].draft => "draft",
         Fail::Ensures(_) => "ensures",

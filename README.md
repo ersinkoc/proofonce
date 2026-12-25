@@ -81,7 +81,7 @@ Exit codes: `0` everything with a contract is proved, `1` something is not, `2` 
 | `isInt(x, ...)` | `x` is a safe integer; use it inside `requires` | Checked |
 | `idiv(a, b)` | Integer division, truncating toward zero | Computes the result |
 
-Without being asked, proofonce also proves that nothing divides by zero, that arithmetic stays within ±(2^53 - 1), that every `throw` is unreachable, and that every path returns.
+Without being asked, proofonce also proves that nothing divides by zero, that `Math.round(a / b)` is exact (it can be off by one beyond 2^52), that arithmetic stays within ±(2^53 - 1), that every `throw` is unreachable, and that every path returns.
 
 It warns about branches no input can reach, and about weak contracts: if a body of just `return 0` would pass too, the contract does not say much. With [`--strict`](#in-ci) weak contracts are errors.
 
@@ -227,7 +227,8 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - [Constants](#constants) of the same file
 - `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `while`, `for (...; ...; ...)`, `return`, `throw`
 - `+ - * %`, comparisons, `&& || !`, `?:`
-- `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
+- `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`
+- Default values of parameters that are constants, such as `size: int = 20`
 - Calls to other contracted functions in the same file
 
 Not yet: `break` and `continue` in loops, `for...of`, arrays, returning or changing objects, other uses of strings, fractions, recursion, and calls across files.

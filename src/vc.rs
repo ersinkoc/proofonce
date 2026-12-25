@@ -209,6 +209,9 @@ impl Gen<'_> {
                 if mode != Mode::Trusted {
                     self.oblige(Fail::DivByZero, e.span, pc, &format!("(not (= {b} 0))"));
                 }
+                if *op == Div::Round && mode == Mode::Code {
+                    self.oblige(Fail::Round, e.span, pc, &safe(&format!("(* 2 {a})")));
+                }
                 let r = self.division(*op, &a, &b);
                 if mode == Mode::Code {
                     // No larger than the dividend, which is safe itself. Telling the
@@ -302,6 +305,10 @@ impl Gen<'_> {
         let t = match op {
             Div::Trunc => format!("(ite (>= {a} 0) (div {a} {b}) (- (div (- {a}) {b})))"),
             Div::Rem => format!("(ite (>= {a} 0) (mod {a} {b}) (- (mod (- {a}) {b})))"),
+            // The floor of a / b + 1 / 2.
+            Div::Round => format!(
+                "(ite (> {b} 0) (div (+ (* 2 {a}) {b}) (* 2 {b})) (div (- (- (* 2 {a})) {b}) (- (* 2 {b}))))"
+            ),
             // With a positive divisor SMT-LIB `div` is exactly floor.
             Div::Floor => format!("(ite (> {b} 0) (div {a} {b}) (div (- {a}) (- {b})))"),
             Div::Ceil => format!("(- (ite (> {b} 0) (div (- {a}) {b}) (div {a} (- {b}))))"),

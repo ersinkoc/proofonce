@@ -105,7 +105,7 @@ export function sumTo(n: int): int {
 - `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `return`, `throw` (which must be unreachable)
 - `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
 - Top-level `const` with a whole number, a boolean or a text, such as `24 * 60`, in the same file
-- `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
+- `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`; default values of parameters that are constants
 - Calls to contracted functions in the same file
 
 Not supported: `number`, fractions, other uses of strings, arrays, returning or changing objects, types from packages, functions and constants from other files, recursion, `break` and `continue` in loops. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"

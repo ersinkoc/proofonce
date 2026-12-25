@@ -30,12 +30,13 @@ fn rounding_follows_javascript() {
         );
         assert!(reports(&code)[0].ok(), "{expr} with {a}, {b}");
     };
-    for (a, b) in [(7i64, 2i64), (-7, 2), (7, -2), (-7, -2), (6, 3), (-6, 3), (0, -5)] {
+    for (a, b) in [(5i64, 3i64), (-5, 3), (4, 3), (1, 2), (-1, 2), (7, 2), (-7, 2), (7, -2), (-7, -2), (6, 3), (-6, 3), (0, -5)] {
         let q = a as f64 / b as f64;
         ok("idiv(a, b)", a, b, q.trunc() as i64);
         ok("Math.trunc(a / b)", a, b, q.trunc() as i64);
         ok("Math.floor(a / b)", a, b, q.floor() as i64);
         ok("Math.ceil(a / b)", a, b, q.ceil() as i64);
+        ok("Math.round(a / b)", a, b, (q + 0.5).floor() as i64);
         ok("a % b", a, b, a % b);
     }
 }
@@ -54,6 +55,26 @@ fn finds_each_kind_of_failure() {
     );
     // Contracts themselves must be well defined.
     assert_eq!(fails("function f(a: int): int { ensures(r => r % a === 0); return 0; }"), [Fail::DivByZero, Fail::Ensures(0)]);
+}
+
+#[test]
+fn rounding_is_exact_up_to_a_limit() {
+    let half = "requires(b !== 0); ensures(r => true); return Math.round(a / b);";
+    let r = reports(&format!("function f(a: int, b: int): int {{ requires(Math.abs(a) <= 4503599627370495); {half} }}"));
+    assert!(r[0].ok(), "{r:?}");
+    assert_eq!(fails(&format!("function f(a: int, b: int): int {{ requires(Math.abs(a) <= 4503599627370496); {half} }}")), [Fail::Round]);
+    let near = "function percent(p: int, d: int): int { requires(p >= 0 && p <= 1_000_000 && d >= 0 && d <= 100);
+        ensures(r => r >= 0 && r <= p); ensures(r => 200 * r <= 2 * p * d + 100 && 200 * r > 2 * p * d - 100); return Math.round((p * d) / 100); }";
+    assert!(reports(near)[0].ok());
+}
+
+#[test]
+fn left_out_arguments_have_their_default() {
+    let r = reports("const STEP = 5; type T = \"a\" | \"b\";
+        function g(a: int, by: int = STEP, t: T = \"b\", up: boolean = true): int { requires(by > 0 && by < 9 && a > -9 && a < 9); ensures(r => r === (up && t === \"b\" ? a + by : a)); return up && t === \"b\" ? a + by : a; }
+        function f(a: int): int { requires(a === 1); ensures(r => r === 6 + 3 + 1 + 1); return g(a) + g(a, 2) + g(a, 2, \"a\") + g(a, 2, \"b\", false); }");
+    assert!(r.iter().all(|r| r.ok()), "{r:?}");
+    assert_eq!(fails("function g(a: int, b: int = 0): int { requires(b !== 0); return a; } function f(a: int): int { ensures(r => true); return g(a); }"), [Fail::CallRequires(0, 0)]);
 }
 
 #[test]
@@ -141,10 +162,19 @@ fn refuses_what_it_cannot_model() {
         ("function f(a: int): int { requires(true); return a / 2; }", "`/`"),
         ("function f(a: int): int { requires(true); return 0.5; }", "whole numbers"),
         ("function f(a: int): int { requires(true); a = 1; return a; }", "cannot be reassigned"),
-        ("function f(a: int): int { requires(true); return Math.round(a / 2); }", "Math.round"),
+        ("function f(a: int): int { requires(true); return Math.round(a); }", "Math.round"),
+        ("function f(a: int): int { requires(true); return Math.sqrt(a); }", "Math.sqrt"),
         ("function f(a: int): int { const b = a; requires(b > 0); return b; }", "must come first"),
         ("async function f(a: int): int { requires(true); return a; }", "async"),
-        ("function f(a: int = 1): int { requires(true); return a; }", "default"),
+        ("function f(a?: int): int { requires(true); return 1; }", "optional"),
+        ("function f(a: int, b: int = a): int { requires(true); return b; }", "default value"),
+        ("const N = 5; function f(N: int, b: int = N): int { requires(true); return b; }", "default value"),
+        ("const N = 5; function f(b: int = N, N: int = 1): int { requires(true); return b; }", "default value"),
+        ("function f(a: int = 1.5): int { requires(true); return a; }", "default value"),
+        ("function f(a: int = true): int { requires(true); return a; }", "default value"),
+        ("function f(o: { a: int } = { a: 1 }): int { requires(true); return o.a; }", "default value"),
+        ("function g(a: int, b: int = 1): int { requires(true); return a; } function f(a: int): int { requires(true); return g(); }", "takes 1 to 2 arguments"),
+        ("function g(a: int = 1, b: int): int { requires(true); return a; } function f(a: int): int { requires(true); return g(a); }", "takes 2 arguments"),
         ("function f(a: int): boolean { requires(true); return a == 1; }", "`===`"),
         ("function f(a: int): int { requires(true); return x; }", "`x`"),
         ("function g(a: int): int { return a; } function f(a: int): int { requires(true); return g(a); }", "no contract"),

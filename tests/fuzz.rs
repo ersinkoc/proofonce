@@ -44,6 +44,7 @@ fn int(r: &mut Rng, vars: &[&str], depth: usize) -> String {
         8 => format!("Math.floor({a} / {b})"),
         9 => format!("Math.ceil({a} / {b})"),
         10 => format!("Math.{}({a}, {b})", r.pick(&["min", "max"])),
+        11 if depth > 1 => format!("Math.round({a} / {b})"),
         11 => format!("Math.abs({a})"),
         _ => format!("({} ? {a} : {b})", cond(r, vars, depth - 1)),
     }
@@ -665,6 +666,33 @@ fn objects_behave_like_their_fields() {
     assert!(want.len() > 3000, "only {} comparisons", want.len());
     assert_eq!(got, want.iter().map(|v| v.to_string()).collect::<Vec<_>>());
     println!("{} calls agree", want.len());
+}
+
+/// Quotients next to a half, up to the largest dividend that is accepted.
+#[test]
+fn rounding_agrees_with_node() {
+    let mut r = Rng(1357);
+    let src = format!("{}export function f(a: int, b: int): int {{ requires(true); return Math.round(a / b); }}", head("./proofonce.ts"));
+    let p = front::parse(&src).unwrap();
+    let (mut calls, mut want) = (String::new(), vec![]);
+    while want.len() < 40_000 {
+        let limit = [100, 1 << 30, 1 << 52][r.below(3)];
+        let most = [10, 1 << 20, limit][r.below(3)];
+        let b = 1 + r.below(most) as i128;
+        let a = (2 * r.below(limit) as i128 / b + 1) * b / 2 + r.below(3) as i128 - 1;
+        let (a, b) = (if r.below(2) == 0 { a } else { -a }, if r.below(2) == 0 { b } else { -b });
+        if let Some(v) = value(&p, 0, &[a, b]) {
+            writeln!(calls, "[{a},{b}],").unwrap();
+            // JavaScript has a zero with a sign, which `String` hides.
+            want.push((a, b, v));
+        }
+    }
+    let got = node("rounding", &src, &format!("console.log([{calls}].map(([a, b]) => String(f(a, b))).join(\"\\n\"));"));
+    assert_eq!(got.len(), want.len());
+    for ((a, b, v), got) in want.iter().zip(&got) {
+        assert_eq!(&v.to_string(), got, "{a} / {b}");
+    }
+    assert!(want.iter().filter(|w| w.0.abs() > 1 << 51).count() > 1000);
 }
 
 #[test]

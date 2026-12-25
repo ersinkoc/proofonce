@@ -12,6 +12,7 @@ pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
     match p.fail {
         Fail::DivByZero => "division by zero".to_string(),
         Fail::Overflow => "the result may leave the safe integer range (±(2^53 - 1))".to_string(),
+        Fail::Round => "`Math.round(a / b)` can be off by one if `a` is beyond ±2^52".to_string(),
         Fail::CallRequires(c, n) => {
             let c = &prog.funcs[c];
             format!("`{}` requires `{}`, which may not hold", c.name, text(src, c.requires[n].span))

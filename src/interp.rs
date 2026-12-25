@@ -160,6 +160,17 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             if b == 0 {
                 return Err(Stop::Fail(Fail::DivByZero, e.span));
             }
+            let (a, b) = match op {
+                Div::Round => {
+                    let twice = a.checked_mul(2).ok_or(Stop::TooBig)?;
+                    if mode == Mode::Code && twice.abs() > MAX_SAFE as Value {
+                        return Err(Stop::Fail(Fail::Round, e.span));
+                    }
+                    let up = twice.checked_add(b).ok_or(Stop::TooBig)?;
+                    (up, b.checked_mul(2).ok_or(Stop::TooBig)?)
+                }
+                _ => (a, b),
+            };
             let (q, r) = (
                 a.checked_div(b).ok_or(Stop::TooBig)?,
                 a.checked_rem(b).ok_or(Stop::TooBig)?,
@@ -168,7 +179,7 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             match op {
                 Div::Trunc => q,
                 Div::Rem => r,
-                Div::Floor => q - (r != 0 && negative) as Value,
+                Div::Floor | Div::Round => q - (r != 0 && negative) as Value,
                 Div::Ceil => q + (r != 0 && !negative) as Value,
             }
         }

@@ -118,6 +118,8 @@ pub enum Div {
     Trunc,
     Floor,
     Ceil,
+    /// `Math.round(a / b)`: a half goes up, also below zero.
+    Round,
     /// JavaScript `%`: the result takes the sign of the dividend.
     Rem,
 }
@@ -239,6 +241,8 @@ pub struct Program {
 pub enum Fail {
     DivByZero,
     Overflow,
+    /// The dividend is so large that JavaScript may round to the wrong side.
+    Round,
     /// The n-th `requires` of the callee does not hold.
     CallRequires(usize, usize),
     /// The n-th `ensures` does not hold for the returned value.

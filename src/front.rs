@@ -589,7 +589,7 @@ fn lower_program(program: &js::Program, files: &Files, texts: &[Rc<str>]) -> Res
     let constants = constants(program, &types);
     let mut sigs = vec![];
     for r in &contracted {
-        match signature(r, &types) {
+        match signature(r, &types, &constants) {
             Ok(s) => sigs.push(s),
             Err(d) => diags.push(d),
         }
@@ -944,11 +944,12 @@ fn widens(e: &Expr) -> bool {
 }
 
 struct Sig {
-    params: Vec<(Type, Span)>,
+    /// With the value for calls that leave it out.
+    params: Vec<(Type, Option<Kind>)>,
     ret: Ty,
 }
 
-fn signature(r: &Raw, types: &Types) -> Res<Sig> {
+fn signature(r: &Raw, types: &Types, constants: &Constants) -> Res<Sig> {
     if let Some(what) = r.unsupported {
         return err(r.name.span, format!("{what} cannot be verified"));
     }
@@ -957,9 +958,14 @@ fn signature(r: &Raw, types: &Types) -> Res<Sig> {
     }
     let mut params = vec![];
     let mut names = HashSet::new();
+    // A default value sees the other parameters before the constants of the file.
+    let mut constants = constants.clone();
+    for id in r.params.items.iter().flat_map(|p| p.pattern.get_binding_identifiers()) {
+        constants.remove(id.name.as_str());
+    }
     for p in &r.params.items {
-        if p.optional || p.initializer.is_some() {
-            return err(p.span, "optional and default parameters are not supported");
+        if p.optional {
+            return err(p.span, "optional parameters are not supported; give it a default value");
         }
         for id in p.pattern.get_binding_identifiers() {
             if !names.insert(id.name.as_str()) {
@@ -975,7 +981,14 @@ fn signature(r: &Raw, types: &Types) -> Res<Sig> {
             (ty, js::BindingPattern::BindingIdentifier(_)) => ty,
             _ => return err(p.span, "a parameter must be a plain name, or take apart an object"),
         };
-        params.push((ty, p.span));
+        let default = match &p.initializer {
+            None => None,
+            Some(e) => match (constant(e, &constants, types), &ty) {
+                (Some(kind), Type::Plain(ty)) if literal(&kind).fits(*ty) => Some(kind),
+                _ => return err(e.span(), "a default value must be a constant of the type of the parameter"),
+            },
+        };
+        params.push((ty, default));
     }
     let Some(ret) = r.ret else {
         return err(r.name.span, "the return type must be written (`int` or `boolean`)");
@@ -1930,8 +1943,11 @@ impl Lower<'_> {
                 }
                 let sigs = self.sigs;
                 let sig = &sigs[i];
-                if sig.params.len() != c.arguments.len() {
-                    return err(c.span, format!("`{name}` takes {} arguments", sig.params.len()));
+                let most = sig.params.len();
+                let least = sig.params.iter().rposition(|p| p.1.is_none()).map_or(0, |i| i + 1);
+                if !(least..=most).contains(&c.arguments.len()) {
+                    let count = if least == most { most.to_string() } else { format!("{least} to {most}") };
+                    return err(c.span, format!("`{name}` takes {count} arguments"));
                 }
                 let mut args = vec![];
                 for (a, (ty, _)) in c.arguments.iter().zip(&sig.params) {
@@ -1946,6 +1962,11 @@ impl Lower<'_> {
                             None => return err(a.span(), "only an object parameter, or an object in one, can be passed on so far"),
                         },
                     }
+                }
+                for kind in sig.params[c.arguments.len()..].iter().filter_map(|p| p.1.clone()) {
+                    // Zero-width span: the value is not written here.
+                    let span = Span::new(c.span.end, c.span.end);
+                    args.push(Expr { ty: literal(&kind), kind, span });
                 }
                 Ok(Expr { kind: Kind::Call(i, args), ty: sig.ret, span: c.span })
             }
@@ -1969,9 +1990,10 @@ impl Lower<'_> {
                 let [a] = c.arguments.as_slice() else { return err(c.span, "exactly one value is required") };
                 Kind::Abs(self.boxed(argument(a)?, Ty::Int)?)
             }
-            "trunc" | "floor" | "ceil" => {
+            "trunc" | "floor" | "ceil" | "round" => {
                 // `/` is only exact enough directly under a rounding call: for safe
-                // integers the double quotient never crosses an integer boundary.
+                // integers the double quotient never crosses an integer boundary, and
+                // for dividends up to 2^52 it never gets to a half either.
                 let [a] = c.arguments.as_slice() else { return err(c.span, "exactly one value is required") };
                 let js::Expression::BinaryExpression(b) = argument(a)?.without_parentheses() else {
                     return err(c.span, format!("`Math.{name}` is only supported as `Math.{name}(a / b)`"));
@@ -1982,6 +2004,7 @@ impl Lower<'_> {
                 let op = match name {
                     "trunc" => Div::Trunc,
                     "floor" => Div::Floor,
+                    "round" => Div::Round,
                     _ => Div::Ceil,
                 };
                 Kind::Div(op, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?)

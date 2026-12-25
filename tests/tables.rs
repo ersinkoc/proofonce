@@ -307,3 +307,15 @@ fn another_file_can_replace_methods() {
         assert_eq!(p.is_ok(), ok, "{body}: {:?}", p.err());
     }
 }
+
+/// The class is in the file of the type, or only next to it.
+#[test]
+fn getters_of_other_files_are_noticed() {
+    let main = "import { type int, requires, ensures } from \"./proofonce.ts\"; import type { U } from \"./model.ts\"; export function f(u: U): { a: int; b: int } { ensures(r => r.a === u.a); return { ...u, b: 1 }; }";
+    let model = "import type { int } from \"./proofonce.ts\"; export interface U { a: int }";
+    for (name, class, ok) in [("none", "", true), ("other", "export class A { get b(): number { return 1; } }", true), ("same", "export class A { get a(): number { return 1; } }", false)] {
+        let dir = project(&format!("getter-{name}"), &[("main.ts", main), ("model.ts", &format!("{model} {class}"))]);
+        let p = front::parse_at(main, &Files::around(&dir.join("main.ts")));
+        assert_eq!(p.is_ok(), ok, "{name}: {:?}", p.err());
+    }
+}

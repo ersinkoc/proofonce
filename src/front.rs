@@ -86,7 +86,6 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         units: HashMap::new(),
         constants: HashMap::new(),
         patched: vec![],
-        getters: HashSet::new(),
     };
     let unit = lower_program(&ret.program, &root, &mut link)?;
     let out = Program {
@@ -111,7 +110,7 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         }
     }
     for f in &out.funcs {
-        if let Some((name, span)) = f.copied.iter().find(|c| link.getters.contains(&c.0)) {
+        if let Some((name, span)) = f.copied.iter().find(|c| root.has_getter(&c.0) || files.has_getter(&c.0)) {
             let msg = format!("`{name}` may not be copied by `...` in `{}`, because a class computes it with `get`; write it out", f.name);
             diags.push(Diag { span: if f.source.is_none() { *span } else { Span::default() }, msg });
         }
@@ -123,8 +122,6 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
 struct Link<'f> {
     /// Files that may replace the methods of lists.
     patched: Vec<String>,
-    /// See [`Uses::getters`], of all files that are read.
-    getters: HashSet<String>,
     files: &'f Files,
     texts: Texts,
     root: Rc<Module>,
@@ -226,7 +223,6 @@ impl Link<'_> {
         if out.patched {
             self.patched.push(m.name());
         }
-        self.getters.extend(scan.tables.getters.iter().cloned());
         self.constants.insert(path, out.clone());
         out
     }
@@ -699,23 +695,6 @@ impl<'a> Visit<'a> for Scan {
         self.within(it.span, false, |s| walk::walk_class(s, it));
     }
 
-    fn visit_method_definition(&mut self, it: &js::MethodDefinition<'a>) {
-        if it.kind == js::MethodDefinitionKind::Get
-            && !it.r#static
-            && let Some(name) = it.key.static_name()
-        {
-            self.tables.getters.insert(name.to_string());
-        }
-        walk::walk_method_definition(self, it);
-    }
-
-    fn visit_accessor_property(&mut self, it: &js::AccessorProperty<'a>) {
-        if let Some(name) = it.key.static_name() {
-            self.tables.getters.insert(name.to_string());
-        }
-        walk::walk_accessor_property(self, it);
-    }
-
     fn visit_static_block(&mut self, it: &js::StaticBlock<'a>) {
         self.within(it.span, true, |s| walk::walk_static_block(s, it));
     }
@@ -930,7 +909,6 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
     let types = Types::new(link.files, &link.root, m, imports.contains("int"), &link.texts);
     let places: Vec<Span> = contracted.iter().map(|r| r.span).collect();
     let constants = link.constants(program, &types, &scan, &places);
-    link.getters.extend(scan.tables.getters.iter().cloned());
     if constants.patched {
         link.patched.push(m.name());
     }

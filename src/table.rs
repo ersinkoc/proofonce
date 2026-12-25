@@ -238,8 +238,6 @@ pub(crate) struct Uses {
     pub prototypes: Vec<(String, Span)>,
     /// Classes and functions, by the place of their name.
     pub made: HashSet<Span>,
-    /// What classes compute whenever it is read. `...` does not copy that.
-    pub getters: HashSet<String>,
 }
 
 /// Whether nothing that can be changed is given out.

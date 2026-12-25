@@ -8,6 +8,7 @@ use crate::ast::{ANY_TEXT, Absent, MAX_TEXTS, Ty};
 use crate::front;
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use std::cell::RefCell;
@@ -209,9 +210,32 @@ pub(crate) struct Module {
     exports: HashMap<String, (Option<String>, String)>,
     /// `export * from`.
     stars: Vec<String>,
+    /// What classes compute whenever it is read. `...` does not copy that.
+    getters: HashSet<String>,
+}
+
+#[derive(Default)]
+struct Getters(HashSet<String>);
+
+impl<'a> Visit<'a> for Getters {
+    fn visit_method_definition(&mut self, it: &js::MethodDefinition<'a>) {
+        if it.kind == js::MethodDefinitionKind::Get && !it.r#static {
+            self.0.extend(it.key.static_name().map(|n| n.to_string()));
+        }
+        walk::walk_method_definition(self, it);
+    }
+
+    fn visit_accessor_property(&mut self, it: &js::AccessorProperty<'a>) {
+        self.0.extend(it.key.static_name().map(|n| n.to_string()));
+        walk::walk_accessor_property(self, it);
+    }
 }
 
 impl Module {
+    pub(crate) fn has_getter(&self, name: &str) -> bool {
+        self.getters.contains(name)
+    }
+
     pub(crate) fn new(program: &js::Program, path: PathBuf, text: &str) -> Module {
         let mut m = Module {
             path,
@@ -220,6 +244,11 @@ impl Module {
             declared: HashMap::new(),
             exports: HashMap::new(),
             stars: vec![],
+            getters: {
+                let mut all = Getters::default();
+                all.visit_program(program);
+                all.0
+            },
         };
         for s in &program.body {
             match s {
@@ -344,6 +373,14 @@ pub fn shown(path: &Path) -> String {
 /// copies share this, so that a file is read once and stays the same.
 #[derive(Clone, Default)]
 pub struct Files(Option<Rc<Place>>);
+
+impl Files {
+    /// Whether a class in a file that was read has such a getter.
+    pub(crate) fn has_getter(&self, name: &str) -> bool {
+        let Some(place) = &self.0 else { return false };
+        place.seen.borrow().modules.values().flatten().any(|m| m.getters.contains(name))
+    }
+}
 
 struct Place {
     main: PathBuf,

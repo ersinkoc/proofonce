@@ -11,7 +11,29 @@ npx proofonce src/pricing.ts         # verify
 npx proofonce agents                 # instructions for AI coding tools
 ```
 
-Early prototype. See the [documentation](https://github.com/ersinkoc/proofonce#readme) for what it can verify and what a proof rests on.
+For example, this is proved for every cart that `requires` allows, without a test:
+
+```ts
+import { type int, requires, ensures } from "proofonce";
+
+interface Item { price: int; qty: int }
+
+export function total(items: Item[]): int {
+  requires(items.length <= 1000);
+  requires(items.every(i => i.price >= 0 && i.price <= 100_000 && i.qty >= 1 && i.qty <= 100));
+  ensures(r => r === items.reduce((sum, i) => sum + i.price * i.qty, 0));
+
+  let sum = 0;
+  for (const { price, qty } of items) {
+    sum += price * qty;
+  }
+  return sum;
+}
+```
+
+Without `i.qty <= 100` it is not: the sum could leave the range in which JavaScript counts exactly, and the command shows a cart that does.
+
+It covers whole numbers, booleans, texts such as `"gold" | "silver"`, objects, lists, constants, loops and calls across files. Early prototype. See the [documentation](https://github.com/ersinkoc/proofonce#readme) for what it can verify and what a proof rests on.
 
 Ready-made binaries exist for Windows x64, macOS 13.3 or newer (Apple Silicon and Intel) and Linux x64 and arm64 with glibc 2.28 or newer. Nothing is downloaded or run during installation; npm picks the package for your system.
 

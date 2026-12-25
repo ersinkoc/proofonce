@@ -68,7 +68,7 @@ If `fix_applied` is true, the file was changed and the entry describes it as it 
 
 With `--strict`, `too_weak` lists which of these hints made the check fail, and a file with no other failure has the status `too_weak`. Making it pass is not your decision: propose a stronger `ensures` that says what the user wants, or ask about the draft. Never write an `ensures` only to satisfy `--strict`.
 
-Objects appear in `arguments` as objects. Fields that the function never reads are left out, so add them when you call it yourself. A parameter without a name, as in `{ a }: T`, is called `argument 1` after its position.
+Objects appear in `arguments` as objects, and lists as arrays; a very long list is only described. Fields that the function never reads are left out, so add them when you call it yourself. A parameter without a name, as in `{ a }: T`, is called `argument 1` after its position.
 
 Functions in `not_checked`, next to `functions`, have no contract. Nothing is known about them, even when the exit code is 0. Never count them as proved, and say so if one of them used to have a contract.
 
@@ -91,8 +91,9 @@ export function sumTo(n: int): int {
 ```
 
 - `requires` and `ensures` come first in the function. `requires` also runs, so breaking it throws.
+- `requires(list.every(...))` looks at every item in each call. Mention that if the list can be long.
 - `invariant` and `decreases` come first in the loop body and take `() => ...`. An invariant holds before the first iteration, after each one, and when the loop ends.
-- A `for` loop that counts by one needs no `decreases` and no range for its counter. Every other loop needs `decreases`: a number that shrinks and never drops below zero.
+- A `for` loop that counts by one needs no `decreases` and no range for its counter. `for (const item of list)` takes no `decreases`, and usually needs no `invariant`: run the check first. Every other loop needs `decreases`: a number that shrinks and never drops below zero.
 - An exported function can be called with `0.5`, because `int` is only an alias of `number`. `requires(isInt(x))` guards against that; suggest it for functions that unverified code calls.
 - Say what the result means, not how it is computed. `ensures(r => r * size >= items)` is a promise; repeating the body is not.
 - In a function you write yourself, use `ensures` for what the user asked for, and `draft` for what you only noticed about your code.

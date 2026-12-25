@@ -31,7 +31,7 @@ export function pageCount(items: int, size: int): int {
   ✗ pageCount: 3 proved, 1 not proved
     9:10  `ensures (r - 1) * size < items` does not hold
       | return idiv(items + size, size);
-      counterexample (executed): items = 10, size = 10  ->  returns 2
+      counterexample (executed): items = 0, size = 10  ->  returns 1
     fix (proved):
       1. same result on 55 of 55 inputs that already worked
         - return idiv(items + size, size);
@@ -57,6 +57,13 @@ npx proofonce --fix src/pricing.ts
 
 Without the `proofonce` package, `proofonce init src` writes the same functions to `src/proofonce.ts`. Import that file by its plain path, `./proofonce.ts`. `tsconfig.json` then needs `rewriteRelativeImportExtensions`, or `allowImportingTsExtensions` if `tsc` only checks types.
 
+| Command | Effect |
+|---|---|
+| `proofonce <file.ts>...` | Prove every function with a contract. |
+| `proofonce add <file.ts>...` | [Write contracts](#letting-proofonce-write-them) for functions that have none. |
+| `proofonce agents [directory]` | Write [instructions for AI coding tools](#using-it-with-ai-coding-tools). |
+| `proofonce init [directory]` | Write the runtime file `proofonce.ts`, for projects without the package. |
+
 | Option | Effect |
 |---|---|
 | `--fix` | Write proved fixes, missing invariants and their import to the file. Contracts are never changed. If several different fixes are possible, none is written. |
@@ -66,7 +73,7 @@ Without the `proofonce` package, `proofonce init src` writes the same functions 
 | `--no-cache` | Prove everything again. |
 | `--json` | Print one JSON document instead of text. |
 
-Exit codes: `0` everything with a contract is proved, `1` something is not, `2` a file could not be verified or no file had a contract.
+Exit codes: `0` everything with a contract is proved, `1` something is not, or is too weak for `--strict`, `2` a file could not be verified or no file had a contract.
 
 ## Contracts
 
@@ -129,10 +136,11 @@ export function lineTotal(price: int, count: int): int {
 }
 ```
 
-- Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` or `f(x / 100)`, also through variables, fields like `{ weight: 1.5 }`, parameters and results. This works across the files you name, but goes by names, so it can see a fraction where there is none. It misses elements of arrays, calls of methods such as `this.f(x / 2)`, and values from outside, such as an option set to `Infinity`.
+- Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` or `f(x / 100)`, also through variables, fields like `{ weight: 1.5 }`, parameters and results. This works across the files you name, but goes by names, so it can see a fraction where there is none. It misses calls of methods such as `this.f(x / 2)`, and values from outside, such as an option set to `Infinity`.
 - Fields of object types are converted if a function with a new contract reads them. The type may be used elsewhere, so your word covers those places as well.
 - Only the files you name are changed. If a type is in another file, `add` prints the command that names both: `proofonce add --int src/types.ts src/cart.ts`. Name the files that use the type as well, and their fractions are noticed.
 - `requires(isInt(...))` stops other values at the border. It is written where unverified code can call the function at that moment: when it is exported, or used by code in the file that is not verified. If you export a function later, add the line yourself. **Calls with a fraction now throw**, also from files that `add` has not seen.
+- Functions that take a list with numbers are left alone, because fractions are not followed into lists. Write `int` there yourself.
 - Amounts kept as `9.99` do not fit. Keep cents instead.
 
 ### Using it with AI coding tools
@@ -145,7 +153,7 @@ This writes a [skill](agents/SKILL.md) for Claude Code to `.claude/skills/proofo
 
 The instructions exist mostly for one reason: the shortest way to a passing proof is to weaken the contract. They tell the tool not to do that, not to confirm a `draft` on its own, and to ask when the contract looks wrong. They are instructions, not a guarantee, so review changes to `requires` and `ensures` yourself.
 
-`--json` prints the same results as one JSON document, with the arguments of every counterexample, proved fixes and missing invariants.
+`--json` prints the same results as one JSON document, with the arguments of every counterexample, proved fixes, missing invariants, and what was found out about loops.
 
 ### In CI
 
@@ -179,7 +187,7 @@ export function sumTo(n: int): int {
 }
 ```
 
-Only the interesting fact is written down. For a plain counter, proofonce works out the range of `i` and the end of the loop by itself, and proves both. A plain counter moves by one towards its bound, and the loop body changes neither the counter nor the bound. Every other loop says it all:
+Only the interesting fact is written down. For a plain counter, proofonce works out the range of `i` and the end of the loop by itself, and proves both. A plain counter moves by one towards its bound, and the loop body changes neither the counter nor the bound. A loop over a [list](#lists) needs neither. Every other loop says it all:
 
 ```ts
 while (y !== 0) {
@@ -222,21 +230,21 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 ## What it can verify
 
-- Top-level `function` declarations and `const f = (...) => { ... }`
-- `int` and `boolean` parameters, results and locals
+**Functions:** top-level `function` declarations and `const f = (...) => { ... }`, with default values such as `size: int = 20`, and [calls](#calls) to other contracted functions, also in other files.
+
+**Values**
+
+- `int` and `boolean`
 - [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
-- Parameters, results and locals that are [objects](#objects)
-- [Constants](#constants), also from other files, and [constant objects and lists](#constant-objects-and-lists)
-- `break` and `continue`, without labels
-- `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `while`, `for (...; ...; ...)`, `return`, `throw`
-- `+ - * %`, comparisons, `&& || !`, `?:`
-- `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`
-- Default values of parameters that are constants, such as `size: int = 20`
-- [Calls](#calls) to other contracted functions, also in other files
+- [Objects](#objects) as parameters, results and locals
+- [Lists](#lists) as parameters: `length`, `every`, `some`, `filter(...).length`, and sums with `reduce`
+- [Constants](#constants), and [constant objects and lists](#constant-objects-and-lists) such as `PRICES[plan]`, also from other files
 
-- [Lists](#lists) as parameters: `for...of`, `length`, `every`, `some`, `filter(...).length` and sums with `reduce`
+**Statements:** `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `return`, `throw`, and [loops](#loops) with `while`, `for (...; ...; ...)` and `for (const item of list)`, with `break` and `continue` but without labels.
 
-Not yet: `items[i]`, `map`, `find` and making lists, changing objects, other uses of strings, fractions, and recursion.
+**Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`.
+
+Not yet: `items[i]`, `map`, `find` and making lists, changing objects, `null` and optional fields, other uses of strings, fractions, and recursion.
 
 ### Calls
 
@@ -395,7 +403,7 @@ export function total(items: Item[]): int {
 }
 ```
 
-```
+```text
   ✓ total: 12 obligations proved
     found 10:39  `sum` is a sum over the items so far, and each adds 0 to 10000000
 ```
@@ -413,10 +421,10 @@ export function total(items: Item[]): int {
 - **Texts at the border.** Nothing checks that a caller really passes `"gold"` or `"silver"`. If the value comes from outside, guard the function with `requires(tier === "gold" || tier === "silver")`.
 - **Plain data in objects.** Reading a field twice is expected to give the same value. TypeScript also accepts an object with a getter or a proxy there, which can answer differently each time. Such code, and values that do not have the type they claim, such as the result of `JSON.parse(...) as Order`, are not noticed; `requires(isInt(order.price))` stops a missing or fractional number.
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
-- **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
+- **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`. The same goes for `Object.freeze` and the methods of lists, such as `indexOf`.
 - **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
 - **Lists without holes.** `Array(3)` and `[1, , 2]` have places without an item, which TypeScript does not notice.
-- **Constant objects that are left alone.** proofonce reads the file that has a constant object and the file that uses it, but not all others. After `as const` TypeScript refuses `PRICES.pro = 0` there, but not a change through another name or `any`. `Object.freeze` stops every change when the code runs. No file may replace built-in functions such as `Array.prototype.indexOf`.
+- **Constant objects that are left alone.** proofonce reads the file that has a constant object and the file that uses it, but not all others. After `as const` TypeScript refuses `PRICES.pro = 0` there, but not a change through another name or `any`. `Object.freeze` stops every change when the code runs.
 - **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths`, `rootDirs` and `moduleSuffixes` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere. Types, functions and constants in other files are found the way `tsc` finds them without such settings. So `./tax.js` means `tax.ts` if there is one, and a `tax.js` next to it is expected to be compiled from it.
 - **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.
 
@@ -441,6 +449,8 @@ cargo test    # needs Node 23.6 or newer on the PATH
 | [`src/front.rs`](src/front.rs) | TypeScript to the verified subset; rejects everything else |
 | [`src/fractions.rs`](src/fractions.rs) | Signs that a number is not always whole, for `add --int` |
 | [`src/types.rs`](src/types.rs) | Object types, in this file and the ones it imports from |
+| [`src/table.rs`](src/table.rs) | Constant objects and lists, and whether anything could change them |
+| [`src/found.rs`](src/found.rs) | What a loop over a list computes, as invariants |
 | [`src/ast.rs`](src/ast.rs) | The subset itself |
 | [`src/vc.rs`](src/vc.rs) | Turns a function into solver questions |
 | [`src/smt.rs`](src/smt.rs) | Talks to Z3 and remembers proofs |
@@ -449,8 +459,8 @@ cargo test    # needs Node 23.6 or newer on the PATH
 | [`src/add.rs`](src/add.rs), [`src/needs.rs`](src/needs.rs) | Write contracts for functions that have none |
 | [`src/suggest.rs`](src/suggest.rs) | Finds missing loop invariants |
 | [`src/text.rs`](src/text.rs), [`src/json.rs`](src/json.rs) | Output for people and for programs |
-| [`agents/`](agents) | Instructions for AI coding tools |
 | [`src/repair.rs`](src/repair.rs) | Finds edits and proves them |
+| [`agents/`](agents) | Instructions for AI coding tools |
 
 ## License
 

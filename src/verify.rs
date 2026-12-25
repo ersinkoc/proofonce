@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::interp::{self, Stop, Value};
-use crate::smt::{Answer, CANDIDATE, FULL, QUICK, Smt};
+use crate::smt::{Answer, CANDIDATE, FULL, ITEMS, QUICK, Smt};
 use crate::vc::{self, Obligation, Trivial};
 
 const SAMPLES: usize = 2000;
@@ -107,6 +107,11 @@ fn replay(prog: &Program, index: usize, mut values: Vec<Value>, o: &Obligation) 
         return match ran {
             Err(Stop::Fail(..)) => Verdict::Refuted(args),
             Err(_) => Verdict::Unknown,
+            // Only the first items of a very long list are known here.
+            Ok(_) if prog.funcs[index].lists.iter().any(|l| {
+                let of = prog.funcs[index].params.iter().position(|&p| p == l.length);
+                of.is_some_and(|i| args[i] > ITEMS)
+            }) => search(prog, index, o),
             Ok(_) => {
                 unreachable!("solver and interpreter disagree on {args:?}; this is a bug in proofonce")
             }

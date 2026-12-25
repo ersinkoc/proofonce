@@ -85,6 +85,18 @@ fn wrong_places_and_claims_are_refuted() {
 }
 
 #[test]
+fn long_lists_are_run_as_they_are() {
+    let three = |n: usize| format!("function f(xs: int[], on: boolean, ls: Item[]): int {{ requires(xs.length > {n} && ls.length > {n}); ensures(r => r === 0); return on && xs[{n}] === 5 && xs[{n} - 1] === 4 && ls[{n}].qty === 3 && ls[{n}].on ? 1 : 0; }}");
+    for n in [20, 900] {
+        let r = reports(&three(n)).pop().unwrap();
+        assert!(matches!(r.problems[0].verdict, Verdict::Refuted(_)), "{n}: {r:?}");
+    }
+    // Too long to look at, which is no proof either.
+    let r = reports(&three(5000)).pop().unwrap();
+    assert!(!r.ok() && r.problems.iter().all(|p| p.fail == Fail::Ensures(0)), "{r:?}");
+}
+
+#[test]
 fn computed_places_are_never_dropped() {
     for (code, part) in [
         ("function f(ds: { at: Date }[], a: int): int { requires(true); const d = ds[id(a)]; return 1; }", "none of the fields"),

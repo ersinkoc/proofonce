@@ -22,8 +22,8 @@ pub const FULL: u32 = 20_000_000;
 pub const CANDIDATE: u32 = 6_000_000;
 /// For speculative queries, where giving up early is fine.
 pub const QUICK: u32 = 1_000_000;
-/// Items of a list that are taken from a solution.
-const ITEMS: i64 = 16;
+/// Items of a list that are taken from a solution, if it has that many.
+pub const ITEMS: i128 = 1000;
 /// Safety net on top of the deterministic limit.
 const TIMEOUT_MS: u32 = 10_000;
 
@@ -107,25 +107,25 @@ impl Smt {
                 Some(b) => b.as_bool().map(i128::from),
                 None => t.as_int()?.as_i64().map(i128::from),
             };
-            return params
-                .iter()
-                .map(|(name, ty)| match ty {
-                    Ty::Column(item) => {
-                        let sort = if item.ty() == Ty::Bool { Sort::bool() } else { Sort::int() };
-                        let f = FuncDecl::new(name.as_str(), &[&Sort::int()], &sort);
-                        let at = |i| value(model.eval(&f.apply(&[&Int::from_i64(i)]), true)?);
-                        (0..ITEMS).map(at).collect::<Option<Vec<_>>>().map(|all| interp::column(&all))
-                    }
-                    Ty::Int | Ty::Text(_) => model
-                        .eval(&Int::new_const(name.as_str()), true)?
-                        .as_i64()
-                        .map(i128::from),
-                    Ty::Bool => model
-                        .eval(&Bool::new_const(name.as_str()), true)?
-                        .as_bool()
-                        .map(i128::from),
-                })
-                .collect();
+            // The columns of a list come right after its length.
+            let mut length = 0;
+            let mut of = |(name, ty): &(String, Ty)| match ty {
+                Ty::Column(item) => {
+                    let sort = if item.ty() == Ty::Bool { Sort::bool() } else { Sort::int() };
+                    let f = FuncDecl::new(name.as_str(), &[&Sort::int()], &sort);
+                    let at = |i| value(model.eval(&f.apply(&[&Int::from_i64(i)]), true)?);
+                    (0..length.clamp(1, ITEMS) as i64).map(at).collect::<Option<Vec<_>>>().map(|all| interp::column(&all))
+                }
+                Ty::Int | Ty::Text(_) => {
+                    length = model.eval(&Int::new_const(name.as_str()), true)?.as_i64()?.into();
+                    Some(length)
+                }
+                Ty::Bool => model
+                    .eval(&Bool::new_const(name.as_str()), true)?
+                    .as_bool()
+                    .map(i128::from),
+            };
+            return params.iter().map(&mut of).collect();
         }
         None
     }

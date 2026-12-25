@@ -906,11 +906,17 @@ impl Gen<'_> {
             }
         }
         self.abstracted = true;
-        let results: Vec<_> = if callee.lists.is_empty() {
+        // The same lists give the same result.
+        let key = format!("call {index} {}", callee.params.iter().map(|&p| env[p].as_str()).collect::<Vec<_>>().join(" "));
+        let results: Vec<_> = if let Some(known) = self.lists.known.get(&key) {
+            known.split(' ').map(String::from).collect()
+        } else if callee.lists.is_empty() {
             let args: Vec<_> = callee.params.iter().map(|&p| env[p].clone()).collect();
             (0..callee.results.len()).map(|n| self.result(index, n, &args)).collect()
         } else {
-            callee.results.iter().map(|r| self.fresh(r.1)).collect()
+            let new: Vec<_> = callee.results.iter().map(|r| self.fresh(r.1)).collect();
+            self.lists.known.insert(key, new.join(" "));
+            new
         };
         let pc = self.and(pc, &allowed);
         for e in callee.ensures.iter().filter(|e| !e.draft) {
@@ -1135,7 +1141,18 @@ impl Gen<'_> {
             }
             options
         };
-        let fields: Vec<_> = func.results.iter().map(|r| simple(r.1)).collect();
+        // Whether something is there is no question for a parameter.
+        let there = |n: usize| func.absent_results.iter().any(|m| m.there == n);
+        let fields: Vec<_> = func
+            .results
+            .iter()
+            .enumerate()
+            .map(|(n, r)| {
+                let mut all = simple(r.1);
+                all.retain(|o| !there(n) || matches!(o.0, Trivial::Bool(_)));
+                all
+            })
+            .collect();
         // The first choice for every field, and then another one for a single field.
         let Some(first) = fields.iter().map(|f| f.first().cloned()).collect::<Option<Vec<_>>>() else {
             return vec![];

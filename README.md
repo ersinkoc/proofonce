@@ -401,7 +401,24 @@ export function discountOf(p: Product): int {
 - `p.discount === 5` works without a check. It is `false` if the value is missing.
 - `if (p.discount)` is refused for numbers, booleans and texts: it is also false for `0`. Write `if (p.discount !== undefined)`.
 - An object can have more in it than its type says. If the type does not mention `discount` at all, TypeScript still accepts the object as a `Product`. proofonce does as well, unless the function that gets it reads `discount`.
-- Not yet: types with both `null` and `undefined`, lists that may be missing, taking apart an object in place that may be missing, returning `undefined` or `null`, and changing such a variable.
+- Not yet: types with both `null` and `undefined`, lists that may be missing, taking apart an object in place that may be missing, and changing such a variable.
+
+A function can also return such a value. Its contract says when it is missing, and callers have to check:
+
+```ts
+export function half(n: int): int | undefined {
+  ensures(r => (r === undefined) === (n % 2 !== 0));
+  ensures(r => r === undefined || 2 * r === n);
+
+  return n % 2 === 0 ? idiv(n, 2) : undefined;
+}
+
+export function halfOrZero(n: int): int {
+  ensures(r => 2 * r === n || r === 0);
+
+  return half(n) ?? 0;
+}
+```
 
 ### Lists
 

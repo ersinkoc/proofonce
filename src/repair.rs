@@ -241,7 +241,9 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
     let results: Vec<&str> = match f.plain_result() {
         Some(Ty::Int) => limits,
         Some(Ty::Bool) => vec!["false", "true"],
-        Some(Ty::Text(_) | Ty::Column(_)) | None => vec![],
+        Some(Ty::Text(_) | Ty::Column(_)) => vec![],
+        // All of it, if that may be missing.
+        None => f.absent_results.iter().filter(|m| m.there == 0).map(|m| m.absent.text()).collect(),
     };
     let at = Span::new(f.contract_end, f.contract_end);
     for m in maybes(f) {

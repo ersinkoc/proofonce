@@ -163,8 +163,6 @@ fn what_is_not_known_is_refused() {
         ("function f(xs: int[] | null): int { ensures(r => true); return 1; }", "that can be `null` is not supported"),
         ("function f(b?: { xs: int[] }): int { ensures(r => true); return 1; }", "that can be `undefined` is not supported"),
         ("function f(xs: (int | undefined)[]): int { ensures(r => true); return 1; }", "items that may be missing"),
-        ("function f(a: int): int | undefined { ensures(r => true); return a; }", "returning `undefined`"),
-        ("function f(a: int): { x?: int } { ensures(r => true); return { x: a }; }", "returning `undefined`"),
         ("function f(p: P): boolean { ensures(r => true); return p.at === undefined; }", "`Date` is not declared"),
         ("function f(ds: D[]): int { requires(true); const d: { at: Date } = ds[5]; return 1; }", "none of the fields"),
         ("function f(undefined: int): int { requires(true); return 1; }", ""),
@@ -285,4 +283,107 @@ fn nothing_about_missing_objects_is_dropped() {
         let msg = refused(&code);
         assert!(msg.contains(part), "{code}\n{msg}");
     }
+}
+
+const GIVE: &str = "function find(ps: P[], a: int): P2 | undefined { ensures(r => r === undefined || (r.price === a && r.off === 1)); ensures(r => (r !== undefined) === ps.some(p => p.price === a)); if (!ps.some(p => p.price === a)) return; return { price: a, off: 1 }; }
+interface P2 { price: int; off?: int } interface A { zip: int; floor?: int }
+function even(n: int): int | null { ensures(r => (r === null) === (n % 2 !== 0)); ensures(r => r === null || 2 * r === n); return n % 2 === 0 ? idiv(n, 2) : null; }
+function where(a: int): { at?: A; n: int | null } { ensures(r => r.at === undefined || r.at.zip === a); ensures(r => (r.at !== undefined) === (a > 0) && r.n === a); if (a > 0) return { at: { zip: a }, n: a }; return { n: a }; }\n";
+
+#[test]
+fn missing_values_are_returned() {
+    for code in [
+        "function f(n: int): int { ensures(r => 2 * r === n || (r === 0 && n % 2 !== 0)); return even(n) ?? 0; }",
+        "function f(n: int): boolean { ensures(r => r === (n % 2 === 0)); return even(n) !== null; }",
+        "function f(n: int): int { requires(n % 2 === 0); ensures(r => 2 * r === n); return even(n)!; }",
+        "function f(n: int): int { ensures(r => r === 1 || 2 * r === n); const h = even(n); if (h === null) return 1; return h; }",
+        "function f(ps: P[], a: int): int { ensures(r => r === a || r === 0); const p = find(ps, a); if (!p) return 0; return p.price; }",
+        "function f(ps: P[], a: int): int { ensures(r => r === a || r === 0); return find(ps, a)?.price ?? 0; }",
+        "function f(ps: P[], a: int): int { requires(a < 99 && ps.some(p => p.price === a)); ensures(r => r === a + 1); return find(ps, a)!.price + (find(ps, a)?.off ?? 7); }",
+        "function f(ps: P[], a: int): boolean { ensures(r => r === ps.some(p => p.price === a)); if (find(ps, a)) return true; return false; }",
+        "function f(ps: P[], a: int): boolean { ensures(r => !r || a > 5); return a > 5 && !!find(ps, a); }",
+        "function f(ps: P[], a: int): P2 | undefined { ensures(r => r === undefined || r.price === a); return find(ps, a); }",
+        "function f(a: int): int { ensures(r => r === (a > 0 ? a : 5)); return where(a).at?.zip ?? 5; }",
+        "function f(a: int): int { requires(a > 0); ensures(r => r === a); const w = where(a); if (w.at) return w.at.zip; return 0; }",
+        "function f(a: int): int { ensures(r => r === a); return where(a).n!; }",
+        "function f(a: int): int { requires(a > 0); ensures(r => r === a); const { at } = where(a); return at!.zip; }",
+        "function f(a?: int, b?: int): int | undefined { ensures(r => (r === undefined) === (a === undefined && b === undefined)); return a ?? b; }",
+        "function f(on: boolean, b?: int): int | undefined { ensures(r => on ? r === b : r === undefined); return on ? b : undefined; }",
+        "function f(on: boolean, b?: int): int | undefined { ensures(r => on ? r === b : r === undefined); const x = on ? b : undefined; return x; }",
+        "function f(on: boolean): int { ensures(r => r === (on ? 3 : 7)); return opt(on ? 3 : undefined); }",
+        "function f(p: P): int | undefined { ensures(r => r === p.off); return p.off; }",
+        "function f(p: P): int | undefined { ensures(r => r === p.price); return p.price; }",
+        "function f(p: P): \"gold\" | \"none\" | undefined { ensures(r => r === p.tier); if (p.tier === undefined) return undefined; return p.tier; }",
+        "function f(xs: int[]): int | undefined { ensures(r => r === undefined ? xs.length === 0 : xs.every(x => x <= r)); if (xs.length === 0) return; let m = xs[0]; for (const x of xs) { if (x > m) m = x; } return m; }",
+        "function f(ps: P[]): boolean { ensures(r => true); return ps.every(p => (even(p.price) ?? 0) === 0 || even(p.price) !== null); }",
+    ] {
+        let r = reports(&format!("{GIVE}{code}"));
+        assert!(r.iter().all(Report::ok), "{code}\n{r:?}");
+    }
+}
+
+#[test]
+fn wrong_returns_are_refuted() {
+    for (code, fail) in [
+        ("function f(n: int): int { ensures(r => true); return even(n)!; }", Fail::Missing),
+        ("function f(ps: P[], a: int): int { ensures(r => true); return find(ps, a)!.price; }", Fail::Missing),
+        ("function f(a: int): int { ensures(r => true); return where(a).at!.zip; }", Fail::Missing),
+        ("function f(a: int): int { ensures(r => true); const { at } = where(a); return at!.zip; }", Fail::Missing),
+        ("function f(n: int): int { ensures(r => r !== 0); return even(n) ?? 0; }", Fail::Ensures(0)),
+        ("function f(n: int): int | undefined { ensures(r => r !== undefined); return n > 5 ? n : undefined; }", Fail::Ensures(0)),
+        ("function f(n: int): int | undefined { ensures(r => r === undefined); return n > 5 ? n : undefined; }", Fail::Ensures(0)),
+        ("function f(n: int): int | undefined { ensures(r => r! > 0); return n; }", Fail::Missing),
+        ("function f(p: P): int | undefined { ensures(r => r === p.off); return p.off ?? 1; }", Fail::Ensures(0)),
+        ("function f(n: int): { a?: int } { ensures(r => r.a !== undefined); if (n > 5) return { a: n }; return {}; }", Fail::Ensures(0)),
+        ("function f(n: int): int | undefined { ensures(r => true); if (n > 5) return 1; }", Fail::MissingReturn),
+        ("function f(on: boolean, a: int): int | undefined { ensures(r => true); return on ? id(a) : undefined; }", Fail::CallRequires(0, 0)),
+        ("function f(on: boolean, a: int): int | undefined { ensures(r => true); const x = on ? a + 1 : undefined; return x; }", Fail::Overflow),
+    ] {
+        let r = reports(&format!("{GIVE}{code}")).pop().unwrap();
+        assert!(r.problems.iter().any(|p| p.fail == fail && matches!(p.verdict, Verdict::Refuted(_) | Verdict::Suspect { .. })), "{code}\n{r:?}");
+    }
+    // Two functions with the same arguments are not the same.
+    let two = "function few(xs: int[], a: int): int { ensures(r => r === a); return a; } function many(xs: int[], a: int): int { requires(a < 99); ensures(r => r === a + 1); return a + 1; }
+function low(a: int): int { ensures(r => r === a); return a; } function high(a: int): int { requires(a < 99); ensures(r => r === a + 1); return a + 1; }";
+    for (code, ok) in [
+        ("function f(xs: int[]): int { ensures(r => r === 5); return many(xs, 5) === few(xs, 5) ? 1 : few(xs, 5); }", true),
+        ("function f(xs: int[]): int { ensures(r => r === 1); return many(xs, 5) === few(xs, 5) ? 1 : few(xs, 5); }", false),
+        ("function f(a: int): int { requires(a < 9); ensures(r => r === a); return high(a) === low(a) ? 99 : low(a); }", true),
+        ("function f(a: int): int { requires(a < 9); ensures(r => r === 99); return high(a) === low(a) ? 99 : low(a); }", false),
+        ("function f(xs: int[], ys: int[]): boolean { ensures(r => r); return first(xs) === first(ys); } function first(xs: int[]): int { ensures(r => r >= 0); return xs.length; }", false),
+    ] {
+        let r = reports(&format!("{two}{code}"));
+        let at = if code.contains("first") { r.len() - 2 } else { r.len() - 1 };
+        assert_eq!(r[at].ok(), ok, "{code}\n{:?}", r[at]);
+    }
+    // A wrong promise about a missing result does not help a caller to a proof that stands alone.
+    let r = reports("function lie(a: int): int | undefined { ensures(r => r !== undefined); return undefined; } function f(a: int): int { ensures(r => true); return lie(a)!; }");
+    assert!(!r[r.len() - 2].ok());
+}
+
+#[test]
+fn other_returns_are_refused() {
+    for (code, part) in [
+        ("function f(p: P): P | undefined { ensures(r => true); return p; }", "`Date` is not declared"),
+        ("function f(xs: int[]): int[] | undefined { ensures(r => true); return xs; }", "a list"),
+        ("function f(a: int): int { ensures(r => true); return; }", "needs a value"),
+        ("function f(a: int): int | null { ensures(r => true); return; }", "needs a value"),
+        ("function f(a: int): int | null { ensures(r => true); return undefined; }", "but not `undefined`"),
+        ("function f(a: int): int { ensures(r => true); return undefined; }", "`undefined` can only"),
+        ("function f(a: int): int { ensures(r => true); return find; }", ""),
+        ("function f(ps: P[]): int { ensures(r => true); return find(ps, 1); }", "put it into a `const`"),
+        ("function f(ps: P[]): int { ensures(r => find(ps, 1) === undefined); return 1; }", "inside contracts"),
+        ("function f(on: boolean, a?: int, b: int | null = null): int { ensures(r => true); return 1; }", "default value"),
+        ("function f(on: boolean, a: int | undefined, b: int | null): boolean { ensures(r => true); const x = on ? a : b; return true; }", "also `undefined`"),
+        ("function f(u: { off?: int }, w: { price: int }): { price: int; off?: int } { ensures(r => true); return w; }", "does not mention"),
+    ] {
+        let msg = refused(&format!("{GIVE}{code}"));
+        assert!(msg.contains(part), "{code}\n{msg}");
+    }
+    // Copies of copies have to end somewhere.
+    let mut e = "a".to_string();
+    for _ in 0..40 {
+        e = format!("(even({e}) ?? 0)");
+    }
+    assert!(refused(&format!("{GIVE}function f(a: int): int {{ ensures(r => true); return {e}; }}")).contains("const"));
 }

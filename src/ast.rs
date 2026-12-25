@@ -355,6 +355,9 @@ pub struct Func {
     /// The value that is returned, without a name, or every field of the object
     /// that is, called `field` or `field.inner`.
     pub results: Vec<(String, Ty)>,
+    /// What may be missing in there, by the places of [`Self::results`]. The
+    /// names are like those of variables, but without one for the result itself.
+    pub absent_results: Vec<Maybe>,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Ensures>,
     pub body: Vec<Stmt>,

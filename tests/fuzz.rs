@@ -418,7 +418,11 @@ fn missing(r: &mut Rng, name: &str) -> String {
                 _ => format!("({m} ?? {other})"),
             };
         }
-        match r.below(19) {
+        match r.below(23) {
+            19 => format!("({}(p) ?? {other})", r.pick(&["some", "some"])),
+            20 => format!("({}(p){} ?? {other})", r.pick(&["same", "same"]), r.pick(&["?.v", "?.d"])),
+            21 => format!("(seek(os, {}){} ?? {other})", r.pick(&["a", "1", "p.v"]), r.pick(&["?.v", "?.d", "?.i?.v", "?.i?.d"])),
+            22 => format!("({} ? {} : {other})", r.pick(&["same(p)", "seek(os, a)", "some(p) !== undefined", "seek(os, 1)?.i"]), r.pick(&["same(p)!.v", "seek(os, a)!.v", "some(p)!", "1"])),
             16 => format!("(os.find(o => {}){} ?? {other})", item(r), r.pick(&["?.d", "?.v", "?.i?.v", "?.i?.d"])),
             17 => format!("Math.max(os.findIndex(o => {}), {other})", item(r)),
             18 => format!("{}(os.find(o => {}){})", r.pick(&["opt", "opt"]), item(r), r.pick(&["?.d", "?.v"])),
@@ -479,6 +483,7 @@ fn missing(r: &mut Rng, name: &str) -> String {
     let the_loop = if r.below(2) == 0 { "let s = 0;\n".into() } else { format!("let s = 0;\n  for (const o of os) {{ {body} }}\n") };
     let look = item(r);
     let (the_loop, value) = match r.below(5) {
+        3 => (format!("const w = {};\n  ", r.pick(&["seek(os, a)", "seek(os, 1)"])), format!("(w ? {} : {value})", r.pick(&["w.v", "w.d ?? 1", "inner(w.i)", "pass(w)", "w.d!"]))),
         0 => (format!("const w = os.find(o => {look});\n  "), format!("(w ? {} : {value})", r.pick(&["w.v", "w.d ?? 1", "inner(w.i)", "pass(w)", "w.d!"]))),
         1 => (format!("for (let i = 0; i < os.length; i++) {{ const o = os[i]; if ({look}) return i; }}\n"), "-1".to_string()),
         _ => (the_loop, value),
@@ -488,7 +493,7 @@ fn missing(r: &mut Rng, name: &str) -> String {
     let claim = match r.below(13) {
         11 if !same => format!("r === os.findIndex(o => {look}) || r > -99"),
         11 | 12 if !same && the_loop.contains("return i;") => format!("r === os.findIndex(o => {look})"),
-        12 if !same && the_loop.contains("w.") => format!("os.some(o => {look}) || r > -99"),
+        12 if !same && the_loop.contains("w = os.find") => format!("os.some(o => {look}) || r > -99"),
         11 | 12 => "r > -999".into(),
         9 => "u !== null || r >= -9".into(),
         10 => "r >= (u?.i?.v ?? 0) || p.i === undefined".into(),
@@ -501,12 +506,27 @@ fn missing(r: &mut Rng, name: &str) -> String {
         6 => "p.t === undefined || r <= 99".into(),
         _ => "r > -9999 && r < 9999".into(),
     };
+    // A result that may be missing.
+    let (ret, value, claim) = match r.below(3) {
+        0 => {
+            let m = r.pick(&["p.d", "b", "some(p)", "undefined", "u?.c", "same(p)?.v", "seek(os, a)?.d", "os.find(o => o.v > 0)?.v", "(p.d ?? b)"]);
+            let value = match r.below(4) {
+                0 => m.to_string(),
+                1 => format!("{} ? {m} : {value}", test(r, 1)),
+                2 => format!("{} ? {value} : undefined", test(r, 1)),
+                _ => format!("{} ? {value} : {m}", test(r, 1)),
+            };
+            let claim = r.pick(&["r !== undefined || b === undefined || a < 9", "r === undefined || r > -9999", "r !== undefined", "p.d === undefined || r !== undefined", "r === undefined || r >= 0", "r === p.d || r !== undefined || p.d !== undefined", "(r ?? 1) !== 0"]);
+            ("int | undefined", value, claim.to_string())
+        }
+        _ => ("int", value, claim),
+    };
     let small = |m: &str| format!("{m} === undefined || ({m} > -9 && {m} < 9)");
     format!(
         "interface I {{ v: int; d?: int }}
 interface Q {{ v: int; d?: int; t?: \"x\" | \"y\"; on?: boolean; i?: I }}
 interface W {{ c: int; i?: I }}
-export function {name}(a: int, p: Q, n: int | null, b: int | undefined, os: Q[], u: W | null): int {{
+export function {name}(a: int, p: Q, n: int | null, b: int | undefined, os: Q[], u: W | null): {ret} {{
   requires(a > -9 && a < 9 && p.v > -9 && p.v < 9 && os.length < 5);
   requires({}, {}, n === null || (n > -9 && n < 9), os.every(o => {}));
   requires(p.i === undefined || (p.i.v > -9 && p.i.v < 9), !u || (u.c > -9 && u.c < 9), !u || !u.i || (u.i.v > -9 && u.i.v < 9), !u || !u.i || u.i.d === undefined || (u.i.d > -9 && u.i.d < 9), os.every(o => !o.i || (o.i.v > -9 && o.i.v < 9)));
@@ -517,6 +537,9 @@ export function {name}(a: int, p: Q, n: int | null, b: int | undefined, os: Q[],
 }}
 function opt(x?: int): int {{ ensures(r => r === (x ?? 1)); return x === undefined ? 1 : x; }}
 function inner(x?: I): int {{ ensures(r => r === (x?.v ?? 2)); if (!x) return 2; return x.v; }}
+function some(x: Q): int | undefined {{ ensures(r => r === x.d); return x.d; }}
+function same(x: Q): I | undefined {{ ensures(r => r === undefined ? x.i === undefined : x.i !== undefined && r.v === x.i.v && r.d === x.i.d); return x.i; }}
+function seek(xs: Q[], a: int): Q | undefined {{ ensures(r => (r !== undefined) === xs.some(x => x.v === a)); ensures(r => r === undefined || (r.v === a && (r.d === undefined || xs.some(x => x.d === r.d)))); return xs.find(x => x.v === a); }}
 function deep(x: W | null): int {{ ensures(r => r === (x?.i?.d ?? 4)); if (x && x.i) return x.i.d ?? 4; return 4; }}
 function pass(x: Q): int {{ ensures(r => x.d === undefined ? r === 0 : r === x.d); if (x.d === undefined) return 0; return x.d; }}\n",
         small("p.d"), small("b"), small("o.d")
@@ -580,10 +603,14 @@ fn missing_values_agree_with_node() {
                 _ => format!("{{ c: {}, i: {} }}", plain("u!.c", None), inner("u!.i", None, "undefined")),
             };
             writeln!(calls, "[{}, {}, {}, {n}, {b}, {os}, {u}],", f.name, args[of("a")], object("p", None)).unwrap();
-            want.push((i, (v[0]).to_string()));
+            want.push((i, match v.as_slice() {
+                [0, _] => "undefined".to_string(),
+                [.., v] => v.to_string(),
+                [] => unreachable!(),
+            }));
         }
     }
-    let got = node("missing", &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => String(f(...x) + 0)).join(\"\\n\"));"));
+    let got = node("missing", &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => {{ const v = f(...x); return v === undefined ? \"undefined\" : String(v + 0); }}).join(\"\\n\"));"));
     assert_eq!(got.len(), want.len());
     let lines: Vec<_> = calls.lines().collect();
     for (k, ((i, want), got)) in want.iter().zip(&got).enumerate() {

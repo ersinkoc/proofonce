@@ -1301,8 +1301,37 @@ fn values(ty: &Type, path: &str, out: &mut Vec<(String, Ty)>) {
                 values(t, &if path.is_empty() { f.clone() } else { format!("{path}.{f}") }, out);
             }
         }
+        Type::Maybe(a, ty) => {
+            out.push((format!("({path} !== {})", a.text()), Ty::Bool));
+            values(ty, &format!("{path}!"), out);
+        }
         // Refused as results, see [`incomplete`].
-        Type::Maybe(..) | Type::List(_) | Type::Unsupported(_) => {}
+        Type::List(_) | Type::Unsupported(_) => {}
+    }
+}
+
+/// What may be missing in a type, by the places of [`values`], from the inside out.
+fn absent_values(ty: &Type, next: &mut usize, out: &mut Vec<Maybe>) {
+    match ty {
+        Type::Plain(_) => *next += 1,
+        Type::Object(fields) => fields.iter().for_each(|f| absent_values(&f.1, next, out)),
+        Type::Maybe(absent, ty) => {
+            let there = *next;
+            *next += 1;
+            absent_values(ty, next, out);
+            let object = matches!(**ty, Type::Object(_));
+            out.push(Maybe { there, values: (there + 1..*next).collect(), object, absent: *absent });
+        }
+        Type::List(_) | Type::Unsupported(_) => {}
+    }
+}
+
+/// Whether nothing in it can be missing.
+fn is_plain(ty: &Type) -> bool {
+    match ty {
+        Type::Maybe(..) => false,
+        Type::Object(all) => all.iter().all(|f| is_plain(&f.1)),
+        _ => true,
     }
 }
 
@@ -1315,7 +1344,7 @@ fn incomplete(ty: &Type) -> Option<String> {
             fields.iter().find_map(|(f, t)| incomplete(t).map(|why| format!("`{f}`: {why}")))
         }
         Type::List(_) => Some("returning lists is not supported yet".into()),
-        Type::Maybe(a, _) => Some(format!("returning `{}` is not supported yet", a.text())),
+        Type::Maybe(_, ty) => incomplete(ty),
         Type::Unsupported(why) => Some(why.clone()),
     }
 }
@@ -1741,6 +1770,11 @@ impl Lower<'_> {
             results: {
                 let mut all = vec![];
                 values(&sig.ret, "", &mut all);
+                all
+            },
+            absent_results: {
+                let mut all = vec![];
+                absent_values(&sig.ret, &mut 0, &mut all);
                 all
             },
             requires,
@@ -2182,7 +2216,12 @@ impl Lower<'_> {
                 Ok(Tree::Fields(fields, written, exact))
             }
             js::Expression::CallExpression(c) if self.gives_object(c).is_some() => {
-                let Some(out) = out else { return err(c.span, NAME_IT) };
+                let Some(out) = out else {
+                    return match self.given(c)? {
+                        Some(b @ Bound::Maybe(..)) => Ok(self.copy(&b, e.span())),
+                        _ => err(c.span, NAME_IT),
+                    };
+                };
                 let (i, args) = self.arguments(c)?;
                 let ty = self.sigs[i].ret.clone();
                 let mut vars = vec![];
@@ -2204,6 +2243,10 @@ impl Lower<'_> {
                 },
             },
             js::Expression::NullLiteral(_) => Ok(Tree::Absent(Absent::Null, e.span())),
+            js::Expression::LogicalExpression(_) | js::Expression::ConditionalExpression(_) => match self.optional(e)? {
+                Some(Optional::Maybe(a, there, Some(value))) => Ok(Tree::Maybe(a, there, Box::new(Tree::One(value)))),
+                _ => self.expr(e).map(Tree::One),
+            },
             _ => self.expr(e).map(Tree::One),
         }
     }
@@ -2392,7 +2435,38 @@ impl Lower<'_> {
     fn gives_object(&self, c: &js::CallExpression) -> Option<usize> {
         let name = callee(c)?;
         let local = self.scopes.iter().any(|s| s.contains_key(name));
-        self.index.get(name).copied().filter(|&i| !local && matches!(self.sigs[i].ret, Type::Object(_)))
+        self.index.get(name).copied().filter(|&i| !local && matches!(self.sigs[i].ret, Type::Object(_) | Type::Maybe(..)))
+    }
+
+    /// What a call gives, if that is an object or may be missing. Every part of it
+    /// is the same call.
+    fn given(&mut self, c: &js::CallExpression) -> Res<Option<Bound>> {
+        let Some(i) = self.gives_object(c) else { return Ok(None) };
+        let (_, args) = self.arguments(c)?;
+        let mut size = 0;
+        args.iter().for_each(|a| a.walk(&mut |_| size += 1));
+        if size > MOST_COPIED {
+            return err(c.span, NAME_IT);
+        }
+        let end = Span::new(c.span.end, c.span.end);
+        let part = |n: usize, ty: Ty| Bound::Value(Rc::new(Expr { kind: Kind::Call(i, args.clone(), n), ty, span: end }));
+        fn build(ty: &Type, next: &mut usize, part: &dyn Fn(usize, Ty) -> Bound) -> Bound {
+            let mut one = |ty| {
+                *next += 1;
+                part(*next - 1, ty)
+            };
+            match ty {
+                Type::Plain(ty) => one(*ty),
+                Type::Object(all) => Bound::Object(all.iter().map(|(n, t)| (n.clone(), build(t, next, part))).collect()),
+                Type::Maybe(a, ty) => {
+                    let there = Box::new(one(Ty::Bool));
+                    Bound::Maybe(*a, there, Box::new(build(ty, next, part)))
+                }
+                Type::List(_) | Type::Unsupported(_) => unreachable!("refused as a result"),
+            }
+        }
+        let sigs = self.sigs;
+        Ok(Some(build(&sigs[i].ret, &mut 0, &part)))
     }
 
     /// `f(x).a.b`: the call, and the path of the field.
@@ -2556,7 +2630,10 @@ impl Lower<'_> {
                 _ => Ok(None),
             },
             js::Expression::Identifier(id) => self.lookup(id.name.as_str(), id.span),
-            js::Expression::CallExpression(c) => self.find(c, None),
+            js::Expression::CallExpression(c) => match self.find(c, None)? {
+                Some(b) => Ok(Some(b)),
+                None => self.given(c),
+            },
             js::Expression::TSNonNullExpression(n) => match self.place(&n.expression)? {
                 Some(b @ Bound::Maybe(..)) => {
                     let of_object = matches!(&b, Bound::Maybe(_, _, value) if matches!(**value, Bound::Object(_)));
@@ -2636,6 +2713,19 @@ impl Lower<'_> {
 
     /// What `e` is, if that may be missing.
     fn optional(&mut self, e: &js::Expression) -> Res<Option<Optional>> {
+        let found = self.any_optional(e)?;
+        if let Some(Optional::Maybe(_, there, value)) = &found {
+            // Both parts have a copy of what they depend on.
+            let mut size = 0;
+            [Some(there), value.as_ref()].into_iter().flatten().for_each(|e| e.walk(&mut |_| size += 1));
+            if size > MOST_COPIED {
+                return err(e.span(), "this is too long; put a part of it into a `const` first");
+            }
+        }
+        Ok(found)
+    }
+
+    fn any_optional(&mut self, e: &js::Expression) -> Res<Option<Optional>> {
         let e = e.without_parentheses();
         match e {
             js::Expression::NullLiteral(_) => return Ok(Some(Optional::Absent(Absent::Null))),
@@ -2644,6 +2734,40 @@ impl Lower<'_> {
             }
             js::Expression::ChainExpression(_) => {}
             js::Expression::CallExpression(c) => return self.optional_call(c),
+            js::Expression::ConditionalExpression(c) => {
+                let sides = (self.optional(&c.consequent)?, self.optional(&c.alternate)?);
+                let end = Span::new(c.span.end, c.span.end);
+                let known = |b| Expr { kind: Kind::Bool(b), ty: Ty::Bool, span: end };
+                let side = |lower: &mut Self, o: Option<Optional>, e: &js::Expression| {
+                    Ok(match o {
+                        Some(Optional::Maybe(a, there, Some(value))) => Some((Some(a), there, Some(value))),
+                        Some(Optional::Maybe(_, _, None)) => None,
+                        Some(Optional::Absent(a)) => Some((Some(a), known(false), None)),
+                        None => Some((None, known(true), Some(lower.expr(e)?))),
+                    })
+                };
+                // Without anything that may be missing, it is like any other value.
+                if sides.0.is_none() && sides.1.is_none() {
+                    return Ok(None);
+                }
+                let (x, y) = (side(self, sides.0, &c.consequent)?, side(self, sides.1, &c.alternate)?);
+                let (Some((a, x, v)), Some((b, y, w))) = (x, y) else { return Ok(None) };
+                let absent = match (a, b) {
+                    (Some(a), Some(b)) if a != b => return err(e.span(), types::BOTH),
+                    (a, b) => a.or(b).expect("one of them may be missing"),
+                };
+                let Some(ty) = v.as_ref().or(w.as_ref()).map(|e| e.ty) else { return Ok(None) };
+                let other = || {
+                    let mut out = vec![];
+                    anything(&Type::Plain(ty), end, &mut out);
+                    out.pop().expect("one value")
+                };
+                let (v, w) = (v.unwrap_or_else(other), w.unwrap_or_else(other));
+                let Some(ty) = v.ty.or(w.ty) else { return self.want(&w, v.ty).map(|()| None) };
+                let test = Box::new(self.test(&c.test)?);
+                let choose = |a, b, ty| Expr { kind: Kind::Ite(test.clone(), Box::new(a), Box::new(b)), ty, span: end };
+                return Ok(Some(Optional::Maybe(absent, choose(x, y, Ty::Bool), Some(choose(v, w, ty)))));
+            }
             // `a ?? b` is missing if both are.
             js::Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
                 let Some(Optional::Maybe(_, x, Some(v))) = self.optional(&l.left)? else { return Ok(None) };
@@ -2662,7 +2786,10 @@ impl Lower<'_> {
     }
 
     fn optional_call(&mut self, c: &js::CallExpression) -> Res<Option<Optional>> {
-        let b = self.find(c, None)?;
+        let b = match self.find(c, None)? {
+            Some(b) => Some(b),
+            None => self.given(c)?,
+        };
         Ok(self.optional_bound(b, c.span))
     }
 
@@ -2797,6 +2924,12 @@ impl Lower<'_> {
             js::Statement::BlockStatement(_) => out.push(Stmt::Block(self.block(s)?)),
             js::Statement::ReturnStatement(r) => match &r.argument {
                 Some(e) => self.give_back(e, out)?,
+                None if matches!(self.sigs[self.own].ret, Type::Maybe(Absent::Undefined, _)) => {
+                    let sigs = self.sigs;
+                    let mut values = vec![];
+                    self.fit(&sigs[self.own].ret, Tree::Absent(Absent::Undefined, r.span), "", r.span, &mut values)?;
+                    out.push(Stmt::Return(values, r.span));
+                }
                 None => return err(r.span, "`return` needs a value"),
             },
             js::Statement::ThrowStatement(t) => out.push(Stmt::Throw(t.span)),
@@ -3477,7 +3610,9 @@ impl Lower<'_> {
                 }
                 int(Kind::Int(n.value as i64))
             }
-            js::Expression::StaticMemberExpression(_) if self.field_of_call(e).is_some() => {
+            js::Expression::StaticMemberExpression(_)
+                if self.field_of_call(e).is_some_and(|(c, _)| self.gives_object(c).is_some_and(|i| is_plain(&self.sigs[i].ret))) =>
+            {
                 let (c, path) = self.field_of_call(e).expect("just seen");
                 let (i, args) = self.arguments(c)?;
                 let mut all = vec![];
@@ -3853,7 +3988,10 @@ impl Lower<'_> {
                 let (i, args) = self.arguments(c)?;
                 match self.sigs[i].ret {
                     Type::Plain(ty) => Ok(Expr { kind: Kind::Call(i, args, 0), ty, span: c.span }),
-                    _ => err(c.span, NAME_IT),
+                    _ => match self.optional_call(c)? {
+                        Some(Optional::Maybe(_, there, Some(value))) => Ok(needs(there, value, c.span)),
+                        _ => err(c.span, NAME_IT),
+                    },
                 }
             }
         }
@@ -3985,6 +4123,8 @@ const SLICE: &str = "only `list.slice(0, n)`, followed by `every`, `some`, `find
 const LIST: &str = "a list can only be used with `every`, `some`, `find`, `findIndex`, `indexOf`, `includes`, `reduce`, `filter(...).length` and `length` here, or passed on to a contracted function";
 const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.includes(x)`, `LIST.length` or `LIST[0]`";
 const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods, and `eval` not at all";
+/// Longer expressions are not copied into each part of a value that may be missing.
+const MOST_COPIED: usize = 2000;
 const NAME_IT: &str = "this gives an object; put it into a `const` first, or use one of its fields";
 
 fn unknown(path: &str) -> String {

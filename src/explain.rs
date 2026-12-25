@@ -55,9 +55,10 @@ pub fn trivial(prog: &Program, f: &Func, r: &Report) -> Vec<String> {
     };
     let result = |all: &Vec<Trivial>| match f.plain_result() {
         Some(_) => one(&all[0]),
-        None => written(&Shown::Object(gather(
-            f.results.iter().zip(all).map(|((name, _), t)| (name.clone(), Shown::Source(one(t)))),
-        ))),
+        None => {
+            let there = |n: usize| Some(!matches!(all[n], Trivial::Bool(false)) as interp::Value);
+            written(&whole(f, all.iter().map(|t| Shown::Source(one(t))), &there))
+        }
     };
     r.trivial.iter().map(|all| format!("return {}", result(all))).collect()
 }
@@ -103,10 +104,19 @@ pub fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<
     let values = interp::run(&p, index, args, interp::PATIENT).ok()?;
     Some(match f.plain_result() {
         Some(ty) => shown(prog, ty, values[0]),
-        None => Shown::Object(gather(
-            f.results.iter().zip(values).map(|((name, ty), x)| (name.clone(), shown(prog, *ty, x))),
-        )),
+        None => {
+            let all: Vec<_> = f.results.iter().zip(&values).map(|((_, ty), x)| shown(prog, *ty, *x)).collect();
+            whole(f, all.into_iter(), &|n| Some(values[n]))
+        }
     })
+}
+
+/// A result that consists of these values.
+fn whole(f: &Func, all: impl Iterator<Item = Shown>, get: &dyn Fn(usize) -> Option<interp::Value>) -> Shown {
+    let named = f.results.iter().zip(all).enumerate();
+    let mut out = gather(named.filter_map(|(n, ((name, _), x))| present(&f.absent_results, n, name, x, get)));
+    // Without a name it is all of it, and not a field.
+    if out.first().is_some_and(|x| x.0.is_empty()) { out.remove(0).1 } else { Shown::Object(out) }
 }
 
 /// A value as it is shown: fields are gathered into their object again.
@@ -166,7 +176,7 @@ pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(S
         let p = f.params[i];
         let Some(l) = f.lists.iter().find(|l| l.length == p || l.columns.contains(&p)) else {
             let get = |v: VarId| Some(args[of(v)]);
-            out.extend(present(f, p, &f.shown[i], shown(prog, f.vars[p].ty, args[i]), &get));
+            out.extend(present(&f.maybes, p, &f.shown[i], shown(prog, f.vars[p].ty, args[i]), &get));
             continue;
         };
         let name = f.shown[of(l.length)].trim_end_matches(".length").to_string();
@@ -185,7 +195,7 @@ pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(S
                 // `items[].price` or `items[]`
                 let (_, field) = f.shown[i].rsplit_once("[].").or_else(|| f.shown[i].rsplit_once("[]")).expect("the name of a column");
                 let x = shown(prog, item.ty(), interp::item(args[i], n));
-                present(f, f.params[i], field, x, &|v| Some(interp::item(args[of(v)], n)))
+                present(&f.maybes, f.params[i], field, x, &|v| Some(interp::item(args[of(v)], n)))
             }));
             match fields.as_slice() {
                 [(name, _)] if name.is_empty() => fields.remove(0).1,
@@ -205,23 +215,23 @@ pub fn state(prog: &Program, f: &Func, vars: &[(VarId, interp::Value)]) -> Vec<(
     // Names that start with a space are not in the source.
     let known = |v: VarId| vars.iter().find(|x| x.0 == v).map(|x| x.1);
     let named = vars.iter().filter(|v| !f.vars[v.0].name.trim_start_matches('(').starts_with(' '));
-    gather(named.filter_map(|&(v, x)| present(f, v, &f.vars[v].name, shown(prog, f.vars[v].ty, x), &known)))
+    gather(named.filter_map(|&(v, x)| present(&f.maybes, v, &f.vars[v].name, shown(prog, f.vars[v].ty, x), &known)))
 }
 
 /// How to show a variable, called `name`, if something may be missing. `get` gives
 /// the values of others.
 fn present(
-    f: &Func,
+    maybes: &[Maybe],
     v: VarId,
     name: &str,
     x: Shown,
     get: &dyn Fn(VarId) -> Option<interp::Value>,
 ) -> Option<(String, Shown)> {
     let missing = |m: &Maybe| get(m.there) == Some(0);
-    if f.maybes.iter().any(|m| m.values.contains(&v) && missing(m)) {
+    if maybes.iter().any(|m| m.values.contains(&v) && missing(m)) {
         return None;
     }
-    match f.maybes.iter().find(|m| m.there == v) {
+    match maybes.iter().find(|m| m.there == v) {
         None => Some((name.replace('!', ""), x)),
         Some(m) => {
             let path = Maybe::path(name).replace('!', "");

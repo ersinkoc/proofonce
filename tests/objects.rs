@@ -256,7 +256,7 @@ fn imported_types_are_not_taken_for_others() {
     proved(f);
     refused(&format!("import type {{ Readonly }} from \"./types.ts\";\n{f}"), "generic types");
     let g = "function f(o: O): int { ensures(r => r === o.a); return o.a; }";
-    refused(&format!("import {{ type P as O }} from \"./types.ts\";\n{g}"), "`O`: types from other files cannot be looked up here");
+    refused(&format!("import {{ type P as O }} from \"./types.ts\";\n{g}"), "`O`: other files cannot be looked up here");
     refused(&format!("import O from \"./types.ts\";\ninterface O {{ a: int }}\n{g}"), "declared more than once");
 }
 

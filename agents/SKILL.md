@@ -105,10 +105,10 @@ export function sumTo(n: int): int {
 - `switch`, if every `case` with statements ends with `break`, `return`, `throw` or `continue`, and `default` comes last
 - `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `break` and `continue` without labels, `return`, `throw` (which must be unreachable)
 - `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
-- Top-level `const` with a whole number, a boolean or a text, such as `24 * 60`, in the same file
+- Top-level `const` with a whole number, a boolean or a text, such as `24 * 60`, in the same file or imported by name
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`; default values of parameters that are constants
-- Calls to contracted functions in the same file
+- Calls to contracted functions, in the same file or imported by name from another file of the project; those are proved as well and listed under `called_in_other_files`
 
-Not supported: `number`, fractions, other uses of strings, arrays, changing objects, types from packages, functions and constants from other files, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
+Not supported: `number`, fractions, other uses of strings, arrays, changing objects, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

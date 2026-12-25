@@ -232,7 +232,7 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
         let index = |name: &String| prog.funcs.iter().position(|f| f.name == *name).expect("is open");
         let next = open
             .iter()
-            .position(|n| !prog.funcs[index(n)].callees().iter().any(|&c| open.contains(&prog.funcs[c].name)))
+            .position(|n| !prog.funcs[index(n)].callees().iter().any(|&c| c < prog.own && open.contains(&prog.funcs[c].name)))
             .expect("recursion was rejected");
         let name = open.remove(next);
         let i = index(&name);

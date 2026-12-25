@@ -147,10 +147,13 @@ const NOT_PLAIN: &str = "is not a plain object type";
 const FORM: &str = "is imported in a way that is not supported yet; use `import type { Name } from`";
 
 /// The types of one file.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Module {
     /// As it is reached from the file that is verified.
-    path: PathBuf,
+    pub(crate) path: PathBuf,
+    pub(crate) text: Rc<str>,
+    /// Functions and variables at the top of the file, and whether it is a function.
+    pub(crate) values: HashMap<String, bool>,
     declared: HashMap<String, Vec<Declared>>,
     /// Exported names: the file they come from, if another, and the name there.
     exports: HashMap<String, (Option<String>, String)>,
@@ -159,8 +162,15 @@ pub(crate) struct Module {
 }
 
 impl Module {
-    pub(crate) fn new(program: &js::Program, path: PathBuf) -> Module {
-        let mut m = Module { path, ..Module::default() };
+    pub(crate) fn new(program: &js::Program, path: PathBuf, text: &str) -> Module {
+        let mut m = Module {
+            path,
+            text: text.into(),
+            values: HashMap::new(),
+            declared: HashMap::new(),
+            exports: HashMap::new(),
+            stars: vec![],
+        };
         for s in &program.body {
             match s {
                 js::Statement::ImportDeclaration(d) => {
@@ -177,6 +187,9 @@ impl Module {
                 }
                 js::Statement::ExportNamedDeclaration(d) => {
                     if let Some(name) = d.declaration.as_ref().and_then(|d| m.declaration(d)) {
+                        m.exports.insert(name.clone(), (None, name));
+                    }
+                    for name in d.declaration.as_ref().map(|d| m.value(d)).unwrap_or_default() {
                         m.exports.insert(name.clone(), (None, name));
                     }
                     let from = d.source.as_ref().map(|s| s.value.to_string());
@@ -199,6 +212,7 @@ impl Module {
                 s => {
                     if let Some(d) = s.as_declaration() {
                         m.declaration(d);
+                        m.value(d);
                     }
                 }
             }
@@ -208,6 +222,26 @@ impl Module {
 
     fn declare(&mut self, id: &js::BindingIdentifier, d: Declared) {
         self.declared.entry(id.name.to_string()).or_default().push(d);
+    }
+
+    /// Notes functions and variables, and returns their names.
+    fn value(&mut self, d: &js::Declaration) -> Vec<String> {
+        let found: Vec<(String, bool)> = match d {
+            js::Declaration::FunctionDeclaration(f) => {
+                f.id.iter().map(|id| (id.name.to_string(), true)).collect()
+            }
+            js::Declaration::VariableDeclaration(v) => v
+                .declarations
+                .iter()
+                .flat_map(|d| {
+                    let function = matches!(d.init, Some(js::Expression::ArrowFunctionExpression(_)));
+                    d.id.get_binding_identifiers().into_iter().map(move |id| (id.name.to_string(), function))
+                })
+                .collect(),
+            _ => vec![],
+        };
+        self.values.extend(found.iter().cloned());
+        found.into_iter().map(|f| f.0).collect()
     }
 
     /// Returns the name if this declares a type.
@@ -317,10 +351,10 @@ impl Files {
         out
     }
 
-    fn load(&self, path: &Path, main: &Rc<Module>) -> Result<Rc<Module>, String> {
+    fn load(&self, path: &Path, root: &Rc<Module>) -> Result<Rc<Module>, String> {
         let place = self.0.as_ref().expect("a file was found");
         if real(path) == real(&place.main) {
-            return Ok(main.clone());
+            return Ok(root.clone());
         }
         if let Some(m) = place.seen.borrow().modules.get(path) {
             return m.clone();
@@ -335,7 +369,7 @@ impl Files {
             if ret.panicked || !ret.errors.is_empty() {
                 return Err(format!("{} has a syntax error", shown(path)));
             }
-            Ok(Rc::new(Module::new(&ret.program, path.to_path_buf())))
+            Ok(Rc::new(Module::new(&ret.program, path.to_path_buf(), &text)))
         });
         place.seen.borrow_mut().modules.insert(path.to_path_buf(), module.clone());
         module
@@ -344,7 +378,7 @@ impl Files {
     /// The file that `tsc` reads for this import.
     fn find(&self, by: &Path, from: &str) -> Result<PathBuf, String> {
         let Some(place) = &self.0 else {
-            return Err("types from other files cannot be looked up here".into());
+            return Err("other files cannot be looked up here".into());
         };
         let key = (by.to_path_buf(), from.to_string());
         if let Some(found) = place.seen.borrow().found.get(&key) {
@@ -462,22 +496,40 @@ impl Lost {
     }
 }
 
-/// Looks up the types that the verified file uses.
+/// Every text that is mentioned, shared by all files that are looked at together.
+pub(crate) type Texts = Rc<RefCell<Vec<Rc<str>>>>;
+
+/// Looks up the types that a file with contracts uses.
 pub(crate) struct Types {
     files: Files,
+    /// The file that is verified.
+    root: Rc<Module>,
+    /// The file whose types these are: the same one, or one that it imports from.
     main: Rc<Module>,
-    /// Whether the verified file imports `int` from the library.
+    /// Whether that file imports `int` from the library.
     int: bool,
-    texts: RefCell<Vec<Rc<str>>>,
+    texts: Texts,
 }
 
 /// Names being resolved, to notice types that contain themselves.
 type Open = Vec<(*const Module, String)>;
 
 impl Types {
-    pub(crate) fn new(program: &js::Program, files: &Files, int: bool, texts: &[Rc<str>]) -> Types {
-        let texts = RefCell::new(texts.to_vec());
-        Types { files: files.clone(), main: Rc::new(Module::new(program, files.main())), int, texts }
+    pub(crate) fn new(files: &Files, root: &Rc<Module>, main: &Rc<Module>, int: bool, texts: &Texts) -> Types {
+        Types { files: files.clone(), root: root.clone(), main: main.clone(), int, texts: texts.clone() }
+    }
+
+    /// Where the value `name` that is imported from `from` is declared.
+    pub(crate) fn value(&self, from: &str, name: &str) -> Result<(Rc<Module>, String), String> {
+        match self.find(&self.main, from, name, &mut vec![]).map_err(Lost::why)? {
+            Origin::Declared(m, name) => Ok((m, name)),
+            Origin::Library(..) => Err("it is not a function or a constant".into()),
+        }
+    }
+
+    /// Whether the file imports the real library with this path.
+    pub(crate) fn library(&self, from: &str) -> Result<(), String> {
+        self.files.library(&self.main.path, from)
     }
 
     /// The place of a text among those of the program; `None` if there are too many.
@@ -492,10 +544,6 @@ impl Types {
             return None;
         }
         Some(texts.len() - 1)
-    }
-
-    pub(crate) fn texts(&self) -> Vec<Rc<str>> {
-        self.texts.borrow().clone()
     }
 
     pub(crate) fn resolve(&self, t: &js::TSType) -> Type {
@@ -595,10 +643,10 @@ impl Types {
             };
         }
         if !front::is_relative(from) {
-            return Err(Lost::Other(format!("types from packages or path aliases, such as `{from}`, are not supported yet")));
+            return Err(Lost::Other(format!("imports from packages or path aliases, such as `{from}`, are not supported yet")));
         }
         let path = self.files.find(&by.path, from).map_err(Lost::Other)?;
-        let m = self.files.load(&path, &self.main).map_err(Lost::Other)?;
+        let m = self.files.load(&path, &self.root).map_err(Lost::Other)?;
         let missing = || Lost::Missing(format!("{} does not export `{name}`", m.name()));
         if name == "default" {
             return Err(Lost::Other("default exports are not supported yet".into()));

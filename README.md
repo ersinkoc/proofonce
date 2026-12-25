@@ -232,9 +232,21 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - `+ - * %`, comparisons, `&& || !`, `?:`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`
 - Default values of parameters that are constants, such as `size: int = 20`
-- Calls to other contracted functions in the same file
+- [Calls](#calls) to other contracted functions, also in other files
 
-Not yet: `for...of`, arrays, changing objects, other uses of strings, fractions, recursion, and calls across files.
+Not yet: `for...of`, arrays, changing objects, other uses of strings, fractions, and recursion.
+
+### Calls
+
+A call is proved with the contract of the function, never with its body. The function can be in another file of the project:
+
+```ts
+import { split } from "./tax.ts";
+```
+
+- What is called is proved as well, even if its file is not named on the command line. So `proofonce src/cart.ts` only succeeds if `split` keeps its promises too. For the reasons of a failure, and for `--fix`, name its file.
+- Re-exports and `import { split as cut }` are followed.
+- Not yet: functions from packages, path aliases, default exports, `import * as tax`, and two files that call each other's functions.
 
 ### Constants
 
@@ -252,7 +264,8 @@ export function fullDays(seconds: int): int {
 - A top-level `const` can be used if its value is a text, a boolean or a whole number, written with literals, `+`, `-`, `*` and constants above it. Contracts can use it too.
 - The value is part of the proof: when it changes, the functions that use it are proved again.
 - `add` writes the value into the contracts it makes, not the name.
-- Not yet: constants from other files, `enum`, and fields of constant objects.
+- Constants of other files work too: `import { DAY } from "./time"`.
+- Not yet: `enum`, and fields of constant objects.
 
 ### Texts and `switch`
 
@@ -327,7 +340,7 @@ export function split(gross: int, percent: int): Split {
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
 - **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
-- **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths`, `rootDirs` and `moduleSuffixes` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere. Types in other files are found the way `tsc` finds them without such settings.
+- **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths`, `rootDirs` and `moduleSuffixes` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere. Types, functions and constants in other files are found the way `tsc` finds them without such settings.
 - **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.
 
 Proofs replace unit tests of pure logic. They do not replace tests of databases, networks or user interfaces.

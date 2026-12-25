@@ -15,6 +15,7 @@ pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
         Fail::Round => "`Math.round(a / b)` can be off by one if `a` is beyond ±2^52".to_string(),
         Fail::CallRequires(c, n) => {
             let c = &prog.funcs[c];
+            let src = c.source.as_ref().map_or(src, |s| &s.text);
             format!("`{}` requires `{}`, which may not hold", c.name, text(src, c.requires[n].span))
         }
         Fail::Ensures(n) => {

@@ -301,7 +301,7 @@ fn check_source(
     if !opt.json {
         println!("{path}");
     }
-    if prog.funcs.is_empty() {
+    if prog.own == 0 {
         if opt.json {
             out["functions"] = json!([]);
             out["not_checked"] = json!(prog.skipped);
@@ -313,7 +313,7 @@ fn check_source(
     let mut functions = vec![];
     let mut failed = vec![];
     let mut weak = vec![];
-    for i in 0..prog.funcs.len() {
+    for i in 0..prog.own {
         let report = verify(&prog, i, smt);
         let seen_failing = report.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_)));
         let look = opt.repair && !report.ok() && report.feasible != Some(false);
@@ -394,8 +394,29 @@ fn check_source(
             }
         }
     }
+    // Functions of other files are part of the proof, whether or not the files are
+    // named. They are only looked at: fixing them is for a run on their own file.
+    let mut others: Vec<usize> = (0..prog.own).flat_map(|i| reachable(&prog, i)).filter(|&c| c >= prog.own).collect();
+    others.sort_unstable();
+    others.dedup();
+    let mut imported = vec![];
+    for i in others {
+        let ok = verify(&prog, i, smt).ok();
+        if !ok {
+            failed.push(i);
+        }
+        let f = &prog.funcs[i];
+        let from = f.source.as_ref().map_or("", |s| s.path.as_str());
+        if opt.json {
+            imported.push(json!({ "name": f.name, "path": from, "status": if ok { "proved" } else { "not_proved" } }));
+        } else if ok {
+            println!("  ✓ {} in {from}: proved as well, because it is called", f.name);
+        } else {
+            println!("  ✗ {} in {from}: not proved, but called here; check that file for the reason", f.name);
+        }
+    }
     // A caller's proof rests on its callees' contracts.
-    for (i, f) in prog.funcs.iter().enumerate() {
+    for (i, f) in prog.funcs.iter().enumerate().take(prog.own) {
         let on: Vec<_> = reachable(&prog, i)
             .into_iter()
             .filter(|c| failed.contains(c))
@@ -411,6 +432,7 @@ fn check_source(
     }
     if opt.json {
         out["functions"] = json!(functions);
+        out["called_in_other_files"] = json!(imported);
         out["not_checked"] = json!(prog.skipped);
     } else if !prog.skipped.is_empty() {
         println!("  - no contract, not checked: {}", prog.skipped.join(", "));

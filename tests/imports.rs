@@ -558,3 +558,140 @@ export function twice(n: number): number { return Math.max(n, n + n); }
         assert!(read(&dir, "src/clamp.ts").contains("clamp01(value: int): int {"), "{using}");
     }
 }
+
+const TAX: &str = "import { type int, requires, ensures, idiv } from \"./proofonce.ts\";
+import { FULL } from \"./base.ts\";
+export const LIMIT = FULL * 10_000;
+export interface Split { net: int; tax: int }
+export type Kind = \"food\" | \"book\";
+export function split(gross: int, rate: int = 7, kind: Kind = \"book\"): Split {
+  requires(gross >= 0 && gross <= LIMIT && rate >= 0 && rate <= FULL);
+  ensures(r => r.net + r.tax === gross && r.tax >= 0);
+  ensures(r => kind !== \"food\" || r.tax === 0);
+  const tax = kind === \"food\" ? 0 : part(gross, rate);
+  return { net: gross - tax, tax };
+}
+function part(gross: int, rate: int): int {
+  requires(gross >= 0 && gross <= LIMIT && rate >= 0 && rate <= FULL);
+  ensures(r => r >= 0 && r <= gross);
+  return idiv(gross * rate, FULL);
+}
+export function free(a: int): int { return a; }
+export const wrapped = [split][0];
+";
+
+fn shop(name: &str, more: &[(&str, &str)]) -> PathBuf {
+    let base = "export const FULL = 100; export let CHANGES = 5; export const HALF = 0.5;";
+    let index = "export { split as divide, LIMIT, Split } from \"./tax\"; export * from \"./base\";";
+    let mut files = vec![("tax.ts", TAX), ("base.ts", base), ("index.ts", index)];
+    files.retain(|f| !more.iter().any(|m| m.0 == f.0));
+    files.extend(more);
+    project(name, &files)
+}
+
+fn why(r: Result<proofonce::ast::Program, Vec<Diag>>) -> String {
+    r.expect_err("it is accepted").iter().map(|d| d.msg.clone()).collect::<Vec<_>>().join("; ")
+}
+
+#[test]
+fn functions_of_other_files_can_be_called() {
+    let dir = shop("calls", &[]);
+    for (code, own) in [
+        ("import { split } from \"./tax.ts\"; function f(a: int): int { requires(a >= 0 && a <= 100); ensures(r => r === a); const s = split(a); return s.net + s.tax; }", 1),
+        ("import { split as cut, LIMIT } from \"./tax\"; function f(a: int): int { requires(a >= 0 && a <= LIMIT); ensures(r => r <= 1_000_000); return cut(a, 5, \"food\").net; }", 1),
+        ("import { divide, FULL } from \".\"; const TWICE = FULL * 2; function f(a: int): int { requires(a >= 0 && a <= TWICE); ensures(r => r >= 0); return divide(a, FULL).tax; }", 1),
+        // Its own functions come first, whatever they have in common.
+        ("import { split } from \"./tax.ts\"; function part(a: int): int { requires(a === 1); ensures(r => r === 1); return a; } function f(a: int): int { requires(a === 1); ensures(r => r === 1); const s = split(part(a)); return s.net + s.tax; }", 2),
+    ] {
+        let p = parse(&dir, code).unwrap_or_else(|d| panic!("{d:?}\n{code}"));
+        assert_eq!(p.own, own);
+        assert_eq!(p.funcs.len(), own + 2);
+        for i in 0..p.funcs.len() {
+            let r = verify(&p, i, &mut Smt::new(None));
+            assert!(r.ok(), "{} {r:?}\n{code}", p.funcs[i].name);
+            assert_eq!(p.funcs[i].source.is_some(), i >= own);
+        }
+    }
+    // The caller has to meet the condition over there.
+    let p = parse(&dir, "import { split } from \"./tax.ts\"; function f(a: int): int { ensures(r => true); return split(a).net; }").unwrap();
+    assert!(!verify(&p, 0, &mut Smt::new(None)).ok());
+
+    for (import, call, reason) in [
+        ("import { free } from \"./tax\";", "free(a)", "has no contract in"),
+        ("import { wrapped } from \"./tax\";", "wrapped(a).net", "not a contracted function"),
+        ("import { none } from \"./tax\";", "none(a)", "does not export `none`"),
+        ("import { part } from \"./tax\";", "part(a, 1)", "does not export `part`"),
+        ("import { Split } from \"./tax\";", "Split(a)", "not a function or a constant"),
+        ("import { split } from \"shop\";", "split(a).net", "imports from packages"),
+        ("import { split } from \"./gone\";", "split(a).net", "was not found"),
+        ("import split from \"./tax\";", "split(a).net", "not a contracted function"),
+        ("import * as tax from \"./tax\";", "tax.split(a).net", "outside the verified subset"),
+        ("import { CHANGES } from \"./base\";", "CHANGES", "if it is a `const`"),
+        ("import { HALF } from \"./base\";", "HALF", "if it is a `const`"),
+        ("import { split } from \"./tax\";", "split(a, 1, \"toy\").net", "a text that is not allowed"),
+    ] {
+        let code = format!("{import} function f(a: int): int {{ requires(a === 1); return {call}; }}");
+        let got = why(parse(&dir, &code));
+        assert!(got.contains(reason), "{code}\n{got}");
+    }
+    // A local name hides what is imported, which then does not matter.
+    parse(&dir, "import { gone } from \"./gone\"; function f(gone: int): int { ensures(r => r === gone); return gone; }").unwrap();
+}
+
+#[test]
+fn problems_in_other_files_are_not_overlooked() {
+    let main = "import { split } from \"./tax.ts\"; export function f(a: int): int { requires(a === 1); ensures(r => r <= 1); return split(a).net; }";
+    for (name, tax, reason) in [
+        ("unsupported", TAX.replace("gross - tax, tax", "gross - tax / 1, tax"), "tax.ts:11: `/` may give"),
+        ("syntax", TAX.replace("return a;", "return a"), ""),
+        ("broken_syntax", TAX.replace("return a;", "return a +;"), "syntax error"),
+        ("fake", TAX.replace("./proofonce.ts", "./fake/proofonce.ts"), "differs from the runtime"),
+        ("back", TAX.replace("export const wrapped = [split][0];", "import { f } from \"./main\"; export function g(a: int): int { requires(a === 1); return f(a); }"), "which is not supported yet"),
+        ("itself", TAX.replace("return idiv(gross * rate, FULL);", "return split(gross, rate).tax;"), "recursion"),
+    ] {
+        let dir = shop(name, &[("tax.ts", &tax), ("fake/proofonce.ts", "export type int = number; export const idiv = (a: int, b: int) => 0; export function requires() {} export function ensures() {}"), ("main.ts", &format!("{HEAD}{}", main))]);
+        match parse(&dir, main) {
+            Ok(_) => assert_eq!(reason, "", "{name} is accepted"),
+            Err(d) => assert!(!reason.is_empty() && d[0].msg.contains(reason), "{name}: {d:?}"),
+        }
+    }
+    // Constants that need each other have no value when they are read.
+    let dir = shop("circle", &[("one.ts", "import { B } from \"./two\"; export const A = B + 1;"), ("two.ts", "import { A } from \"./one\"; export const B = A + 1;")]);
+    assert!(why(parse(&dir, "import { A } from \"./one\"; function f(a: int): int { requires(a > 0); return A; }")).contains("if it is a `const`"));
+}
+
+/// The command must not call something proved that rests on a wrong function.
+#[test]
+fn called_functions_are_proved_too() {
+    let main = format!("{HEAD}import {{ split }} from \"./tax.ts\";\nexport function f(a: int): int {{\n  requires(a >= 0 && a <= 100);\n  ensures(r => r === a);\n  const s = split(a);\n  return s.net + s.tax;\n}}\n");
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_proofonce")).current_dir(dir).args(args).args(["--no-cache"]).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let dir = shop("proved_too", &[("main.ts", &main)]);
+    let (code, text) = run(&dir, &["main.ts"]);
+    assert!(code == Some(0) && text.contains("✓ split in tax.ts") && text.contains("✓ part in tax.ts"), "{text}");
+
+    let wrong = TAX.replace("net: gross - tax, tax", "net: gross, tax");
+    let dir = shop("proved_not", &[("main.ts", &main), ("tax.ts", &wrong)]);
+    let (code, text) = run(&dir, &["--fix", "main.ts"]);
+    assert!(code == Some(1) && text.contains("✗ split in tax.ts") && text.contains("f only holds once `split` does"), "{text}");
+    assert_eq!(read(&dir, "tax.ts"), wrong);
+    let (code, text) = run(&dir, &["--json", "main.ts"]);
+    let all: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((code, &all["files"][0]["status"]), (Some(1), &json!("not_proved")));
+    let called = &all["files"][0]["called_in_other_files"];
+    assert!(called.as_array().unwrap().contains(&json!({ "name": "split", "path": "tax.ts", "status": "not_proved" })), "{called}");
+    assert_eq!(all["files"][0]["functions"][0]["only_holds_once_proved"], json!(["split"]));
+
+    // The condition that is broken is shown as it is written over there.
+    let dir = shop("condition", &[("main.ts", &main.replace("a >= 0 && ", ""))]);
+    assert!(run(&dir, &["main.ts", "--no-repair"]).1.contains("`split` requires `gross >= 0 && gross <= LIMIT"), "wrong text");
+
+    // `add` takes the condition from the other file.
+    let bare = "import { type int } from \"./proofonce.ts\";\nimport { split } from \"./tax.ts\";\nexport function f(a: int): int {\n  return split(a, 5).net;\n}\n";
+    let dir = shop("add_calls", &[("main.ts", bare)]);
+    let (code, text) = run(&dir, &["add", "main.ts"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(read(&dir, "main.ts").contains("requires(a >= 0"), "{}", read(&dir, "main.ts"));
+}

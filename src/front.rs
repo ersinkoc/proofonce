@@ -3,7 +3,7 @@
 
 use crate::ast::*;
 use crate::fractions::{CONSTANTS, Facts, Traces};
-use crate::types::{self, Files, Type, Types};
+use crate::types::{self, Files, Module, Texts, Type, Types};
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
 use oxc_ast_visit::{Visit, walk};
@@ -14,7 +14,7 @@ use oxc_syntax::operator::{
     AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 #[derive(Clone, Debug)]
@@ -72,7 +72,182 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
             })
             .collect());
     }
-    lower_program(&ret.program, files, texts)
+    let root = Rc::new(Module::new(&ret.program, files.main(), src));
+    let mut link = Link {
+        files,
+        texts: Rc::new(texts.to_vec().into()),
+        root: root.clone(),
+        funcs: vec![],
+        sigs: vec![],
+        open: vec![types::real(&files.main())],
+        units: HashMap::new(),
+        constants: HashMap::new(),
+    };
+    let unit = lower_program(&ret.program, &root, &mut link)?;
+    let out = Program {
+        funcs: link.funcs.into_iter().map(|f| f.expect("every function was translated")).collect(),
+        own: unit.index.len(),
+        texts: link.texts.borrow().clone(),
+        skipped: unit.skipped,
+        runtime: unit.runtime,
+        import: unit.import,
+        files: files.clone(),
+    };
+    let mut diags = vec![];
+    reject_recursion(&out, &mut diags);
+    if diags.is_empty() { Ok(out) } else { Err(diags) }
+}
+
+/// What all files with functions that are used together have in common.
+struct Link<'f> {
+    files: &'f Files,
+    texts: Texts,
+    root: Rc<Module>,
+    /// The functions of all files; `None` while their file is being translated.
+    funcs: Vec<Option<Func>>,
+    sigs: Vec<Sig>,
+    /// Files being translated, to notice those that need each other.
+    open: Vec<PathBuf>,
+    units: HashMap<PathBuf, Result<Rc<Unit>, String>>,
+    constants: HashMap<PathBuf, Rc<Constants>>,
+}
+
+/// One file after its functions were translated.
+struct Unit {
+    /// Its contracted functions, by index into [`Program::funcs`].
+    index: HashMap<String, usize>,
+    skipped: Vec<String>,
+    runtime: Vec<(String, Span)>,
+    import: Option<(Vec<String>, u32)>,
+}
+
+/// A name that is imported as a value.
+struct Imported {
+    local: String,
+    name: String,
+    from: String,
+}
+
+fn imported(program: &js::Program) -> Vec<Imported> {
+    let mut out = vec![];
+    for s in &program.body {
+        let js::Statement::ImportDeclaration(d) = s else { continue };
+        let from = d.source.value.as_str();
+        if d.import_kind.is_type() || is_library(from) {
+            continue;
+        }
+        for s in d.specifiers.iter().flatten() {
+            if let js::ImportDeclarationSpecifier::ImportSpecifier(s) = s
+                && !s.import_kind.is_type()
+            {
+                out.push(Imported {
+                    local: s.local.name.to_string(),
+                    name: s.imported.name().to_string(),
+                    from: from.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+impl Link<'_> {
+    /// The constants of a file. Those that it imports are known if they are used
+    /// at one of the `places`, or for another constant.
+    fn constants(&mut self, program: &js::Program, types: &Types, uses: &[(String, Span)], places: &[Span]) -> Constants {
+        let mut known = Constants::new();
+        let mut places = places.to_vec();
+        places.extend(program.body.iter().filter_map(|s| match s {
+            js::Statement::VariableDeclaration(v) => Some(v.span),
+            js::Statement::ExportNamedDeclaration(d) => match &d.declaration {
+                Some(js::Declaration::VariableDeclaration(v)) => Some(v.span),
+                _ => None,
+            },
+            _ => None,
+        }));
+        for i in imported(program) {
+            if !used_at(&i.local, uses, &places) {
+                continue;
+            }
+            if let Ok((m, name)) = types.value(&i.from, &i.name)
+                && m.values.get(&name) == Some(&false)
+            {
+                let all = self.constants_of(&m);
+                known.insert(i.local, all.get(&name).cloned().flatten());
+            }
+        }
+        constants(program, types, known)
+    }
+
+    fn constants_of(&mut self, m: &Rc<Module>) -> Rc<Constants> {
+        let path = types::real(&m.path);
+        if let Some(done) = self.constants.get(&path) {
+            return done.clone();
+        }
+        // Two files that need each other's constants find nothing.
+        self.constants.insert(path.clone(), Rc::default());
+        let alloc = Allocator::default();
+        let kind = SourceType::from_path(&m.path).unwrap_or(SourceType::ts());
+        let ret = Parser::new(&alloc, &m.text, kind).parse();
+        let mut scan = Scan::default();
+        scan.visit_program(&ret.program);
+        let types = Types::new(self.files, &self.root, m, false, &self.texts);
+        let out = Rc::new(self.constants(&ret.program, &types, &scan.uses, &[]));
+        self.constants.insert(path, out.clone());
+        out
+    }
+
+    /// The function `name` of another file, by index into [`Program::funcs`].
+    fn function(&mut self, m: &Rc<Module>, name: &str) -> Result<usize, String> {
+        let unit = self.unit(m)?;
+        unit.index.get(name).copied().ok_or_else(|| {
+            let file = m.name();
+            match unit.skipped.iter().any(|s| s == name) {
+                true => format!("it has no contract in {file}; give it `requires`/`ensures` to call it here"),
+                false => format!("it is not a contracted function in {file}"),
+            }
+        })
+    }
+
+    fn unit(&mut self, m: &Rc<Module>) -> Result<Rc<Unit>, String> {
+        let path = types::real(&m.path);
+        if let Some(done) = self.units.get(&path) {
+            return done.clone();
+        }
+        let file = m.name();
+        if self.open.contains(&path) {
+            return Err(format!("{file} needs functions of a file that needs its own, which is not supported yet"));
+        }
+        if !["ts", "mts", "cts"].iter().any(|e| m.path.extension().is_some_and(|x| x == *e)) {
+            return Err(format!("contracts in {file}, which can have JSX, are not supported yet"));
+        }
+        let before = self.funcs.len();
+        self.open.push(path.clone());
+        let alloc = Allocator::default();
+        let ret = Parser::new(&alloc, &m.text, SourceType::ts()).parse();
+        let unit = if ret.panicked || !ret.errors.is_empty() {
+            Err(format!("{file} has a syntax error"))
+        } else {
+            lower_program(&ret.program, m, self).map(Rc::new).map_err(|diags| {
+                let first = diags.first().expect("there is a reason");
+                let line = m.text[..first.span.start as usize].matches('\n').count() + 1;
+                format!("{file}:{line}: {}", first.msg)
+            })
+        };
+        self.open.pop();
+        if unit.is_err() {
+            // Whatever was found through this file goes with it.
+            self.funcs.truncate(before);
+            self.sigs.truncate(before);
+            self.units.retain(|_, u| !matches!(u, Ok(u) if u.index.values().any(|&i| i >= before)));
+        }
+        self.units.insert(path, unit.clone());
+        unit
+    }
+}
+
+fn used_at(name: &str, uses: &[(String, Span)], places: &[Span]) -> bool {
+    uses.iter().any(|u| u.0 == name && places.iter().any(|p| p.contains_inclusive(u.1)))
 }
 
 /// The functions and imports of a file, whether or not they can be verified.
@@ -520,7 +695,8 @@ impl<'a> Visit<'a> for Scan {
     }
 }
 
-fn lower_program(program: &js::Program, files: &Files, texts: &[Rc<str>]) -> Result<Program, Vec<Diag>> {
+/// Translates the functions of the file `m`, and those it calls in other files.
+fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Result<Unit, Vec<Diag>> {
     let mut raws = vec![];
     let mut library = Library::default();
     let mut diags = vec![];
@@ -547,19 +723,19 @@ fn lower_program(program: &js::Program, files: &Files, texts: &[Rc<str>]) -> Res
         }
     }
 
+    let base = link.funcs.len();
     let mut index = HashMap::new();
     let mut names = HashSet::new();
     let import = library.start.map(|at| (imports.iter().cloned().collect(), at));
-    let mut out = Program { runtime: library.files, import, files: files.clone(), ..Program::default() };
     let (contracted, rest): (Vec<_>, Vec<_>) = raws.iter().partition(|r| has_contract(r));
     for r in contracted.iter().chain(&rest) {
         if !names.insert(r.name.name.as_str()) {
             diags.push(Diag { span: r.name.span, msg: format!("`{}` is defined twice", r.name.name) });
         }
     }
-    out.skipped = rest.iter().map(|r| r.name.name.to_string()).collect();
+    let skipped: Vec<String> = rest.iter().map(|r| r.name.name.to_string()).collect();
     for (i, r) in contracted.iter().enumerate() {
-        index.insert(r.name.name.to_string(), i);
+        index.insert(r.name.name.to_string(), base + i);
     }
     for (name, span) in &scan.assigned {
         if index.contains_key(name) && !scan.is_local(name, *span) || RESERVED.contains(&name.as_str()) {
@@ -574,7 +750,7 @@ fn lower_program(program: &js::Program, files: &Files, texts: &[Rc<str>]) -> Res
             });
         }
         // Inside a function or block it is something else, and seen as such.
-        if scope.is_none() && index.get(name).is_some_and(|&i| contracted[i].name.span != *span) {
+        if scope.is_none() && index.get(name).is_some_and(|&i| contracted[i - base].name.span != *span) {
             diags.push(Diag {
                 span: *span,
                 msg: format!("`{name}` is a contracted function; use another name here"),
@@ -585,8 +761,9 @@ fn lower_program(program: &js::Program, files: &Files, texts: &[Rc<str>]) -> Res
         diags.push(Diag { span: *span, msg: "`Math` can only be used for its functions and constants".into() });
     }
 
-    let types = Types::new(program, files, imports.contains("int"), texts);
-    let constants = constants(program, &types);
+    let types = Types::new(link.files, &link.root, m, imports.contains("int"), &link.texts);
+    let places: Vec<Span> = contracted.iter().map(|r| r.span).collect();
+    let constants = link.constants(program, &types, &scan.uses, &places);
     let mut sigs = vec![];
     for r in &contracted {
         match signature(r, &types, &constants) {
@@ -597,31 +774,63 @@ fn lower_program(program: &js::Program, files: &Files, texts: &[Rc<str>]) -> Res
     if !diags.is_empty() {
         return Err(diags);
     }
-    for (own, (r, sig)) in contracted.iter().zip(&sigs).enumerate() {
+    let other = !Rc::ptr_eq(m, &link.root);
+    if other {
+        // The proofs are about the real `idiv`, also when it is used over there.
+        for (from, span) in &library.files {
+            if let Err(why) = types.library(from) {
+                return err(*span, why).map_err(|d| vec![d]);
+            }
+        }
+    }
+    link.funcs.extend(contracted.iter().map(|_| None));
+    link.sigs.extend(sigs);
+    let own = index.clone();
+    let mut unusable = HashMap::new();
+    for i in imported(program) {
+        if index.contains_key(&i.local) || !used_at(&i.local, &scan.uses, &places) {
+            continue;
+        }
+        let found = types.value(&i.from, &i.name).and_then(|(m, name)| match m.values.get(&name) {
+            Some(true) => link.function(&m, &name).map(Some),
+            Some(false) => Ok(None),
+            None => Err(format!("it is not a function or a constant in {}", m.name())),
+        });
+        match found {
+            Ok(Some(f)) => {
+                index.insert(i.local, f);
+            }
+            Ok(None) => {}
+            Err(why) => {
+                unusable.insert(i.local, why);
+            }
+        }
+    }
+    let source = other.then(|| Rc::new(Source { path: m.name(), text: m.text.clone() }));
+    for (n, r) in contracted.iter().enumerate() {
         let lower = Lower {
-            own,
+            own: base + n,
             index: &index,
-            sigs: &sigs,
+            unusable: &unusable,
+            source: &source,
+            sigs: &link.sigs,
             types: &types,
             constants: &constants,
             imports: &imports,
-            skipped: &out.skipped,
+            skipped: &skipped,
             vars: vec![],
             mutable: vec![],
             scopes: vec![Scope::new()],
             in_contract: false,
             around: vec![],
         };
-        match lower.func(r, sig) {
-            Ok(f) => out.funcs.push(f),
+        match lower.func(r, &link.sigs[base + n]) {
+            Ok(f) => link.funcs[base + n] = Some(f),
             Err(d) => diags.push(d),
         }
     }
-    out.texts = types.texts();
-    if diags.is_empty() {
-        reject_recursion(&out, &mut diags);
-    }
-    if diags.is_empty() { Ok(out) } else { Err(diags) }
+    let unit = Unit { index: own, skipped, runtime: library.files, import };
+    if diags.is_empty() { Ok(unit) } else { Err(diags) }
 }
 
 /// What the file imports from the runtime library.
@@ -864,8 +1073,8 @@ fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 
 /// Variables of the file itself. `None` if the value is not known, or can change.
 type Constants = HashMap<String, Option<Kind>>;
 
-fn constants(program: &js::Program, types: &Types) -> Constants {
-    let mut out = Constants::new();
+/// `out` has the constants that are imported.
+fn constants(program: &js::Program, types: &Types, mut out: Constants) -> Constants {
     for s in &program.body {
         let v = match s {
             js::Statement::VariableDeclaration(v) => v,
@@ -1047,9 +1256,11 @@ fn reject_recursion(p: &Program, diags: &mut Vec<Diag>) {
         let mut todo = p.funcs[start].callees();
         while let Some(f) = todo.pop() {
             if f == start {
-                diags.push(Diag {
-                    span: p.funcs[start].name_span,
-                    msg: "recursion is not supported yet (termination cannot be proved)".into(),
+                let f = &p.funcs[start];
+                let msg = "recursion is not supported yet (termination cannot be proved)";
+                diags.push(match &f.source {
+                    None => Diag { span: f.name_span, msg: msg.into() },
+                    Some(s) => Diag { span: Span::default(), msg: format!("`{}` in {}: {msg}", f.name, s.path) },
                 });
                 break;
             }
@@ -1108,6 +1319,9 @@ struct Lower<'c> {
     /// The function itself, by index.
     own: usize,
     index: &'c HashMap<String, usize>,
+    /// Imported names that cannot be used, and why.
+    unusable: &'c HashMap<String, String>,
+    source: &'c Option<Rc<Source>>,
     sigs: &'c [Sig],
     types: &'c Types,
     constants: &'c Constants,
@@ -1191,6 +1405,7 @@ impl Lower<'_> {
             ensures,
             body,
             name_span: r.name.span,
+            source: self.source.clone(),
             contract_end,
             body_end: r.body.span.end - 1,
         })
@@ -2102,12 +2317,23 @@ impl Lower<'_> {
                         span,
                         format!("`{}` can only be used here if it is a `const` with a whole number, a boolean or a text, such as `24 * 60`", id.name),
                     ),
+                    None if self.unusable.contains_key(id.name.as_str()) => {
+                        err(span, format!("`{}` cannot be used: {}", id.name, self.unusable[id.name.as_str()]))
+                    }
                     None => err(
                         span,
                         format!("`{}` is not a parameter or local of this function, or a constant of this file", id.name),
                     ),
                 },
-                _ => err(span, "this expression is outside the verified subset"),
+                _ => {
+                    // `f(x).a`, where the reason is about `f`.
+                    if let Some(c) = first_call(e)
+                        && callee(c).is_some_and(|name| !self.index.contains_key(name))
+                    {
+                        self.arguments(c)?;
+                    }
+                    err(span, "this expression is outside the verified subset")
+                }
             },
             js::Expression::UnaryExpression(u) => match u.operator {
                 UnaryOperator::UnaryNegation => {
@@ -2239,7 +2465,9 @@ impl Lower<'_> {
                 let Some(&i) = self.index.get(name) else {
                     return err(
                         c.span,
-                        if self.skipped.iter().any(|s| s == name) {
+                        if let Some(why) = self.unusable.get(name) {
+                            format!("`{name}` cannot be called: {why}")
+                        } else if self.skipped.iter().any(|s| s == name) {
                             format!("`{name}` has no contract; give it `requires`/`ensures` to call it here")
                         } else {
                             format!("`{name}` is not a contracted function in this file")
@@ -2348,6 +2576,15 @@ fn same(a: &Type, b: &Type) -> bool {
 
 const LABEL: &str = "labels are not supported";
 const READ_ONLY: &str = "fields cannot be changed: the same object may have another name";
+
+/// The call in `f(x).a.b`.
+fn first_call<'e, 'a>(e: &'e js::Expression<'a>) -> Option<&'e js::CallExpression<'a>> {
+    match e.without_parentheses() {
+        js::Expression::StaticMemberExpression(m) => first_call(&m.object),
+        js::Expression::CallExpression(c) => Some(c),
+        _ => None,
+    }
+}
 
 /// The text of a name or field, such as `a.b.c`.
 fn path(e: &js::Expression) -> Option<String> {

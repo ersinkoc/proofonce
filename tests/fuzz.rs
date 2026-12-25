@@ -776,6 +776,34 @@ fn returned_objects_agree_with_node_and_their_proofs() {
     assert!(want.len() > 5_000);
 }
 
+/// Where a function is must not make a difference to any question about it.
+#[test]
+fn files_do_not_change_the_questions() {
+    let mut r = Rng(9753);
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("split");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("proofonce.ts"), front::RUNTIME).unwrap();
+    let mut same = 0;
+    for _ in 0..80 {
+        let (all, h) = (giving(&mut r, 0), GIVEN.replace("interface", "export interface"));
+        let one = head("./proofonce.ts") + &h + &all;
+        let Ok(one) = front::parse(&one) else { continue };
+        let (f, g) = all.split_at(all.find("export function g0").unwrap());
+        std::fs::write(dir.join("h.ts"), head("./proofonce.ts") + &h).unwrap();
+        std::fs::write(dir.join("f.ts"), format!("{}import type {{ R }} from \"./h\";\n{f}", head("./proofonce.ts"))).unwrap();
+        let main = format!("{}import {{ h, type R }} from \"./h\";\nimport {{ f0 }} from \"./f.ts\";\n{g}", head("./proofonce.ts"));
+        let files = proofonce::types::Files::around(&dir.join("main.ts"));
+        let many = front::parse_at(&main, &files).unwrap_or_else(|d| panic!("{d:?}\n{main}"));
+        assert_eq!(many.own, 1);
+        for f in &many.funcs {
+            let ask = |p: &Program| vc::generate(p, at(p, f.name.clone())).obligations.into_iter().map(|o| o.query).collect::<Vec<_>>();
+            assert_eq!(ask(&one), ask(&many), "{}\n{main}", f.name);
+            same += 1;
+        }
+    }
+    assert!(same > 120, "{same}");
+}
+
 /// Quotients next to a half, up to the largest dividend that is accepted.
 #[test]
 fn rounding_agrees_with_node() {

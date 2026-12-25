@@ -303,7 +303,7 @@ fn precondition(
         if broken || !verify::holds(&new, index, smt) {
             continue;
         }
-        let callers = (0..new.funcs.len())
+        let callers = (0..new.own)
             .filter(|&c| new.funcs[c].callees().contains(&index))
             .filter(|&c| verify::holds(prog, c, smt) && !verify::holds(&new, c, smt))
             .map(|c| new.funcs[c].name.clone())

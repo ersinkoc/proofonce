@@ -216,6 +216,12 @@ pub struct Ensures {
     pub pred: Expr,
 }
 
+#[derive(Debug)]
+pub struct Source {
+    pub path: String,
+    pub text: Rc<str>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Func {
     pub name: String,
@@ -237,6 +243,8 @@ pub struct Func {
     pub ensures: Vec<Ensures>,
     pub body: Vec<Stmt>,
     pub name_span: Span,
+    /// The file it is in, unless that is the verified one. Spans are places there.
+    pub source: Option<Rc<Source>>,
     /// Byte offset just after the last contract line (or the opening brace).
     pub contract_end: u32,
     /// Byte offset of the closing brace.
@@ -245,7 +253,11 @@ pub struct Func {
 
 #[derive(Clone, Debug, Default)]
 pub struct Program {
+    /// The functions of the file itself, and after them those of files that it
+    /// imports from.
     pub funcs: Vec<Func>,
+    /// How many of [`Self::funcs`] are in the file itself.
+    pub own: usize,
     /// Every text that the program can compare with. Values are places in here;
     /// all others are strings that it does not mention.
     pub texts: Vec<Rc<str>>,

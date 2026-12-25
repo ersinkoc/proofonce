@@ -233,7 +233,7 @@ fn constants_of_the_file_have_their_value() {
         ("const N = 9007199254740991 + 2 - 2;", "`const`"),
         // This throws when the file is loaded.
         ("const N = M; const M = 5;", "`const`"),
-        ("import { N } from \"./n.ts\";", "constant of this file"),
+        ("import { N } from \"./n.ts\";", "other files cannot be looked up"),
         ("const N = true;", "expected `int`"),
         ("{ const N = 5; }", "constant of this file"),
     ] {

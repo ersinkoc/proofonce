@@ -1,5 +1,6 @@
 //! Parameters that are objects.
 
+use proofonce::ast::Fail;
 use proofonce::add::{Added, Options, add};
 use proofonce::front;
 use proofonce::smt::Smt;
@@ -465,4 +466,62 @@ fn variables_with_objects_can_change() {
     ] {
         refused(&format!("{ITEM}{code}"), why);
     }
+}
+
+const THING: &str = "interface Item { id: int; price: int; on: boolean } ";
+
+/// What `best = item` does is worked out, without an `invariant`.
+#[test]
+fn the_best_item_is_found() {
+    for code in [
+        r#"function f(items: Item[]): Item | undefined { ensures(r => r === undefined ? items.length === 0 : items.every(i => i.price <= r.price)); let best: Item | undefined; for (const i of items) { if (best === undefined || i.price > best.price) best = i; } return best; }"#,
+        r#"function f(items: Item[]): Item | null { ensures(r => r === null ? items.length === 0 : items.every(i => i.price <= r.price)); let best: Item | null = null; for (const i of items) { if (!best || i.price > best.price) { best = i; } } return best; }"#,
+        r#"function f(xs: int[]): int | undefined { ensures(r => r === undefined ? xs.length === 0 : xs.every(x => x <= r)); let m: int | undefined = undefined; for (const x of xs) { if (m === undefined || x > m) m = x; } return m; }"#,
+        r#"function f(items: Item[]): Item { requires(items.length > 0); ensures(r => items.every(i => i.price <= r.price)); ensures(r => items.some(i => i.id === r.id && i.price === r.price)); let best = items[0]; for (const i of items) { if (i.price > best.price) best = i; } return best; }"#,
+        r#"function f(items: Item[], id: int): Item | undefined { ensures(r => (r === undefined) === !items.some(i => i.id === id)); ensures(r => r === undefined || r.id === id); let found: Item | undefined; for (const i of items) { if (i.id === id) found = i; } return found; }"#,
+        r#"function f(items: Item[], id: int): Item | undefined { ensures(r => (r === undefined) === !items.some(i => i.id === id)); ensures(r => r === undefined || r.id === id); let found: Item | undefined; for (const i of items) { if (i.id === id) { found = i; break; } } return found; }"#,
+        r#"function f(items: Item[]): Item | null { ensures(r => r === null ? !items.some(i => i.on) : r.on && items.every(i => !i.on || i.price >= r.price)); let best: Item | null = null; for (const i of items) { if (!i.on) continue; if (!best || i.price < best.price) best = i; } return best; }"#,
+        r#"function f(xs: int[]): int { requires(xs.length > 0); ensures(r => xs.some(x => x === r)); let last: int; for (const x of xs) { last = x; } return last; }"#,
+        r#"function f(items: Item[]): int { ensures(r => r === 0 || items.some(i => i.id === r)); let best: Item | undefined; for (let k = 0; k < items.length; k++) { if (best === undefined || items[k].price > best.price) best = items[k]; } return best === undefined ? 0 : best.id; }"#,
+        r#"function f(items: Item[]): Item | undefined { ensures(r => r === undefined || items.every(i => i.price <= r.price)); let best: Item | undefined; for (const i of items) { if (best !== undefined && i.price <= best.price) continue; best = i; } return best; }"#,
+        r#"function f(xs: int[]): int | undefined { ensures(r => r === undefined ? xs.length === 0 : xs.every(x => x <= r)); let m: int | undefined; for (const x of xs) { m = m === undefined ? x : Math.max(m, x); } return m; }"#,
+        r#"function f(xs: int[]): int | undefined { ensures(r => r === undefined ? xs.length === 0 : xs.every(x => x <= r)); let m: int | undefined; for (const x of xs) { if (m === undefined) { m = x; } else if (x > m) { m = x; } } return m; }"#,
+        r#"function f(xs: Item[], ys: Item[]): Item | undefined { ensures(r => r === undefined || xs.every(i => i.price <= r.price) && ys.every(i => i.price <= r.price)); let best: Item | undefined; for (const i of xs) { if (!best || i.price > best.price) best = i; } for (const i of ys) { if (!best || i.price > best.price) best = i; } return best; }"#,
+    ] {
+        proved(&format!("{THING}{code}"));
+    }
+    for code in [
+        r#"function f(items: Item[]): Item | undefined { ensures(r => items.every(i => r !== undefined && i.price < r.price)); let best: Item | undefined; for (const i of items) { if (best === undefined || i.price > best.price) best = i; } return best; }"#,
+        // The price of one item with the id of another.
+        r#"function f(items: Item[]): Item { requires(items.length > 0); ensures(r => items.some(i => i.id === r.id && i.price === r.price)); let best = items[0]; for (const i of items) { best = { ...best, price: i.price }; } return best; }"#,
+        r#"function f(items: Item[]): Item | null { ensures(r => r !== null || items.length === 0); let best: Item | null = null; for (const i of items) { if (i.on) best = i; } return best; }"#,
+    ] {
+        let r = reports(&format!("{THING}{code}")).pop().unwrap();
+        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
+    }
+}
+
+#[test]
+fn variables_can_get_their_value_later() {
+    for code in [
+        "function f(n: int): int { ensures(r => r === (n > 0 ? 1 : 2)); let r: int; if (n > 0) { r = 1; } else { r = 2; } return r; }",
+        "function f(n: int): int { ensures(r => r === (n === 1 ? 5 : 6)); let r: Item; switch (n) { case 1: r = { id: 5, price: 1, on: true }; break; default: r = { id: 6, price: 1, on: true }; } return r.id; }",
+        "function f(n: int): int | undefined { ensures(r => r === (n > 0 ? n : undefined)); let r: int | undefined; if (n > 0) r = n; return r; }",
+        "function f(n: int | undefined): int { requires(n === undefined || n < 100); ensures(r => r === (n ?? 0) + 2); let r: int | undefined = n; if (r === undefined) r = 0; r += 1; r++; return r; }",
+        "function f(n: int): int { ensures(r => r === 1); let r: \"a\" | \"b\"; let t: string; r = \"a\"; t = r; return t === \"a\" ? 1 : 0; }",
+    ] {
+        proved(&format!("{THING}{code}"));
+    }
+    for code in [
+        "function f(n: int): int { ensures(r => true); let r: int; if (n > 0) r = 1; return r; }",
+        "function f(n: int): int { ensures(r => true); let r: Item; if (n > 0) r = { id: 1, price: 1, on: true }; return r.id; }",
+        "function f(n: int): int { ensures(r => true); let r: int | undefined; if (n > 0) r = 1; r += 1; return r; }",
+        // It is a new variable in every iteration.
+        "function f(xs: int[]): int { ensures(r => true); let s = 0; for (const x of xs) { let y: int; if (x > 0) y = 1; s = y; } return s; }",
+    ] {
+        let r = reports(&format!("{THING}{code}")).pop().unwrap();
+        assert!(r.problems.iter().any(|p| p.fail == Fail::Missing && matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
+    }
+    refused("function f(n: int): int { ensures(r => true); let r; r = 1; return r; }", "or a type");
+    refused("function f(n: int): int { ensures(r => true); let r: int | null; r = 1; return r; }", "such as `null`");
 }

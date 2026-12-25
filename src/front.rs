@@ -1833,8 +1833,8 @@ struct Lower<'c> {
     computed: Vec<(Failing, Span)>,
     found: Vec<Found>,
     mutable: Vec<bool>,
-    /// Objects that can be assigned to: their variables and their type.
-    changing: Vec<(Vec<VarId>, Type)>,
+    /// Objects that can be assigned to: their name, variables and type.
+    changing: Vec<(String, Vec<VarId>, Type)>,
     scopes: Vec<Scope>,
     in_contract: bool,
     /// Whether this is about an item of a list.
@@ -3337,7 +3337,7 @@ impl Lower<'_> {
                 });
                 if let (true, Cmp::Lt, Some(list)) = (from_zero, c.op, list) {
                     let at = Span::new(head.end, head.end);
-                    let around = found::Loop { vars: &mut self.vars, list, index: c.var, body: &body, outside, at };
+                    let around = found::Loop { vars: &mut self.vars, list, index: c.var, body: &body, outside, groups: self.changing.iter().map(|c| (c.0.clone(), c.1.clone())).collect(), maybes: &self.maybes, at };
                     let (before, found, said) = around.invariants();
                     self.mutable.resize(self.vars.len(), false);
                     self.found.extend(said);
@@ -3403,7 +3403,7 @@ impl Lower<'_> {
         let boolean = |kind| Expr { kind, ty: Ty::Bool, span: at_head };
         let (i, length) = (|| Box::new(int(Kind::Var(index))), || Box::new(int(Kind::Var(list))));
         let number = |n| Box::new(int(Kind::Int(n)));
-        let around = found::Loop { vars: &mut self.vars, list, index, body: &body, outside, at: at_head };
+        let around = found::Loop { vars: &mut self.vars, list, index, body: &body, outside, groups: self.changing.iter().map(|c| (c.0.clone(), c.1.clone())).collect(), maybes: &self.maybes, at: at_head };
         let (before, found, said) = around.invariants();
         self.mutable.resize(self.vars.len(), false);
         self.found.extend(said);
@@ -3530,7 +3530,8 @@ impl Lower<'_> {
         };
         for d in &v.declarations {
             let Some(init) = &d.init else {
-                return err(d.span, "the variable needs an initial value");
+                self.declare_empty(d, out)?;
+                continue;
             };
             if let js::BindingPattern::ObjectPattern(p) = &d.id {
                 if p.properties.is_empty() {
@@ -3638,7 +3639,7 @@ impl Lower<'_> {
                     let vars = self.bind_object(id.name.as_str(), &ty, id.span)?;
                     // Lists are never copied, so other names for them would change as well.
                     if mutable && !vars.is_empty() && !has_list(&ty) {
-                        self.changing.push((vars.clone(), ty));
+                        self.changing.push((id.name.to_string(), vars.clone(), ty));
                     }
                     out.extend(vars.into_iter().zip(values).map(|(v, e)| Stmt::Set(v, e)));
                     continue;
@@ -3656,6 +3657,28 @@ impl Lower<'_> {
             let var = self.bind(id.name.as_str(), of, mutable, id.span)?;
             out.push(Stmt::Set(var, e));
         }
+        Ok(())
+    }
+
+    /// `let x: int;` is `undefined` until something is stored. Whoever reads it
+    /// before has to be stopped, so it is a value that may be missing.
+    fn declare_empty(&mut self, d: &js::VariableDeclarator, out: &mut Vec<Stmt>) -> Res<()> {
+        let (js::BindingPattern::BindingIdentifier(id), Some(t)) = (&d.id, &d.type_annotation) else {
+            return err(d.span, "the variable needs an initial value, or a type");
+        };
+        let ty = match self.types.resolve(&t.type_annotation) {
+            Type::Unsupported(why) => return err(d.span, why),
+            ty @ Type::Maybe(Absent::Undefined, _) => ty,
+            Type::Maybe(Absent::Null, _) => return err(d.span, "the variable needs an initial value, such as `null`"),
+            ty if has_list(&ty) => return err(d.span, "the variable needs an initial value"),
+            ty => Type::Maybe(Absent::Undefined, Box::new(ty)),
+        };
+        let mut values = vec![];
+        let Type::Maybe(_, inside) = &ty else { unreachable!("just made") };
+        absent(inside, d.span, &mut values);
+        let vars = self.bind_object(id.name.as_str(), &ty, id.span)?;
+        self.changing.push((id.name.to_string(), vars.clone(), ty));
+        out.extend(vars.into_iter().zip(values).map(|(v, e)| Stmt::Set(v, e)));
         Ok(())
     }
 
@@ -3684,12 +3707,11 @@ impl Lower<'_> {
                     return err(a.span, if a.left.is_member_expression() { READ_ONLY } else { "only local variables can be assigned" });
                 };
                 if let Some((vars, ty)) = self.object_to_change(id)? {
-                    if a.operator != AssignmentOperator::Assign {
-                        return err(a.span, "only `=` is supported for an object");
+                    if a.operator == AssignmentOperator::Assign {
+                        return self.assign_object(&vars, &ty, &a.right, out);
                     }
-                    return self.assign_object(&vars, &ty, &a.right, out);
                 }
-                let var = self.assignable(id)?;
+                let (var, lhs) = self.changes(id)?;
                 let rhs = self.typed(&a.right, self.vars[var].ty)?;
                 let op = match a.operator {
                     AssignmentOperator::Assign => {
@@ -3703,7 +3725,8 @@ impl Lower<'_> {
                     _ => return err(a.span, "this assignment operator is not supported"),
                 };
                 self.want(&rhs, Ty::Int)?;
-                let lhs = Box::new(Expr { kind: Kind::Var(var), ty: Ty::Int, span: id.span });
+                self.want(&lhs, Ty::Int)?;
+                let lhs = Box::new(lhs);
                 let kind = match op {
                     Some(op) => Kind::Arith(op, lhs, Box::new(rhs)),
                     None => Kind::Div(Div::Rem, lhs, Box::new(rhs)),
@@ -3714,8 +3737,7 @@ impl Lower<'_> {
                 let js::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
                     return err(u.span, if u.argument.is_member_expression() { READ_ONLY } else { "only local variables can be incremented" });
                 };
-                let var = self.assignable(id)?;
-                let lhs = Expr { kind: Kind::Var(var), ty: self.vars[var].ty, span: id.span };
+                let (var, lhs) = self.changes(id)?;
                 self.want(&lhs, Ty::Int)?;
                 let op = match u.operator {
                     UpdateOperator::Increment => Arith::Add,
@@ -3736,7 +3758,7 @@ impl Lower<'_> {
         let Some(bound @ (Bound::Object(_) | Bound::Maybe(..))) = self.lookup(id.name.as_str(), id.span)? else { return Ok(None) };
         let mut vars = vec![];
         all_vars(&bound, &mut vars);
-        Ok(self.changing.iter().find(|c| c.0 == vars).cloned())
+        Ok(self.changing.iter().find(|c| c.1 == vars).map(|c| (vars, c.2.clone())))
     }
 
     fn assign_object(&mut self, vars: &[VarId], ty: &Type, e: &js::Expression, out: &mut Vec<Stmt>) -> Res<()> {
@@ -3776,6 +3798,21 @@ impl Lower<'_> {
             sets.push(Stmt::Set(v, Expr { kind: Kind::Var(first), ty, span }));
         }
         out.extend(sets);
+    }
+
+    /// The variable that `x += 1` stores, and what it reads. A value that may be
+    /// missing has to be there, and then still is.
+    fn changes(&self, id: &js::IdentifierReference) -> Res<(VarId, Expr)> {
+        if let Some((vars, _)) = self.object_to_change(id)?
+            && let [there, value] = vars[..]
+            && let Some(Bound::Maybe(_, _, inside)) = self.lookup(id.name.as_str(), id.span)?
+            && matches!(*inside, Bound::Var(_))
+        {
+            let read = |v: VarId| Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span: id.span };
+            return Ok((value, needs(read(there), read(value), id.span)));
+        }
+        let var = self.assignable(id)?;
+        Ok((var, Expr { kind: Kind::Var(var), ty: self.vars[var].ty, span: id.span }))
     }
 
     fn assignable(&self, id: &js::IdentifierReference) -> Res<VarId> {

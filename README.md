@@ -344,7 +344,7 @@ export function lineTotal(line: Line): int {
 - The type is an `interface` or `type`, written in place, in the same file, or in another file of the project: `import type { Line } from "./types"`. Re-exports are followed. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
 - A field of another type, such as a `Date`, can be there but not be used. 
 - An object can be passed on to a contracted function. Fields are matched by name.
-- Fields cannot be changed. The same object may have another name, and writing to one would change the other. Make a new one instead: `{ ...line, count: 0 }`. A variable can get another object: `let best = items[0]`, and later `best = item` or `best = { ...best, count: 0 }`. This is not possible for an object with a list in it. A field called `length` has to be written out, because `...` does not copy the one of a list.
+- Fields cannot be changed. The same object may have another name, and writing to one would change the other. Make a new one instead: `{ ...line, count: 0 }`. A variable can get another object: `let best = items[0]`, and later `best = item` or `best = { ...best, count: 0 }`. This is not possible for an object with a list in it. `let best: Item | undefined;` starts as `undefined`, and `let size: int;` can get its value later: reading it before is an error, with an input that shows it. A field called `length` has to be written out, because `...` does not copy the one of a list.
 - Fields cannot have names that every object has, such as `constructor` or `toString`.
 
 A function can also return an object, and its contract can say how the fields belong together:
@@ -515,7 +515,7 @@ export function total(items: Item[]): int {
     found 10:39  `sum` is a sum over the items so far, and each adds 0 to 10000000
 ```
 
-- `for (const item of list)` needs no `decreases`, and often no `invariant`. proofonce finds sums and counts, the largest or smallest value, flags such as `ok = ok && ...`, and searches that leave the loop. It proves what it finds like an invariant that you write, and says so in the output.
+- `for (const item of list)` needs no `decreases`, and often no `invariant`. proofonce finds sums and counts, the largest or smallest value, flags such as `ok = ok && ...`, searches that leave the loop, and the item that was kept, as in `if (best === undefined || item.price > best.price) best = item;`. It proves what it finds like an invariant that you write, and says so in the output.
 - Other variables that change in the loop need an `invariant` for what you want to know about them afterwards.
 - A sum has to stay in the safe range, so it needs limits for the items: 1000 items of at most 10,000,000 are fine. Without any limit for the length, a list can have 4,294,967,295 items.
 - `reduce` is for sums: `(sum, item) => sum + ...`, with a start value. Everything else is refused.

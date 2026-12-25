@@ -143,6 +143,7 @@ fn choose(c: Expr, a: Expr, b: Expr) -> Expr {
         (_, Kind::Bool(true), Kind::Bool(false)) => c,
         (_, Kind::Bool(false), Kind::Bool(true)) => not(c),
         _ if same(&a, &b) => a,
+        (Kind::Not(c), ..) => choose((**c).clone(), b, a),
         _ => Expr { ty: a.ty.or(b.ty).unwrap_or(a.ty), kind: Kind::Ite(Box::new(c), Box::new(a), Box::new(b)), span: Span::default() },
     }
 }
@@ -260,6 +261,47 @@ impl Tree {
     }
 }
 
+/// Everything that has to hold for `e` to be `is`, one by one.
+fn split(e: &Expr, is: bool, out: &mut Vec<Expr>) {
+    match (&e.kind, is) {
+        (Kind::And(a, b), true) | (Kind::Or(a, b), false) => {
+            split(a, is, out);
+            split(b, is, out);
+        }
+        (Kind::Not(a), _) => split(a, !is, out),
+        (_, true) => out.push(e.clone()),
+        (_, false) => out.push(not(e.clone())),
+    }
+}
+
+/// What these variables can become in an iteration after which the loop goes on:
+/// the conditions on the way, and the values, unless all stay as they are.
+type Way = (Vec<Expr>, Option<Vec<Expr>>);
+
+fn ways(tree: &Tree, vars: &[VarId], on_the_way: &mut Vec<Expr>, out: &mut Vec<Way>) -> Option<()> {
+    match tree {
+        Tree::Leave => {}
+        Tree::End(env) => {
+            let changed = vars.iter().any(|v| !env.get(v).is_none_or(|e| matches!(e, Some(Expr { kind: Kind::Var(w), .. }) if w == v)));
+            // Whatever keeps its value next to one that changes would have to come from the same item.
+            let values = match changed {
+                true => Some(vars.iter().map(|v| env.get(v)?.clone()).collect::<Option<Vec<_>>>()?),
+                false => None,
+            };
+            out.push((on_the_way.clone(), values));
+        }
+        Tree::If(c, a, b) => {
+            on_the_way.push(c.clone());
+            ways(a, vars, on_the_way, out)?;
+            on_the_way.pop();
+            on_the_way.push(not(c.clone()));
+            ways(b, vars, on_the_way, out)?;
+            on_the_way.pop();
+        }
+    }
+    Some(())
+}
+
 /// How much `e` is more than the variable `v`, if that does not depend on `v`.
 pub fn added(e: &Expr, v: VarId) -> Option<Expr> {
     let zero = |e: &Expr| matches!(e.kind, Kind::Int(0));
@@ -342,6 +384,12 @@ fn plain_extreme(e: &Expr, v: VarId) -> Option<(bool, Vec<Expr>)> {
     }
 }
 
+/// A variable that keeps what `v` is before the loop.
+fn start_of(vars: &mut Vec<Var>, v: VarId) -> VarId {
+    vars.push(Var { name: format!("{} at the start", vars[v].name), ty: vars[v].ty });
+    vars.len() - 1
+}
+
 pub struct Loop<'a> {
     pub vars: &'a mut Vec<Var>,
     pub list: VarId,
@@ -350,6 +398,10 @@ pub struct Loop<'a> {
     pub body: &'a [Stmt],
     /// Variables that exist before the loop.
     pub outside: usize,
+    /// Those that belong together, because they are one object or optional value,
+    /// with its name.
+    pub groups: Vec<(String, Vec<VarId>)>,
+    pub maybes: &'a [Maybe],
     pub at: Span,
 }
 
@@ -397,17 +449,68 @@ impl Loop<'_> {
             out.push(every(p));
             say("no item so far has left the loop".into(), None);
         }
+        // Without the condition, a division could be by zero.
+        let divides = |e: &Expr| {
+            let mut any = false;
+            e.walk(&mut |e| any |= matches!(e.kind, Kind::Div(..)));
+            any
+        };
+        let mut starts: HashMap<VarId, VarId> = HashMap::new();
+        // Values that belong together come from the same item.
+        let from_item = |vars: &mut Vec<Var>, starts: &mut HashMap<VarId, VarId>, group: &[VarId]| -> Option<Expr> {
+            let mut all = vec![];
+            ways(&tree, group, &mut vec![], &mut all)?;
+            let mut some: Vec<Expr> = vec![];
+            for (conditions, values) in all.iter().filter_map(|(c, v)| Some((c, v.as_ref()?))) {
+                let mut one = boolean(Kind::Bool(true));
+                let mut and = |e: Expr| one = simple(&boolean(Kind::And(Box::new(one.clone()), Box::new(e))));
+                // It is enough to know less.
+                let mut parts = vec![];
+                conditions.iter().for_each(|c| split(c, true, &mut parts));
+                parts.iter().filter(|c| !divides(c)).filter_map(|c| about(&simple(c), None)).for_each(&mut and);
+                for (&v, value) in group.iter().zip(values) {
+                    let is = Expr { kind: Kind::Var(v), ty: vars[v].ty, span: Span::default() };
+                    and(cmp(Cmp::Eq, is, about(value, None).filter(|e| !divides(e))?));
+                }
+                if !some.iter().any(|s| same(s, &one)) {
+                    some.push(one);
+                }
+            }
+            if some.is_empty() || some.len() > 8 {
+                return None;
+            }
+            let was = group.iter().map(|&v| {
+                let start = *starts.entry(v).or_insert_with(|| start_of(vars, v));
+                let of = |v| Expr { kind: Kind::Var(v), ty: vars[v].ty, span: Span::default() };
+                cmp(Cmp::Eq, of(v), of(start))
+            });
+            let was = was.reduce(|a, b| boolean(Kind::And(Box::new(a), Box::new(b))))?;
+            let any = some.into_iter().reduce(|a, b| boolean(Kind::Or(Box::new(a), Box::new(b))))?;
+            Some(boolean(Kind::Or(Box::new(was), Box::new(not(every(not(any)))))))
+        };
+        let mut together: Vec<VarId> = vec![];
+        for (name, group) in &self.groups {
+            if group.iter().all(|v| *v < self.outside) && group.iter().any(|v| changed.contains(v))
+                && let Some(e) = from_item(self.vars, &mut starts, group)
+            {
+                out.push(e);
+                together.extend(group);
+                say(format!("`{name}` is what it was before, or comes from one of the items so far"), None);
+            }
+        }
         for &v in changed.iter().filter(|v| **v < self.outside) {
             let Var { name, ty } = self.vars[v].clone();
-            // Without the condition, a division could be by zero.
-            let divides = |e: &Expr| {
-                let mut any = false;
-                e.walk(&mut |e| any |= matches!(e.kind, Kind::Div(..)));
-                any
-            };
             let staying = tree.value(v, ty, true).filter(|e| !divides(e));
             let Some(value) = staying.or_else(|| tree.value(v, ty, false)) else { continue };
-            let start = self.vars.len();
+            // The loop proves that they are there where it needs them.
+            let value = bare(&value).map_or(value, |e| simple(&e));
+            // Whether there is a value at all, if that can change.
+            let there = self.maybes.iter().find(|m| m.values.contains(&v) && changed.contains(&m.there)).map(|m| m.there);
+            let with = |there: Option<VarId>, b: bool| {
+                let known = |e: &Expr| matches!(e.kind, Kind::Var(w) if Some(w) == there).then(|| Some(boolean(Kind::Bool(b))));
+                replace(&value, &known).map(|e| simple(&e))
+            };
+            let start = *starts.entry(v).or_insert_with(|| start_of(self.vars, v));
             let was = Expr { kind: Kind::Var(start), ty, span: Span::default() };
             let is = Expr { kind: Kind::Var(v), ty, span: Span::default() };
             let mut new = vec![];
@@ -430,16 +533,34 @@ impl Loop<'_> {
                 new.push(cmp(Cmp::Eq, is, boolean(right)));
                 say(format!("`{name}` says whether something holds for {} so far", if all { "all items" } else { "any item" }), None);
             } else if ty != Ty::Int {
+                if !together.contains(&v)
+                    && let Some(e) = from_item(self.vars, &mut starts, &[v])
+                {
+                    out.push(e);
+                    say(format!("`{name}` is what it was before, or comes from one of the items so far"), None);
+                }
                 continue;
             } else if let Some(term) = added(&value, v).and_then(|t| about(&t, None)) {
                 let sum = Sum { list, upto: int(Kind::Var(index)), place, term: term.clone(), step: None };
                 let sum = Box::new(int(Kind::Sum(Box::new(sum))));
                 new.push(cmp(Cmp::Eq, is, int(Kind::Arith(Arith::Add, Box::new(was.clone()), sum))));
                 say(format!("`{name}` is a sum over the items so far"), Some(term));
-            } else if let Some((larger, others)) = extreme(&value, v) {
+            } else if let Some((larger, others)) = with(there, true).and_then(|e| extreme(&e, v))
+                && there.is_none_or(|_| {
+                    // The first value has to be taken from the same items.
+                    let first = others.iter().rev().fold(is.clone(), |old, (when, t)| choose(when.clone(), t.clone(), old));
+                    others.len() == 1 && with(there, false).is_some_and(|e| same(&e, &first))
+                })
+            {
                 let (op, word) = if larger { (Cmp::Le, "largest") } else { (Cmp::Ge, "smallest") };
                 let Some(others) = others.iter().map(|(w, t)| Some((about(w, None)?, about(t, None)?))).collect::<Option<Vec<_>>>() else { continue };
-                new.push(cmp(op, was.clone(), is.clone()));
+                let mut kept = cmp(op, was.clone(), is.clone());
+                if let Some(there) = there {
+                    let before = *starts.entry(there).or_insert_with(|| start_of(self.vars, there));
+                    let missing = not(Expr { kind: Kind::Var(before), ty: Ty::Bool, span: Span::default() });
+                    kept = boolean(Kind::Or(Box::new(missing), Box::new(kept)));
+                }
+                new.push(kept);
                 let mut origin = cmp(Cmp::Eq, is.clone(), was.clone());
                 for (when, t) in others {
                     let then = |e: Expr| simple(&boolean(Kind::Or(Box::new(not(when.clone())), Box::new(e))));
@@ -447,15 +568,23 @@ impl Loop<'_> {
                     let one = not(every(then(cmp(Cmp::Ne, t, is.clone()))));
                     origin = boolean(Kind::Or(Box::new(origin), Box::new(one)));
                 }
-                new.push(origin);
+                if !together.contains(&v) {
+                    new.push(origin);
+                }
                 say(format!("`{name}` is the {word} value so far"), None);
+            } else if !together.contains(&v)
+                && let Some(e) = from_item(self.vars, &mut starts, &[v])
+            {
+                new.push(e);
+                say(format!("`{name}` is what it was before, or comes from one of the items so far"), None);
             } else {
                 continue;
             }
-            self.vars.push(Var { name: format!("{name} at the start"), ty });
-            before.push(Stmt::Set(start, Expr { kind: Kind::Var(v), ty, span: self.at }));
             out.extend(new);
         }
+        let mut starts: Vec<_> = starts.into_iter().collect();
+        starts.sort();
+        before.extend(starts.into_iter().map(|(v, start)| Stmt::Set(start, Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span: self.at })));
         (before, out.iter().map(|e| placed(e, self.at)).collect(), found)
     }
 }

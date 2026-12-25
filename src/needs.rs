@@ -189,6 +189,8 @@ impl Walk<'_> {
                         self.need(Fail::Assert, e.span, &guard, substitute(e, &env));
                         next.push((env, guard));
                     }
+                    // What follows the loop starts from unknown values anyway.
+                    Stmt::Break(_) | Stmt::Continue(_) => {}
                     Stmt::Block(b) => next.extend(self.exec(b, vec![(env, guard)])),
                     Stmt::If(c, then, other, _) => {
                         self.expr(c, &env, &guard);
@@ -203,13 +205,12 @@ impl Walk<'_> {
                         let mut inside = guard.clone();
                         // No iteration happens unless the first one does.
                         inside.extend(substitute(&w.cond, &env));
-                        let mut changed = vec![];
-                        assigned(&w.body, &mut changed);
-                        for v in changed {
+                        for v in w.changed() {
                             env[v] = None;
                         }
                         self.expr(&w.cond, &env, &guard);
-                        self.exec(&w.body, vec![(env.clone(), inside)]);
+                        let end = self.exec(&w.body, vec![(env.clone(), inside)]);
+                        self.exec(&w.update, end);
                         next.push((env, guard));
                     }
                 }

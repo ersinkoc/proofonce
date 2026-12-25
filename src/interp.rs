@@ -57,7 +57,9 @@ fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Value> {
         }
     }
     let end = Span::new(f.body_end, f.body_end + 1);
-    let (v, at) = exec(m, &f.body, &mut env)?.ok_or(Stop::Fail(Fail::MissingReturn, end))?;
+    let Flow::Return(v, at) = exec(m, &f.body, &mut env)? else {
+        return Err(Stop::Fail(Fail::MissingReturn, end));
+    };
     for (i, e) in f.ensures.iter().enumerate() {
         env[e.result] = v;
         if eval(m, &e.pred, &env, Mode::Spec)? == 0 {
@@ -67,46 +69,48 @@ fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Value> {
     Ok(v)
 }
 
-fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Option<(Value, Span)>> {
+/// How a list of statements ends.
+enum Flow {
+    /// It goes on with what follows.
+    Next,
+    Return(Value, Span),
+    Break,
+    Continue,
+}
+
+fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
     for s in stmts {
-        match s {
-            Stmt::Set(v, e) => env[*v] = eval(m, e, env, Mode::Code)?,
+        let flow = match s {
+            Stmt::Set(v, e) => {
+                env[*v] = eval(m, e, env, Mode::Code)?;
+                Flow::Next
+            }
             Stmt::If(c, t, e, _) => {
-                let taken = if eval(m, c, env, Mode::Code)? != 0 {
-                    Some(t)
-                } else {
-                    e.as_ref()
-                };
-                if let Some(b) = taken
-                    && let Some(r) = exec(m, b, env)?
-                {
-                    return Ok(Some(r));
-                }
+                let taken = eval(m, c, env, Mode::Code)? != 0;
+                exec(m, if taken { t } else { e.as_deref().unwrap_or_default() }, env)?
             }
-            Stmt::Block(b) => {
-                if let Some(r) = exec(m, b, env)? {
-                    return Ok(Some(r));
-                }
-            }
-            Stmt::Return(e) => return Ok(Some((eval(m, e, env, Mode::Code)?, e.span))),
+            Stmt::Block(b) => exec(m, b, env)?,
+            Stmt::Return(e) => Flow::Return(eval(m, e, env, Mode::Code)?, e.span),
             Stmt::Throw(span) => return Err(Stop::Fail(Fail::Throw, *span)),
             Stmt::Assert(e) => {
                 if eval(m, e, env, Mode::Spec)? == 0 {
                     return Err(Stop::Fail(Fail::Assert, e.span));
                 }
+                Flow::Next
             }
-            Stmt::While(w) => {
-                if let Some(r) = run_loop(m, w, env)? {
-                    return Ok(Some(r));
-                }
-            }
+            Stmt::Break(_) => Flow::Break,
+            Stmt::Continue(_) => Flow::Continue,
+            Stmt::While(w) => run_loop(m, w, env)?,
+        };
+        if !matches!(flow, Flow::Next) {
+            return Ok(flow);
         }
     }
-    Ok(None)
+    Ok(Flow::Next)
 }
 
 /// Checks the annotations in the same places and order as the proof does.
-fn run_loop(m: &Machine, w: &While, env: &mut Vec<Value>) -> Res<Option<(Value, Span)>> {
+fn run_loop(m: &Machine, w: &While, env: &mut Vec<Value>) -> Res<Flow> {
     let invariants = |env: &[Value], fail| {
         for i in &w.invariants {
             if eval(m, i, env, Mode::Spec)? == 0 {
@@ -122,15 +126,18 @@ fn run_loop(m: &Machine, w: &While, env: &mut Vec<Value>) -> Res<Option<(Value, 
             return Err(Stop::Fail(Fail::DecreasesNegative, w.decreases.span));
         }
         m.fuel.set(m.fuel.get().checked_sub(1).ok_or(Stop::TooLong)?);
-        if let Some(r) = exec(m, &w.body, env)? {
-            return Ok(Some(r));
+        match exec(m, &w.body, env)? {
+            Flow::Next | Flow::Continue => {}
+            Flow::Break => break,
+            end @ Flow::Return(..) => return Ok(end),
         }
+        exec(m, &w.update, env)?;
         invariants(env, Fail::InvariantStep)?;
         if eval(m, &w.decreases, env, Mode::Spec)? >= before {
             return Err(Stop::Fail(Fail::DecreasesStep, w.decreases.span));
         }
     }
-    Ok(None)
+    Ok(Flow::Next)
 }
 
 fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {

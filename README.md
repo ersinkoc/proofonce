@@ -192,6 +192,8 @@ while (y !== 0) {
 }
 ```
 
+`break` leaves the loop with the values of that place, where the loop condition may still be true. `continue` ends an iteration, so the invariants have to hold there too.
+
 Often you do not have to write invariants either. When the proof only lacks simple ones, proofonce finds them, and `--fix` adds them to the loop:
 
 ```text
@@ -225,13 +227,14 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
 - Parameters that are [objects](#objects)
 - [Constants](#constants) of the same file
+- `break` and `continue`, without labels
 - `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `while`, `for (...; ...; ...)`, `return`, `throw`
 - `+ - * %`, comparisons, `&& || !`, `?:`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`
 - Default values of parameters that are constants, such as `size: int = 20`
 - Calls to other contracted functions in the same file
 
-Not yet: `break` and `continue` in loops, `for...of`, arrays, returning or changing objects, other uses of strings, fractions, recursion, and calls across files.
+Not yet: `for...of`, arrays, returning or changing objects, other uses of strings, fractions, recursion, and calls across files.
 
 ### Constants
 
@@ -272,7 +275,7 @@ export function discount(tier: Tier, total: int): int {
 - The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
 - Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. Nothing else is supported, such as `length` or joining texts.
 - A text can only go where all its possible values are allowed. Checking `if (tier !== "none")` first does not change that.
-- Every `case` with statements has to end with `break`, `return` or `throw`. Going on with the next one is not supported. `default` comes last, and variables need braces: `case 1: { const x = ...; break; }`.
+- Every `case` with statements has to end with `break`, `return`, `throw` or `continue`, and `break` cannot be anywhere else in it. Going on with the next one is not supported. `default` comes last, and variables need braces: `case 1: { const x = ...; break; }`.
 - One file can mention 128 different texts.
 
 ### Objects

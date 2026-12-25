@@ -182,7 +182,7 @@ fn each_loop(
                 f(w, visible);
                 each_loop(&mut w.body, visible, f);
             }
-            Stmt::Return(_) | Stmt::Throw(_) | Stmt::Assert(_) => {}
+            Stmt::Return(_) | Stmt::Throw(_) | Stmt::Assert(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     visible.truncate(outside);
@@ -206,8 +206,7 @@ fn candidates(func: &Func) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = vec![];
     let mut place = 0;
     each_loop(&mut func.body.clone(), &mut func.params.clone(), &mut |w, visible| {
-        let mut changed = vec![];
-        assigned(&w.body, &mut changed);
+        let changed = w.changed();
         // Of two variables with one name only the inner one can be written, and
         // names with spaces are not in the source at all.
         let ints: Vec<VarId> = visible

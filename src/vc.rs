@@ -43,6 +43,15 @@ pub enum Trivial {
 }
 
 type Env = Vec<String>;
+/// A path condition, and the values of the variables there.
+type Point = (String, Env);
+
+/// Where paths leave the body of a loop early.
+#[derive(Default)]
+struct Exits {
+    breaks: Vec<Point>,
+    continues: Vec<Point>,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -63,6 +72,8 @@ struct Gen<'a> {
     branches: Vec<(Span, String)>,
     abstracted: bool,
     state: Vec<(VarId, String)>,
+    /// For every loop around the current place, the innermost last.
+    loops: Vec<Exits>,
 }
 
 pub fn generate(prog: &Program, index: usize) -> Vcs {
@@ -76,6 +87,7 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         branches: vec![],
         abstracted: false,
         state: vec![],
+        loops: vec![],
     };
     let mut env = vec!["unbound".to_string(); func.vars.len()];
     let mut params = vec![];
@@ -329,6 +341,14 @@ impl Gen<'_> {
                     self.oblige(Fail::Assert, e.span, &pc, &t);
                 }
                 Stmt::While(w) => (pc, env) = self.while_loop(w, pc, env),
+                Stmt::Break(_) => {
+                    self.loops.last_mut().expect("in a loop").breaks.push((pc, env));
+                    return None;
+                }
+                Stmt::Continue(_) => {
+                    self.loops.last_mut().expect("in a loop").continues.push((pc, env));
+                    return None;
+                }
                 Stmt::Throw(span) => {
                     self.oblige(Fail::Throw, *span, &pc, "false");
                     return None;
@@ -405,9 +425,8 @@ impl Gen<'_> {
         // From here on the state is that of any iteration: whatever the body can
         // change is unknown except for the invariants. Everything else keeps its
         // value and what is known about it.
-        let mut changed = vec![];
-        assigned(&w.body, &mut changed);
-        for v in changed {
+        let changed = w.changed();
+        for &v in &changed {
             // Variables declared inside the body do not exist yet.
             if env[v] != "unbound" {
                 env[v] = self.fresh(self.func.vars[v].ty);
@@ -429,13 +448,30 @@ impl Gen<'_> {
         let span = w.decreases.span;
         self.oblige(Fail::DecreasesNegative, span, &inside, &format!("(>= {before} 0)"));
         let head = self.state.clone();
-        if let Some((end, env)) = self.exec(&w.body, inside, env.clone()) {
+        self.loops.push(Exits::default());
+        let end = self.exec(&w.body, inside, env.clone());
+        let exits = self.loops.pop().expect("just added");
+        let end = end.into_iter().chain(exits.continues).reduce(|a, b| self.join(a, b));
+        if let Some((end, env)) = end.and_then(|(pc, env)| self.exec(&w.update, pc, env)) {
             self.invariants(w, &env, &end, Fail::InvariantStep);
             let now = self.eval(&w.decreases, &env, &end, Mode::Spec);
             self.oblige(Fail::DecreasesStep, span, &end, &format!("(< {now} {before})"));
         }
         self.state = head;
-        (after, env)
+        let left_early = !exits.breaks.is_empty();
+        let (pc, env) = exits.breaks.into_iter().fold((after, env), |a, b| self.join(a, b));
+        for v in changed {
+            if left_early && env[v] != "unbound" {
+                self.remember(v, env[v].clone());
+            }
+        }
+        (pc, env)
+    }
+
+    /// Brings two paths together of which at most one is taken.
+    fn join(&mut self, a: Point, b: Point) -> Point {
+        let taken = b.0.clone();
+        self.merge(&taken, b, a)
     }
 
     fn merge(&mut self, c: &str, a: (String, Env), b: (String, Env)) -> (String, Env) {
@@ -508,6 +544,7 @@ fn first_span(body: &[Stmt]) -> Option<Span> {
         Stmt::If(_, _, _, s) => Some(*s),
         Stmt::Block(b) => first_span(b),
         Stmt::While(w) => Some(w.span),
+        Stmt::Break(s) | Stmt::Continue(s) => Some(*s),
         Stmt::Throw(_) => None,
     }
 }

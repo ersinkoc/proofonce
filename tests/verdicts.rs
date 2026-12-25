@@ -340,9 +340,9 @@ fn cases_are_tried_in_order() {
         ("switch (a) { default: return 1; case 2: return 2; }", "come last"),
         ("switch (a) { case 1: const x = 1; return x; default: return 2; }", "braces"),
         ("switch (a) { case 1: if (a > 0) break; return 1; } return 0;", "at the end of a `case`"),
+        ("for (let i = 0; i < 3; i++) { switch (a) { case 1: if (a > 0) { break; } return 1; } } return 0;", "at the end of a `case`"),
         ("switch (a) { case \"x\": return 1; } return 0;", "expected `int`"),
         ("x: switch (a) { case 1: break x; } return 0;", "outside the verified subset"),
-        ("for (let i = 0; i < 3; i++) { switch (a) { case 1: continue; } } return 0;", "`continue`"),
     ] {
         let msg = refused(&format!("function f(a: int): int {{ requires(true); {code} }}"));
         assert!(msg.contains(part), "{code}\n{msg}");

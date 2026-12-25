@@ -165,6 +165,10 @@ pub enum Stmt {
     Return(Expr),
     Throw(Span),
     Assert(Expr),
+    /// Leaves the innermost loop.
+    Break(Span),
+    /// Goes on with the `update` of the innermost loop.
+    Continue(Span),
     While(Box<While>),
 }
 
@@ -176,9 +180,21 @@ pub struct While {
     /// Never negative while the loop runs, and smaller after every iteration.
     pub decreases: Expr,
     pub body: Vec<Stmt>,
+    /// Runs after the body, also when that ends with `continue`.
+    pub update: Vec<Stmt>,
     /// Byte offset just after the last annotation (or the opening brace).
     pub annotations_end: u32,
     pub span: Span,
+}
+
+impl While {
+    /// Every variable that an iteration may change.
+    pub fn changed(&self) -> Vec<VarId> {
+        let mut out = vec![];
+        assigned(&self.body, &mut out);
+        assigned(&self.update, &mut out);
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -299,8 +315,9 @@ pub fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
             Stmt::While(w) => {
                 w.cond.walk(f);
                 walk_stmts(&w.body, f);
+                walk_stmts(&w.update, f);
             }
-            Stmt::Throw(_) | Stmt::Assert(_) => {}
+            Stmt::Throw(_) | Stmt::Assert(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
 }
@@ -319,8 +336,11 @@ pub fn assigned(stmts: &[Stmt], out: &mut Vec<VarId>) {
                 assigned(e.as_deref().unwrap_or_default(), out);
             }
             Stmt::Block(b) => assigned(b, out),
-            Stmt::While(w) => assigned(&w.body, out),
-            Stmt::Return(_) | Stmt::Throw(_) | Stmt::Assert(_) => {}
+            Stmt::While(w) => {
+                assigned(&w.body, out);
+                assigned(&w.update, out);
+            }
+            Stmt::Return(_) | Stmt::Throw(_) | Stmt::Assert(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
 }
@@ -341,8 +361,9 @@ fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
                 w.invariants.iter().for_each(&mut *f);
                 f(&w.decreases);
                 each_expr(&w.body, f);
+                each_expr(&w.update, f);
             }
-            Stmt::Throw(_) => {}
+            Stmt::Throw(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
 }

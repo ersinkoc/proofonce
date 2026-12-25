@@ -92,7 +92,10 @@ fn function(r: &mut Rng, name: &str) -> String {
 /// A counting loop with an invariant that is sometimes right.
 fn looping(r: &mut Rng, name: &str) -> String {
     let vars = ["a", "b", "x", "i"];
-    let update = match r.below(8) {
+    let update = match r.below(11) {
+        8 => format!("if ({}) {{ x += 3; break; }}", cond(r, &vars, 1)),
+        9 => format!("if ({}) {{ i++; x = i; continue; }} else {{ x++; }}", cond(r, &vars, 1)),
+        10 => format!("for (let j = i; j < 4; j++) {{ if ({}) break; if (j === 1) continue; x++; }}", cond(r, &vars, 1)),
         0 => "x += 1;".to_string(),
         1 => "x += i;".to_string(),
         2 => "x = Math.max(x, i);".to_string(),
@@ -138,7 +141,10 @@ fn counting(r: &mut Rng, name: &str) -> String {
         3 => format!("let i = {to}; i > {from}; i--"),
         _ => format!("let i = {to}; i >= {from}; i--"),
     };
-    let update = match r.below(6) {
+    let update = match r.below(9) {
+        6 => format!("if ({}) {{ x = i; break; }} x = Math.min(x, i);", cond(r, &vars, 1)),
+        7 => format!("if ({}) continue; x++; if (x > 40) break;", cond(r, &vars, 1)),
+        8 => format!("switch (i % 3) {{ case 0: continue; case 1: x = {}; break; default: x--; }}", int(r, &vars, 1)),
         0 => "x += 1;".to_string(),
         1 => "x = Math.max(x, i);".to_string(),
         2 => format!("if ({}) x++;", cond(r, &vars, 1)),

@@ -258,8 +258,6 @@ fn refuses_malformed_loops() {
         ("let i = 0; while (i < 1) { decreases(() => 1 - i); i++; invariant(() => i > 0); }", "must come first"),
         ("invariant(() => n > 0);", "must come first"),
         ("while (n > 1) break;", "needs braces"),
-        ("while (n > 1) { decreases(() => n); break; }", "`break` is only supported"),
-        ("while (n > 1) { decreases(() => n); continue; }", "`continue` is not supported"),
         ("let i = 5; while (n > 1) { decreases(() => i); let i = 3; }", "before its declaration"),
         ("for (const x of []) {}", "only `while`"),
         ("for (let i = 0; i < n; i++) n + 1;", "needs braces"),
@@ -282,5 +280,47 @@ fn refuses_malformed_loops() {
     ] {
         let msg = refused(&f(code));
         assert!(msg.contains(part), "{code}\n{msg}");
+    }
+}
+
+#[test]
+fn loops_can_be_left_early() {
+    for code in [
+        // After `break` the values are those of that place.
+        "function f(n: int): int { requires(n >= 0 && n <= 100); ensures(r => r <= 6); let x = 0;
+           for (let i = 0; i < n; i++) { invariant(() => x <= 5); if (i > 5) { x = 6; break; } x = i; } return x; }",
+        // The condition of the loop need not be false then, but often one of the two is known.
+        "function f(n: int): int { requires(n >= 0); ensures(r => r === n || r === 7); let i = 0;
+           while (i < n) { invariant(() => i <= n); decreases(() => n - i); if (i === 7) break; i++; } return i; }",
+        // `continue` still counts.
+        "function f(n: int): int { requires(n >= 0 && n <= 100); ensures(r => r >= 0 && r <= n); let c = 0;
+           for (let i = 0; i < n; i++) { invariant(() => c >= 0 && c <= i); if (i % 2 === 0) continue; c++; } return c; }",
+        "function f(n: int): int { requires(n >= 0 && n <= 100); ensures(r => r === 3); let i = 0;
+           while (true) { invariant(() => i <= 3); decreases(() => 3 - i); if (i === 3) break; i++; } return i; }",
+        // Only the inner loop ends.
+        "function f(n: int): int { requires(n >= 0 && n <= 9); ensures(r => r === n); let c = 0;
+           for (let i = 0; i < n; i++) { invariant(() => c === i); for (let j = 0; j < 5; j++) { if (j === 2) break; } c++; } return c; }",
+        // `continue` inside `switch` is for the loop.
+        "function f(n: int): int { requires(n >= 0 && n <= 9); ensures(r => r <= n); let c = 0;
+           for (let i = 0; i < n; i++) { invariant(() => c <= i); switch (i) { case 1: continue; case 2: break; default: c++; } } return c; }",
+    ] {
+        let r = report(code);
+        assert!(r.ok(), "{code}\n{r:?}");
+    }
+    for (code, fail) in [
+        // Nothing says that the loop went to its end.
+        ("function f(n: int): int { requires(n >= 0 && n <= 100); ensures(r => r === n); let i = 0;
+           while (i < n) { invariant(() => i <= n); decreases(() => n - i); if (i === 7) break; i++; } return i; }", Fail::Ensures(0)),
+        ("function f(n: int): int { requires(n >= 0); ensures(r => true); let i = 0;
+           while (i < n) { decreases(() => n - i); if (i === 7) continue; i++; } return i; }", Fail::DecreasesStep),
+        ("function f(n: int): int { requires(n >= 0 && n <= 100); ensures(r => true); let c = 0;
+           for (let i = 0; i < n; i++) { invariant(() => c <= 3); if (i === 7) { c = 4; continue; } } return c; }", Fail::InvariantStep),
+        // What the update changes is unknown in the next iteration.
+        ("function f(n: int): int { requires(n >= 0 && n <= 100); ensures(r => r === 0); let c = 0;
+           for (let i = 0; i < n; i += 2) { decreases(() => n - i + 1); if (i > 3) { c = i; break; } } return c; }", Fail::Ensures(0)),
+        ("function f(n: int): int { requires(n === 1); ensures(r => true); for (;;) { decreases(() => 1); if (n > 0) break; } }", Fail::MissingReturn),
+    ] {
+        let r = report(code);
+        assert!(r.problems.iter().any(|p| p.fail == fail), "{code}\n{r:?}");
     }
 }

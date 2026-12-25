@@ -610,6 +610,7 @@ fn lower_program(program: &js::Program, files: &Files, texts: &[Rc<str>]) -> Res
             scopes: vec![Scope::new()],
             ret: sig.ret,
             in_contract: false,
+            around: vec![],
         };
         match lower.func(r, sig) {
             Ok(f) => out.funcs.push(f),
@@ -1052,6 +1053,8 @@ struct Lower<'c> {
     scopes: Vec<Scope>,
     ret: Ty,
     in_contract: bool,
+    /// What `break` would leave here: loops, and `switch` as `false`.
+    around: Vec<bool>,
 }
 
 impl Lower<'_> {
@@ -1358,10 +1361,16 @@ impl Lower<'_> {
             js::Statement::WhileStatement(w) => out.push(self.while_loop(w)?),
             js::Statement::ForStatement(f) => out.push(self.for_loop(f)?),
             js::Statement::SwitchStatement(s) => self.switch(s, out)?,
-            js::Statement::BreakStatement(_) => {
-                return err(s.span(), "`break` is only supported at the end of a `case`");
-            }
-            js::Statement::ContinueStatement(_) => return err(s.span(), "`continue` is not supported yet"),
+            js::Statement::BreakStatement(b) => match (&b.label, self.around.last()) {
+                (None, Some(true)) => out.push(Stmt::Break(b.span)),
+                (None, _) => return err(b.span, "in a `switch`, `break` is only supported at the end of a `case`"),
+                _ => return err(b.span, LABEL),
+            },
+            js::Statement::ContinueStatement(c) => match (&c.label, self.around.contains(&true)) {
+                (None, true) => out.push(Stmt::Continue(c.span)),
+                (None, false) => return err(c.span, "`continue` is only possible in a loop"),
+                _ => return err(c.span, LABEL),
+            },
             js::Statement::DoWhileStatement(_)
             | js::Statement::ForInStatement(_)
             | js::Statement::ForOfStatement(_) => {
@@ -1441,13 +1450,15 @@ impl Lower<'_> {
             None => (own, false),
         };
         if !last && !leaves {
-            return err(c.span, "this `case` must end with `break`, `return` or `throw`; going on with the next one is not supported");
+            return err(c.span, "this `case` must end with `break`, `return`, `throw` or `continue`; going on with the next one is not supported");
         }
         self.open(statements)?;
+        self.around.push(false);
         let mut out = vec![];
         for s in statements {
             self.stmt(s, &mut out)?;
         }
+        self.around.pop();
         self.scopes.pop();
         Ok(out)
     }
@@ -1466,6 +1477,7 @@ impl Lower<'_> {
             invariants,
             decreases,
             body,
+            update: vec![],
             annotations_end,
             span: w.span,
         })))
@@ -1489,7 +1501,7 @@ impl Lower<'_> {
             Some(c) => self.typed(c, Ty::Bool)?,
             None => Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: Span::new(head.end, head.end) },
         };
-        let LoopBody { invariants: written, mut decreases, mut body, annotations_end } =
+        let LoopBody { invariants: written, mut decreases, body, annotations_end } =
             self.loop_body(&f.body)?;
         let mut update = vec![];
         if let Some(u) = &f.update {
@@ -1515,13 +1527,13 @@ impl Lower<'_> {
             Err(_) => {}
         }
         invariants.extend(written);
-        body.extend(update);
         let decreases = decreases.expect("written, or inferred above");
         out.push(Stmt::While(Box::new(While {
             cond,
             invariants,
             decreases,
             body,
+            update,
             annotations_end,
             span: f.span,
         })));
@@ -1591,10 +1603,12 @@ impl Lower<'_> {
             }
             annotations_end = statements.next().expect("peeked").span().end;
         }
+        self.around.push(true);
         let mut body = vec![];
         for s in statements {
             self.stmt(s, &mut body)?;
         }
+        self.around.pop();
         self.scopes.pop();
         Ok(LoopBody { invariants, decreases, body, annotations_end })
     }
@@ -2018,13 +2032,16 @@ impl Lower<'_> {
 /// Whether nothing after this statement in its list can run.
 fn leaves(s: &js::Statement) -> bool {
     match s {
-        js::Statement::ReturnStatement(_) | js::Statement::ThrowStatement(_) => true,
+        js::Statement::ReturnStatement(_)
+        | js::Statement::ThrowStatement(_)
+        | js::Statement::ContinueStatement(_) => true,
         js::Statement::BlockStatement(b) => b.body.last().is_some_and(leaves),
         js::Statement::IfStatement(i) => leaves(&i.consequent) && i.alternate.as_ref().is_some_and(leaves),
         _ => false,
     }
 }
 
+const LABEL: &str = "labels are not supported";
 const READ_ONLY: &str = "fields cannot be changed: another parameter may be the same object";
 
 /// The text of a name or field, such as `a.b.c`.

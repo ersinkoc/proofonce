@@ -488,3 +488,25 @@ fn an_early_end_is_no_contradiction() {
         assert!(!reports(code).pop().unwrap().ok(), "{code}");
     }
 }
+
+/// `...` only copies what the object itself has.
+#[test]
+fn getters_of_classes_are_not_copied() {
+    let f = "function f(u: { a: int; c: int }): { a: int; b: int; c: int } { ensures(r => r.a === u.a); return { ...u, b: 1 }; }";
+    for (class, ok) in [
+        ("class A { get a(): number { return 1; } }", false),
+        ("const A = class { accessor a = 1; };", false),
+        ("class A { static get a(): number { return 1; } }", true),
+        ("class A { a = 1; get other(): number { return 1; } }", true),
+    ] {
+        let code = format!("{class} {f}");
+        if ok {
+            assert!(reports(&code).iter().all(Report::ok), "{code}");
+        } else {
+            let msg = refused(&code);
+            assert!(msg.contains("computes it with `get`"), "{msg}");
+        }
+    }
+    let written = "class A { get b(): number { return 1; } } function f(u: { a: int; b: int }): { a: int; b: int } { ensures(r => r.a === u.a); return { ...u, b: 1 }; }";
+    assert!(reports(written).iter().all(Report::ok));
+}

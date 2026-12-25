@@ -182,6 +182,15 @@ fn of_object<'b>(callee: &'b js::Expression) -> Option<&'b str> {
     }
 }
 
+/// `"a" + "b"`.
+fn joined(e: &js::Expression) -> Option<String> {
+    match e.get_inner_expression() {
+        js::Expression::StringLiteral(s) => Some(s.value.to_string()),
+        js::Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => Some(joined(&b.left)? + &joined(&b.right)?),
+        _ => None,
+    }
+}
+
 /// Names for the object that has all global names.
 const GLOBAL: [&str; 4] = ["globalThis", "global", "window", "self"];
 
@@ -224,6 +233,13 @@ pub(crate) struct Uses {
     pub patched: bool,
     /// The same, if these names are not variables of the file.
     pub global: Vec<(String, Span)>,
+    /// `X.prototype`, which is fine if `X` is a class or function of the file, or
+    /// nothing that the file names.
+    pub prototypes: Vec<(String, Span)>,
+    /// Classes and functions, by the place of their name.
+    pub made: HashSet<Span>,
+    /// What classes compute whenever it is read. `...` does not copy that.
+    pub getters: HashSet<String>,
 }
 
 /// Whether nothing that can be changed is given out.
@@ -318,7 +334,7 @@ impl Uses {
     /// A field, wherever it is named. These lead from any object to what all
     /// objects of its kind share.
     pub fn field(&mut self, name: &str) {
-        self.patched |= ["constructor", "__proto__"].contains(&name);
+        self.patched |= ["constructor", "__proto__", "prototype"].contains(&name);
     }
 
     /// `x.constructor` that nobody gets, as in `x.constructor === Object`.
@@ -333,7 +349,13 @@ impl Uses {
             self.only_asked(&m.object);
         }
         if !self.plain.contains(&m.span) {
-            self.field(&m.property.name);
+            match &m.object {
+                // `Object` and `Array` are noticed by name.
+                js::Expression::Identifier(id) if m.property.name == "prototype" => {
+                    self.prototypes.push((id.name.to_string(), id.span));
+                }
+                _ => self.field(&m.property.name),
+            }
         }
         if let js::Expression::Identifier(id) = &m.object
             && GLOBAL.contains(&&*id.name)
@@ -380,6 +402,11 @@ impl Uses {
 
     pub fn binary(&mut self, b: &js::BinaryExpression) {
         use BinaryOperator as Op;
+        if b.operator == Op::Addition
+            && let Some(text) = joined(&b.left).zip(joined(&b.right))
+        {
+            self.field(&(text.0 + &text.1));
+        }
         if matches!(b.operator, Op::Instanceof | Op::StrictEquality | Op::StrictInequality) {
             for e in [&b.left, &b.right] {
                 self.plain(e);
@@ -438,6 +465,11 @@ impl Uses {
     pub fn target(&mut self, t: &js::SimpleAssignmentTarget) {
         if let Some(e) = t.get_expression() {
             self.bar(e);
+        }
+        // `x.Object = ...` and `x.freeze = ...`, whatever `x` is.
+        let inner = t.get_expression().and_then(|e| e.get_inner_expression().as_member_expression());
+        if let Some(name) = t.as_member_expression().or(inner).and_then(|m| m.static_property_name()) {
+            self.patched |= ["Object", "freeze"].contains(&name);
         }
     }
 

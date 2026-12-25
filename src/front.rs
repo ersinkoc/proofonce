@@ -86,6 +86,7 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         units: HashMap::new(),
         constants: HashMap::new(),
         patched: vec![],
+        getters: HashSet::new(),
     };
     let unit = lower_program(&ret.program, &root, &mut link)?;
     let out = Program {
@@ -109,6 +110,12 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
             }
         }
     }
+    for f in &out.funcs {
+        if let Some((name, span)) = f.copied.iter().find(|c| link.getters.contains(&c.0)) {
+            let msg = format!("`{name}` may not be copied by `...` in `{}`, because a class computes it with `get`; write it out", f.name);
+            diags.push(Diag { span: if f.source.is_none() { *span } else { Span::default() }, msg });
+        }
+    }
     if diags.is_empty() { Ok(out) } else { Err(diags) }
 }
 
@@ -116,6 +123,8 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
 struct Link<'f> {
     /// Files that may replace the methods of lists.
     patched: Vec<String>,
+    /// See [`Uses::getters`], of all files that are read.
+    getters: HashSet<String>,
     files: &'f Files,
     texts: Texts,
     root: Rc<Module>,
@@ -217,6 +226,7 @@ impl Link<'_> {
         if out.patched {
             self.patched.push(m.name());
         }
+        self.getters.extend(scan.tables.getters.iter().cloned());
         self.constants.insert(path, out.clone());
         out
     }
@@ -540,7 +550,14 @@ impl Scan {
         let own = |name: &str, at: Span| {
             self.bound.iter().filter(|b| b.0 == name).any(|b| self.values.get(&b.1).is_some_and(|s| s.is_none_or(|s| s.contains_inclusive(at))))
         };
-        self.tables.patched || self.tables.global.iter().any(|(name, at)| !own(name, *at))
+        // Another name could stand for `Array`, wherever that came from.
+        let other = |name: &str| {
+            let changes = self.assigned.iter().any(|a| a.0 == name);
+            self.bound.iter().any(|b| b.0 == name && (changes || !self.tables.made.contains(&b.1)))
+        };
+        self.tables.patched
+            || self.tables.global.iter().any(|(name, at)| !own(name, *at))
+            || self.tables.prototypes.iter().any(|(name, _)| other(name))
     }
 
     /// Whether this use of a name means something that is bound around it, and
@@ -657,6 +674,7 @@ impl<'a> Visit<'a> for Scan {
             // The name of a function expression is only for itself.
             let scope = if it.is_expression() { Some(it.span) } else { self.scope() };
             self.values(&it.id, scope);
+            self.tables.made.extend(it.id.iter().map(|id| id.span));
             self.parameters(&it.params, it.span);
         }
         self.within(it.span, false, |s| walk::walk_function(s, it, flags));
@@ -676,8 +694,26 @@ impl<'a> Visit<'a> for Scan {
         if !it.declare {
             let scope = if it.is_expression() { Some(it.span) } else { self.scope() };
             self.values(&it.id, scope);
+            self.tables.made.extend(it.id.iter().map(|id| id.span));
         }
         self.within(it.span, false, |s| walk::walk_class(s, it));
+    }
+
+    fn visit_method_definition(&mut self, it: &js::MethodDefinition<'a>) {
+        if it.kind == js::MethodDefinitionKind::Get
+            && !it.r#static
+            && let Some(name) = it.key.static_name()
+        {
+            self.tables.getters.insert(name.to_string());
+        }
+        walk::walk_method_definition(self, it);
+    }
+
+    fn visit_accessor_property(&mut self, it: &js::AccessorProperty<'a>) {
+        if let Some(name) = it.key.static_name() {
+            self.tables.getters.insert(name.to_string());
+        }
+        walk::walk_accessor_property(self, it);
     }
 
     fn visit_static_block(&mut self, it: &js::StaticBlock<'a>) {
@@ -894,6 +930,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
     let types = Types::new(link.files, &link.root, m, imports.contains("int"), &link.texts);
     let places: Vec<Span> = contracted.iter().map(|r| r.span).collect();
     let constants = link.constants(program, &types, &scan, &places);
+    link.getters.extend(scan.tables.getters.iter().cloned());
     if constants.patched {
         link.patched.push(m.name());
     }
@@ -955,6 +992,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             lists: vec![],
             maybes: vec![],
             relies: Cell::new(false),
+            copied: vec![],
             unsure: vec![],
             given: vec![],
             computed: vec![],
@@ -1798,6 +1836,8 @@ struct Lower<'c> {
     maybes: Vec<Maybe>,
     /// See [`Func::relies`].
     relies: Cell<bool>,
+    /// See [`Func::copied`].
+    copied: Vec<(String, Span)>,
     unsure: Vec<(usize, usize, Span, String)>,
     /// The same for values that [`Self::fit`] gave last, by their place.
     given: Vec<(usize, Span, String)>,
@@ -1875,6 +1915,7 @@ impl Lower<'_> {
             found: self.found,
             maybes: self.maybes,
             relies: self.relies.get(),
+            copied: self.copied,
             unsure: self.unsure,
             lists: self.lists.into_iter().filter(|l| params.contains(&l.length)).collect(),
             vars: self.vars,
@@ -2357,6 +2398,10 @@ impl Lower<'_> {
                     }
                 }
                 let exact = !o.properties.iter().any(|p| matches!(p, js::ObjectPropertyKind::SpreadProperty(_)));
+                if !exact {
+                    let copied = fields.iter().filter(|f| !written.contains(&f.0));
+                    self.copied.extend(copied.map(|f| (f.0.clone(), o.properties[0].span())));
+                }
                 Ok(Tree::Fields(fields, written, exact))
             }
             js::Expression::CallExpression(c) if self.gives_object(c).is_some() => {

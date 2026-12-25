@@ -288,8 +288,9 @@ If somebody makes `starter` more expensive than `pro`, this proof fails.
 
 - Of an object: `PRICES.pro`, `PRICES[plan]`, and `PLANS[plan].price` for objects in objects. The type of `plan` has to say which keys there are; a plain `string` is refused. `plan` can also choose a field of an object that is a parameter.
 - Of a list: `ORDER.indexOf(x)`, `ORDER.includes(x)`, `ORDER.length` and `ORDER[0]`. Lists can also be written in the function itself.
-- `const` does not protect what is inside. So every use in the file has to be one that only reads a value. Is it something else, such as `show(PRICES)`? Then write `Object.freeze({ ... })`, also around the objects and lists in it.
-- With `export`, `as const` or `Object.freeze` is needed. TypeScript refuses changes after `as const`, but only `Object.freeze` stops them when the code runs. proofonce does not look for changes in files that it does not read.
+- `const` does not protect what is inside. So every use in the file has to be one that only reads a value. Is it something else, such as `show(PRICES)`? Then write `Object.freeze({ ... })`, also around the objects and lists in it. A file that could replace a part of `Object` or `Array` themselves cannot use tables.
+- With `export`, `as const` or `Object.freeze` is needed. `as const` only counts if the variable has no written type, because `const PRICES: Record<Plan, number> = ...` allows changes again; use `satisfies` instead.
+- A list in the function itself can only have constants in it.
 - Not yet: `ORDER[i]` with a variable, and entries that are missing in some of the objects.
 
 ### Texts and `switch`
@@ -365,6 +366,7 @@ export function split(gross: int, percent: int): Split {
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
 - **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
+- **Constant objects that are left alone.** proofonce reads the file that has a constant object and the file that uses it, but not all others. After `as const` TypeScript refuses `PRICES.pro = 0` there, but not a change through another name or `any`. `Object.freeze` stops every change when the code runs. No file may replace built-in functions such as `Array.prototype.indexOf`.
 - **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths`, `rootDirs` and `moduleSuffixes` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere. Types, functions and constants in other files are found the way `tsc` finds them without such settings. So `./tax.js` means `tax.ts` if there is one, and a `tax.js` next to it is expected to be compiled from it.
 - **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.
 

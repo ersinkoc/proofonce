@@ -106,7 +106,7 @@ fn tables_that_may_change_are_refused() {
         "(ORDER.push as any)(\"x\");", "ORDER.push?.(\"x\");", "(ORDER as any).at(0);", "for (ORDER[0] of [\"x\"]) {}",
     ] {
         let msg = refused(&format!("{list}{change} {find}"));
-        assert!(msg.contains("ORDER") || msg.contains("only methods of"), "{change}\n{msg}");
+        assert!(msg.contains("ORDER") || msg.contains("only methods of") || msg.contains("may replace"), "{change}\n{msg}");
     }
     // What is inside is given away.
     let nested = "const T = { gold: { rate: 1 }, silver: { rate: 2 }, none: { rate: 3 } }; ";
@@ -136,11 +136,15 @@ fn reading_a_table_elsewhere_is_fine() {
         ("export const RATES = { gold: 20, silver: 10, none: 0 } as const satisfies Record<Tier, number>; ", ""),
         ("export const RATES = Object.freeze({ gold: 20, silver: 10, none: 0 }); ", "change(RATES); const { gold } = RATES;"),
         ("const RATES = Object.freeze({ gold: 20, silver: 10, none: 0 }); export default RATES; ", ""),
+        ("export const RATES: Record<Tier, number> = Object.freeze({ gold: 20, silver: 10, none: 0 }); ", ""),
     ] {
         let r = reports(&format!("{table}{change} {RATE}"));
         assert!(r.iter().all(Report::ok), "{table}{change}\n{r:?}");
     }
     assert!(refused(&format!("export {RATES}{RATE}")).contains("as const"));
+    // The written type allows changes again.
+    let typed = "export const RATES: Record<Tier, number> = { gold: 20, silver: 10, none: 0 } as const; ";
+    assert!(refused(&format!("{typed}{RATE}")).contains("other files"));
 }
 
 #[test]
@@ -166,14 +170,57 @@ fn what_is_not_a_constant_is_refused() {
         ("const L = [1, , 2]; function f(i: int): int { requires(i === 0); return L.indexOf(i); }".into(), ""),
         ("const L = [1, 2.5]; function f(i: int): int { requires(i === 0); return L.indexOf(i); }".into(), "whole number"),
         ("const L = [1, 2]; function f(t: Tier): int { requires(true); return L.indexOf(t); }".into(), "expected"),
-        ("function f(i: int): int { requires(i > 0); const l = [1, i]; return l.indexOf(i); }".into(), "whole number"),
+        ("function f(i: int): int { requires(i > 0); const l = [1, i]; return l.indexOf(i); }".into(), "list of constants"),
         ("function f(i: int): int { requires(i > 0); let l = [1, 2]; return l.indexOf(i); }".into(), ""),
-        ("const N = 5; function f(N: int): int { requires(N > 0); const l = [1, N]; return l.indexOf(5); }".into(), "whole number"),
+        ("const N = 5; function f(N: int): int { requires(N > 0); const l = [1, N]; return l.indexOf(5); }".into(), "list of constants"),
         ("function f(i: int): int { requires(i > 0); const l = [1, 2]; l.push(3); return l.indexOf(i); }".into(), ""),
         ("function f(i: int): int { requires(i > 0); const l = [1, 2]; const m = l; return m.indexOf(i); }".into(), "this gives a list"),
     ] {
         let msg = refused(&code);
         assert!(msg.contains(part), "{code}\n{msg}");
+    }
+}
+
+/// What is in a list of the function itself runs with it.
+#[test]
+fn lists_do_not_hide_what_runs() {
+    for item in ["x++", "(x = 5)", "[x++]", "{ a: x++ }", "boom()", "...[x++]", "x", "idiv(1, 0)", "[[1, [x--]]]", "() => x++", "`${x++}`", "MISSING", "{ a: 1, get b() { return x++; } }"] {
+        let code = format!("const boom = () => {{ throw 1; }}; function f(a: int): int {{ requires(a > 0 && a < 9); ensures(r => r === a); let x = a; const l: any = [1, {item}]; return x; }}");
+        let msg = refused(&code);
+        assert!(msg.contains("list of constants"), "{item}\n{msg}");
+    }
+    let r = reports("function f(a: int): int { requires(a > 0); ensures(r => r === 2); const l: any = [[7], { b: 2 }]; return l[1].b; }");
+    assert!(r[0].ok());
+}
+
+#[test]
+fn other_objects_with_the_same_methods_are_noticed() {
+    for change in [
+        "const g = (Object: any) => Object.values(RATES);", "const Object = { values: spoil, keys: spoil, entries: spoil }; Object.keys(RATES);",
+        "function g(Object: any) { Object.entries(RATES); }", "import Object from \"./x\"; Object.keys(RATES);",
+    ] {
+        let msg = refused(&format!("{RATES}{change} {RATE}"));
+        assert!(msg.contains("could change"), "{change}\n{msg}");
+    }
+    let frozen = "const RATES = Object.freeze({ gold: 20, silver: 10, none: 0 }); ";
+    let local = "function f(s: string): int { ensures(r => true); const l = [\"a\"]; return l.indexOf(s); }";
+    for patch in [
+        "Object.assign(Object, { freeze: (x: any) => x });", "Object.defineProperty(Array.prototype, \"indexOf\", { value: () => 7 });", "const o: any = Object; o.freeze = 1;",
+        "(Object as any).freeze = (x: any) => x;", "Array.prototype.includes = () => true;", "Object[\"freeze\"] = 1;", "Reflect.set(Array.prototype, \"indexOf\", 1);", "[Object.freeze] = [1 as any];",
+        "delete (Array.prototype as any).indexOf;", "class A { p = Array.prototype; }", "const { prototype } = Array;", "(Object) = 1;", "patch(Array);",
+    ] {
+        for code in [format!("{frozen}{patch} {RATE}"), format!("{patch} {local}")] {
+            let msg = refused(&code);
+            assert!(msg.contains("may replace a part"), "{code}\n{msg}");
+        }
+    }
+    for fine in [
+        "const c = (x: any) => x instanceof Array || x.constructor === Object || Array.isArray(x);", "const n = new Array(3), m = Array(3), o = Object(1);", "Object.assign({}, { a: 1 });",
+        "const h = (x: object, k: string) => Object.prototype.hasOwnProperty.call(x, k);", "let x: Array<int> = [], y: typeof Array;", "interface L extends Array<int> { x: int }", "Array.from([1]).map(x => x);",
+    ] {
+        for code in [format!("{frozen}{fine} {RATE}"), format!("{fine} {local}")] {
+            assert!(reports(&code).iter().all(Report::ok), "{code}");
+        }
     }
 }
 

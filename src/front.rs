@@ -476,11 +476,19 @@ impl Scan {
         self.numbers.iter().filter(|n| !fractional(&n.1, &aliases)).cloned().collect()
     }
 
+    /// `Object` can be another one here, or have another `freeze`.
+    fn has_object(&self) -> bool {
+        !self.bound.iter().any(|b| b.0 == "Object")
+    }
+
     /// Whether the file leaves the table `name` as it is, and if not, why.
     fn check(&self, name: &str, t: Rc<Table>, exported: bool) -> Result<Rc<Table>, String> {
+        if self.tables.patched {
+            return Err(PATCHED.into());
+        }
         let exported = exported || self.tables.exported.contains(name);
         let places = self.uses.iter().filter(|u| u.0 == name && !self.is_local(name, u.1)).map(|u| u.1);
-        match t.changes(&self.tables, exported, places) {
+        match t.changes(&self.tables, self.has_object(), exported, places) {
             None => Ok(t),
             Some(why) => Err(why),
         }
@@ -656,9 +664,26 @@ impl<'a> Visit<'a> for Scan {
 
     /// Names of parameters in types are for reading only.
     fn visit_ts_type(&mut self, it: &js::TSType<'a>) {
-        let before = self.uses.len();
+        let (before, patched) = (self.uses.len(), self.tables.patched);
         self.within(it.span(), true, |s| walk::walk_ts_type(s, it));
         self.tables.types(self.uses[before..].iter().map(|u| u.1));
+        self.tables.patched = patched;
+    }
+
+    fn visit_ts_interface_declaration(&mut self, it: &js::TSInterfaceDeclaration<'a>) {
+        let patched = self.tables.patched;
+        walk::walk_ts_interface_declaration(self, it);
+        self.tables.patched = patched;
+    }
+
+    fn visit_new_expression(&mut self, it: &js::NewExpression<'a>) {
+        self.tables.new_object(it);
+        walk::walk_new_expression(self, it);
+    }
+
+    fn visit_binary_expression(&mut self, it: &js::BinaryExpression<'a>) {
+        self.tables.binary(it);
+        walk::walk_binary_expression(self, it);
     }
 
     fn visit_ts_interface_body(&mut self, it: &js::TSInterfaceBody<'a>) {
@@ -727,6 +752,7 @@ impl<'a> Visit<'a> for Scan {
 
     fn visit_identifier_reference(&mut self, it: &js::IdentifierReference<'a>) {
         self.uses.push((it.name.to_string(), it.span));
+        self.tables.name(it);
         if it.name == "Math" {
             self.math.push(it.span);
         }
@@ -1114,6 +1140,8 @@ struct Constants {
     plain: HashMap<String, Option<Kind>>,
     /// Those of them that are objects or lists, or why they cannot be used.
     tables: HashMap<String, Result<Rc<Table>, String>>,
+    /// The file may replace `indexOf` and the like.
+    patched: bool,
 }
 
 impl Constants {
@@ -1125,8 +1153,8 @@ impl Constants {
 
 /// `out` has the constants that are imported.
 fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constants) -> Constants {
-    // `Object` can be another one here, or have another `freeze`.
-    let object = !scan.bound.iter().any(|b| b.0 == "Object");
+    let object = scan.has_object();
+    out.patched = scan.tables.patched;
     for s in &program.body {
         let (v, exported) = match s {
             js::Statement::VariableDeclaration(v) => (v, false),
@@ -1144,8 +1172,8 @@ fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constan
                 _ => None,
             };
             let table = match (&d.id, &d.init) {
-                (js::BindingPattern::BindingIdentifier(id), Some(e)) if fixed && !scan.tables.patched => {
-                    Table::new(e, object, &|e| constant(e, &out, types)).map(|t| (id.name.to_string(), t))
+                (js::BindingPattern::BindingIdentifier(id), Some(e)) if fixed => {
+                    Table::new(e, object, d.type_annotation.is_some(), &|e| constant(e, &out, types)).map(|t| (id.name.to_string(), t))
                 }
                 _ => None,
             };
@@ -2244,7 +2272,12 @@ impl Lower<'_> {
                 let mut known = self.constants.clone();
                 self.scopes.iter().flat_map(|s| s.keys()).for_each(|name| known.remove(name));
                 let types = self.types;
-                let Some(table) = Table::new(init, false, &|e| constant(e, &known, types)) else {
+                if known.patched {
+                    return err(init.span(), format!("a list cannot be used: {PATCHED}"));
+                }
+                // Whatever else is in there would run, and have to be translated.
+                let table = Table::new(init, false, false, &|e| constant(e, &known, types));
+                let Some(table) = table.filter(Table::is_known) else {
                     return err(init.span(), "only a list of constants is supported here");
                 };
                 self.can_bind(id.name.as_str(), id.span)?;
@@ -2834,6 +2867,7 @@ fn leaves(s: &js::Statement) -> bool {
 }
 
 const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.includes(x)`, `LIST.length` or `LIST[0]`";
+const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods";
 const NAME_IT: &str = "this gives an object; put it into a `const` first, or use one of its fields";
 
 fn same(a: &Type, b: &Type) -> bool {

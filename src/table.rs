@@ -8,7 +8,7 @@
 use crate::ast::Kind;
 use oxc_ast::ast as js;
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::operator::UnaryOperator;
+use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -31,7 +31,8 @@ pub(crate) struct Table {
     pub node: Node,
     /// Neither the table nor an object or list in it can be changed.
     frozen: bool,
-    /// Written with `as const`, so that TypeScript refuses changes in all files.
+    /// Written with `as const` and without another type, so that TypeScript
+    /// refuses changes in all files.
     readonly: bool,
 }
 
@@ -62,14 +63,24 @@ impl Node {
 
 impl Table {
     /// The table that is written down here. `value` knows plain constants, and
-    /// `object` says whether `Object` is the one of JavaScript.
-    pub fn new(e: &js::Expression, object: bool, value: &dyn Fn(&js::Expression) -> Option<Kind>) -> Option<Table> {
+    /// `object` says whether `Object` is the one of JavaScript. A variable that
+    /// is `typed` can allow changes that `as const` does not.
+    pub fn new(e: &js::Expression, object: bool, typed: bool, value: &dyn Fn(&js::Expression) -> Option<Kind>) -> Option<Table> {
         let (node, frozen) = build(e, object, value);
-        node.is_group().then(|| Table { node, frozen, readonly: is_const(e) })
+        node.is_group().then(|| Table { node, frozen, readonly: is_const(e) && !typed })
+    }
+
+    /// Whether every value in it is known, so that nothing else ran for it.
+    pub fn is_known(&self) -> bool {
+        fn known(n: &Node) -> bool {
+            !matches!(n, Node::Unknown) && n.entries().into_iter().all(known)
+        }
+        known(&self.node)
     }
 
     /// Why the table may be different later on, going by one whole file.
-    pub fn changes(&self, uses: &Uses, exported: bool, places: impl Iterator<Item = Span>) -> Option<String> {
+    /// `object` is the same as for [`Self::new`].
+    pub fn changes(&self, uses: &Uses, object: bool, exported: bool, places: impl Iterator<Item = Span>) -> Option<String> {
         const FREEZE: &str = "wrap it, and every object or list in it, in `Object.freeze(...)`";
         if self.frozen {
             return None;
@@ -78,7 +89,11 @@ impl Table {
             return Some(format!("other files could change what is inside; write `as const` after it, or {FREEZE}"));
         }
         for at in places {
-            if !uses.harmless.contains(&at) && !uses.reads.get(&at).is_some_and(|steps| only_reads(&self.node, steps)) {
+            let reads = |steps: &Vec<Step>| {
+                let real = object || !matches!(steps.last(), Some(Step::Names | Step::Entries));
+                real && only_reads(&self.node, steps)
+            };
+            if !uses.harmless.contains(&at) && !uses.reads.get(&at).is_some_and(reads) {
                 return Some(format!("this file uses it in a way that could change what is inside; {FREEZE}"));
             }
         }
@@ -167,6 +182,10 @@ fn of_object<'b>(callee: &'b js::Expression) -> Option<&'b str> {
     }
 }
 
+fn is_builtin(name: &str) -> bool {
+    name == "Object" || name == "Array"
+}
+
 /// One step from a table to something in it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Step {
@@ -191,7 +210,9 @@ pub(crate) struct Uses {
     /// Members that are read, but not only for their value.
     barred: HashSet<Span>,
     pub exported: HashSet<String>,
-    /// Something in `Object` or `Array` is replaced.
+    /// Uses of `Object` and `Array` that leave them as they are.
+    plain: HashSet<Span>,
+    /// Something in `Object` or `Array` may be replaced.
     pub patched: bool,
 }
 
@@ -263,7 +284,43 @@ impl Uses {
         }
     }
 
+    /// `Object` and `Array` can be called, compared, and asked for a method that
+    /// is called at once. Whoever gets them in another way could replace `freeze`.
+    fn plain(&mut self, e: &js::Expression) {
+        if let js::Expression::Identifier(id) = e {
+            self.plain.insert(id.span);
+        }
+    }
+
+    pub fn name(&mut self, id: &js::IdentifierReference) {
+        self.patched |= is_builtin(&id.name) && !self.plain.contains(&id.span);
+    }
+
+    pub fn new_object(&mut self, n: &js::NewExpression) {
+        self.plain(&n.callee);
+    }
+
+    pub fn binary(&mut self, b: &js::BinaryExpression) {
+        use BinaryOperator as Op;
+        if matches!(b.operator, Op::Instanceof | Op::StrictEquality | Op::StrictInequality) {
+            self.plain(&b.left);
+            self.plain(&b.right);
+        }
+    }
+
     pub fn call(&mut self, c: &js::CallExpression) {
+        self.plain(&c.callee);
+        if let js::Expression::StaticMemberExpression(m) = &c.callee {
+            self.plain(&m.object);
+            // `Array.prototype.slice.call(x)`
+            if ["call", "apply"].contains(&m.property.name.as_str())
+                && let js::Expression::StaticMemberExpression(m) = &m.object
+                && let js::Expression::StaticMemberExpression(m) = &m.object
+                && m.property.name == "prototype"
+            {
+                self.plain(&m.object);
+            }
+        }
         if let Some(name) = of_object(&c.callee)
             && let [a] = c.arguments.as_slice()
             && let Some(a) = a.as_expression()
@@ -301,12 +358,6 @@ impl Uses {
         if let Some(e) = t.get_expression() {
             self.bar(e);
         }
-        let member = t.as_member_expression().or_else(|| t.get_expression()?.get_inner_expression().as_member_expression());
-        let mut of = member.map(|m| m.object().get_inner_expression());
-        while let Some(m) = of.and_then(|e| e.as_member_expression()) {
-            of = Some(m.object().get_inner_expression());
-        }
-        self.patched |= matches!(of, Some(js::Expression::Identifier(id)) if id.name == "Object" || id.name == "Array");
     }
 
     pub fn export(&mut self, s: &js::ExportSpecifier) {

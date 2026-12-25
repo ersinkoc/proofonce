@@ -447,7 +447,7 @@ fn changes_of_tables_agree_with_node() {
         "Object.assign(@, { gold: 5, x: 5, 0: 5 })", "Object.freeze(@); spoil(@)", "Object.defineProperty(@, \"gold\", { value: 5 })", "Reflect.set(@, \"gold\", 5)", "[...@].forEach(spoil)", "spoil({ ...@ }.deep)",
         "(() => @)().x = 5", "(function (q = @) { spoil(q); })()", "class Q { static q = @; } spoil(Q.q)", "class Q { static { spoil(@); } }", "throw @", "@.indexOf(5)", "@.join()", "@.map(spoil)", "@.map((a, b, c) => spoil(c))",
         "@.indexOf({ valueOf: spoil(T) })", "@.concat([])", "void @", "typeof @", "@ === 5", "`${@}`", "if (@) {}", "spoil(structuredClone(1))", "@ satisfies any", "({ [@ as any]: 1 })", "@.toString()", "@.valueOf().x = 5", "@.valueOf().gold = 5",
-        "const q: typeof T = { gold: 1 } as any; spoil(q)", "{ const T: any = { gold: 1 }; spoil(T); }", "((T: any) => spoil(T))({})", "async () => { await @; }", "const q = @.bind; q",
+        "const q: typeof T = { gold: 1 } as any; spoil(q)", "{ const T: any = { gold: 1 }; spoil(T); }", "((T: any) => spoil(T))({})", "async () => { await @; }", "const q = @.bind; q", "((Object: any) => Object.values(@))({ values: spoil })", "((Object: any) => { Object.keys(@); })({ keys: spoil })",
     ];
     let inside = "gold: 1, deep: { x: 2 }, list: [3], f() { spoil(this); }, unknown: other()";
     let tables = [

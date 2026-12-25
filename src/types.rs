@@ -22,6 +22,7 @@ pub(crate) enum Type {
     Plain(Ty),
     /// Every field once, whether or not its type is supported.
     Object(Vec<(String, Type)>),
+    List(Box<Type>),
     /// Values of this type can be around, but not be used. The text says why.
     Unsupported(String),
 }
@@ -31,7 +32,7 @@ fn unsupported(why: impl Into<String>) -> Type {
 }
 
 pub(crate) const FRACTIONAL: &str = "`number` may be fractional; use `int` for";
-pub(crate) const SUPPORTED: &str = "supported types: `int`, `boolean`, `string`, texts such as `\"a\" | \"b\"`, and object types";
+pub(crate) const SUPPORTED: &str = "supported types: `int`, `boolean`, `string`, texts such as `\"a\" | \"b\"`, object types, and lists of these";
 pub(crate) const TOO_MANY_TEXTS: &str = "more than 128 different texts in one file are not supported";
 const GENERIC: &str = "generic types are not supported";
 const TOO_LARGE: &str = "a type of this size is not supported";
@@ -52,6 +53,9 @@ enum Shape {
     Name(String),
     Readonly(Box<Shape>),
     Object(Vec<(String, Shape)>),
+    List(Box<Shape>),
+    /// The same, written with this name.
+    ListOf(&'static str, Box<Shape>),
     Unsupported(String),
 }
 
@@ -68,12 +72,26 @@ impl Shape {
             },
             js::TSType::TSUnionType(u) => Shape::Union(u.types.iter().map(Shape::new).collect()),
             js::TSType::TSParenthesizedType(p) => Shape::new(&p.type_annotation),
+            js::TSType::TSArrayType(a) => Shape::List(Box::new(Shape::new(&a.element_type))),
+            // Items are never written to anyway.
+            js::TSType::TSTypeOperatorType(o) if o.operator == js::TSTypeOperatorOperator::Readonly => {
+                Shape::new(&o.type_annotation)
+            }
             js::TSType::TSTypeLiteral(l) => Shape::Object(fields(&l.members)),
             js::TSType::TSTypeReference(r) => match (&r.type_name, &r.type_arguments) {
                 (js::TSTypeName::IdentifierReference(id), None) => Shape::Name(id.name.to_string()),
                 (js::TSTypeName::IdentifierReference(id), Some(args)) if id.name == "Readonly" => {
                     match args.params.as_slice() {
                         [t] => Shape::Readonly(Box::new(Shape::new(t))),
+                        _ => no(SUPPORTED),
+                    }
+                }
+                (js::TSTypeName::IdentifierReference(id), Some(args))
+                    if ["Array", "ReadonlyArray"].contains(&id.name.as_str()) =>
+                {
+                    let name = if id.name == "Array" { "Array" } else { "ReadonlyArray" };
+                    match args.params.as_slice() {
+                        [t] => Shape::ListOf(name, Box::new(Shape::new(t))),
                         _ => no(SUPPORTED),
                     }
                 }
@@ -602,6 +620,17 @@ impl Types {
             Shape::Readonly(s) if !m.declared.contains_key("Readonly") => self.within(s, m, open, left),
             Shape::Readonly(_) => unsupported(GENERIC),
             Shape::Object(own) => self.object(vec![], own, m, open, left),
+            Shape::ListOf(name, _) if m.declared.contains_key(*name) => unsupported(GENERIC),
+            Shape::List(s) | Shape::ListOf(_, s) => {
+                if !spend(left) {
+                    return unsupported(TOO_LARGE);
+                }
+                match self.within(s, m, open, left) {
+                    Type::Unsupported(why) => unsupported(why),
+                    item if has_list(&item) => unsupported("lists in lists are not supported yet"),
+                    item => Type::List(Box::new(item)),
+                }
+            }
             Shape::Unsupported(why) => unsupported(why.clone()),
         }
     }
@@ -734,7 +763,7 @@ impl Types {
                     inherited.extend(fields);
                 }
                 Type::Unsupported(why) => return Type::Unsupported(why),
-                Type::Plain(_) => return unsupported("this form of `extends` is not supported"),
+                Type::Plain(_) | Type::List(_) => return unsupported("this form of `extends` is not supported"),
             }
         }
         self.object(inherited, own, m, open, left)
@@ -761,6 +790,14 @@ impl Types {
             out.push((name.clone(), ty));
         }
         Type::Object(out)
+    }
+}
+
+fn has_list(t: &Type) -> bool {
+    match t {
+        Type::List(_) => true,
+        Type::Object(fields) => fields.iter().any(|f| has_list(&f.1)),
+        _ => false,
     }
 }
 

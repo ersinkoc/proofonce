@@ -77,7 +77,7 @@ interface O { ok: int; name: string; list: int[]; note?: int; n: number; un: int
 function g(o: O): int {{ ensures(r => r === o.node.v); return f(o) === o.ok ? o.node.v : o.node.v; }}"));
     for (field, why) in [
         ("name", "expected `int`"),
-        ("list", "supported types"),
+        ("list", "a list can only be used"),
         ("note", "optional fields"),
         ("n", "`number` may be fractional"),
         ("un", "supported types"),
@@ -382,12 +382,12 @@ fn objects_are_returned() {
         ("function f(o: { net: int }): Split { ensures(r => r.tax === 1); return { tax: 1, ...o }; }", "`...` has to come first"),
         ("function f(s: Split, o: { net: int }): Split { ensures(r => r.tax === s.tax); return { ...s, ...o }; }", "`...` has to come first"),
         ("function f(a: int): Split { requires(true); const s = { net: 1 }; return { tax: 1, ...s }; }", "`...` has to come first"),
-        ("function g(o: { a: int; list: int[] }): int { requires(true); return 1; } function f(a: int): int { requires(true); return g({ a, list: idiv(1, a) }); }", "supported types"),
+        ("function g(o: { a: int; list: int[] }): int { requires(true); return 1; } function f(a: int): int { requires(true); return g({ a, list: idiv(1, a) }); }", "`list` has another type here"),
         ("function f(a: int): Split { requires(true); return a; }", "another type"),
         ("function f(a: int): int { requires(true); return { net: a, tax: 1 }; }", "outside the verified subset"),
         ("function f(a: int): Split { requires(true); return { net: a, get tax() { return 1; } }; }", "plain fields"),
         ("function f(a: int): Split { requires(true); return { net: a, [\"tax\"]: 1 }; }", "plain fields"),
-        ("function f(a: int): { l: int[] } { requires(true); return { l: 1 }; }", "`l`: supported types"),
+        ("function f(a: int): { l: int[] } { requires(true); return { l: 1 }; }", "`l`: returning lists"),
         ("function f(a: int): {} { requires(true); return {}; }", "without fields"),
         ("function f(a: int): int { requires(a > 0 && a < 9); return a > 5 ? split(a, 1).net : split(a, 1); }", "gives an object"),
         ("function f(a: int): int { requires(true); const s = split(1, 1); s.net = 2; return s.net; }", "cannot be changed"),

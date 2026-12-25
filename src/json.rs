@@ -143,6 +143,7 @@ fn value(x: Shown) -> Value {
         Shown::Bool(x) => json!(x),
         Shown::Text(x) | Shown::Source(x) => json!(x),
         Shown::Object(fields) => values(fields),
+        Shown::List(items) => items.into_iter().map(value).collect(),
         // A string would look like a text.
         Shown::Int(x) => match i64::try_from(x) {
             Ok(x) => json!(x),

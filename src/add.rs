@@ -236,6 +236,14 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
             .expect("recursion was rejected");
         let name = open.remove(next);
         let i = index(&name);
+        // Nothing follows fractions into lists, and the guard cannot stop them there.
+        let f = &prog.funcs[i];
+        let numbers = f.lists.iter().flat_map(|l| &l.columns).any(|&c| f.vars[c].ty == Ty::Column(Item::Int));
+        if numeric(&name) && numbers {
+            work = give_up(&work, &name);
+            out.skipped.push((name, "it takes a list with numbers, for which types are not converted yet; write `int` there yourself".into()));
+            continue;
+        }
         let result = contract(&work, &prog, i, smt).or_else(|e| match (e, guard(&prog, i)) {
             // The guard is a contract too, and callers need one.
             (Failure::NothingToSay, Some(g)) if numeric(&name) => {
@@ -331,7 +339,10 @@ fn restore(text: &str, works: &dyn Fn(&str) -> bool) -> (String, bool) {
 
 /// Stops a value that is not a whole number at the border.
 fn guard(prog: &Program, index: usize) -> Option<String> {
-    let ints = prog.int_params(index);
+    let f = &prog.funcs[index];
+    // The length of a list is whole anyway.
+    let length = |name: &str| f.lists.iter().any(|l| f.vars[l.length].name == name);
+    let ints: Vec<_> = prog.int_params(index).into_iter().filter(|n| !length(n)).collect();
     (!ints.is_empty()).then(|| format!("requires(isInt({}));", ints.join(", ")))
 }
 

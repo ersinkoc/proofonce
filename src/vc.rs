@@ -5,7 +5,9 @@
 //! only the facts established before it.
 
 use crate::ast::*;
+use std::collections::HashMap;
 use std::fmt::Write;
+use std::rc::Rc;
 
 #[derive(Clone, Debug)]
 pub struct Obligation {
@@ -74,6 +76,30 @@ struct Gen<'a> {
     state: Vec<(VarId, String)>,
     /// For every loop around the current place, the innermost last.
     loops: Vec<Exits>,
+    lists: Lists,
+}
+
+/// What is known about lists. Z3 is never asked about all items. Whatever holds
+/// for all of them is told to it for each place that matters instead, which can
+/// only hide a proof, and never make one up.
+#[derive(Clone, Default)]
+struct Lists {
+    /// Lengths, which tell lists apart, and places in the list.
+    places: Vec<(String, String)>,
+    all: Vec<Rc<Quantified>>,
+    /// The name for what was asked before.
+    known: HashMap<String, String>,
+}
+
+/// An [`Kind::Every`] or [`Kind::Count`].
+struct Quantified {
+    every: bool,
+    /// The SMT name of the answer.
+    name: String,
+    length: String,
+    place: VarId,
+    holds: Expr,
+    env: Env,
 }
 
 pub fn generate(prog: &Program, index: usize) -> Vcs {
@@ -88,6 +114,7 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         abstracted: false,
         state: vec![],
         loops: vec![],
+        lists: Lists::default(),
     };
     let mut env = vec!["unbound".to_string(); func.vars.len()];
     let mut params = vec![];
@@ -95,11 +122,18 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         env[p] = g.fresh(func.vars[p].ty);
         params.push(env[p].clone());
     }
+    for l in &func.lists {
+        let length = env[l.length].clone();
+        writeln!(g.text, "(assert (and (<= 0 {length}) (<= {length} {MAX_LENGTH})))").unwrap();
+        // Without any place, nothing would be known about a list that has items.
+        g.add_place(&length, "0");
+    }
     for r in &func.requires {
         let t = g.eval(r, &env, "true", Mode::Spec);
         g.assume("true", &t);
     }
     let feasible = g.text.clone();
+    let (lists, abstracted) = (g.lists.clone(), g.abstracted);
 
     // Definedness of `ensures` for an arbitrary result; the clauses themselves
     // must not leak into the facts, so the text is rolled back afterwards.
@@ -112,12 +146,16 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         }
         g.eval(&e.pred, &env, "true", Mode::Spec);
     }
-    g.abstracted = false;
+    g.abstracted = abstracted;
     g.state.clear();
     g.text.truncate(feasible.len());
+    // Names that are gone must not be used again.
+    g.lists = lists.clone();
 
     let trivial = g.trivial(&env);
     g.text.truncate(feasible.len());
+    g.lists = lists;
+    g.abstracted = abstracted;
 
     if let Some((pc, _)) = g.exec(&func.body, "true".into(), env) {
         let end = Span::new(func.body_end, func.body_end + 1);
@@ -134,6 +172,11 @@ impl Gen<'_> {
             // Different texts are different numbers, and nothing else is asked.
             Ty::Int | Ty::Text(_) => "Int",
             Ty::Bool => "Bool",
+            Ty::Column(item) => {
+                let sort = if item.ty() == Ty::Bool { "Bool" } else { "Int" };
+                writeln!(self.text, "(declare-fun {name} (Int) {sort})").unwrap();
+                return name;
+            }
         };
         writeln!(self.text, "(declare-const {name} {sort})").unwrap();
         name
@@ -142,8 +185,15 @@ impl Gen<'_> {
     /// An arbitrary value of the type.
     fn fresh(&mut self, ty: Ty) -> String {
         let name = self.declare(ty);
+        self.typed(&name, ty);
+        name
+    }
+
+    fn typed(&mut self, name: &str, ty: Ty) {
         match ty {
-            Ty::Int => writeln!(self.text, "(assert {})", safe(&name)).unwrap(),
+            // Told for each item that is read.
+            Ty::Column(_) => {}
+            Ty::Int => writeln!(self.text, "(assert {})", safe(name)).unwrap(),
             Ty::Bool => {}
             ANY_TEXT => writeln!(self.text, "(assert (>= {name} 0))").unwrap(),
             Ty::Text(_) => {
@@ -151,7 +201,96 @@ impl Gen<'_> {
                 writeln!(self.text, "(assert (or false {}))", one.join(" ")).unwrap();
             }
         }
+    }
+
+    /// The answer to a question about a whole list.
+    fn quantified(&mut self, e: &Expr, env: &Env, pc: &str, mode: Mode) -> String {
+        let (Kind::Every(length, place, holds) | Kind::Count(length, place, holds)) = &e.kind else {
+            unreachable!("only for lists")
+        };
+        let every = matches!(e.kind, Kind::Every(..));
+        let length = self.eval(length, env, pc, mode);
+        if mode != Mode::Trusted {
+            // It has to be computed without a failure for any item.
+            let w = self.declare(Ty::Int);
+            self.add_place(&length, &w);
+            let inside = self.define(Ty::Bool, below(&w, &length));
+            let pc = self.and(pc, &inside);
+            let mut env = env.clone();
+            env[*place] = w;
+            self.eval(holds, &env, &pc, mode);
+        }
+        // What is found for a few places need not be true for a real list.
+        self.abstracted = true;
+        let key = format!("{every} {length} {}", asked(holds, env, *place));
+        if let Some(name) = self.lists.known.get(&key) {
+            return name.clone();
+        }
+        let name = self.declare(if every { Ty::Bool } else { Ty::Int });
+        self.lists.known.insert(key, name.clone());
+        let q = Rc::new(Quantified {
+            every,
+            name: name.clone(),
+            length: length.clone(),
+            place: *place,
+            holds: (**holds).clone(),
+            env: env.clone(),
+        });
+        for p in self.lists.places.clone() {
+            if p.0 == length {
+                self.tell(&q, &p.1);
+            }
+        }
+        self.lists.all.push(q.clone());
+        if !every {
+            writeln!(self.text, "(assert (and (<= 0 {name}) (<= {name} {length})))").unwrap();
+        }
+        // If it is not so for all of them, there is one that shows it.
+        let example = |g: &mut Self, when: String, holds: bool| {
+            let w = g.declare(Ty::Int);
+            g.add_place(&length, &w);
+            let there = g.holds_at(&q, &w);
+            let there = if holds { there } else { format!("(not {there})") };
+            writeln!(g.text, "(assert (=> {when} (and {} {there})))", below(&w, &length)).unwrap();
+        };
+        if every {
+            example(self, format!("(not {name})"), false);
+        } else {
+            example(self, format!("(< 0 {name})"), true);
+            example(self, format!("(< {name} {length})"), false);
+        }
         name
+    }
+
+    fn holds_at(&mut self, q: &Quantified, place: &str) -> String {
+        let mut env = q.env.clone();
+        env[q.place] = place.to_string();
+        self.eval(&q.holds, &env, "true", Mode::Trusted)
+    }
+
+    /// Whatever is known about a list is told for this place too.
+    fn add_place(&mut self, length: &str, place: &str) {
+        let new = (length.to_string(), place.to_string());
+        if self.lists.places.contains(&new) {
+            return;
+        }
+        self.lists.places.push(new);
+        for q in self.lists.all.clone() {
+            if q.length == length {
+                self.tell(&q, place);
+            }
+        }
+    }
+
+    fn tell(&mut self, q: &Quantified, place: &str) {
+        let (holds, inside) = (self.holds_at(q, place), below(place, &q.length));
+        let (name, length) = (&q.name, &q.length);
+        if q.every {
+            writeln!(self.text, "(assert (=> (and {name} {inside}) {holds}))").unwrap();
+        } else {
+            writeln!(self.text, "(assert (=> (and (= {name} 0) {inside}) (not {holds})))").unwrap();
+            writeln!(self.text, "(assert (=> (and (= {name} {length}) {inside}) {holds}))").unwrap();
+        }
     }
 
     /// Names a term, so that later uses do not copy it.
@@ -277,6 +416,12 @@ impl Gen<'_> {
                     format!("(ite (= {key} {k}) {v} {rest})")
                 });
                 self.define(e.ty, term)
+            }
+            Kind::Every(..) | Kind::Count(..) => self.quantified(e, env, pc, mode),
+            Kind::At(column, place) => {
+                let name = self.define(e.ty, format!("({} {})", env[*column], env[*place]));
+                self.typed(&name, e.ty);
+                name
             }
             Kind::Min(v) | Kind::Max(v) => {
                 let op = if matches!(e.kind, Kind::Min(_)) { "<=" } else { ">=" };
@@ -498,6 +643,8 @@ impl Gen<'_> {
                 // A variable set on one side only is out of scope after the merge.
                 if x == y || x == "unbound" || y == "unbound" {
                     x.clone()
+                } else if let Ty::Column(_) = self.func.vars[v].ty {
+                    unreachable!("lists are never assigned to")
                 } else {
                     self.define(self.func.vars[v].ty, format!("(ite {c} {x} {y})"))
                 }
@@ -525,7 +672,7 @@ impl Gen<'_> {
                     (Trivial::Bool(true), "true".to_string()),
                     (Trivial::Bool(false), "false".to_string()),
                 ],
-                ANY_TEXT => vec![],
+                ANY_TEXT | Ty::Column(_) => vec![],
                 ty => ty.members().into_iter().map(|i| (Trivial::Text(i), i.to_string())).collect(),
             };
             for &p in func.params.iter().filter(|p| !func.vars[**p].name.contains(' ')) {
@@ -551,7 +698,7 @@ impl Gen<'_> {
         if options[0].len() > 1 {
             options.truncate(MAX_TRIVIAL);
         }
-        let start = self.text.len();
+        let (start, lists) = (self.text.len(), self.lists.clone());
         options
             .into_iter()
             .map(|all| {
@@ -568,6 +715,7 @@ impl Gen<'_> {
                     .collect();
                 let query = format!("{}(assert (not (and true {})))\n", self.text, all.join(" "));
                 self.text.truncate(start);
+                self.lists = lists.clone();
                 (what, query)
             })
             .collect()
@@ -593,6 +741,39 @@ fn first_span(body: &[Stmt]) -> Option<Span> {
         Stmt::Break(s) | Stmt::Continue(s) => Some(*s),
         Stmt::Throw(_) => None,
     }
+}
+
+/// Whether a place is in a list of this length.
+fn below(place: &str, length: &str) -> String {
+    format!("(and (<= 0 {place}) (< {place} {length}))")
+}
+
+/// Text that is the same for the same question about the items of a list.
+fn asked(e: &Expr, env: &Env, place: VarId) -> String {
+    let what = match &e.kind {
+        Kind::Var(v) => env[*v].clone(),
+        Kind::At(c, p) if *p == place => format!("{}#", env[*c]),
+        Kind::At(c, p) => format!("{}#{}", env[*c], env[*p]),
+        Kind::Int(n) => n.to_string(),
+        Kind::Bool(b) => b.to_string(),
+        Kind::Text(i, _) => format!("text {i}"),
+        Kind::Arith(op, ..) => format!("{op:?}"),
+        Kind::Div(op, ..) => format!("{op:?}"),
+        Kind::Cmp(op, ..) => format!("{op:?}"),
+        Kind::Neg(_) => "neg".into(),
+        Kind::Not(_) => "not".into(),
+        Kind::And(..) => "and".into(),
+        Kind::Or(..) => "or".into(),
+        Kind::Ite(..) => "ite".into(),
+        Kind::Pick(..) => "pick".into(),
+        Kind::Min(_) => "min".into(),
+        Kind::Max(_) => "max".into(),
+        Kind::Abs(_) => "abs".into(),
+        Kind::IsInt(_) => "isint".into(),
+        Kind::Every(..) | Kind::Count(..) | Kind::Call(..) => unreachable!("refused for items"),
+    };
+    let inside: Vec<_> = e.children().into_iter().map(|c| asked(c, env, place)).collect();
+    format!("({what} {})", inside.join(" "))
 }
 
 fn int(n: i64) -> String {

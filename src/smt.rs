@@ -1,11 +1,12 @@
 //! The only module that talks to Z3, plus the proof cache.
 
 use crate::ast::Ty;
+use crate::interp;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use z3::ast::{Bool, Int};
-use z3::{Params, SatResult, Solver, Tactic};
+use z3::{FuncDecl, Params, SatResult, Solver, Sort, Tactic};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer {
@@ -21,6 +22,8 @@ pub const FULL: u32 = 20_000_000;
 pub const CANDIDATE: u32 = 6_000_000;
 /// For speculative queries, where giving up early is fine.
 pub const QUICK: u32 = 1_000_000;
+/// Items of a list that are taken from a solution.
+const ITEMS: i64 = 16;
 /// Safety net on top of the deterministic limit.
 const TIMEOUT_MS: u32 = 10_000;
 
@@ -100,9 +103,19 @@ impl Smt {
                 continue;
             }
             let model = solver.get_model()?;
+            let value = |t: z3::ast::Dynamic| match t.as_bool() {
+                Some(b) => b.as_bool().map(i128::from),
+                None => t.as_int()?.as_i64().map(i128::from),
+            };
             return params
                 .iter()
                 .map(|(name, ty)| match ty {
+                    Ty::Column(item) => {
+                        let sort = if item.ty() == Ty::Bool { Sort::bool() } else { Sort::int() };
+                        let f = FuncDecl::new(name.as_str(), &[&Sort::int()], &sort);
+                        let at = |i| value(model.eval(&f.apply(&[&Int::from_i64(i)]), true)?);
+                        (0..ITEMS).map(at).collect::<Option<Vec<_>>>().map(|all| interp::column(&all))
+                    }
                     Ty::Int | Ty::Text(_) => model
                         .eval(&Int::new_const(name.as_str()), true)?
                         .as_i64()

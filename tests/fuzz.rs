@@ -294,6 +294,117 @@ fn head(path: &str) -> String {
     format!("import {{ type int, requires, ensures, invariant, decreases, idiv }} from \"{path}\";\n")
 }
 
+/// Questions about lists, in every position where a condition can be.
+fn listing(r: &mut Rng, name: &str) -> String {
+    fn about(r: &mut Rng, item: usize) -> String {
+        let number = ["x", "n", "o.n"][item];
+        let one = match (r.below(5), item) {
+            (0, 1) => "up".to_string(),
+            (0, 2) => "!o.up".to_string(),
+            (1, 1) => format!("t === {}", r.pick(&["\"p\"", "\"q\""])),
+            (1, 2) => format!("(o.t !== \"p\" || o.n > {})", r.pick(&["0", "a"])),
+            (2, _) => format!("{number} {} a", r.pick(&["<", ">=", "===", "!=="])),
+            (3, _) => format!("({number} > 0 ? {number} : a) {} 2", r.pick(&["<", ">"])),
+            _ => format!("{number} {} {}", r.pick(&["<", "<=", ">", ">=", "===", "!=="]), r.pick(&["0", "1", "2", "-1", "5"])),
+        };
+        match r.below(6) {
+            0 => format!("!({one})"),
+            1 => format!("{one} && {number} !== 1"),
+            2 => format!("{one} || {number} === a"),
+            _ => one,
+        }
+    }
+    fn whole(r: &mut Rng, depth: usize) -> String {
+        if depth > 0 && r.below(2) == 0 {
+            let (a, b) = (whole(r, depth - 1), whole(r, depth - 1));
+            return match r.below(6) {
+                0 => format!("({a} && {b})"),
+                1 => format!("({a} || {b})"),
+                2 => format!("!{a}"),
+                3 => format!("({a} === {b})"),
+                4 => format!("({a} !== {b})"),
+                _ => format!("({a} ? {b} : {})", whole(r, 0)),
+            };
+        }
+        let item = r.below(3);
+        let list = ["xs", "os", "os"][item];
+        let p = about(r, item);
+        let arrow = ["x", "({ n, up, t })", "o"][item];
+        match r.below(7) {
+            0 | 1 => format!("{list}.every({arrow} => {p})"),
+            2 | 3 => format!("{list}.some({arrow} => {p})"),
+            4 => format!("({list}.filter({arrow} => {p}).length {} {})", r.pick(&["===", "<", ">=", "!=="]), r.pick(&["0", "1", "xs.length", "os.length", "a"])),
+            5 => format!("({list}.length {} {})", r.pick(&["===", "<", ">=", "!=="]), r.pick(&["0", "1", "2", "a"])),
+            _ => "(a > 1)".to_string(),
+        }
+    }
+    let (given, wanted, first, second) = (whole(r, 1), whole(r, 1), whole(r, 1), whole(r, 1));
+    // Often something that follows from what is given.
+    let wanted = match r.below(5) {
+        0 => format!("r === {first}"),
+        1 => format!("(r || !{given})"),
+        2 => format!("!r || {second} || {wanted}"),
+        _ => format!("r === {wanted}"),
+    };
+    let result = match r.below(4) {
+        0 => given.clone(),
+        1 => format!("{first} && {given}"),
+        _ => first.clone(),
+    };
+    format!(
+        "export function {name}(a: int, xs: int[], os: {{ n: int; up: boolean; t: \"p\" | \"q\" }}[]): boolean {{
+  requires(a > -4 && a < 9);
+  requires({given});
+  ensures(r => {wanted});
+  if ({second}) return {result};
+  return {first};
+}}\n"
+    )
+}
+
+/// A list as it is written in JavaScript.
+fn items(length: i128, one: impl Fn(usize) -> String) -> String {
+    format!("[{}]", (0..length as usize).map(one).collect::<Vec<_>>().join(", "))
+}
+
+#[test]
+fn lists_agree_with_node() {
+    let mut r = Rng(9753);
+    let mut src = head("./proofonce.ts");
+    src.extend((0..400).map(|i| listing(&mut r, &format!("f{i}"))));
+    let mut p = front::parse(&src).unwrap();
+    let (mut calls, mut want) = (String::new(), vec![]);
+    for i in 0..p.funcs.len() {
+        p.funcs[i].ensures.clear();
+        for args in interp::samples(&p, i, 40) {
+            let Ok(v) = interp::run(&p, i, &args, 10) else { continue };
+            let at = interp::item;
+            let xs = items(args[1], |n| at(args[2], n).to_string());
+            let os = items(args[3], |n| {
+                format!("{{ n: {}, up: {}, t: {:?} }}", at(args[4], n), at(args[5], n) != 0, p.texts.get(at(args[6], n) as usize).map_or("p", |t| t))
+            });
+            writeln!(calls, "[{}, {}, {xs}, {os}],", p.funcs[i].name, args[0]).unwrap();
+            want.push((i, (v[0] != 0).to_string()));
+        }
+    }
+    let got = node("lists", &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => String(f(...x))).join(\"\\n\"));"));
+    assert_eq!(got.len(), want.len());
+    for ((i, want), got) in want.iter().zip(&got) {
+        assert_eq!(want, got, "{}\n{src}", p.funcs[*i].name);
+    }
+    println!("{} calls agree", want.len());
+    assert!(want.len() > 5_000);
+}
+
+#[test]
+fn list_proofs_survive_execution_1() {
+    soundness(14, 200, listing);
+}
+#[test]
+fn list_proofs_survive_execution_2() {
+    soundness(1515, 200, listing);
+}
+
 /// Constants that tables use.
 const BEFORE: &str = "const N = 3, X = \"x\";\n";
 

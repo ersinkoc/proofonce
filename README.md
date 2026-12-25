@@ -234,7 +234,9 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - Default values of parameters that are constants, such as `size: int = 20`
 - [Calls](#calls) to other contracted functions, also in other files
 
-Not yet: `for...of`, arrays, changing objects, other uses of strings, fractions, and recursion.
+- [Lists](#lists) as parameters: `length`, `every`, `some` and `filter(...).length`
+
+Not yet: `for...of`, `items[i]`, `map`, `reduce` and making lists, changing objects, other uses of strings, fractions, and recursion.
 
 ### Calls
 
@@ -331,7 +333,7 @@ export function lineTotal(line: Line): int {
 ```
 
 - The type is an `interface` or `type`, written in place, in the same file, or in another file of the project: `import type { Line } from "./types"`. Re-exports are followed. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
-- A field of another type, such as a list, can be there but not be used. The same goes for optional fields.
+- A field of another type, such as a `Date`, can be there but not be used. The same goes for optional fields.
 - An object can be passed on to a contracted function. Fields are matched by name.
 - Fields cannot be changed. The same object may have another name, and writing to one would change the other. Make a new one instead: `{ ...line, count: 0 }`.
 
@@ -356,6 +358,25 @@ export function split(gross: int, percent: int): Split {
 - `...` copies an object that has a name. It has to come first and only once, because an object can have more fields than its type says, and they would replace what comes before.
 - Not yet: types from packages, path aliases such as `@/types`, default exports, and `import * as types`.
 
+### Lists
+
+```ts
+interface Ship { size: int; isSunk: boolean }
+
+export function remaining(ships: Ship[]): int {
+  ensures(r => r >= 0 && r <= ships.length);
+  ensures(r => (r === 0) === ships.every(s => s.isSunk));
+
+  return ships.filter(s => !s.isSunk).length;
+}
+```
+
+- `length`, `every`, `some` and `filter(...).length` of a parameter, or of a field of one, in code and in contracts. The items are `int`, `boolean`, texts, or objects with such fields.
+- The condition is written in place, as `item => condition` or `({ size }) => condition`. It can use parameters and local variables, but not call other functions or look through a second list.
+- A list can be passed on to a contracted function, but not be changed, made or returned.
+- `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
+- Not yet: `for...of`, `items[i]`, `reduce`, `find`, `map`, and lists in lists.
+
 ## What "proved" rests on
 
 - **The contract.** A proof shows that the code meets the contract, not that the contract is what you meant.
@@ -366,6 +387,7 @@ export function split(gross: int, percent: int): Split {
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
 - **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
+- **Lists without holes.** `Array(3)` and `[1, , 2]` have places without an item, which TypeScript does not notice.
 - **Constant objects that are left alone.** proofonce reads the file that has a constant object and the file that uses it, but not all others. After `as const` TypeScript refuses `PRICES.pro = 0` there, but not a change through another name or `any`. `Object.freeze` stops every change when the code runs. No file may replace built-in functions such as `Array.prototype.indexOf`.
 - **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths`, `rootDirs` and `moduleSuffixes` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere. Types, functions and constants in other files are found the way `tsc` finds them without such settings. So `./tax.js` means `tax.ts` if there is one, and a `tax.js` next to it is expected to be compiled from it.
 - **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.

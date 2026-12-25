@@ -50,7 +50,7 @@ pub fn trivial(prog: &Program, f: &Func, r: &Report) -> Vec<String> {
     let result = |all: &Vec<Trivial>| match f.plain_result() {
         Some(_) => one(&all[0]),
         None => written(&Shown::Object(gather(
-            f.results.iter().zip(all).map(|((name, _), t)| (name, Shown::Source(one(t)))),
+            f.results.iter().zip(all).map(|((name, _), t)| (name.clone(), Shown::Source(one(t)))),
         ))),
     };
     r.trivial.iter().map(|all| format!("return {}", result(all))).collect()
@@ -79,7 +79,7 @@ pub fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<
     Some(match f.plain_result() {
         Some(ty) => shown(prog, ty, values[0]),
         None => Shown::Object(gather(
-            f.results.iter().zip(values).map(|((name, ty), x)| (name, shown(prog, *ty, x))),
+            f.results.iter().zip(values).map(|((name, ty), x)| (name.clone(), shown(prog, *ty, x))),
         )),
     })
 }
@@ -92,6 +92,7 @@ pub enum Shown {
     /// An expression.
     Source(String),
     Object(Vec<(String, Shown)>),
+    List(Vec<Shown>),
 }
 
 /// As it would be written in the source.
@@ -105,6 +106,7 @@ pub fn written(x: &Shown) -> String {
             let fields: Vec<_> = fields.iter().map(|(name, x)| format!("{name}: {}", written(x))).collect();
             format!("{{ {} }}", fields.join(", "))
         }
+        Shown::List(items) => format!("[{}]", items.iter().map(written).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -112,6 +114,7 @@ pub fn shown(prog: &Program, ty: Ty, v: interp::Value) -> Shown {
     match ty {
         Ty::Int => Shown::Int(v),
         Ty::Bool => Shown::Bool(v != 0),
+        Ty::Column(_) => unreachable!("columns are shown as lists"),
         Ty::Text(_) => Shown::Text(match usize::try_from(v).ok().and_then(|i| prog.texts.get(i)) {
             Some(s) => s.to_string(),
             // Any string that the program does not mention will do.
@@ -127,18 +130,50 @@ pub fn shown(prog: &Program, ty: Ty, v: interp::Value) -> Shown {
 pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(String, Shown)> {
     let f = &prog.funcs[index];
     let relevant = prog.relevant_params(index);
-    gather(
-        (0..args.len())
-            .filter(|&i| relevant[i])
-            .map(|i| (&f.shown[i], shown(prog, f.vars[f.params[i]].ty, args[i]))),
-    )
+    let of = |v: VarId| f.params.iter().position(|p| *p == v).expect("lists here are parameters");
+    let mut out: Vec<(String, Shown)> = vec![];
+    for i in (0..args.len()).filter(|&i| relevant[i]) {
+        let p = f.params[i];
+        let Some(l) = f.lists.iter().find(|l| l.length == p || l.columns.contains(&p)) else {
+            out.push((f.shown[i].clone(), shown(prog, f.vars[p].ty, args[i])));
+            continue;
+        };
+        let name = f.shown[of(l.length)].trim_end_matches(".length").to_string();
+        if out.iter().any(|o| o.0 == name) {
+            continue;
+        }
+        let length = args[of(l.length)];
+        if length > MOST_SHOWN {
+            out.push((name, Shown::Source(format!("a list with {length} items"))));
+            continue;
+        }
+        let columns: Vec<_> = l.columns.iter().map(|&c| (of(c), f.vars[c].ty)).filter(|c| relevant[c.0]).collect();
+        let items = (0..length as usize).map(|n| {
+            let mut fields = gather(columns.iter().map(|&(i, ty)| {
+                let Ty::Column(item) = ty else { unreachable!("a column") };
+                // `items[].price` or `items[]`
+                let (_, field) = f.shown[i].rsplit_once("[]").expect("the name of a column");
+                (field.trim_start_matches('.').to_string(), shown(prog, item.ty(), interp::item(args[i], n)))
+            }));
+            match fields.as_slice() {
+                [(name, _)] if name.is_empty() => fields.remove(0).1,
+                _ => Shown::Object(fields),
+            }
+        });
+        let items = items.collect();
+        out.push((name, Shown::List(items)));
+    }
+    gather(out.into_iter())
 }
+
+/// Longer lists are not written out.
+const MOST_SHOWN: interp::Value = 20;
 
 pub fn state(prog: &Program, f: &Func, vars: &[(VarId, interp::Value)]) -> Vec<(String, Shown)> {
-    gather(vars.iter().map(|&(v, x)| (&f.vars[v].name, shown(prog, f.vars[v].ty, x))))
+    gather(vars.iter().map(|&(v, x)| (f.vars[v].name.clone(), shown(prog, f.vars[v].ty, x))))
 }
 
-fn gather<'a>(vars: impl Iterator<Item = (&'a String, Shown)>) -> Vec<(String, Shown)> {
+fn gather(vars: impl Iterator<Item = (String, Shown)>) -> Vec<(String, Shown)> {
     let mut out = vec![];
     for (name, x) in vars {
         let mut at = &mut out;

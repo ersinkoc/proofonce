@@ -883,9 +883,11 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             imports: &imports,
             skipped: &skipped,
             vars: vec![],
+            lists: vec![],
             mutable: vec![],
             scopes: vec![Scope::new()],
             in_contract: false,
+            for_item: false,
             around: vec![],
         };
         match lower.func(r, &link.sigs[base + n]) {
@@ -1290,7 +1292,7 @@ fn values(ty: &Type, path: &str, out: &mut Vec<(String, Ty)>) {
                 values(t, &if path.is_empty() { f.clone() } else { format!("{path}.{f}") }, out);
             }
         }
-        Type::Unsupported(_) => {}
+        Type::List(_) | Type::Unsupported(_) => {}
     }
 }
 
@@ -1302,6 +1304,7 @@ fn incomplete(ty: &Type) -> Option<String> {
         Type::Object(fields) => {
             fields.iter().find_map(|(f, t)| incomplete(t).map(|why| format!("`{f}`: {why}")))
         }
+        Type::List(_) => Some("returning lists is not supported yet".into()),
         Type::Unsupported(why) => Some(why.clone()),
     }
 }
@@ -1352,7 +1355,7 @@ fn signature(r: &Raw, types: &Types, constants: &Constants) -> Res<Sig> {
     };
     let span = ret.type_annotation.span();
     let ret = match types.resolve(&ret.type_annotation) {
-        Type::Object(fields) => Type::Object(fields),
+        ty @ (Type::Object(_) | Type::List(_)) => ty,
         _ => Type::Plain(ty(&ret.type_annotation, types)?),
     };
     match incomplete(&ret) {
@@ -1366,6 +1369,7 @@ fn ty(t: &js::TSType, types: &Types) -> Res<Ty> {
     match types.resolve(t) {
         Type::Plain(ty) => Ok(ty),
         Type::Object(_) => err(t.span(), "an object cannot be used here"),
+        Type::List(_) => err(t.span(), LIST),
         Type::Unsupported(why) if why == types::SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`, `string`, and texts such as `\"a\" | \"b\"`"),
         Type::Unsupported(why) => err(t.span(), why),
     }
@@ -1406,6 +1410,10 @@ enum Bound {
     Object(Vec<(String, Bound)>),
     /// A list of constants.
     Table(Rc<Table>),
+    /// A list that is given: its length, and its items with columns for variables.
+    List(VarId, Box<Bound>),
+    /// What is in a column, at the place that the second variable has.
+    At(VarId, VarId),
     Unsupported(String),
 }
 
@@ -1414,6 +1422,8 @@ enum Bound {
 enum Tree {
     One(Expr),
     Fields(Vec<(String, Tree)>, Vec<String>),
+    /// A [`Bound::List`].
+    List(VarId, Box<Bound>),
     Unsupported(String),
 }
 
@@ -1423,19 +1433,50 @@ impl Tree {
         match self {
             Tree::One(e) => e.span.start < e.span.end,
             Tree::Fields(all, written) => !written.is_empty() || all.iter().any(|f| f.1.is_written()),
-            Tree::Unsupported(_) => false,
+            Tree::List(..) | Tree::Unsupported(_) => false,
         }
     }
 
     /// The type of a variable that starts with this value.
-    fn ty(&self) -> Type {
+    fn ty(&self, vars: &[Var]) -> Type {
         match self {
+            Tree::List(_, item) => Type::List(Box::new(item_type(item, vars))),
             // The fields of an object that is written down can be any `string`.
             Tree::One(e) if widens(e) => Type::Plain(ANY_TEXT),
             Tree::One(e) => Type::Plain(e.ty),
-            Tree::Fields(all, _) => Type::Object(all.iter().map(|(n, t)| (n.clone(), t.ty())).collect()),
+            Tree::Fields(all, _) => Type::Object(all.iter().map(|(n, t)| (n.clone(), t.ty(vars))).collect()),
             Tree::Unsupported(why) => Type::Unsupported(why.clone()),
         }
+    }
+}
+
+fn column(ty: Ty) -> Ty {
+    Ty::Column(match ty {
+        Ty::Int => Item::Int,
+        Ty::Bool => Item::Bool,
+        Ty::Text(set) => Item::Text(set),
+        Ty::Column(item) => item,
+    })
+}
+
+/// The item of a list at the place that a variable has.
+fn at(item: &Bound, place: VarId) -> Bound {
+    match item {
+        Bound::Var(column) => Bound::At(*column, place),
+        Bound::Object(all) => Bound::Object(all.iter().map(|(n, b)| (n.clone(), at(b, place))).collect()),
+        other => other.clone(),
+    }
+}
+
+fn item_type(item: &Bound, vars: &[Var]) -> Type {
+    match item {
+        Bound::Var(v) => match vars[*v].ty {
+            Ty::Column(item) => Type::Plain(item.ty()),
+            _ => unreachable!("a column"),
+        },
+        Bound::Object(all) => Type::Object(all.iter().map(|(n, b)| (n.clone(), item_type(b, vars))).collect()),
+        Bound::Unsupported(why) => Type::Unsupported(why.clone()),
+        Bound::Table(_) | Bound::List(..) | Bound::At(..) => unreachable!("never in a list"),
     }
 }
 
@@ -1458,9 +1499,12 @@ struct Lower<'c> {
     imports: &'c HashSet<String>,
     skipped: &'c [String],
     vars: Vec<Var>,
+    lists: Vec<List>,
     mutable: Vec<bool>,
     scopes: Vec<Scope>,
     in_contract: bool,
+    /// Whether this is about an item of a list.
+    for_item: bool,
     /// What `break` would leave here: loops, and `switch` as `false`.
     around: Vec<bool>,
 }
@@ -1523,6 +1567,7 @@ impl Lower<'_> {
                 .filter(|(_, b)| matches!(b, Some(Bound::Object(_))))
                 .map(|(name, _)| name.clone())
                 .collect(),
+            lists: self.lists.into_iter().filter(|l| params.contains(&l.length)).collect(),
             vars: self.vars,
             params,
             shown,
@@ -1634,8 +1679,82 @@ impl Lower<'_> {
                     .map(|(f, t)| (f.clone(), self.parameter(&format!("{name}.{f}"), t, params)))
                     .collect(),
             ),
+            Type::List(item) => {
+                let length = self.variable(format!("{name}.length"), Ty::Int, false);
+                params.push(length);
+                let first = params.len();
+                let item = self.columns(&format!("{name}[]"), item, params);
+                self.lists.push(List { length, columns: params[first..].to_vec() });
+                Bound::List(length, Box::new(item))
+            }
             Type::Unsupported(why) => Bound::Unsupported(why.clone()),
         }
+    }
+
+    /// The same for the items of a list.
+    fn columns(&mut self, name: &str, ty: &Type, params: &mut Vec<VarId>) -> Bound {
+        match ty {
+            Type::Plain(ty) => {
+                params.push(self.variable(name.to_string(), column(*ty), false));
+                Bound::Var(params[params.len() - 1])
+            }
+            Type::Object(fields) => Bound::Object(
+                fields.iter().map(|(f, t)| (f.clone(), self.columns(&format!("{name}.{f}"), t, params))).collect(),
+            ),
+            Type::List(_) => unreachable!("lists in lists are refused with the type"),
+            Type::Unsupported(why) => Bound::Unsupported(why.clone()),
+        }
+    }
+
+    /// The list that a method is called on, if that is what this is.
+    fn on_list<'e, 'a>(&self, c: &'e js::CallExpression<'a>) -> Res<Option<(&'e str, Bound)>> {
+        let js::Expression::StaticMemberExpression(m) = &c.callee else { return Ok(None) };
+        Ok(match self.place(&m.object)? {
+            Some(b @ Bound::List(..)) => Some((m.property.name.as_str(), b)),
+            _ => None,
+        })
+    }
+
+    /// `(x => ...)` in `list.every(x => ...)`: the variable for the place, and
+    /// the condition.
+    fn about_items(&mut self, list: &Bound, c: &js::CallExpression) -> Res<(Box<Expr>, VarId, Box<Expr>)> {
+        const FORM: &str = "only the form `list.every(item => condition)` is supported here";
+        let Bound::List(length, item) = list else { unreachable!("asked before") };
+        if self.for_item {
+            return err(c.span, "looking through a list for each item of a list is not supported yet");
+        }
+        let optional = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
+        let [f] = c.arguments.as_slice() else { return err(c.span, FORM) };
+        let js::Expression::ArrowFunctionExpression(f) = argument(f)?.without_parentheses() else {
+            return err(f.span(), FORM);
+        };
+        let ([p], [js::Statement::ExpressionStatement(body)]) =
+            (f.params.items.as_slice(), f.body.statements.as_slice())
+        else {
+            return err(f.span, FORM);
+        };
+        let plain = !c.optional && !optional && !f.r#async && f.type_parameters.is_none() && c.type_arguments.is_none();
+        if !plain || !f.expression || f.params.rest.is_some() || p.initializer.is_some() {
+            return err(f.span, FORM);
+        }
+        let place = self.variable(" place".into(), Ty::Int, false);
+        let item = at(item, place);
+        let names = match &p.pattern {
+            js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
+            js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
+            _ => return err(p.span, FORM),
+        };
+        self.scopes.push(Scope::new());
+        for (id, bound) in names {
+            self.can_bind(id.name.as_str(), id.span)?;
+            self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
+        }
+        self.for_item = true;
+        let holds = self.boxed(&body.expression, Ty::Bool)?;
+        self.for_item = false;
+        self.scopes.pop();
+        let end = Span::new(c.span.end, c.span.end);
+        Ok((Box::new(Expr { kind: Kind::Var(*length), ty: Ty::Int, span: end }), place, holds))
     }
 
     /// The value of an object, field by field, or of anything else. A call that
@@ -1697,7 +1816,7 @@ impl Lower<'_> {
                 Ok(self.copy(&bound, c.span))
             }
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) => match self.place(e)? {
-                Some(bound @ (Bound::Object(_) | Bound::Unsupported(_))) => Ok(self.copy(&bound, e.span())),
+                Some(bound @ (Bound::Object(_) | Bound::List(..) | Bound::Unsupported(_))) => Ok(self.copy(&bound, e.span())),
                 _ => self.expr(e).map(Tree::One),
             },
             _ => self.expr(e).map(Tree::One),
@@ -1716,6 +1835,12 @@ impl Lower<'_> {
                 Tree::Fields(all.iter().map(|(n, b)| (n.clone(), self.copy(b, at))).collect(), vec![])
             }
             Bound::Table(_) => Tree::Unsupported(TABLE.into()),
+            Bound::List(length, item) => Tree::List(*length, item.clone()),
+            Bound::At(column, place) => {
+                let Ty::Column(item) = self.vars[*column].ty else { unreachable!("a column") };
+                let span = Span::new(at.end, at.end);
+                Tree::One(Expr { kind: Kind::At(*column, *place), ty: item.ty(), span })
+            }
             Bound::Unsupported(why) => Tree::Unsupported(why.clone()),
         }
     }
@@ -1747,8 +1872,37 @@ impl Lower<'_> {
                     None => Ok(()),
                 }
             }
+            (Type::List(ty), Tree::List(length, item)) => {
+                let end = Span::new(span.end, span.end);
+                let mut pass = |v: VarId| out.push(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span: end });
+                pass(length);
+                self.fit_items(ty, &item, path, span, &mut pass)
+            }
             (_, Tree::Unsupported(why)) => err(span, format!("`{path}`: {why}")),
             _ => err(span, format!("`{path}` has another type here")),
+        }
+    }
+
+    /// Passes the columns of a list, in the order of [`Self::parameter`].
+    fn fit_items(&self, ty: &Type, given: &Bound, path: &str, span: Span, pass: &mut dyn FnMut(VarId)) -> Res<()> {
+        match (ty, given) {
+            (Type::Unsupported(_), _) => Ok(()),
+            (Type::Plain(ty), Bound::Var(v)) if self.vars[*v].ty.fits(column(*ty)) => {
+                pass(*v);
+                Ok(())
+            }
+            (Type::Object(fields), Bound::Object(given)) => {
+                for (f, t) in fields {
+                    match (given.iter().find(|g| g.0 == *f), t) {
+                        (Some(g), _) => self.fit_items(t, &g.1, path, span, pass)?,
+                        (None, Type::Unsupported(_)) => {}
+                        (None, _) => return err(span, format!("the items of `{path}` have no `{f}` here")),
+                    }
+                }
+                Ok(())
+            }
+            (_, Bound::Unsupported(why)) => err(span, format!("the items of `{path}`: {why}")),
+            _ => err(span, format!("the items of `{path}` have another type here")),
         }
     }
 
@@ -1836,7 +1990,11 @@ impl Lower<'_> {
                     self.rename(b, &format!("{name}.{f}"));
                 }
             }
-            Bound::Table(_) | Bound::Unsupported(_) => {}
+            Bound::List(length, item) => {
+                self.rename(&Bound::Var(*length), &format!("{name}.length"));
+                self.rename(item, &format!("{name}[]"));
+            }
+            Bound::Table(_) | Bound::At(..) | Bound::Unsupported(_) => {}
         }
     }
 
@@ -1848,6 +2006,9 @@ impl Lower<'_> {
             },
             Bound::Var(_) => err(span, "only objects have fields"),
             Bound::Table(_) => err(span, TABLE),
+            Bound::List(length, _) if name == "length" => Ok(Bound::Var(*length)),
+            Bound::List(..) => err(span, LIST),
+            Bound::At(..) => err(span, "only objects have fields"),
             Bound::Unsupported(why) => err(span, why.clone()),
         }
     }
@@ -2228,7 +2389,7 @@ impl Lower<'_> {
                     Some(from) => from,
                     None => {
                         let tree = self.tree(init, Some(&mut *out))?;
-                        let ty = tree.ty();
+                        let ty = tree.ty(&self.vars);
                         let (mut vars, mut values) = (vec![], vec![]);
                         let bound = self.parameter("the object", &ty, &mut vars);
                         self.fit(&ty, tree, "", init.span(), &mut values)?;
@@ -2244,7 +2405,7 @@ impl Lower<'_> {
                         Bound::Var(v) => v,
                         Bound::Object(_) => {
                             let tree = self.copy(&bound, id.span);
-                            let ty = tree.ty();
+                            let ty = tree.ty(&self.vars);
                             let mut values = vec![];
                             self.fit(&ty, tree, "", id.span, &mut values)?;
                             let vars = self.bind_object(id.name.as_str(), &ty, id.span)?;
@@ -2252,6 +2413,13 @@ impl Lower<'_> {
                             continue;
                         }
                         Bound::Table(_) => return err(id.span, TABLE),
+                        list @ Bound::List(..) if !mutable => {
+                            self.can_bind(id.name.as_str(), id.span)?;
+                            let scope = self.scopes.last_mut().expect("at least one scope");
+                            scope.insert(id.name.to_string(), Some(list));
+                            continue;
+                        }
+                        Bound::List(..) | Bound::At(..) => return err(id.span, LIST),
                         Bound::Unsupported(why) => return err(id.span, why),
                     };
                     let ty = self.vars[v].ty;
@@ -2285,13 +2453,19 @@ impl Lower<'_> {
                 scope.insert(id.name.to_string(), Some(Bound::Table(Rc::new(table))));
                 continue;
             }
+            // Nobody can change a list here, so a second name is no copy.
+            if !mutable && let Some(list @ Bound::List(..)) = self.place(init)? {
+                self.can_bind(id.name.as_str(), id.span)?;
+                self.scopes.last_mut().expect("at least one scope").insert(id.name.to_string(), Some(list));
+                continue;
+            }
             let e = match self.tree(init, Some(&mut *out))? {
                 Tree::One(e) => e,
                 Tree::Unsupported(why) => return err(init.span(), why),
                 tree => {
                     let ty = match &d.type_annotation {
                         Some(t) => self.types.resolve(&t.type_annotation),
-                        None => tree.ty(),
+                        None => tree.ty(&self.vars),
                     };
                     if let Type::Unsupported(why) = ty {
                         return err(d.span, why);
@@ -2413,6 +2587,7 @@ impl Lower<'_> {
                 "this may be a text that is not allowed here; give the variable or parameter a type with fewer texts"
             }
             (Ty::Text(_), _) => "expected a text here",
+            (Ty::Column(_), _) => unreachable!("never asked for"),
         })
     }
 
@@ -2465,7 +2640,28 @@ impl Lower<'_> {
                     None => err(span, format!("the result has no plain field `{path}`")),
                 }
             }
+            js::Expression::StaticMemberExpression(m)
+                if m.property.name == "length"
+                    && matches!(m.object.without_parentheses(), js::Expression::CallExpression(c)
+                        if matches!(self.on_list(c)?, Some(("filter", _)))) =>
+            {
+                let js::Expression::CallExpression(c) = m.object.without_parentheses() else {
+                    unreachable!("just seen")
+                };
+                let (_, list) = self.on_list(c)?.expect("just seen");
+                if m.optional {
+                    return err(span, "this expression is outside the verified subset");
+                }
+                let (length, place, holds) = self.about_items(&list, c)?;
+                int(Kind::Count(length, place, holds))
+            }
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) => match (self.place(e)?, e) {
+                (Some(b @ Bound::At(..)), _) => match self.copy(&b, span) {
+                    Tree::One(e) => Ok(Expr { span, ..e }),
+                    _ => unreachable!("a single value"),
+                },
+                (Some(Bound::List(..)), _) => err(span, LIST),
+                (Some(Bound::Table(_)), _) => err(span, TABLE),
                 (Some(Bound::Var(v)), _) => Ok(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span }),
                 (Some(Bound::Object(_)), _) => {
                     err(span, "an object cannot be used here; use its fields")
@@ -2577,6 +2773,11 @@ impl Lower<'_> {
             }
             Row::Bound(Bound::Var(v)) => Ok(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span }),
             Row::Bound(Bound::Unsupported(why)) => err(span, why),
+            Row::Bound(Bound::List(..)) => err(span, LIST),
+            Row::Bound(b @ Bound::At(..)) => match self.copy(&b, span) {
+                Tree::One(e) => Ok(Expr { span, ..e }),
+                _ => unreachable!("a single value"),
+            },
             Row::Bound(Bound::Table(t)) => self.leaf(Row::Node(t.node.clone()), span),
             Row::Bound(Bound::Object(_)) => err(span, "this gives an object; use one of its fields"),
         }
@@ -2725,6 +2926,27 @@ impl Lower<'_> {
             {
                 return self.math(m.property.name.as_str(), c);
             }
+            if let Some((name, list)) = self.on_list(c)? {
+                let negated = match name {
+                    "every" => false,
+                    "some" => true,
+                    _ => return err(c.span, LIST),
+                };
+                let (length, place, mut holds) = self.about_items(&list, c)?;
+                let boolean = |kind| Expr { kind, ty: Ty::Bool, span: c.span };
+                if negated {
+                    let end = Span::new(holds.span.end, holds.span.end);
+                    holds = Box::new(Expr { kind: Kind::Not(holds), ty: Ty::Bool, span: end });
+                }
+                let every = Kind::Every(length, place, holds);
+                return Ok(match negated {
+                    false => boolean(every),
+                    true => {
+                        let end = Span::new(c.span.end, c.span.end);
+                        boolean(Kind::Not(Box::new(Expr { kind: every, ty: Ty::Bool, span: end })))
+                    }
+                });
+            }
             if self.table(&m.object)?.is_some() && !m.optional {
                 return self.search(&m.object, m.property.name.as_str(), c);
             }
@@ -2779,6 +3001,9 @@ impl Lower<'_> {
                         },
                     );
                 };
+                if self.for_item {
+                    return err(c.span, "calls for each item of a list are not supported yet; compare the fields here");
+                }
                 if self.in_contract {
                     return err(c.span, "function calls inside contracts are not supported yet");
                 }
@@ -2866,6 +3091,7 @@ fn leaves(s: &js::Statement) -> bool {
     }
 }
 
+const LIST: &str = "a list can only be used with `every`, `some`, `filter(...).length` and `length` here, or passed on to a contracted function";
 const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.includes(x)`, `LIST.length` or `LIST[0]`";
 const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods";
 const NAME_IT: &str = "this gives an object; put it into a `const` first, or use one of its fields";

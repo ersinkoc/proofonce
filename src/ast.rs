@@ -14,6 +14,26 @@ pub enum Ty {
     /// A string that is only compared: one of a set of texts, given as bits that
     /// stand for places in [`Program::texts`].
     Text(u128),
+    /// One field of all items of a list, or the items themselves.
+    Column(Item),
+}
+
+/// The type of what is in a [`Ty::Column`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Item {
+    Int,
+    Bool,
+    Text(u128),
+}
+
+impl Item {
+    pub fn ty(self) -> Ty {
+        match self {
+            Item::Int => Ty::Int,
+            Item::Bool => Ty::Bool,
+            Item::Text(set) => Ty::Text(set),
+        }
+    }
 }
 
 /// Any string at all, also one that the program never mentions.
@@ -26,6 +46,7 @@ impl Ty {
     pub fn fits(self, other: Ty) -> bool {
         match (self, other) {
             (Ty::Text(a), Ty::Text(b)) => a & !b == 0,
+            (Ty::Column(a), Ty::Column(b)) => a.ty().fits(b.ty()),
             (a, b) => a == b,
         }
     }
@@ -42,7 +63,7 @@ impl Ty {
     pub fn members(self) -> Vec<usize> {
         match self {
             Ty::Text(set) => (0..MAX_TEXTS).filter(|i| set >> i & 1 == 1).collect(),
-            Ty::Int | Ty::Bool => vec![],
+            Ty::Int | Ty::Bool | Ty::Column(_) => vec![],
         }
     }
 }
@@ -151,6 +172,13 @@ pub enum Kind {
     Pick(Box<Expr>, Vec<(Expr, Expr)>, Box<Expr>),
     Min(Vec<Expr>),
     Max(Vec<Expr>),
+    /// The value in a column at the place that the second variable has.
+    At(VarId, VarId),
+    /// Whether something holds for every place below the first expression. The
+    /// variable is the place, and only used by [`Kind::At`].
+    Every(Box<Expr>, VarId, Box<Expr>),
+    /// For how many of those places it holds.
+    Count(Box<Expr>, VarId, Box<Expr>),
     Abs(Box<Expr>),
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
@@ -219,6 +247,16 @@ pub struct Ensures {
     pub pred: Expr,
 }
 
+/// The variables that stand for a list. It has as many items as `length` says,
+/// and [`MAX_LENGTH`] at most.
+#[derive(Clone, Debug)]
+pub struct List {
+    pub length: VarId,
+    pub columns: Vec<VarId>,
+}
+
+pub const MAX_LENGTH: i64 = u32::MAX as i64;
+
 #[derive(Debug)]
 pub struct Source {
     pub path: String,
@@ -239,6 +277,8 @@ pub struct Func {
     pub shown: Vec<String>,
     /// Names of parameters that are objects.
     pub objects: Vec<String>,
+    /// The lists among the parameters.
+    pub lists: Vec<List>,
     /// The value that is returned, without a name, or every field of the object
     /// that is, called `field` or `field.inner`.
     pub results: Vec<(String, Ty)>,
@@ -300,7 +340,8 @@ pub enum Fail {
 impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         match &self.kind {
-            Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) => vec![],
+            Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => vec![],
+            Kind::Every(n, _, p) | Kind::Count(n, _, p) => vec![n, p],
             Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Div(_, a, b)
@@ -423,7 +464,7 @@ impl Program {
 
     fn reads(&self, e: &Expr, read: &mut [bool], known: &mut HashMap<usize, Vec<bool>>) {
         match &e.kind {
-            Kind::Var(v) => read[*v] = true,
+            Kind::Var(v) | Kind::At(v, _) => read[*v] = true,
             Kind::Call(i, args, _) => {
                 if !known.contains_key(i) {
                     let relevant = self.relevance(*i, known);

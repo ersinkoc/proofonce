@@ -178,7 +178,7 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
             Kind::Var(v) if e.span.start < e.span.end => {
                 for (i, w) in f.vars.iter().enumerate() {
                     // The samples have no values for fields that are not read.
-                    if i != *v && w.ty == e.ty && !unread.contains(&i) {
+                    if i != *v && w.ty == e.ty && !unread.contains(&i) && !w.name.contains(' ') {
                         put(1, e.span, w.name.clone());
                     }
                 }
@@ -228,7 +228,7 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
     let results: Vec<&str> = match f.plain_result() {
         Some(Ty::Int) => limits,
         Some(Ty::Bool) => vec!["false", "true"],
-        Some(Ty::Text(_)) | None => vec![],
+        Some(Ty::Text(_) | Ty::Column(_)) | None => vec![],
     };
     let at = Span::new(f.contract_end, f.contract_end);
     for p in &ints {

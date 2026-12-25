@@ -2,11 +2,40 @@
 //! counterexamples and to compare repair candidates; it never proves anything.
 
 use crate::ast::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 /// Integers are `i128`; booleans are 0 and 1; texts are places in
-/// [`Program::texts`], or a number beyond them for a text that is not in there.
+/// [`Program::texts`], or a number beyond them for a text that is not in there;
+/// columns are numbers that [`column`] gives.
 pub type Value = i128;
+
+thread_local! {
+    /// Columns that were used in this thread. Equal ones have the same number.
+    static COLUMNS: RefCell<Vec<Rc<[Value]>>> = const { RefCell::new(vec![]) };
+}
+
+/// The number that stands for a column.
+pub fn column(items: &[Value]) -> Value {
+    COLUMNS.with_borrow_mut(|all| {
+        let i = all.iter().position(|c| **c == *items).unwrap_or_else(|| {
+            all.push(items.into());
+            all.len() - 1
+        });
+        i as Value
+    })
+}
+
+/// What is at a place of a column. The last item is there again after the end.
+pub fn item(column: Value, place: usize) -> Value {
+    COLUMNS.with_borrow(|all| {
+        let c = usize::try_from(column).ok().and_then(|i| all.get(i));
+        c.and_then(|c| c.get(place).or(c.last()).copied()).unwrap_or(0)
+    })
+}
+
+/// Longer lists are not looked at here.
+const LONGEST: Value = 10_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stop {
@@ -236,6 +265,24 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             }
             ev(last)?
         }
+        Kind::At(column, place) => item(env[*column], env[*place] as usize),
+        Kind::Every(length, place, holds) | Kind::Count(length, place, holds) => {
+            let length = ev(length)?;
+            if length > LONGEST {
+                return Err(Stop::TooLong);
+            }
+            let every = matches!(e.kind, Kind::Every(..));
+            let (mut env, mut count) = (env.to_vec(), 0);
+            for i in 0..length {
+                env[*place] = i;
+                if eval(m, holds, &env, mode)? != 0 {
+                    count += 1;
+                } else if every {
+                    return Ok(0);
+                }
+            }
+            if every { 1 } else { count }
+        }
         Kind::Min(v) | Kind::Max(v) => {
             let vals = v.iter().map(ev).collect::<Res<Vec<_>>>()?;
             let it = vals.into_iter();
@@ -275,6 +322,34 @@ fn first_broken_requires(m: &Machine, func: usize, args: &[Value]) -> Res<Option
     Ok(None)
 }
 
+/// Values of a type that are worth trying.
+fn values(prog: &Program, ty: Ty, pool: &[Value]) -> Vec<Value> {
+    match ty {
+        Ty::Bool => vec![0, 1],
+        Ty::Int => pool.to_vec(),
+        ANY_TEXT => (0..prog.texts.len()).chain([MAX_TEXTS, MAX_TEXTS + 1]).map(|i| i as Value).collect(),
+        Ty::Text(_) => ty.members().into_iter().map(|i| i as Value).collect(),
+        Ty::Column(_) => unreachable!("lists have no lists in them"),
+    }
+}
+
+/// Columns with the same value everywhere, and mixed ones.
+fn columns(values: &[Value]) -> Vec<Value> {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut any = |most: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        values[(seed >> 11) as usize % values.len().min(most).max(1)]
+    };
+    let mut out: Vec<Value> = values.iter().take(8).map(|v| column(&[*v])).collect();
+    for n in 0..16 {
+        let most = if n < 8 { 5 } else { usize::MAX };
+        out.push(column(&(0..12).map(|_| any(most)).collect::<Vec<_>>()));
+    }
+    out
+}
+
 /// Deterministic inputs that satisfy `requires`: boundary values, the constants
 /// the function mentions and their neighbours, then pseudo-random mixes.
 pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
@@ -299,6 +374,7 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
     }
     walk_stmts(&f.body, &mut add);
 
+    let lengths: Vec<Value> = (0..4).chain(pool.iter().copied().filter(|n| (4..=12).contains(n))).collect();
     let choices: Vec<Vec<Value>> = f
         .params
         .iter()
@@ -306,10 +382,9 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
         .map(|(&p, relevant)| match f.vars[p].ty {
             // The result is the same whatever is in there.
             _ if !relevant => vec![0],
-            Ty::Bool => vec![0, 1],
-            Ty::Int => pool.clone(),
-            ANY_TEXT => (0..prog.texts.len()).chain([MAX_TEXTS, MAX_TEXTS + 1]).map(|i| i as Value).collect(),
-            ty => ty.members().into_iter().map(|i| i as Value).collect(),
+            _ if f.lists.iter().any(|l| l.length == p) => lengths.clone(),
+            Ty::Column(item) => columns(&values(prog, item.ty(), &pool)),
+            ty => values(prog, ty, &pool),
         })
         .collect();
     let total = choices

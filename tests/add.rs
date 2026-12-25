@@ -209,6 +209,13 @@ called(-(9.5));
     assert!(why("vat").contains("not 1.2"));
     assert!(why("part").contains("fraction"));
     assert!(why("called").contains("-9.5"));
+    assert!(why("list").contains("a list with numbers"));
+    // Also if the number is a field that somebody else reads.
+    let src = "interface Line { price: number }\nfunction all(lines: Line[], a: number): boolean { return a > 1 && lines.every(l => l.price > a); }\n";
+    let a = run_with(src, true);
+    assert_eq!((a.source.as_str(), a.done.len()), (src, 0));
+    let a = run_with("export function f(on: boolean[], a: number): number { return Math.min(a, on.filter(x => x).length); }", true);
+    assert_eq!(a.done[0].1[0], "requires(isInt(a));", "{:?}", a.done);
 }
 
 #[test]

@@ -106,10 +106,11 @@ export function sumTo(n: int): int {
 - `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `break` and `continue` without labels, `return`, `throw` (which must be unreachable)
 - `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
 - Top-level `const` with a whole number, a boolean or a text, such as `24 * 60`, in the same file or imported by name
+- Lists as parameters: `length`, `every`, `some` and `filter(...).length`, with a condition written in place such as `s => s.size > 0`, also in contracts
 - Constant objects and lists: `RATES.gold`, `RATES[tier]` if the type of `tier` lists the keys, `ORDER.indexOf(x)`, `ORDER.includes(x)`, `ORDER.length`, `ORDER[0]`. If something else in the file uses the object, or it is exported, wrap it in `Object.freeze({ ... })`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`; default values of parameters that are constants
 - Calls to contracted functions, in the same file or imported by name from another file of the project; those are proved as well and listed under `called_in_other_files`
 
-Not supported: `number`, fractions, other uses of strings, other arrays, changing objects, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
+Not supported: `number`, fractions, other uses of strings, `for...of`, `items[i]`, `map`, `reduce`, making or returning lists, changing objects, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

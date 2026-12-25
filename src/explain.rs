@@ -11,6 +11,7 @@ use proofonce::verify::{Problem, Report};
 pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
     let f = &prog.funcs[index];
     match p.fail {
+        Fail::Place => "the list may have no item at this place".to_string(),
         Fail::DivByZero => "division by zero".to_string(),
         Fail::Overflow => "the result may leave the safe integer range (±(2^53 - 1))".to_string(),
         Fail::Round => "`Math.round(a / b)` can be off by one if `a` is beyond ±2^52".to_string(),

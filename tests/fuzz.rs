@@ -485,14 +485,21 @@ fn adding(r: &mut Rng, name: &str) -> String {
         1 => format!("os.reduce((s, {{ n, m, up }}) => {}, a)", r.pick(&["s + n", "n + s - m", "up ? s + n : s", "s - 1", "s + n * m"])),
         _ => r.pick(&["0", "0", "a", "9"]).to_string(),
     };
-    let last = r.pick(&["return x;", "return x;", "return on ? x : 0;", "return x + y2;", "for (const { n } of os) { x -= n; } return x;", "return on ? 1 : 0;"]);
+    // The same loop with a counter, which has to give the same.
+    let the_loop = match r.below(6) {
+        0 | 1 => format!("for (let i = 0; i < os.length; i++) {{ const o = os[i]; {body} }}"),
+        2 | 3 => format!("for (let i = 0; i < os.length; i++) {{ {} }}", body.replace("o.", "os[i].")),
+        _ => format!("for (const o of os) {{ {body} }}"),
+    };
+    let first = if r.below(6) == 0 { r.pick(&["(os.length > 0 ? os[0].n : 0)", "(a < os.length ? os[a].m : 1)", "(os.length > 1 && os[1].up ? os[os.length - 1].n : a)"]).to_string() } else { first };
+    let last = r.pick(&["return x;", "return x;", "return on ? x : 0;", "return x + y2;", "return os.slice(0, Math.min(1, os.length)).reduce((s, o) => s + o.n, x);", "for (const { n } of os) { x -= n; } return x;", "return on ? 1 : 0;"]);
     format!(
         "export function {name}(a: int, on0: boolean, os: {{ n: int; m: int; up: boolean }}[]): int {{
   requires(a >= 0 && a < 9 && os.length <= {});
   requires(os.every(o => o.n >= {} && o.n < 9 && Math.abs(o.m) <= 9));
   ensures(r => {ens});
   let x = {first}, on = on0, y2 = 0;
-  for (const o of os) {{ {body} }}
+  {the_loop}
   {last}
 }}\n",
         r.pick(&["4", "10", "4294967295"]),

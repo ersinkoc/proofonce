@@ -201,7 +201,7 @@ impl<'a> Ranges<'a> {
         let join = |a: (i128, i128), b: (i128, i128)| (a.0.min(b.0), a.1.max(b.1));
         let (low, high) = match &e.kind {
             Kind::Int(n) => (*n as i128, *n as i128),
-            Kind::Var(v) | Kind::At(v, _) => self.1.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
+            Kind::Var(v) | Kind::At(v, _) | Kind::Item(_, v, _) => self.1.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
             Kind::Neg(a) => (-of(a).1, -of(a).0),
             Kind::Abs(a) => {
                 let (l, h) = of(a);
@@ -746,6 +746,25 @@ impl Gen<'_> {
                 }
                 r
             }
+            Kind::Item(list, column, place) => {
+                let (list, i) = (env[*list].clone(), self.eval(place, env, pc, mode));
+                if mode != Mode::Trusted {
+                    self.oblige(Fail::Place, e.span, pc, &below(&i, &list));
+                }
+                // What holds for all items holds for this one.
+                self.add_place(&list, &i);
+                let name = self.define(e.ty, format!("({} {i})", env[*column]));
+                self.typed(&name, e.ty);
+                name
+            }
+            Kind::Upto(list, place) => {
+                let i = self.eval(place, env, pc, mode);
+                if mode != Mode::Trusted {
+                    let goal = format!("(and (<= 0 {i}) (<= {i} {}))", env[*list]);
+                    self.oblige(Fail::Place, e.span, pc, &goal);
+                }
+                i
+            }
             Kind::At(column, place) => {
                 if !self.about_item
                     && let Some(list) = self.columns.get(&env[*column]).cloned()
@@ -1127,6 +1146,8 @@ fn asked(e: &Expr, env: &Env, place: VarId) -> String {
         Kind::Var(v) => env[*v].clone(),
         Kind::At(c, p) if *p == place => format!("{}#", env[*c]),
         Kind::At(c, p) => format!("{}#{}", env[*c], env[*p]),
+        Kind::Item(_, c, _) => format!("{}[]", env[*c]),
+        Kind::Upto(..) => "upto".into(),
         Kind::Int(n) => n.to_string(),
         Kind::Bool(b) => b.to_string(),
         Kind::Text(i, _) => format!("text {i}"),

@@ -279,6 +279,20 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             }
             ev(last)?
         }
+        Kind::Item(list, column, place) => {
+            let i = ev(place)?;
+            if i < 0 || i >= env[*list] {
+                return Err(Stop::Fail(Fail::Place, e.span));
+            }
+            item(env[*column], i as usize)
+        }
+        Kind::Upto(list, place) => {
+            let i = ev(place)?;
+            if i < 0 || i > env[*list] {
+                return Err(Stop::Fail(Fail::Place, e.span));
+            }
+            i
+        }
         Kind::At(column, place) => item(env[*column], env[*place] as usize),
         Kind::Sum(s) => {
             let upto = ev(&s.upto)?;

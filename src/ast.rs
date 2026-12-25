@@ -174,6 +174,12 @@ pub enum Kind {
     Max(Vec<Expr>),
     /// The value in a column at the place that the second variable has.
     At(VarId, VarId),
+    /// `list[i].field`: a value in a column of a list, which has to have that many
+    /// items.
+    Item(VarId, VarId, Box<Expr>),
+    /// The number in `list.slice(0, n)`, which has to be a place in the list or its
+    /// length.
+    Upto(VarId, Box<Expr>),
     /// Whether something holds for every item of a list, which is known by the
     /// variable for its length, that comes before a place. The second variable is
     /// the place of the item, and only used by [`Kind::At`].
@@ -341,6 +347,8 @@ pub struct Program {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fail {
     DivByZero,
+    /// There may be no item at this place of a list.
+    Place,
     Overflow,
     /// The dividend is so large that JavaScript may round to the wrong side.
     Round,
@@ -369,7 +377,7 @@ impl Expr {
                 Some(step) => vec![&s.upto, &step.start, &step.value],
                 None => vec![&s.upto, &s.term],
             },
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
@@ -503,7 +511,14 @@ impl Program {
                     }
                 }
             }
-            _ => e.children().into_iter().for_each(|c| self.reads(c, read, known)),
+            _ => {
+                match &e.kind {
+                    Kind::Item(list, column, _) => (read[*list], read[*column]) = (true, true),
+                    Kind::Upto(list, _) => read[*list] = true,
+                    _ => {}
+                }
+                e.children().into_iter().for_each(|c| self.reads(c, read, known));
+            }
         }
     }
 

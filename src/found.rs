@@ -1,7 +1,8 @@
-//! What a `for (const x of list)` loop computes, as invariants.
+//! What a loop over a list computes, as invariants.
 //!
-//! Such a loop has no counter to write invariants with, so they are worked out
-//! from the statements in it. They are proved like those that people write: a
+//! `for (const x of list)` has no counter to write invariants with, so they are
+//! worked out from the statements in it. Loops that count `i` from zero and read
+//! `list[i]` get the same. They are proved like those that people write: a
 //! mistake here can make a proof fail, but never make a wrong one.
 
 use crate::ast::*;
@@ -40,6 +41,8 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
     let kind = match &e.kind {
         Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => e.kind.clone(),
         Kind::Neg(a) => Kind::Neg(one(a)?),
+        Kind::Item(l, c, i) => Kind::Item(*l, *c, one(i)?),
+        Kind::Upto(l, i) => Kind::Upto(*l, one(i)?),
         Kind::Not(a) => Kind::Not(one(a)?),
         Kind::Abs(a) => Kind::Abs(one(a)?),
         Kind::Arith(op, a, b) => Kind::Arith(*op, one(a)?, one(b)?),
@@ -68,7 +71,7 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
         e.span = at;
         match &mut e.kind {
             Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => {}
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) => go(a, at),
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => go(a, at),
             Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) => {
                 go(a, at);
                 go(b, at);
@@ -323,24 +326,29 @@ impl Loop<'_> {
         let Some(tree) = run(&body, Env::new(), &mut PATHS.clone()) else { return (before, out, found) };
         let mut changed = vec![];
         assigned(self.body, &mut changed);
-        let index = self.index;
+        let (index, list) = (self.index, self.list);
         let place = self.vars.len();
         self.vars.push(Var { name: " place".into(), ty: Ty::Int });
         // Says something about any item, so nothing in it may change with the loop.
         let about = |e: &Expr, but: Option<VarId>| {
-            let mut ok = true;
-            e.walk(&mut |e| {
-                if let Kind::Var(v) = e.kind {
-                    ok &= v != index && (Some(v) == but || !changed.contains(&v));
-                }
-            });
-            let moved = |e: &Expr| match e.kind {
-                Kind::At(c, i) if i == index => Some(Some(Expr { kind: Kind::At(c, place), ..e.clone() })),
-                _ => None,
+            let moved = |e: &Expr| {
+                let column = match &e.kind {
+                    Kind::At(c, i) if *i == index => *c,
+                    Kind::Item(l, c, i) if *l == list && matches!(i.kind, Kind::Var(v) if v == index) => *c,
+                    _ => return None,
+                };
+                Some(Some(Expr { kind: Kind::At(column, place), ..e.clone() }))
             };
-            replace(e, &moved).filter(|_| ok)
+            let mut ok = true;
+            let e = replace(e, &moved)?;
+            e.walk(&mut |e| match &e.kind {
+                Kind::Var(v) => ok &= *v != index && (Some(*v) == but || !changed.contains(v)),
+                // One item would lead to another one, and that to the next.
+                Kind::Item(_, _, i) => i.walk(&mut |e| ok &= !matches!(e.kind, Kind::At(..))),
+                _ => {}
+            });
+            Some(e).filter(|_| ok)
         };
-        let list = self.list;
         let every = |p: Expr| boolean(Kind::Every(list, Box::new(int(Kind::Var(index))), place, Box::new(p)));
         let cmp = |op, a: Expr, b: Expr| boolean(Kind::Cmp(op, Box::new(a), Box::new(b)));
         let mut say = |text: String, term: Option<Expr>| found.push(Found { span: self.at, text, term });

@@ -101,6 +101,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::IsInt(v) => Kind::IsInt(all(v)?),
         // The names in there are only for the list.
         Kind::Call(..) | Kind::At(..) | Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => return None,
+        Kind::Item(..) | Kind::Upto(..) => return None,
     };
     let e = Expr { kind, ty: e.ty, span: Span::default() };
     (size(&e) <= SIZE).then_some(e)
@@ -159,6 +160,15 @@ impl Walk<'_> {
                     });
                     self.need(Fail::Round, e.span, guard, goal);
                 }
+            }
+            Kind::Item(list, _, i) => {
+                let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: Span::default() });
+                let goal = substitute(i, env).zip(env[*list].clone()).map(|(i, length)| {
+                    let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(i.clone()), int(Kind::Int(0))));
+                    let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(i), Box::new(length)));
+                    boolean(Kind::And(Box::new(first), Box::new(last)))
+                });
+                self.need(Fail::Place, e.span, guard, goal);
             }
             Kind::Call(i, args, _) => {
                 let callee = &self.prog.funcs[*i];
@@ -288,7 +298,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),
         Kind::IsInt(v) => (9, format!("isInt({})", list(v))),
         Kind::Call(..) => unreachable!("contracts do not contain calls"),
-        Kind::At(..) | Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
+        Kind::At(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
     };
     if level < min { format!("({s})") } else { s }
 }

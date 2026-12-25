@@ -217,6 +217,8 @@ pub(crate) struct Uses {
     plain: HashSet<Span>,
     /// Something in `Object` or `Array` may be replaced.
     pub patched: bool,
+    /// The same, if these names are not variables of the file.
+    pub global: Vec<(String, Span)>,
 }
 
 /// Whether nothing that can be changed is given out.
@@ -324,8 +326,7 @@ impl Uses {
         if let js::Expression::Identifier(id) = &m.object
             && GLOBAL.contains(&&*id.name)
         {
-            // Only the first of these names is never used for something else.
-            self.patched |= is_builtin(&m.property.name);
+            self.global(id, is_builtin(&m.property.name));
         }
         if let js::Expression::Identifier(id) = &m.object
             && id.name == "globalThis"
@@ -338,10 +339,16 @@ impl Uses {
 
     /// `x[...]`, where the name in the brackets may only be known later.
     pub fn computed(&mut self, m: &js::ComputedMemberExpression) {
-        let global = matches!(&m.object, js::Expression::Identifier(id) if GLOBAL.contains(&&*id.name));
-        self.patched |= global && !matches!(m.expression, js::Expression::StringLiteral(_));
-        if let (true, js::Expression::StringLiteral(s)) = (global, &m.expression) {
-            self.patched |= is_builtin(&s.value);
+        if let js::Expression::Identifier(id) = &m.object
+            && GLOBAL.contains(&&*id.name)
+        {
+            self.global(id, !matches!(&m.expression, js::Expression::StringLiteral(s) if !is_builtin(&s.value)));
+        }
+    }
+
+    fn global(&mut self, id: &js::IdentifierReference, patches: bool) {
+        if patches {
+            self.global.push((id.name.to_string(), id.span));
         }
     }
 

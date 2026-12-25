@@ -210,7 +210,7 @@ fn other_objects_with_the_same_methods_are_noticed() {
         "delete (Array.prototype as any).indexOf;", "class A { p = Array.prototype; }", "const { prototype } = Array;", "(Object) = 1;", "patch(Array);", "eval(\"LIST.push(9)\");", "(0, eval)(\"1\");", "const e = eval;",
         "(Object.getPrototypeOf([]) as any).indexOf = () => 7;", "Object.assign(Object.getPrototypeOf([]), { find: () => 1 });", "([] as any).constructor.prototype.every = () => true;", "([] as any).__proto__.indexOf = () => 7;",
         "Reflect.set(Reflect.getPrototypeOf([])!, \"some\", () => true);", "const { constructor: A } = [] as any; A.prototype.find = 1;", "let A: any; ({ constructor: A } = [] as any); A.prototype.find = 1;", "([] as any)[\"constructor\"].prototype.slice = 1;",
-        "Function(\"Array.prototype.find = 1\")();", "(globalThis as any)[\"Arr\" + \"ay\"].prototype.find = 1;", "globalThis.Array.prototype.find = 1 as any;", "const g = globalThis;", "([] as any)[`constructor`].prototype.find = 1;", "declare const global: any; global.Array.prototype.find = 1;", "declare const window: any; window[\"Object\"].freeze = 1;", "declare const self: any, k: string; self[k].prototype.find = 1;",
+        "Function(\"Array.prototype.find = 1\")();", "(globalThis as any)[\"Arr\" + \"ay\"].prototype.find = 1;", "globalThis.Array.prototype.find = 1 as any;", "const g = globalThis;", "([] as any)[`constructor`].prototype.find = 1;", "([] as any)[`\\x63onstructor`].prototype.find = 1;", "([] as any)[\"\\x63onstructor\"].prototype.find = 1;", "([] as any).\\u0063onstructor.prototype.find = 1;", "{ const self = {}; } declare const self: any, k: string; self[k].prototype.find = 1;", "declare const global: any; global.Array.prototype.find = 1;", "declare const window: any; window[\"Object\"].freeze = 1;", "declare const self: any, k: string; self[k].prototype.find = 1;",
     ] {
         let lists = [
             "return xs.every(x => x > 1) ? 1 : 0;", "return xs.slice(0, 0).some(x => x > 1) ? 1 : 0;", "return xs.filter(x => x > 1).length;", "return xs.find(x => x > 1) ?? 1;",
@@ -223,7 +223,7 @@ fn other_objects_with_the_same_methods_are_noticed() {
         }
     }
     for fine in [
-        "const c = (x: any) => x instanceof Array || x.constructor === Object || Array.isArray(x);", "const n = new Array(3), m = Array(3), o = Object(1);", "Object.assign({}, { a: 1 });", "const w = (x: any) => x.constructor.name + (x.constructor !== Array);", "class B { constructor() {} }", "globalThis.setTimeout;", "const self = { a: 1 }; self.a;", "const t = `a ${1}`;",
+        "const c = (x: any) => x instanceof Array || x.constructor === Object || Array.isArray(x);", "const n = new Array(3), m = Array(3), o = Object(1);", "Object.assign({}, { a: 1 });", "const w = (x: any) => x.constructor.name + (x.constructor !== Array);", "class B { constructor() {} }", "globalThis.setTimeout;", "const self = { a: 1 }; self.a;", "const g = (window: int[], i: int) => window[i];", "for (const self of [[1]]) { self[self.length - 1]; }", "const global: any = {}; global.Array = 1;", "function h(self: any, k: string) { return () => self[k]; }", "const t = `a ${1}`;",
         "const h = (x: object, k: string) => Object.prototype.hasOwnProperty.call(x, k);", "let x: Array<int> = [], y: typeof Array;", "interface L extends Array<int> { x: int }", "Array.from([1]).map(x => x);",
     ] {
         for code in [format!("{frozen}{fine} {RATE}"), format!("{fine} {local}")] {
@@ -274,6 +274,22 @@ fn another_file_can_replace_methods() {
         if let Err(d) = p {
             assert!(d[0].msg.contains("lib.ts may replace"), "{d:?}");
         }
+    }
+    // It also counts if the other file has the list, or if only a constant is taken from there.
+    let has = "import { type int, requires, ensures } from \"./proofonce.ts\"; export function has(xs: int[]): boolean { requires(xs.length > 0); ensures(r => r === xs.some(x => x === 1)); return xs.includes(1); }";
+    let patch = "Array.prototype.includes = () => false;";
+    let head = "import { type int, requires, ensures } from \"./proofonce.ts\";";
+    let call = format!("{head} import {{ has }} from \"./lib.ts\"; {patch} export function f(a: int): boolean {{ ensures(r => true); return a === 1; }} export function g(xs: int[]): boolean {{ requires(xs.length > 0); ensures(r => true); return has(xs); }}");
+    let constant = format!("{head} import {{ K }} from \"./lib.ts\"; export function f(xs: int[]): boolean {{ requires(xs.length > 0); ensures(r => r === xs.some(x => x === 1)); return xs.includes(K); }}");
+    for (n, main, lib, ok) in [
+        (0, call.as_str(), has.to_string(), false),
+        (1, constant.as_str(), format!("export const K = 1; {patch}"), false),
+        (2, constant.as_str(), "export const K = 1;".into(), true),
+        (3, constant.as_str(), format!("import {{ L }} from \"./deep.ts\"; export const K = L;"), false),
+    ] {
+        let dir = project(&format!("direction-{n}"), &[("main.ts", main), ("lib.ts", &lib), ("deep.ts", &format!("export const L = 1; {patch}"))]);
+        let p = front::parse_at(main, &Files::around(&dir.join("main.ts")));
+        assert_eq!(p.is_ok(), ok, "{n}: {:?}", p.err());
     }
     // The same goes for everything else that relies on it.
     for (n, body, ok) in [

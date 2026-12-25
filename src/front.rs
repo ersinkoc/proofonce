@@ -214,6 +214,9 @@ impl Link<'_> {
         scan.visit_program(&ret.program);
         let types = Types::new(self.files, &self.root, m, false, &self.texts);
         let out = Rc::new(self.constants(&ret.program, &types, &scan, &[]));
+        if out.patched {
+            self.patched.push(m.name());
+        }
         self.constants.insert(path, out.clone());
         out
     }
@@ -498,7 +501,7 @@ impl Scan {
 
     /// Whether the file leaves the table `name` as it is, and if not, why.
     fn check(&self, name: &str, t: Rc<Table>, exported: bool) -> Result<Rc<Table>, String> {
-        if self.tables.patched {
+        if self.patched() {
             return Err(PATCHED.into());
         }
         let exported = exported || self.tables.exported.contains(name);
@@ -530,6 +533,14 @@ impl Scan {
 
     fn scope(&self) -> Option<Span> {
         self.scopes.last().map(|s| s.0)
+    }
+
+    /// Whether the file may replace a part of `Object` or `Array`.
+    fn patched(&self) -> bool {
+        let own = |name: &str, at: Span| {
+            self.bound.iter().filter(|b| b.0 == name).any(|b| self.values.get(&b.1).is_some_and(|s| s.is_none_or(|s| s.contains_inclusive(at))))
+        };
+        self.tables.patched || self.tables.global.iter().any(|(name, at)| !own(name, *at))
     }
 
     /// Whether this use of a name means something that is bound around it, and
@@ -588,7 +599,11 @@ impl<'a> Visit<'a> for Scan {
 
     fn visit_template_literal(&mut self, it: &js::TemplateLiteral<'a>) {
         for part in &it.quasis {
-            self.tables.field(&part.value.raw);
+            // What it says once `\x63` and the like are read; without that it is not known.
+            match &part.value.cooked {
+                Some(text) => self.tables.field(text),
+                None => self.tables.patched = true,
+            }
         }
         walk::walk_template_literal(self, it);
     }
@@ -710,10 +725,11 @@ impl<'a> Visit<'a> for Scan {
 
     /// Names of parameters in types are for reading only.
     fn visit_ts_type(&mut self, it: &js::TSType<'a>) {
-        let (before, patched) = (self.uses.len(), self.tables.patched);
+        let (before, patched, global) = (self.uses.len(), self.tables.patched, self.tables.global.len());
         self.within(it.span(), true, |s| walk::walk_ts_type(s, it));
         self.tables.types(self.uses[before..].iter().map(|u| u.1));
         self.tables.patched = patched;
+        self.tables.global.truncate(global);
     }
 
     fn visit_ts_interface_declaration(&mut self, it: &js::TSInterfaceDeclaration<'a>) {
@@ -1212,7 +1228,7 @@ impl Constants {
 /// `out` has the constants that are imported.
 fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constants) -> Constants {
     let object = scan.has_object();
-    out.patched = scan.tables.patched;
+    out.patched = scan.patched();
     for s in &program.body {
         let (v, exported) = match s {
             js::Statement::VariableDeclaration(v) => (v, false),

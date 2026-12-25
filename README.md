@@ -344,7 +344,8 @@ export function lineTotal(line: Line): int {
 - The type is an `interface` or `type`, written in place, in the same file, or in another file of the project: `import type { Line } from "./types"`. Re-exports are followed. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
 - A field of another type, such as a `Date`, can be there but not be used. 
 - An object can be passed on to a contracted function. Fields are matched by name.
-- Fields cannot be changed. The same object may have another name, and writing to one would change the other. Make a new one instead: `{ ...line, count: 0 }`.
+- Fields cannot be changed. The same object may have another name, and writing to one would change the other. Make a new one instead: `{ ...line, count: 0 }`. A field called `length` has to be written out, because `...` does not copy the one of a list.
+- Fields cannot have names that every object has, such as `constructor` or `toString`.
 
 A function can also return an object, and its contract can say how the fields belong together:
 
@@ -397,7 +398,7 @@ export function discountOf(p: Product): int {
 ```
 
 - Check with `=== undefined`, `=== null` or `== null`, or use `??`. `if`, `&&`, `||`, `?:` and an early `return` count as checks. TypeScript trusts `!`; proofonce proves it.
-- Objects can be missing as well, such as `user: User | null` or `address?: Address`. `if (!user) return 0;` counts as a check, and `user?.address?.zip ?? 0` needs none.
+- Objects can be missing as well, such as `user: User | null` or `address?: Address`. `if (!user) return 0;` counts as a check, and `user?.address?.zip ?? 0` needs none. If a text or a number has everything that the type asks for, as in `{ length: int } | null`, write `user === null`: TypeScript also takes `""` for such a type, and that counts as `false`.
 - `p.discount === 5` works without a check. It is `false` if the value is missing.
 - `if (p.discount)` is refused for numbers and texts: it is also false for `0` and `""`. For an optional boolean such as `verbose?: boolean`, `if (options.verbose)` is fine. Write `if (p.discount !== undefined)`.
 - An object can have more in it than its type says. If the type does not mention `discount` at all, TypeScript still accepts the object as a `Product`. proofonce does as well, unless the function that gets it reads `discount`.
@@ -527,7 +528,7 @@ export function total(items: Item[]): int {
 - **Texts at the border.** Nothing checks that a caller really passes `"gold"` or `"silver"`. If the value comes from outside, guard the function with `requires(tier === "gold" || tier === "silver")`.
 - **Plain data in objects.** Reading a field twice is expected to give the same value. TypeScript also accepts an object with a getter or a proxy there, which can answer differently each time, or an instance of a class, whose inherited getters are not copied by `...`. Such code, and values that do not have the type they claim, such as the result of `JSON.parse(...) as Order`, are not noticed; `requires(isInt(order.price))` stops a missing or fractional number.
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
-- **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`. The same goes for `Object.freeze`, the methods of lists such as `indexOf`, and fields that are added to `Object.prototype`.
+- **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`. Replacing `Object.freeze` or methods of lists such as `indexOf`, and adding fields to `Object.prototype`, is looked for in the file and in those whose functions or constants it uses. Other modules are not read, such as one that is only there as `import "./setup"`, and code that hides what it does, as in `x["con" + "structor"]`, is not noticed.
 - **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
 - **Lists without holes.** `Array(3)` and `[1, , 2]` have places without an item, which TypeScript does not notice.
 - **Constant objects that are left alone.** proofonce reads the file that has a constant object and the file that uses it, but not all others. After `as const` TypeScript refuses `PRICES.pro = 0` there, but not a change through another name or `any`. `Object.freeze` stops every change when the code runs.

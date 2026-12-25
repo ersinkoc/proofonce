@@ -144,6 +144,7 @@ fn lint(prog: &Program, index: usize, vcs: &vc::Vcs, smt: &mut Smt, report: &mut
             let trivial = match what {
                 Trivial::Const(n) => *n as Value,
                 Trivial::Bool(b) => *b as Value,
+                Trivial::Text(i) => *i as Value,
                 Trivial::Param(p) => {
                     args[f.params.iter().position(|q| q == p).expect("a parameter")]
                 }

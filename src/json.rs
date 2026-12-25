@@ -12,7 +12,7 @@ use proofonce::types::shown;
 use proofonce::verify::{Problem, Verdict};
 use serde_json::{Map, Value, json};
 
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 pub fn error(src: &str, d: &Diag) -> Value {
     // An empty span stands for the file as a whole.
@@ -56,7 +56,7 @@ pub fn function(c: &Checked) -> Value {
         "missing_invariants": c.invariants.map(|e| e.iter().map(|e| insertion(c.src, e)).collect::<Vec<_>>()),
         "unconfirmed_drafts": drafts.map(|e| explain::text(c.src, e.pred.span)).collect::<Vec<_>>(),
         "says_nothing_about_result": f.ensures.is_empty(),
-        "also_satisfied_by": explain::trivial(f, r),
+        "also_satisfied_by": explain::trivial(c.prog, f, r),
         "unreachable_lines": r.dead.iter().map(|d| position(c.src, *d).0).collect::<Vec<_>>(),
     });
     if c.strict {
@@ -86,12 +86,12 @@ fn problem(c: &Checked, p: &Problem) -> Value {
         Verdict::Refuted(a) => json!({
             "type": "counterexample",
             "arguments": args(a),
-            "returned": explain::returned(c.prog, c.index, a).map(|v| value(f.ret, v)),
+            "returned": explain::returned(c.prog, c.index, a).map(|v| value(explain::shown(c.prog, f.ret, v))),
         }),
         Verdict::Suspect { args: a, state, survived } => json!({
             "type": "not_ruled_out",
             "arguments": args(a),
-            "loop_state": values(explain::state(f, state)),
+            "loop_state": values(explain::state(c.prog, f, state)),
             "runs_fine_with_these_arguments": survived,
         }),
         Verdict::Unknown | Verdict::Proved => json!({ "type": "undecided" }),
@@ -134,17 +134,18 @@ fn insertion(src: &str, e: &Edit) -> Value {
 }
 
 fn values(vars: Vec<(String, Shown)>) -> Value {
-    let one = |x| match x {
-        Shown::Plain(ty, x) => value(ty, x),
-        Shown::Object(fields) => values(fields),
-    };
-    Value::Object(vars.into_iter().map(|(name, x)| (name, one(x))).collect::<Map<_, _>>())
+    Value::Object(vars.into_iter().map(|(name, x)| (name, value(x))).collect::<Map<_, _>>())
 }
 
-fn value(ty: Ty, v: interp::Value) -> Value {
-    match (ty, i64::try_from(v)) {
-        (Ty::Bool, _) => json!(v != 0),
-        (Ty::Int, Ok(v)) => json!(v),
-        (Ty::Int, Err(_)) => json!(v.to_string()),
+fn value(x: Shown) -> Value {
+    match x {
+        Shown::Bool(x) => json!(x),
+        Shown::Text(x) => json!(x),
+        Shown::Object(fields) => values(fields),
+        // A string would look like a text.
+        Shown::Int(x) => match i64::try_from(x) {
+            Ok(x) => json!(x),
+            Err(_) => json!({ "too_large_for_json": x.to_string() }),
+        },
     }
 }

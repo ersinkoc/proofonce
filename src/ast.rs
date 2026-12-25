@@ -3,6 +3,7 @@
 
 pub use oxc_span::Span;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 pub const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
@@ -10,6 +11,40 @@ pub const MAX_SAFE: i64 = 9_007_199_254_740_991;
 pub enum Ty {
     Int,
     Bool,
+    /// A string that is only compared: one of a set of texts, given as bits that
+    /// stand for places in [`Program::texts`].
+    Text(u128),
+}
+
+/// Any string at all, also one that the program never mentions.
+pub const ANY_TEXT: Ty = Ty::Text(u128::MAX);
+/// How many different texts a program can mention.
+pub const MAX_TEXTS: usize = 128;
+
+impl Ty {
+    /// Whether every value of this type can be used as an `other`.
+    pub fn fits(self, other: Ty) -> bool {
+        match (self, other) {
+            (Ty::Text(a), Ty::Text(b)) => a & !b == 0,
+            (a, b) => a == b,
+        }
+    }
+
+    /// The type of a value that has one of two types.
+    pub fn or(self, other: Ty) -> Option<Ty> {
+        match (self, other) {
+            (Ty::Text(a), Ty::Text(b)) => Some(Ty::Text(a | b)),
+            (a, b) => (a == b).then_some(a),
+        }
+    }
+
+    /// The values of a text type that the program mentions.
+    pub fn members(self) -> Vec<usize> {
+        match self {
+            Ty::Text(set) => (0..MAX_TEXTS).filter(|i| set >> i & 1 == 1).collect(),
+            Ty::Int | Ty::Bool => vec![],
+        }
+    }
 }
 
 /// Index into [`Func::vars`].
@@ -98,6 +133,8 @@ pub struct Expr {
 pub enum Kind {
     Int(i64),
     Bool(bool),
+    /// A text, and its place in [`Program::texts`].
+    Text(usize, Rc<str>),
     Var(VarId),
     Neg(Box<Expr>),
     Not(Box<Expr>),
@@ -184,6 +221,9 @@ pub struct Func {
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub funcs: Vec<Func>,
+    /// Every text that the program can compare with. Values are places in here;
+    /// all others are strings that it does not mention.
+    pub texts: Vec<Rc<str>>,
     /// Functions without a contract; reported so that nobody assumes otherwise.
     pub skipped: Vec<String>,
     /// Import paths of the runtime library.
@@ -218,7 +258,7 @@ pub enum Fail {
 impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         match &self.kind {
-            Kind::Int(_) | Kind::Bool(_) | Kind::Var(_) => vec![],
+            Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) => vec![],
             Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Div(_, a, b)

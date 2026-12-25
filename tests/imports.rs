@@ -139,7 +139,7 @@ fn what_cannot_be_followed_is_refused() {
         ("generic", format!("{INT}export interface O<T> {{ x: int }}"), "generic types"),
         ("itself", field("O"), "`O` contains itself"),
         ("mutual", format!("{INT}import type {{ P }} from \"./back\"; export interface O {{ x: P }}"), "`O` contains itself"),
-        ("own_int", "type int = string; export interface O { x: int }".into(), "supported types"),
+        ("own_int", "type int = string; export interface O { x: int }".into(), "expected `int`"),
         ("no_int", "export interface O { x: int }".into(), "`int` is not declared in "),
         ("other_int", "import type { int } from \"./one\"; export interface O { x: int }".into(), "does not export `int`"),
         ("number", field("number"), "use `int` for the field `x` in "),

@@ -76,7 +76,7 @@ interface O { ok: int; name: string; list: int[]; note?: int; n: number; un: int
     proved(&format!("{ty}function f(o: O): int {{ ensures(r => r === o.ok); return o.ok; }}
 function g(o: O): int {{ ensures(r => r === o.node.v); return f(o) === o.ok ? o.node.v : o.node.v; }}"));
     for (field, why) in [
-        ("name", "supported types"),
+        ("name", "expected `int`"),
         ("list", "supported types"),
         ("note", "optional fields"),
         ("n", "`number` may be fractional"),
@@ -184,7 +184,7 @@ export function name(line: Line): string { return line.name; }
     assert!(!s.contains("isInt(count"), "{s}");
     let why = |name: &str| &added.skipped.iter().find(|f| f.0 == name).unwrap().1;
     assert!(why("heavy").ends_with("this file sets `weight` to 1.5"), "{}", why("heavy"));
-    assert!(why("name").contains("supported types"));
+    assert!(why("name").contains("nothing simple"));
 
     // Without the word of the user nothing changes, but it is offered.
     let asked = add(code, Options::default(), &mut Smt::new(None)).unwrap();

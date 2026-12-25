@@ -222,14 +222,15 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 - Top-level `function` declarations and `const f = (...) => { ... }`
 - `int` and `boolean` parameters, results and locals
+- [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
 - Parameters that are [objects](#objects)
 - [Constants](#constants) of the same file
-- `let`, `const`, assignment, `if`, `while`, `for (...; ...; ...)`, `return`, `throw`
+- `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `while`, `for (...; ...; ...)`, `return`, `throw`
 - `+ - * %`, comparisons, `&& || !`, `?:`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
 - Calls to other contracted functions in the same file
 
-Not yet: `break` and `continue`, `for...of`, arrays, returning or changing objects, strings, fractions, recursion, and calls across files.
+Not yet: `break` and `continue` in loops, `for...of`, arrays, returning or changing objects, other uses of strings, fractions, recursion, and calls across files.
 
 ### Constants
 
@@ -244,10 +245,34 @@ export function fullDays(seconds: int): int {
 }
 ```
 
-- A top-level `const` can be used if its value is a whole number or a boolean, written with literals, `+`, `-`, `*` and constants above it. Contracts can use it too.
+- A top-level `const` can be used if its value is a text, a boolean or a whole number, written with literals, `+`, `-`, `*` and constants above it. Contracts can use it too.
 - The value is part of the proof: when it changes, the functions that use it are proved again.
 - `add` writes the value into the contracts it makes, not the name.
 - Not yet: constants from other files, `enum`, and fields of constant objects.
+
+### Texts and `switch`
+
+```ts
+type Tier = "gold" | "silver" | "none";
+
+export function discount(tier: Tier, total: int): int {
+  requires(total >= 0 && total <= 1_000_000);
+  ensures(r => r >= 0 && r <= total);
+  ensures(r => tier !== "none" || r === 0);
+
+  switch (tier) {
+    case "gold": return Math.floor((total * 20) / 100);
+    case "silver": return Math.floor((total * 10) / 100);
+    case "none": return 0;
+  }
+}
+```
+
+- The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
+- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. Nothing else is supported, such as `length` or joining texts.
+- A text can only go where all its possible values are allowed. Checking `if (tier !== "none")` first does not change that.
+- Every `case` with statements has to end with `break`, `return` or `throw`. Going on with the next one is not supported. `default` comes last, and variables need braces: `case 1: { const x = ...; break; }`.
+- One file can mention 128 different texts.
 
 ### Objects
 
@@ -263,7 +288,7 @@ export function lineTotal(line: Line): int {
 ```
 
 - The type is an `interface` or `type`, written in place, in the same file, or in another file of the project: `import type { Line } from "./types"`. Re-exports are followed. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
-- A field of another type, like `name`, can be there but not be used. The same goes for optional fields.
+- A field of another type, such as a list, can be there but not be used. The same goes for optional fields.
 - A parameter, or an object in one, can be passed on to a contracted function. Fields are matched by name.
 - Not yet: types from packages, path aliases such as `@/types`, default exports, and `import * as types`.
 - Fields cannot be changed. Two parameters may be the same object, so writing to one could change the other.
@@ -273,6 +298,7 @@ export function lineTotal(line: Line): int {
 - **The contract.** A proof shows that the code meets the contract, not that the contract is what you meant.
 - **`tsc`.** The file is expected to pass a strict type check.
 - **Integers at the border.** `int` is an alias of `number`. If unverified code calls in, guard the function with `requires(isInt(x))`.
+- **Texts at the border.** Nothing checks that a caller really passes `"gold"` or `"silver"`. If the value comes from outside, guard the function with `requires(tier === "gold" || tier === "silver")`.
 - **Plain data in objects.** Reading a field twice is expected to give the same value. TypeScript also accepts an object with a getter or a proxy there, which can answer differently each time. Such code, and values that do not have the type they claim, such as the result of `JSON.parse(...) as Order`, are not noticed; `requires(isInt(order.price))` stops a missing or fractional number.
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.

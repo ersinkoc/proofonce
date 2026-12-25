@@ -37,6 +37,8 @@ pub struct Vcs {
 pub enum Trivial {
     Const(i64),
     Bool(bool),
+    /// A place in [`Program::texts`].
+    Text(usize),
     Param(VarId),
 }
 
@@ -113,7 +115,11 @@ impl Gen<'_> {
     fn declare(&mut self, ty: Ty) -> String {
         let name = format!("v{}", self.next);
         self.next += 1;
-        let sort = if ty == Ty::Int { "Int" } else { "Bool" };
+        let sort = match ty {
+            // Different texts are different numbers, and nothing else is asked.
+            Ty::Int | Ty::Text(_) => "Int",
+            Ty::Bool => "Bool",
+        };
         writeln!(self.text, "(declare-const {name} {sort})").unwrap();
         name
     }
@@ -121,8 +127,14 @@ impl Gen<'_> {
     /// An arbitrary value of the type.
     fn fresh(&mut self, ty: Ty) -> String {
         let name = self.declare(ty);
-        if ty == Ty::Int {
-            writeln!(self.text, "(assert {})", safe(&name)).unwrap();
+        match ty {
+            Ty::Int => writeln!(self.text, "(assert {})", safe(&name)).unwrap(),
+            Ty::Bool => {}
+            ANY_TEXT => writeln!(self.text, "(assert (>= {name} 0))").unwrap(),
+            Ty::Text(_) => {
+                let one: Vec<_> = ty.members().iter().map(|i| format!("(= {name} {i})")).collect();
+                writeln!(self.text, "(assert (or false {}))", one.join(" ")).unwrap();
+            }
         }
         name
     }
@@ -167,6 +179,7 @@ impl Gen<'_> {
         match &e.kind {
             Kind::Int(n) => int(*n),
             Kind::Bool(b) => b.to_string(),
+            Kind::Text(i, _) => i.to_string(),
             Kind::Var(v) => env[*v].clone(),
             Kind::Neg(a) => {
                 let a = self.eval(a, env, pc, mode);
@@ -452,9 +465,11 @@ impl Gen<'_> {
                 (Trivial::Bool(true), "true".to_string()),
                 (Trivial::Bool(false), "false".to_string()),
             ],
+            ANY_TEXT => vec![],
+            ty => ty.members().into_iter().map(|i| (Trivial::Text(i), i.to_string())).collect(),
         };
         for &p in func.params.iter().filter(|p| !func.vars[**p].name.contains(' ')) {
-            if func.vars[p].ty == func.ret {
+            if func.vars[p].ty.fits(func.ret) {
                 options.push((Trivial::Param(p), env[p].clone()));
             }
         }

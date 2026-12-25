@@ -6,6 +6,7 @@ use proofonce::add::Added;
 use proofonce::ast::*;
 use proofonce::front::Diag;
 use proofonce::interp;
+use proofonce::needs::quoted;
 use proofonce::repair::{Edit, Repairs};
 use proofonce::types::shown as shown_path;
 use proofonce::verify::{Problem, Report, Verdict};
@@ -103,7 +104,7 @@ fn print_report(src: &str, prog: &Program, index: usize, r: &Report, strict: boo
     if r.ok() && f.ensures.is_empty() {
         println!("    {weak}  no `ensures`: proved not to fail, but nothing is said about the result");
     }
-    let trivial: Vec<_> = explain::trivial(f, r).iter().map(|t| format!("`{t}`")).collect();
+    let trivial: Vec<_> = explain::trivial(prog, f, r).iter().map(|t| format!("`{t}`")).collect();
     if !trivial.is_empty() {
         println!("    {weak}  weak contract: a body of just {} would pass too", trivial.join(" or "));
     }
@@ -123,7 +124,7 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
     match &p.verdict {
         Verdict::Refuted(args) => {
             let result = explain::returned(prog, index, args)
-                .map(|v| format!("  ->  returns {}", value(f.ret, v)))
+                .map(|v| format!("  ->  returns {}", shown(&explain::shown(prog, f.ret, v))))
                 .unwrap_or_default();
             println!("      counterexample (executed): {}{result}", call(args));
         }
@@ -136,7 +137,7 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
             } else {
                 println!(
                     "      the invariants and contracts do not rule out: {}{}",
-                    list(explain::state(f, state)),
+                    list(explain::state(prog, f, state)),
                     if args.is_empty() { String::new() } else { format!("  (with {})", call(args)) }
                 );
             }
@@ -148,16 +149,14 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
 
 fn shown(x: &Shown) -> String {
     match x {
-        Shown::Plain(ty, x) => value(*ty, *x),
+        Shown::Int(x) => x.to_string(),
+        Shown::Bool(x) => x.to_string(),
+        Shown::Text(x) => quoted(x),
         Shown::Object(fields) => {
             let fields: Vec<_> = fields.iter().map(|(name, x)| format!("{name}: {}", shown(x))).collect();
             format!("{{ {} }}", fields.join(", "))
         }
     }
-}
-
-fn value(ty: Ty, v: interp::Value) -> String {
-    if ty == Ty::Bool { (v != 0).to_string() } else { v.to_string() }
 }
 
 fn print_repairs(src: &str, r: &Repairs) {

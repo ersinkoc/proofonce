@@ -2,6 +2,7 @@
 
 use proofonce::ast::*;
 use proofonce::interp;
+use proofonce::needs::quoted;
 use proofonce::repair::Edit;
 use proofonce::vc::Trivial;
 use proofonce::verify::{Problem, Report};
@@ -37,12 +38,13 @@ pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
 }
 
 /// Bodies that would satisfy the contract as well, as source text.
-pub fn trivial(f: &Func, r: &Report) -> Vec<String> {
+pub fn trivial(prog: &Program, f: &Func, r: &Report) -> Vec<String> {
     r.trivial
         .iter()
         .map(|t| match t {
             Trivial::Const(n) => format!("return {n}"),
             Trivial::Bool(b) => format!("return {b}"),
+            Trivial::Text(i) => format!("return {}", quoted(&prog.texts[*i])),
             Trivial::Param(p) => format!("return {}", f.vars[*p].name),
         })
         .collect()
@@ -71,22 +73,39 @@ pub fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<
 
 /// A value as it is shown: fields are gathered into their object again.
 pub enum Shown {
-    Plain(Ty, interp::Value),
+    Int(interp::Value),
+    Bool(bool),
+    Text(String),
     Object(Vec<(String, Shown)>),
+}
+
+pub fn shown(prog: &Program, ty: Ty, v: interp::Value) -> Shown {
+    match ty {
+        Ty::Int => Shown::Int(v),
+        Ty::Bool => Shown::Bool(v != 0),
+        Ty::Text(_) => Shown::Text(match usize::try_from(v).ok().and_then(|i| prog.texts.get(i)) {
+            Some(s) => s.to_string(),
+            // Any string that the program does not mention will do.
+            None => (v..)
+                .map(|n| format!("other text {n}"))
+                .find(|s| prog.texts.iter().all(|t| **t != **s))
+                .expect("there is no end of texts"),
+        }),
+    }
 }
 
 /// The arguments of a call. Fields that make no difference are left out.
 pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(String, Shown)> {
     let f = &prog.funcs[index];
     let relevant = prog.relevant_params(index);
-    gather((0..args.len()).filter(|&i| relevant[i]).map(|i| (&f.shown[i], f.vars[f.params[i]].ty, args[i])))
+    gather(prog, (0..args.len()).filter(|&i| relevant[i]).map(|i| (&f.shown[i], f.vars[f.params[i]].ty, args[i])))
 }
 
-pub fn state(f: &Func, vars: &[(VarId, interp::Value)]) -> Vec<(String, Shown)> {
-    gather(vars.iter().map(|&(v, x)| (&f.vars[v].name, f.vars[v].ty, x)))
+pub fn state(prog: &Program, f: &Func, vars: &[(VarId, interp::Value)]) -> Vec<(String, Shown)> {
+    gather(prog, vars.iter().map(|&(v, x)| (&f.vars[v].name, f.vars[v].ty, x)))
 }
 
-fn gather<'a>(vars: impl Iterator<Item = (&'a String, Ty, interp::Value)>) -> Vec<(String, Shown)> {
+fn gather<'a>(prog: &Program, vars: impl Iterator<Item = (&'a String, Ty, interp::Value)>) -> Vec<(String, Shown)> {
     let mut out = vec![];
     for (name, ty, x) in vars {
         let mut at = &mut out;
@@ -100,7 +119,7 @@ fn gather<'a>(vars: impl Iterator<Item = (&'a String, Ty, interp::Value)>) -> Ve
             let Shown::Object(fields) = &mut at[i].1 else { unreachable!("a value has no fields") };
             at = fields;
         }
-        at.push((last.to_string(), Shown::Plain(ty, x)));
+        at.push((last.to_string(), shown(prog, ty, x)));
     }
     out
 }

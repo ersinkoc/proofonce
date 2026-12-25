@@ -221,7 +221,11 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
         }
     });
 
-    let results: Vec<&str> = if f.ret == Ty::Int { limits } else { vec!["false", "true"] };
+    let results: Vec<&str> = match f.ret {
+        Ty::Int => limits,
+        Ty::Bool => vec!["false", "true"],
+        Ty::Text(_) => vec![],
+    };
     let at = Span::new(f.contract_end, f.contract_end);
     for p in &ints {
         for test in ["=== 0", "< 0"] {

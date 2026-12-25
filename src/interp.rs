@@ -4,7 +4,8 @@
 use crate::ast::*;
 use std::cell::Cell;
 
-/// Integers are `i128`; booleans are 0 and 1.
+/// Integers are `i128`; booleans are 0 and 1; texts are places in
+/// [`Program::texts`], or a number beyond them for a text that is not in there.
 pub type Value = i128;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +138,7 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
     Ok(match &e.kind {
         Kind::Int(n) => *n as Value,
         Kind::Bool(b) => *b as Value,
+        Kind::Text(i, _) => *i as Value,
         Kind::Var(v) => env[*v],
         Kind::Neg(a) => ev(a)?.checked_neg().ok_or(Stop::TooBig)?,
         Kind::Not(a) => (ev(a)? == 0) as Value,
@@ -255,15 +257,17 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
     }
     walk_stmts(&f.body, &mut add);
 
-    let choices: Vec<&[Value]> = f
+    let choices: Vec<Vec<Value>> = f
         .params
         .iter()
         .zip(prog.relevant_params(func))
         .map(|(&p, relevant)| match f.vars[p].ty {
             // The result is the same whatever is in there.
-            _ if !relevant => &[0][..],
-            Ty::Bool => &[0, 1][..],
-            Ty::Int => &pool[..],
+            _ if !relevant => vec![0],
+            Ty::Bool => vec![0, 1],
+            Ty::Int => pool.clone(),
+            ANY_TEXT => (0..prog.texts.len()).chain([MAX_TEXTS]).map(|i| i as Value).collect(),
+            ty => ty.members().into_iter().map(|i| i as Value).collect(),
         })
         .collect();
     let total = choices

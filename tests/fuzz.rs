@@ -162,6 +162,59 @@ fn counting(r: &mut Rng, name: &str) -> String {
     )
 }
 
+/// Texts and `switch`, in shapes that are often not accepted.
+fn choosing(r: &mut Rng, name: &str) -> String {
+    let texts = ["\"x\"", "\"y\"", "\"z\"", "\"\""];
+    let subject = r.pick(&["t", "t", "s", "a", "x", "a % 3", "b > 0", "true"]);
+    let vars = ["a", "b", "x"];
+    let mut cases = String::new();
+    for _ in 0..r.below(5) {
+        let label = match subject {
+            "t" | "s" => r.pick(&[texts[0], texts[1], texts[2], texts[3], "s", "t"]).to_string(),
+            "true" | "b > 0" => cond(r, &vars, 1),
+            _ => r.pick(&["0", "1", "2", "-1", "b", "a", "7", "a + b", "idiv(b, 2)"]).to_string(),
+        };
+        write!(cases, " case {label}:").unwrap();
+        cases += &match r.below(8) {
+            0 => String::new(),
+            1 => " x = 5; ".to_string(),
+            2 => format!(" if ({}) return 4;", cond(r, &vars, 1)),
+            3 => format!(" {{ const y = {}; x = y; break; }}", int(r, &vars, 1)),
+            4 => format!(" if ({}) {{ return 6; }} else {{ x = 7; }} break;", cond(r, &vars, 1)),
+            5 => format!(" x += {}; break;", int(r, &vars, 1)),
+            _ => format!(" return {};", int(r, &vars, 1)),
+        };
+    }
+    cases += &match r.below(4) {
+        0 => String::new(),
+        1 => " default:".to_string(),
+        2 => " default: x = 3; break;".to_string(),
+        _ => format!(" default: return {};", int(r, &vars, 1)),
+    };
+    let ens = r.pick(&["r >= 0", "r !== 7", "t === \"x\" || r <= a", "r >= -1000 && r <= 1000", "true", "r === a || t !== s"]);
+    let last = r.pick(&["return x;", "return t === s ? x : 0;", "return s === \"x\" ? 1 : x;", "if (t === \"x\") return 1; if (t === \"y\") return 2; if (t === \"z\") return x;", ""]);
+    format!(
+        "export function {name}(a: int, b: int, t: \"x\" | \"y\" | \"z\", s: string): int {{
+  requires(Math.abs(a) <= 9 && Math.abs(b) <= 9);
+  ensures(r => {ens});
+  let x = {};
+  switch ({subject}) {{{cases} }}
+  {last}
+}}\n",
+        int(r, &["a", "b"], 1),
+    )
+}
+
+/// The next function that is accepted.
+fn accepted(r: &mut Rng, name: &str) -> String {
+    loop {
+        let f = choosing(r, name);
+        if front::parse(&(head("./proofonce.ts") + &f)).is_ok() {
+            return f;
+        }
+    }
+}
+
 /// Drops the invariants, so that wrong ones do not hide what the loop computes.
 fn strip(stmts: &mut [Stmt]) {
     for s in stmts {
@@ -248,6 +301,45 @@ fn counter_proofs_survive_execution_1() {
 #[test]
 fn counter_proofs_survive_execution_2() {
     soundness(88, 150, counting);
+}
+
+#[test]
+fn choice_proofs_survive_execution_1() {
+    soundness(9, 150, accepted);
+}
+#[test]
+fn choice_proofs_survive_execution_2() {
+    soundness(1010, 150, accepted);
+}
+
+#[test]
+fn choices_agree_with_node() {
+    let mut r = Rng(2468);
+    let all: Vec<String> = (0..1500).map(|i| choosing(&mut r, &format!("f{i}"))).collect();
+    let mut src = head("./proofonce.ts");
+    src.extend(all.iter().filter(|f| front::parse(&(head("./proofonce.ts") + f)).is_ok()).map(String::as_str));
+    let mut p = front::parse(&src).unwrap();
+    let (mut calls, mut want) = (String::new(), vec![]);
+    for i in 0..p.funcs.len() {
+        p.funcs[i].ensures.clear();
+        for args in interp::samples(&p, i, 60) {
+            let result = match interp::run(&p, i, &args, 10) {
+                Ok(v) => v.to_string(),
+                Err(Stop::Fail(Fail::MissingReturn, _)) => "undefined".into(),
+                _ => continue,
+            };
+            let text = |v: i128| p.texts.get(v as usize).map_or("something else", |t| t);
+            writeln!(calls, "[{},{},{},{:?},{:?}],", p.funcs[i].name, args[0], args[1], text(args[2]), text(args[3])).unwrap();
+            want.push((i, args, result));
+        }
+    }
+    let got = node("choices", &src, &format!("console.log([{calls}].map(([f, ...x]) => String(f(...x))).join(\"\\n\"));"));
+    assert_eq!(got.len(), want.len());
+    for ((i, args, want), got) in want.iter().zip(&got) {
+        assert_eq!(want, got, "{}{args:?}\n{src}", p.funcs[*i].name);
+    }
+    println!("{} of {} functions accepted, {} calls agree", p.funcs.len(), all.len(), want.len());
+    assert!(p.funcs.len() > 200 && want.len() > 5_000);
 }
 
 #[test]

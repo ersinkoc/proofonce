@@ -15,6 +15,7 @@ use oxc_syntax::operator::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 #[derive(Clone, Debug)]
 pub struct Diag {
@@ -44,12 +45,17 @@ pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
 impl Program {
     /// Parses a changed version of the same file.
     pub fn parse_again(&self, src: &str) -> Result<Program, Vec<Diag>> {
-        parse_at(src, &self.files)
+        // Values of texts found with this version have to mean the same in the other.
+        parse_with(src, &self.files, &self.texts)
     }
 }
 
 /// Parses a file that may take types from the ones around it.
 pub fn parse_at(src: &str, files: &Files) -> Result<Program, Vec<Diag>> {
+    parse_with(src, files, &[])
+}
+
+fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Vec<Diag>> {
     let alloc = Allocator::default();
     let ret = Parser::new(&alloc, src, SourceType::ts()).parse();
     if ret.panicked || !ret.errors.is_empty() {
@@ -66,7 +72,7 @@ pub fn parse_at(src: &str, files: &Files) -> Result<Program, Vec<Diag>> {
             })
             .collect());
     }
-    lower_program(&ret.program, files)
+    lower_program(&ret.program, files, texts)
 }
 
 /// The functions and imports of a file, whether or not they can be verified.
@@ -514,7 +520,7 @@ impl<'a> Visit<'a> for Scan {
     }
 }
 
-fn lower_program(program: &js::Program, files: &Files) -> Result<Program, Vec<Diag>> {
+fn lower_program(program: &js::Program, files: &Files, texts: &[Rc<str>]) -> Result<Program, Vec<Diag>> {
     let mut raws = vec![];
     let mut library = Library::default();
     let mut diags = vec![];
@@ -579,8 +585,8 @@ fn lower_program(program: &js::Program, files: &Files) -> Result<Program, Vec<Di
         diags.push(Diag { span: *span, msg: "`Math` can only be used for its functions and constants".into() });
     }
 
-    let types = Types::new(program, files, imports.contains("int"));
-    let constants = constants(program);
+    let types = Types::new(program, files, imports.contains("int"), texts);
+    let constants = constants(program, &types);
     let mut sigs = vec![];
     for r in &contracted {
         match signature(r, &types) {
@@ -610,6 +616,7 @@ fn lower_program(program: &js::Program, files: &Files) -> Result<Program, Vec<Di
             Err(d) => diags.push(d),
         }
     }
+    out.texts = types.texts();
     if diags.is_empty() {
         reject_recursion(&out, &mut diags);
     }
@@ -856,7 +863,7 @@ fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 
 /// Variables of the file itself. `None` if the value is not known, or can change.
 type Constants = HashMap<String, Option<Kind>>;
 
-fn constants(program: &js::Program) -> Constants {
+fn constants(program: &js::Program, types: &Types) -> Constants {
     let mut out = Constants::new();
     for s in &program.body {
         let v = match s {
@@ -871,7 +878,7 @@ fn constants(program: &js::Program) -> Constants {
             let fixed = v.kind == js::VariableDeclarationKind::Const && !v.declare;
             let value = match (&d.id, &d.init) {
                 // Only constants further up are known here, as when the file is loaded.
-                (js::BindingPattern::BindingIdentifier(_), Some(e)) if fixed => constant(e, &out),
+                (js::BindingPattern::BindingIdentifier(_), Some(e)) if fixed => constant(e, &out, types),
                 _ => None,
             };
             for id in d.id.get_binding_identifiers() {
@@ -885,13 +892,14 @@ fn constants(program: &js::Program) -> Constants {
 
 /// The value of an expression that is the same every time. No step may leave the
 /// safe range, where JavaScript would start to round.
-fn constant(e: &js::Expression, known: &Constants) -> Option<Kind> {
-    let int = |e: &js::Expression| match constant(e, known)? {
+fn constant(e: &js::Expression, known: &Constants, types: &Types) -> Option<Kind> {
+    let int = |e: &js::Expression| match constant(e, known, types)? {
         Kind::Int(n) => Some(n),
         _ => None,
     };
     let n = match e.get_inner_expression() {
         js::Expression::BooleanLiteral(b) => return Some(Kind::Bool(b.value)),
+        js::Expression::StringLiteral(s) => return text(s, types),
         js::Expression::Identifier(id) => return known.get(id.name.as_str())?.clone(),
         js::Expression::NumericLiteral(n) if n.value.fract() == 0.0 && n.value <= MAX_SAFE as f64 => {
             n.value as i64
@@ -909,6 +917,30 @@ fn constant(e: &js::Expression, known: &Constants) -> Option<Kind> {
         _ => return None,
     };
     (-MAX_SAFE..=MAX_SAFE).contains(&n).then_some(Kind::Int(n))
+}
+
+fn text(s: &js::StringLiteral, types: &Types) -> Option<Kind> {
+    // Half of a surrogate pair cannot be told from its replacement here.
+    let value = Some(s.value.as_str()).filter(|_| !s.lone_surrogates)?;
+    Some(Kind::Text(types.text(value)?, value.into()))
+}
+
+/// The type of a literal.
+fn literal(kind: &Kind) -> Ty {
+    match kind {
+        Kind::Bool(_) => Ty::Bool,
+        Kind::Text(i, _) => Ty::Text(1 << i),
+        _ => Ty::Int,
+    }
+}
+
+/// Whether TypeScript takes a variable with this start value for any `string`.
+fn widens(e: &Expr) -> bool {
+    match &e.kind {
+        Kind::Text(..) => true,
+        Kind::Ite(_, a, b) => widens(a) || widens(b),
+        _ => false,
+    }
 }
 
 struct Sig {
@@ -956,7 +988,7 @@ fn ty(t: &js::TSType, types: &Types) -> Res<Ty> {
     match types.resolve(t) {
         Type::Plain(ty) => Ok(ty),
         Type::Object(_) => err(t.span(), "an object is only supported as a parameter so far"),
-        Type::Unsupported(why) if why == types::SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`"),
+        Type::Unsupported(why) if why == types::SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`, `string`, and texts such as `\"a\" | \"b\"`"),
         Type::Unsupported(why) => err(t.span(), why),
     }
 }
@@ -1158,10 +1190,10 @@ impl Lower<'_> {
     fn fields(&self, ty: &Type, given: &Bound, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
         match (ty, given) {
             (Type::Unsupported(_), _) => Ok(()),
-            (Type::Plain(ty), Bound::Var(v)) if self.vars[*v].ty == *ty => {
+            (Type::Plain(ty), Bound::Var(v)) if self.vars[*v].ty.fits(*ty) => {
                 // Zero-width span: there is nothing in the source to edit.
                 let span = Span::new(span.end, span.end);
-                out.push(Expr { kind: Kind::Var(*v), ty: *ty, span });
+                out.push(Expr { kind: Kind::Var(*v), ty: self.vars[*v].ty, span });
                 Ok(())
             }
             (Type::Object(fields), Bound::Object(given)) => fields.iter().try_for_each(|(f, t)| {
@@ -1312,6 +1344,11 @@ impl Lower<'_> {
             js::Statement::ExpressionStatement(e) => self.expr_stmt(&e.expression, out)?,
             js::Statement::WhileStatement(w) => out.push(self.while_loop(w)?),
             js::Statement::ForStatement(f) => out.push(self.for_loop(f)?),
+            js::Statement::SwitchStatement(s) => self.switch(s, out)?,
+            js::Statement::BreakStatement(_) => {
+                return err(s.span(), "`break` is only supported at the end of a `case`");
+            }
+            js::Statement::ContinueStatement(_) => return err(s.span(), "`continue` is not supported yet"),
             js::Statement::DoWhileStatement(_)
             | js::Statement::ForInStatement(_)
             | js::Statement::ForOfStatement(_) => {
@@ -1320,6 +1357,86 @@ impl Lower<'_> {
             _ => return err(s.span(), "this statement is outside the verified subset"),
         }
         Ok(())
+    }
+
+    /// Becomes a chain of `if`, which tries the cases in the same order.
+    fn switch(&mut self, s: &js::SwitchStatement, out: &mut Vec<Stmt>) -> Res<()> {
+        let value = self.expr(&s.discriminant)?;
+        let ty = value.ty;
+        // The names have spaces, so nothing in the source can refer to them.
+        let subject = self.variable("the value of `switch`".into(), ty, false);
+        out.push(Stmt::Set(subject, value));
+        let mut clauses = vec![];
+        let mut test: Option<Expr> = None;
+        for (i, c) in s.cases.iter().enumerate() {
+            let last = i + 1 == s.cases.len();
+            if let Some(t) = &c.test {
+                let t = self.expr(t)?;
+                let span = t.span;
+                // Zero-width span: the comparison is not in the source.
+                let v = Expr { kind: Kind::Var(subject), ty, span: Span::new(span.start, span.start) };
+                self.comparable(&v, &t)?;
+                let same = Expr { kind: Kind::Cmp(Cmp::Eq, Box::new(v), Box::new(t)), ty: Ty::Bool, span };
+                test = Some(match test.take() {
+                    Some(a) => Expr { kind: Kind::Or(Box::new(a), Box::new(same)), ty: Ty::Bool, span },
+                    None => same,
+                });
+                // `case 1: case 2:` share what follows.
+                if c.consequent.is_empty() && !last {
+                    continue;
+                }
+            } else if !last {
+                return err(c.span, "`default` has to come last");
+            }
+            let mut body = self.clause(c, last)?;
+            let test = match (&c.test, test.take()) {
+                (Some(_), test) => test,
+                (None, Some(before)) => {
+                    // These cases lead to `default` as well, but are still computed.
+                    let v = self.variable("the cases before `default`".into(), Ty::Bool, false);
+                    body.insert(0, Stmt::Set(v, before));
+                    None
+                }
+                (None, None) => None,
+            };
+            clauses.push((test, body, Span::new(c.span.start, s.span.end)));
+        }
+        let mut rest: Option<Vec<Stmt>> = None;
+        for (test, body, span) in clauses.into_iter().rev() {
+            rest = Some(match test {
+                Some(test) => vec![Stmt::If(test, body, rest, span)],
+                None => body,
+            });
+        }
+        out.push(Stmt::Block(rest.unwrap_or_default()));
+        Ok(())
+    }
+
+    /// The statements of one `case`, without the `break` at the end.
+    fn clause(&mut self, c: &js::SwitchCase, last: bool) -> Res<Vec<Stmt>> {
+        let own = match c.consequent.as_slice() {
+            [js::Statement::BlockStatement(b)] => b.body.as_slice(),
+            // All cases share one scope, and may see each other's variables.
+            all => match all.iter().find(|s| matches!(s, js::Statement::VariableDeclaration(_))) {
+                Some(d) => return err(d.span(), "put braces around the statements of this `case`"),
+                None => all,
+            },
+        };
+        let (statements, leaves) = match own.split_last() {
+            Some((js::Statement::BreakStatement(b), before)) if b.label.is_none() => (before, true),
+            Some((end, _)) => (own, leaves(end)),
+            None => (own, false),
+        };
+        if !last && !leaves {
+            return err(c.span, "this `case` must end with `break`, `return` or `throw`; going on with the next one is not supported");
+        }
+        self.open(statements)?;
+        let mut out = vec![];
+        for s in statements {
+            self.stmt(s, &mut out)?;
+        }
+        self.scopes.pop();
+        Ok(out)
     }
 
     fn while_loop(&mut self, w: &js::WhileStatement) -> Res<Stmt> {
@@ -1523,13 +1640,16 @@ impl Lower<'_> {
                 return err(d.span, "taking arrays apart is not supported");
             };
             let e = self.expr(init)?;
-            if let Some(t) = &d.type_annotation
-                && ty(&t.type_annotation, self.types)? != e.ty
-            {
+            let of = match &d.type_annotation {
+                Some(t) => ty(&t.type_annotation, self.types)?,
+                None if mutable && widens(&e) => ANY_TEXT,
+                None => e.ty,
+            };
+            if !e.ty.fits(of) {
                 return err(d.span, "the value does not match the written type");
             }
             // Bound after the initialiser; using it inside is an error in JS too.
-            let var = self.bind(id.name.as_str(), e.ty, mutable, id.span)?;
+            let var = self.bind(id.name.as_str(), of, mutable, id.span)?;
             out.push(Stmt::Set(var, e));
         }
         Ok(())
@@ -1620,10 +1740,22 @@ impl Lower<'_> {
     }
 
     fn want(&self, e: &Expr, ty: Ty) -> Res<()> {
-        if e.ty == ty {
+        if e.ty.fits(ty) {
             return Ok(());
         }
-        err(e.span, if ty == Ty::Int { "expected `int` here" } else { "expected `boolean` here" })
+        err(e.span, match (ty, e.ty) {
+            (Ty::Int, _) => "expected `int` here",
+            (Ty::Bool, _) => "expected `boolean` here",
+            (Ty::Text(_), Ty::Text(_)) => {
+                "this may be a text that is not allowed here; give the variable or parameter a type with fewer texts"
+            }
+            (Ty::Text(_), _) => "expected a text here",
+        })
+    }
+
+    /// Whether `===` makes sense. Any two texts can be compared.
+    fn comparable(&self, a: &Expr, b: &Expr) -> Res<()> {
+        self.want(b, if matches!(a.ty, Ty::Text(_)) { ANY_TEXT } else { a.ty })
     }
 
     fn typed(&mut self, e: &js::Expression, ty: Ty) -> Res<Expr> {
@@ -1643,6 +1775,10 @@ impl Lower<'_> {
         match e {
             js::Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
             js::Expression::BooleanLiteral(b) => boolean(Kind::Bool(b.value)),
+            js::Expression::StringLiteral(s) => match text(s, self.types) {
+                Some(kind) => Ok(Expr { ty: literal(&kind), kind, span }),
+                None => err(span, types::TOO_MANY_TEXTS),
+            },
             js::Expression::NumericLiteral(n) => {
                 if n.value.fract() != 0.0 || n.value.abs() > MAX_SAFE as f64 {
                     return err(
@@ -1659,13 +1795,10 @@ impl Lower<'_> {
                 }
                 (Some(Bound::Unsupported(why)), _) => err(span, why),
                 (None, js::Expression::Identifier(id)) => match self.constants.get(id.name.as_str()) {
-                    Some(Some(kind)) => {
-                        let ty = if matches!(kind, Kind::Bool(_)) { Ty::Bool } else { Ty::Int };
-                        Ok(Expr { kind: kind.clone(), ty, span })
-                    }
+                    Some(Some(kind)) => Ok(Expr { kind: kind.clone(), ty: literal(kind), span }),
                     Some(None) => err(
                         span,
-                        format!("`{}` can only be used here if it is a `const` with a whole number or a boolean, such as `24 * 60`", id.name),
+                        format!("`{}` can only be used here if it is a `const` with a whole number, a boolean or a text, such as `24 * 60`", id.name),
                     ),
                     None => err(
                         span,
@@ -1696,8 +1829,9 @@ impl Lower<'_> {
             js::Expression::ConditionalExpression(c) => {
                 let test = self.boxed(&c.test, Ty::Bool)?;
                 let a = self.expr(&c.consequent)?;
-                let b = self.boxed(&c.alternate, a.ty)?;
-                Ok(Expr { ty: a.ty, kind: Kind::Ite(test, Box::new(a), b), span })
+                let b = self.expr(&c.alternate)?;
+                let Some(ty) = a.ty.or(b.ty) else { return self.want(&b, a.ty).map(|()| b) };
+                Ok(Expr { ty, kind: Kind::Ite(test, Box::new(a), Box::new(b)), span })
             }
             js::Expression::BinaryExpression(b) => self.binary(b),
             js::Expression::CallExpression(c) => self.call(c),
@@ -1735,8 +1869,9 @@ impl Lower<'_> {
             if !matches!(op, Cmp::Eq | Cmp::Ne) {
                 self.want(&l, Ty::Int)?;
             }
-            let r = self.boxed(&b.right, l.ty)?;
-            return Ok(Expr { kind: Kind::Cmp(op, Box::new(l), r), ty: Ty::Bool, span: b.span });
+            let r = self.expr(&b.right)?;
+            self.comparable(&l, &r)?;
+            return Ok(Expr { kind: Kind::Cmp(op, Box::new(l), Box::new(r)), ty: Ty::Bool, span: b.span });
         }
         err(
             b.span,
@@ -1854,6 +1989,16 @@ impl Lower<'_> {
             _ => return err(c.span, format!("`Math.{name}` is not supported")),
         };
         Ok(Expr { kind, ty: Ty::Int, span: c.span })
+    }
+}
+
+/// Whether nothing after this statement in its list can run.
+fn leaves(s: &js::Statement) -> bool {
+    match s {
+        js::Statement::ReturnStatement(_) | js::Statement::ThrowStatement(_) => true,
+        js::Statement::BlockStatement(b) => b.body.last().is_some_and(leaves),
+        js::Statement::IfStatement(i) => leaves(&i.consequent) && i.alternate.as_ref().is_some_and(leaves),
+        _ => false,
     }
 }
 

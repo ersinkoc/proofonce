@@ -193,7 +193,7 @@ fn constants_of_the_file_have_their_value() {
         ("const N = 1.5;", "`const`"),
         ("const N = 10 / 2;", "`const`"),
         ("const N = Date.now();", "`const`"),
-        ("const N = \"5\";", "`const`"),
+        ("const N = \"5\";", "expected `int`"),
         ("const { N } = { N: 5 };", "`const`"),
         ("const N = 9007199254740993;", "`const`"),
         ("const N = 9007199254740991 + 2 - 2;", "`const`"),
@@ -219,6 +219,104 @@ fn constants_of_the_file_have_their_value() {
     }
     let assigned = refused("const N = 5; function f(a: int): int { requires(a > 0); N = 6; return a; }");
     assert!(assigned.contains("not a local variable"), "{assigned}");
+}
+
+const TIER: &str = "type Tier = \"gold\" | \"silver\"; type Any = Tier | \"none\"; ";
+
+#[test]
+fn texts_are_compared() {
+    for code in [
+        // The type says which texts there are.
+        "function f(t: Tier): int { ensures(r => r > 0); if (t === \"gold\") return 2; if (t === \"silver\") return 1; return 0; }",
+        "function f(t: string): int { ensures(r => (r === 1) === (t === \"gold\")); return t === \"gold\" ? 1 : 0; }",
+        "function f(a: string, b: string): boolean { ensures(r => r === (b === a)); return a === b; }",
+        "function f(a: int): Tier { ensures(r => (r === \"gold\") === (a > 5)); const t = a > 5 ? \"gold\" : \"silver\"; return t; }",
+        "function g(t: Any): int { requires(t !== \"none\"); ensures(r => r >= 1); return t === \"gold\" ? 2 : 1; }
+         function f(t: Tier): int { ensures(r => r >= 1); return g(t); }",
+        // The caller knows which texts can come back.
+        "function g(a: int): Tier { requires(a > 0); return a > 5 ? \"gold\" : \"silver\"; }
+         function f(a: int): int { requires(a > 0); ensures(r => r > 0); const t = g(a); return t === \"gold\" ? 2 : t === \"silver\" ? 1 : 0; }",
+        "const GOLD = \"gold\"; function f(t: Tier): Tier { ensures(r => r === GOLD); if (t !== GOLD) return GOLD; return t; }",
+        "function f(o: { tier: Tier; name: string }): boolean { ensures(r => r === (o.tier === \"gold\" && o.name !== \"\")); return o.name !== \"\" && o.tier === \"gold\"; }",
+        "function f(n: int): int { requires(n >= 0 && n < 9); ensures(r => r <= 1);
+           let t: Tier = \"gold\"; for (let i = 0; i < n; i++) { t = i % 2 === 0 ? \"silver\" : \"gold\"; } return t === \"gold\" || t === \"silver\" ? 1 : 2; }",
+        "function f(a: int): int { ensures(r => r === 1); return \"\\u0041\" === \"A\" && \"é\" !== \"e\\u0301\" ? 1 : 0; }",
+    ] {
+        let r = reports(&format!("{TIER}{code}"));
+        assert!(r.iter().all(|r| r.ok()), "{code}\n{r:?}");
+    }
+    let fails = |code: &str| fails(&format!("{TIER}{code}"));
+    assert_eq!(fails("function f(t: Any): int { ensures(r => r > 0); return t === \"gold\" ? 2 : t === \"silver\" ? 1 : 0; }"), [Fail::Ensures(0)]);
+    assert_eq!(fails("function f(a: string, b: string): int { ensures(r => r > 0); return a === \"x\" || a === b ? 1 : 0; }"), [Fail::Ensures(0)]);
+    // Any other string may come out of a loop that starts with a literal.
+    assert_eq!(fails("function f(n: int, s: string): int { requires(n >= 0 && n < 9); ensures(r => r === 1); let t = \"gold\"; for (let i = 0; i < n; i++) { t = s; } return t === \"gold\" ? 1 : 0; }"), [Fail::Ensures(0)]);
+    let trivial = reports(&format!("{TIER}function f(t: Tier): Tier {{ ensures(r => r === t || r === \"gold\"); return t; }}"));
+    assert_eq!(trivial[0].trivial.len(), 1);
+    for (code, part) in [
+        ("function f(t: Any): Tier { requires(true); return t; }", "a text that is not allowed"),
+        ("function f(t: string): Tier { requires(true); return t; }", "a text that is not allowed"),
+        ("function f(a: int): Tier { requires(true); return \"bronze\"; }", "a text that is not allowed"),
+        ("function g(t: Tier): int { requires(true); return 1; } function f(t: Any): int { requires(true); return g(t); }", "a text that is not allowed"),
+        ("function g(o: { t: Tier }): int { requires(true); return 1; } function f(o: { t: Any }): int { requires(true); return g(o); }", "another type"),
+        ("function f(t: Tier): int { requires(true); let x: Tier = \"gold\"; x = \"none\"; return 1; }", "a text that is not allowed"),
+        ("function f(t: Tier): boolean { requires(true); return t < \"gold\"; }", "expected `int`"),
+        ("function f(t: Tier): int { requires(true); return t + 1; }", "expected `int`"),
+        ("function f(t: string): int { requires(true); return t.length; }", "only objects have fields"),
+        ("function f(t: string): boolean { requires(true); return !t; }", "expected `boolean`"),
+        ("function f(t: Tier): int { requires(isInt(t)); return 1; }", "expected `int`"),
+        ("function f(t: Tier, a: int): boolean { requires(true); return t === a; }", "expected a text"),
+        ("function f(t: Tier, a: int): int { requires(true); const x = a > 0 ? t : a; return 1; }", "expected a text"),
+        ("function f(t: \"a\" | 1): int { requires(true); return 1; }", "supported types"),
+        ("function f(t: Tier | undefined): int { requires(true); return 1; }", "supported types"),
+        ("function f(a: int): boolean { requires(true); return \"\\ud800\" === \"\\ud801\"; }", "128 different texts"),
+    ] {
+        let msg = refused(&format!("{TIER}{code}"));
+        assert!(msg.contains(part), "{code}\n{msg}");
+    }
+    let many: Vec<String> = (0..129).map(|i| format!("t === \"{i}\"")).collect();
+    assert!(refused(&format!("function f(t: string): boolean {{ requires(true); return {}; }}", many.join(" || "))).contains("128 different texts"));
+    let fits = reports(&format!("function f(t: string): boolean {{ requires(true); return {}; }}", many[..128].join(" || ")));
+    assert!(fits[0].ok());
+}
+
+#[test]
+fn cases_are_tried_in_order() {
+    for code in [
+        "function f(m: int): int { requires(m >= 1 && m <= 12); ensures(r => r >= 28 && r <= 31 && (r === 28) === (m === 2));
+           switch (m) { case 2: return 28; case 4: case 6: case 9: case 11: return 30; default: return 31; } }",
+        // Nothing is left after the last case.
+        "function f(t: Tier): int { ensures(r => r >= 5); switch (t) { case \"gold\": return 9; case \"silver\": return 5; } }",
+        "function f(a: int): int { ensures(r => r === (a === 1 ? 10 : a === 2 ? 20 : 0)); let x = 0; switch (a) { case 1: x = 10; break; case 2: { const y = 2; x = y * 10; break; } default: } return x; }",
+        "function f(a: int): int { ensures(r => r === (a > 9 ? 2 : a > 5 ? 1 : 0)); switch (true) { case a > 9: return 2; case a > 5: return 1; default: return 0; } }",
+        // The value is computed once, before the cases.
+        "function f(a: int): int { requires(a > 0 && a < 9); ensures(r => r === 1); let x = a; switch (x) { case 100: x = 5; break; default: x = 1; break; } return x; }",
+        "function f(a: int): int { ensures(r => r === (a === 0 ? 1 : 2)); switch (a) { case 0: if (a === 0) { return 1; } else { return 3; } default: } return 2; }",
+        "function f(a: int): int { ensures(r => r === a); switch (a) {} return a; }",
+        "function f(a: int): int { requires(a !== 0); ensures(r => true); switch (a) { case 0: return 1; case idiv(7, a): return 2; } return 3; }",
+    ] {
+        let r = reports(&format!("{TIER}{code}"));
+        assert!(r.iter().all(|r| r.ok()), "{code}\n{r:?}");
+    }
+    let fails = |code: &str| fails(&format!("{TIER}{code}"));
+    assert_eq!(fails("function f(t: Any): int { ensures(r => true); switch (t) { case \"gold\": return 9; case \"silver\": return 5; } }"), [Fail::MissingReturn]);
+    assert_eq!(fails("function f(a: int): int { ensures(r => true); switch (a) { case 1: return idiv(1, a - 1); default: return 1; } }"), [Fail::DivByZero]);
+    // Tests of cases run as well, also those that lead to `default`.
+    assert_eq!(fails("function f(a: int): int { ensures(r => true); switch (a) { case 5: return 1; case idiv(7, a): default: return 2; } }"), [Fail::DivByZero]);
+    assert_eq!(fails("function f(a: int): int { ensures(r => true); switch (a) { case 0: return 1; case idiv(7, a): return 2; } return 3; }"), []);
+    for (code, part) in [
+        ("switch (a) { case 1: a > 0; case 2: return 1; } return 0;", "must end with"),
+        ("let x = 0; switch (a) { case 1: x = 1; case 2: return 1; } return 0;", "must end with"),
+        ("switch (a) { case 1: if (a > 0) return 1; case 2: return 1; } return 0;", "must end with"),
+        ("switch (a) { default: return 1; case 2: return 2; }", "come last"),
+        ("switch (a) { case 1: const x = 1; return x; default: return 2; }", "braces"),
+        ("switch (a) { case 1: if (a > 0) break; return 1; } return 0;", "at the end of a `case`"),
+        ("switch (a) { case \"x\": return 1; } return 0;", "expected `int`"),
+        ("x: switch (a) { case 1: break x; } return 0;", "outside the verified subset"),
+        ("for (let i = 0; i < 3; i++) { switch (a) { case 1: continue; } } return 0;", "`continue`"),
+    ] {
+        let msg = refused(&format!("function f(a: int): int {{ requires(true); {code} }}"));
+        assert!(msg.contains(part), "{code}\n{msg}");
+    }
 }
 
 #[test]

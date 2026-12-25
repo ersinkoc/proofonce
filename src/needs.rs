@@ -82,7 +82,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
     let all = |v: &[Expr]| v.iter().map(|e| substitute(e, env)).collect::<Option<Vec<_>>>();
     let kind = match &e.kind {
         Kind::Var(v) => return env[*v].clone(),
-        Kind::Int(_) | Kind::Bool(_) => e.kind.clone(),
+        Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) => e.kind.clone(),
         Kind::Neg(a) => Kind::Neg(sub(a)?),
         Kind::Not(a) => Kind::Not(sub(a)?),
         Kind::Abs(a) => Kind::Abs(sub(a)?),
@@ -213,6 +213,11 @@ impl Walk<'_> {
     }
 }
 
+/// A text as it is written in the source.
+pub fn quoted(s: &str) -> String {
+    serde_json::to_string(s).expect("a string can always be written")
+}
+
 /// Writes an expression over the variables of `f` as source text.
 pub fn show(f: &Func, e: &Expr) -> String {
     text(f, e, 0)
@@ -227,6 +232,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
     let (level, s) = match &e.kind {
         Kind::Int(n) => (if *n < 0 { 7 } else { 9 }, n.to_string()),
         Kind::Bool(b) => (9, b.to_string()),
+        Kind::Text(_, s) => (9, quoted(s)),
         Kind::Var(v) => (9, f.vars[*v].name.clone()),
         Kind::Ite(c, a, b) => {
             (0, format!("{} ? {} : {}", text(f, c, 1), text(f, a, 1), text(f, b, 1)))

@@ -4,7 +4,7 @@
 //! Whatever cannot be followed becomes [`Type::Unsupported`]. That is only a
 //! problem for a function that uses it.
 
-use crate::ast::Ty;
+use crate::ast::{ANY_TEXT, MAX_TEXTS, Ty};
 use crate::front;
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
@@ -31,7 +31,8 @@ fn unsupported(why: impl Into<String>) -> Type {
 }
 
 pub(crate) const FRACTIONAL: &str = "`number` may be fractional; use `int` for";
-pub(crate) const SUPPORTED: &str = "supported types: `int`, `boolean`, and object types";
+pub(crate) const SUPPORTED: &str = "supported types: `int`, `boolean`, `string`, texts such as `\"a\" | \"b\"`, and object types";
+pub(crate) const TOO_MANY_TEXTS: &str = "more than 128 different texts in one file are not supported";
 const GENERIC: &str = "generic types are not supported";
 const TOO_LARGE: &str = "a type of this size is not supported";
 /// Fields and names of types that are looked at for one parameter. More would
@@ -45,6 +46,9 @@ const MAX_STEPS: usize = 100;
 enum Shape {
     Bool,
     Number,
+    String,
+    Text(Rc<str>),
+    Union(Vec<Shape>),
     Name(String),
     Readonly(Box<Shape>),
     Object(Vec<(String, Shape)>),
@@ -57,6 +61,12 @@ impl Shape {
         match t {
             js::TSType::TSBooleanKeyword(_) => Shape::Bool,
             js::TSType::TSNumberKeyword(_) => Shape::Number,
+            js::TSType::TSStringKeyword(_) => Shape::String,
+            js::TSType::TSLiteralType(l) => match &l.literal {
+                js::TSLiteral::StringLiteral(s) if !s.lone_surrogates => Shape::Text(s.value.as_str().into()),
+                _ => no(SUPPORTED),
+            },
+            js::TSType::TSUnionType(u) => Shape::Union(u.types.iter().map(Shape::new).collect()),
             js::TSType::TSParenthesizedType(p) => Shape::new(&p.type_annotation),
             js::TSType::TSTypeLiteral(l) => Shape::Object(fields(&l.members)),
             js::TSType::TSTypeReference(r) => match (&r.type_name, &r.type_arguments) {
@@ -458,14 +468,34 @@ pub(crate) struct Types {
     main: Rc<Module>,
     /// Whether the verified file imports `int` from the library.
     int: bool,
+    texts: RefCell<Vec<Rc<str>>>,
 }
 
 /// Names being resolved, to notice types that contain themselves.
 type Open = Vec<(*const Module, String)>;
 
 impl Types {
-    pub(crate) fn new(program: &js::Program, files: &Files, int: bool) -> Types {
-        Types { files: files.clone(), main: Rc::new(Module::new(program, files.main())), int }
+    pub(crate) fn new(program: &js::Program, files: &Files, int: bool, texts: &[Rc<str>]) -> Types {
+        let texts = RefCell::new(texts.to_vec());
+        Types { files: files.clone(), main: Rc::new(Module::new(program, files.main())), int, texts }
+    }
+
+    /// The place of a text among those of the program; `None` if there are too many.
+    pub(crate) fn text(&self, s: &str) -> Option<usize> {
+        let mut texts = self.texts.borrow_mut();
+        if let Some(i) = texts.iter().position(|t| **t == *s) {
+            return Some(i);
+        }
+        texts.push(s.into());
+        if texts.len() > MAX_TEXTS {
+            texts.pop();
+            return None;
+        }
+        Some(texts.len() - 1)
+    }
+
+    pub(crate) fn texts(&self) -> Vec<Rc<str>> {
+        self.texts.borrow().clone()
     }
 
     pub(crate) fn resolve(&self, t: &js::TSType) -> Type {
@@ -477,6 +507,25 @@ impl Types {
         match s {
             Shape::Bool => Type::Plain(Ty::Bool),
             Shape::Number => unsupported(format!("{FRACTIONAL} verified code{}", self.place(m))),
+            Shape::String => Type::Plain(ANY_TEXT),
+            Shape::Text(s) => match self.text(s) {
+                Some(i) => Type::Plain(Ty::Text(1 << i)),
+                None => unsupported(TOO_MANY_TEXTS),
+            },
+            Shape::Union(all) => {
+                let mut set = Ty::Text(0);
+                for s in all {
+                    if !spend(left) {
+                        return unsupported(TOO_LARGE);
+                    }
+                    set = match self.within(s, m, open, left) {
+                        Type::Plain(ty @ Ty::Text(_)) => set.or(ty).expect("both are texts"),
+                        Type::Unsupported(why) => return unsupported(why),
+                        _ => return unsupported(SUPPORTED),
+                    };
+                }
+                Type::Plain(set)
+            }
             Shape::Name(name) => self.named(name, m, open, left),
             // Fields are never written to anyway.
             Shape::Readonly(s) if !m.declared.contains_key("Readonly") => self.within(s, m, open, left),

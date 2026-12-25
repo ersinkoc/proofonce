@@ -25,7 +25,7 @@ fn check(name: &str, args: &[&str], code: &str) -> (Value, PathBuf) {
     let args: Vec<&str> = args.iter().copied().chain(["--json", "--no-cache", "a.ts"]).collect();
     let (exit, text) = run(&dir, &args);
     let mut all: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-    assert_eq!(all["schema"], 2);
+    assert_eq!(all["schema"], 3);
     assert_eq!(all["exit_code"], exit);
     assert!(include_str!("../runtime/package.json").contains(all["npm_package"].as_str().unwrap()));
     let file = all["files"][0].take();

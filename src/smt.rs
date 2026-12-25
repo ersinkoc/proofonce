@@ -103,7 +103,7 @@ impl Smt {
             return params
                 .iter()
                 .map(|(name, ty)| match ty {
-                    Ty::Int => model
+                    Ty::Int | Ty::Text(_) => model
                         .eval(&Int::new_const(name.as_str()), true)?
                         .as_i64()
                         .map(i128::from),

@@ -2331,9 +2331,6 @@ impl Lower<'_> {
     /// here, so the loop ends.
     fn for_of(&mut self, f: &js::ForOfStatement) -> Res<Stmt> {
         let head = Span::new(f.span.start, f.body.span().start);
-        let Some(Bound::List(list, item)) = self.place(&f.right)? else {
-            return err(f.right.span(), "only a list that is a parameter, or a field of one, can be used here");
-        };
         let js::ForStatementLeft::VariableDeclaration(v) = &f.left else {
             return err(f.left.span(), "declare the variable with `const` here");
         };
@@ -2342,10 +2339,14 @@ impl Lower<'_> {
             return err(head, "only the form `for (const item of list) { ... }` is supported");
         }
         let at_head = Span::new(head.end, head.end);
+        // `xs` in `of xs` is the variable of the loop already, if that is its name.
+        self.hoist([&**v])?;
+        let Some(Bound::List(list, item)) = self.place(&f.right)? else {
+            return err(f.right.span(), "only a list that is a parameter, or a field of one, can be used here");
+        };
         let outside = self.vars.len();
         let index = self.variable(" place in the list".into(), Ty::Int, false);
         let item = at(&item, index);
-        self.hoist([&**v])?;
         let names = match &d.id {
             js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
             js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
@@ -3205,7 +3206,7 @@ const ITEMS: &str = "only the form `list.every(item => condition)` is supported 
 const SUMS: &str = "only sums such as `list.reduce((sum, item) => sum + item.price, 0)` are supported here";
 const LIST: &str = "a list can only be used with `every`, `some`, `filter(...).length` and `length` here, or passed on to a contracted function";
 const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.includes(x)`, `LIST.length` or `LIST[0]`";
-const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods";
+const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods, and `eval` not at all";
 const NAME_IT: &str = "this gives an object; put it into a `const` first, or use one of its fields";
 
 fn same(a: &Type, b: &Type) -> bool {

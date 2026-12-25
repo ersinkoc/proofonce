@@ -100,6 +100,8 @@ struct Lists {
     compared: Vec<Rc<Compared>>,
     /// The name for what was asked before.
     known: HashMap<String, String>,
+    /// The names of terms.
+    terms: HashMap<String, String>,
 }
 
 /// An [`Kind::Every`] or [`Kind::Count`].
@@ -576,8 +578,14 @@ impl Gen<'_> {
         if !term.starts_with('(') {
             return term;
         }
+        // One name for one term: Z3 then sees at once that two of them are equal,
+        // which it can take very long to find out about products.
+        if let Some(name) = self.lists.terms.get(&term) {
+            return name.clone();
+        }
         let name = self.declare(ty);
         writeln!(self.text, "(assert (= {name} {term}))").unwrap();
+        self.lists.terms.insert(term, name.clone());
         name
     }
 

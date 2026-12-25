@@ -293,7 +293,8 @@ impl Uses {
     }
 
     pub fn name(&mut self, id: &js::IdentifierReference) {
-        self.patched |= is_builtin(&id.name) && !self.plain.contains(&id.span);
+        // What `eval` runs can use every name.
+        self.patched |= is_builtin(&id.name) && !self.plain.contains(&id.span) || id.name == "eval";
     }
 
     pub fn new_object(&mut self, n: &js::NewExpression) {

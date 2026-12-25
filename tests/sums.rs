@@ -84,6 +84,7 @@ fn searches_flags_and_extremes_are_proved() {
         "function f(xs: int[]): int { ensures(r => r >= 0 && xs.every(x => x <= r)); ensures(r => r === 0 || xs.some(x => x === r)); let max = 0; for (const x of xs) { if (x > max) max = x; } return max; }",
         "function f(xs: int[]): int { ensures(r => xs.every(x => x >= r)); ensures(r => r === 9 || xs.some(x => x === r)); let low = 9; for (const x of xs) { low = Math.min(low, x); } return low; }",
         "function f(lines: Line[]): int { ensures(r => lines.every(l => l.price <= r)); let max = 0; for (const l of lines) { max = max >= l.price ? max : l.price; } return max; }",
+        "function f(ls: { price: int; qty: int }[]): int { requires(ls.every(i => i.price >= 0 && i.price <= 100_000 && i.qty >= 1 && i.qty <= 100)); ensures(r => ls.every(i => i.price * i.qty <= r)); ensures(r => r === 0 || ls.some(i => i.price * i.qty === r)); let max = 0; for (const { price, qty } of ls) { if (price * qty > max) max = price * qty; } return max; }",
         "function f(xs: int[]): boolean { requires(xs.every(x => x > 2)); ensures(r => r); for (const x of xs) { assert(x > 1); if (x === 1) return false; } return true; }",
         // The loop inside another one, and two after each other.
         "function f(xs: int[], n: int): int { requires(n >= 0 && n < 9 && xs.length < 9 && xs.every(x => x >= 0 && x < 9)); ensures(r => r >= 0); let s = 0; for (let i = 0; i < n; i++) { let t = 0; for (const x of xs) { t += x; } s = t; invariant; } return s; }",
@@ -113,6 +114,7 @@ fn what_was_found_is_said() {
 #[test]
 fn other_loops_and_sums_are_refused() {
     for (code, part) in [
+        ("for (const xs of xs) {}", "before its declaration"), ("for (const { xs } of xs) {}", "before its declaration"), ("const q = xs; for (let q of q) {}", "before its declaration"),
         ("for (const x of [1, 2]) {}", "only a list"), ("for (let x in xs) {}", "only `while`"), ("for (var x of xs) {}", "only the form"), ("let y = 0; for (y of xs) {}", "`const`"),
         ("for (const x of xs) { xs.push(1); }", ""), ("for (const x of xs) { x = 1; }", ""), ("for (let x of xs) { x++; }", ""), ("for (const x of xs) { decreases(() => a); }", "not needed"),
         ("for (const x of xs) return x;", "braces"), ("for (const x of xs) {} return x;", "not a parameter"), ("for (const x of xs) { const x = 1; const y = x; const z = x2; }", ""),

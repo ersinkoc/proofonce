@@ -207,7 +207,7 @@ fn other_objects_with_the_same_methods_are_noticed() {
     for patch in [
         "Object.assign(Object, { freeze: (x: any) => x });", "Object.defineProperty(Array.prototype, \"indexOf\", { value: () => 7 });", "const o: any = Object; o.freeze = 1;",
         "(Object as any).freeze = (x: any) => x;", "Array.prototype.includes = () => true;", "Object[\"freeze\"] = 1;", "Reflect.set(Array.prototype, \"indexOf\", 1);", "[Object.freeze] = [1 as any];",
-        "delete (Array.prototype as any).indexOf;", "class A { p = Array.prototype; }", "const { prototype } = Array;", "(Object) = 1;", "patch(Array);",
+        "delete (Array.prototype as any).indexOf;", "class A { p = Array.prototype; }", "const { prototype } = Array;", "(Object) = 1;", "patch(Array);", "eval(\"LIST.push(9)\");", "(0, eval)(\"1\");", "const e = eval;",
     ] {
         for code in [format!("{frozen}{patch} {RATE}"), format!("{patch} {local}")] {
             let msg = refused(&code);

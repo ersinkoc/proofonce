@@ -1321,14 +1321,15 @@ impl Lower<'_> {
                             written.push(name.to_string());
                         }
                         js::ObjectPropertyKind::SpreadProperty(p) => {
+                            // The object can have more fields than its type says,
+                            // and they would replace what comes before.
+                            if o.properties[0].span() != p.span {
+                                return err(p.span, "`...` has to come first, and only once");
+                            }
                             let Some(Bound::Object(all)) = self.place(&p.argument)? else {
                                 return err(p.span, "only an object that has a name can be copied with `...`");
                             };
                             for (name, bound) in all {
-                                if written.contains(&name) {
-                                    return err(p.span, format!("this replaces `{name}`; write `...` first"));
-                                }
-                                fields.retain(|f| f.0 != name);
                                 fields.push((name, self.copy(&bound, p.span)));
                             }
                         }

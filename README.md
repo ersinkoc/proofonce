@@ -314,7 +314,7 @@ export function split(gross: int, percent: int): Split {
 
 - Use the result with `const s = split(...)`, `const { net } = split(...)` or `split(...).net`.
 - Every field of the returned type needs a supported type. `add` writes `requires` for such functions, but no drafts yet.
-- `...` copies an object that has a name, and has to come before the fields that are written out.
+- `...` copies an object that has a name. It has to come first and only once, because an object can have more fields than its type says, and they would replace what comes before.
 - Not yet: types from packages, path aliases such as `@/types`, default exports, and `import * as types`.
 
 ## What "proved" rests on

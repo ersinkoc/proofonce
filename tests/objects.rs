@@ -377,7 +377,11 @@ fn objects_are_returned() {
         ("function f(a: int): Split { requires(true); return { net: a, tax: true }; }", "expected `int`"),
         ("function f(a: int): Split { requires(true); return { net: a, net: 1, tax: 1 }; }", "given twice"),
         // The division would run, and nobody would look at it.
-        ("function f(s: Split): Split { requires(true); return { net: idiv(1, s.tax), ...s }; }", "write `...` first"),
+        ("function f(s: Split): Split { requires(true); return { net: idiv(1, s.tax), ...s }; }", "`...` has to come first"),
+        // An object can have more fields than its type says, and those count too.
+        ("function f(o: { net: int }): Split { ensures(r => r.tax === 1); return { tax: 1, ...o }; }", "`...` has to come first"),
+        ("function f(s: Split, o: { net: int }): Split { ensures(r => r.tax === s.tax); return { ...s, ...o }; }", "`...` has to come first"),
+        ("function f(a: int): Split { requires(true); const s = { net: 1 }; return { tax: 1, ...s }; }", "`...` has to come first"),
         ("function g(o: { a: int; list: int[] }): int { requires(true); return 1; } function f(a: int): int { requires(true); return g({ a, list: idiv(1, a) }); }", "supported types"),
         ("function f(a: int): Split { requires(true); return a; }", "another type"),
         ("function f(a: int): int { requires(true); return { net: a, tax: 1 }; }", "outside the verified subset"),

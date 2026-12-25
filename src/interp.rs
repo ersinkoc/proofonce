@@ -182,7 +182,7 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             let (a, b) = match op {
                 Div::Round => {
                     let twice = a.checked_mul(2).ok_or(Stop::TooBig)?;
-                    if mode == Mode::Code && twice.abs() > MAX_SAFE as Value {
+                    if twice.abs() > MAX_SAFE as Value {
                         return Err(Stop::Fail(Fail::Round, e.span));
                     }
                     let up = twice.checked_add(b).ok_or(Stop::TooBig)?;
@@ -299,7 +299,7 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
             _ if !relevant => vec![0],
             Ty::Bool => vec![0, 1],
             Ty::Int => pool.clone(),
-            ANY_TEXT => (0..prog.texts.len()).chain([MAX_TEXTS]).map(|i| i as Value).collect(),
+            ANY_TEXT => (0..prog.texts.len()).chain([MAX_TEXTS, MAX_TEXTS + 1]).map(|i| i as Value).collect(),
             ty => ty.members().into_iter().map(|i| i as Value).collect(),
         })
         .collect();

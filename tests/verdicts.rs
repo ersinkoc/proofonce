@@ -63,6 +63,10 @@ fn rounding_is_exact_up_to_a_limit() {
     let r = reports(&format!("function f(a: int, b: int): int {{ requires(Math.abs(a) <= 4503599627370495); {half} }}"));
     assert!(r[0].ok(), "{r:?}");
     assert_eq!(fails(&format!("function f(a: int, b: int): int {{ requires(Math.abs(a) <= 4503599627370496); {half} }}")), [Fail::Round]);
+    // `requires` runs too, and rounds like the code does.
+    assert_eq!(fails("function f(a: int): int { requires(Math.round(a / 7) < 5); ensures(r => true); return 1; }"), [Fail::Round]);
+    let only_wrong = reports("function f(a: int, b: int): int { requires(b === 180791 && Math.round(a / b) === -42829783270); ensures(r => r === 1); return a === -7743239347256966 ? 0 : 1; }");
+    assert!(!only_wrong[0].ok());
     let near = "function percent(p: int, d: int): int { requires(p >= 0 && p <= 1_000_000 && d >= 0 && d <= 100);
         ensures(r => r >= 0 && r <= p); ensures(r => 200 * r <= 2 * p * d + 100 && 200 * r > 2 * p * d - 100); return Math.round((p * d) / 100); }";
     assert!(reports(near)[0].ok());

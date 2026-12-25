@@ -762,6 +762,11 @@ fn returned_objects_agree_with_node_and_their_proofs() {
             }
         }
     }
+    // Callers may pass objects with more fields than the type has.
+    let wide = format!("{}interface A {{ p: int }} export function f(a: A, b: int): {{ p: int; q: int }} {{ requires(true); return {{ ...a, q: b }}; }}", head("./proofonce.ts"));
+    front::parse(&wide).unwrap();
+    assert_eq!(node("wide", &wide, "const r = f({ p: 1, q: 99 } as A, 5); console.log(r.p, r.q);"), ["1 5"]);
+
     let show = "const show = (r) => typeof r === \"object\" ? [r.p, r.deep.q, Number(r.deep.up)].map((x) => String(x + 0)).join(\" \") : String(r + 0);";
     let got = node("giving", &src, &format!("{show}\nconsole.log([{calls}].map(([f, a, b]) => show(f(a, b))).join(\"\\n\"));"));
     assert_eq!(got.len(), want.len());

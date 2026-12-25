@@ -224,7 +224,7 @@ impl Gen<'_> {
                 if mode != Mode::Trusted {
                     self.oblige(Fail::DivByZero, e.span, pc, &format!("(not (= {b} 0))"));
                 }
-                if *op == Div::Round && mode == Mode::Code {
+                if *op == Div::Round && mode != Mode::Trusted {
                     self.oblige(Fail::Round, e.span, pc, &safe(&format!("(* 2 {a})")));
                 }
                 let r = self.division(*op, &a, &b);

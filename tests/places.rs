@@ -33,6 +33,8 @@ fn items_are_read_by_their_place() {
         "function f(xs: int[]): boolean { requires(xs.length > 1); ensures(r => r); let i = 0; const first = xs[i]; i = 1; return first === xs[0]; }",
         "function f(xs: int[]): boolean { requires(xs.length > 0 && xs.every(x => x >= xs[0])); ensures(r => r); return !xs.some(x => x < xs[0]); }",
         "function g(l: Item): int { requires(l.price > 0); ensures(r => r > 0); return l.price; } function f(ls: Item[]): int { requires(ls.length > 2 && ls.every(l => l.price > 0)); ensures(r => r > 0); return g(ls[2]); }",
+        // The mark says nothing when the code runs.
+        "function f(xs: int[], ls: Item[]): int { requires(xs.length > 0 && ls.length > 0 && xs[0]! > 1); ensures(r => r === xs[0]! || r === ls[0]!.price); const l = ls[0]!; const { price } = ls[0]!; if (price !== l.price) return 0; return l.on ? (xs[0])! : id(xs[0]!); }",
         "const N = 2; function f(xs: int[]): int { requires(xs.length > N); ensures(r => r === xs[2]); return xs[N]; }",
     ] {
         let r = reports(code);
@@ -60,6 +62,8 @@ fn counting_through_a_list_is_like_for_of() {
 fn wrong_places_and_claims_are_refuted() {
     for (code, fail) in [
         ("function f(xs: int[]): int { ensures(r => true); return xs[0]; }", Fail::Place),
+        ("function f(xs: int[]): int { ensures(r => true); return xs[0]!; }", Fail::Place),
+        ("function f(ls: Item[]): int { ensures(r => true); const l = ls[1]!; return 1; }", Fail::Place),
         ("function f(xs: int[], i: int): int { requires(i < xs.length); ensures(r => true); return xs[i]; }", Fail::Place),
         ("function f(xs: int[]): int { ensures(r => true); let s = 0; for (let i = 0; i <= xs.length; i++) { if (xs[i] > 3) s = 1; } return s; }", Fail::Place),
         ("function f(xs: int[]): int { ensures(r => true); for (let i = 0; i < xs.length; i++) { if (xs[i] > xs[i + 1]) return i; } return 0; }", Fail::Place),
@@ -85,10 +89,19 @@ fn computed_places_are_never_dropped() {
     for (code, part) in [
         ("function f(ds: { at: Date }[], a: int): int { requires(true); const d = ds[id(a)]; return 1; }", "none of the fields"),
         ("function g(d: { at: Date }): int { requires(true); return 1; } function f(ls: Item[], a: int): int { requires(true); return g(ls[id(a)]); }", "none of the fields"),
+        ("interface D { at: Date } interface N { p: int; d: D } function g(o: { x: int; d: D }): int { requires(true); return o.x; } function f(ls: Item[]): int { requires(true); return g({ x: 1, d: ls[5] }); }", "none of the fields"),
+        ("interface D { at: Date } interface N { p: int; d: D } function f(ls: Item[]): int { requires(true); const d: D = ls[5]; return 1; }", "none of the fields"),
+        ("interface D { at: Date } interface N { p: int; d: D } function f(ls: Item[]): int { requires(true); const o: { x: int; d: D } = { x: 1, d: ls[5] }; return o.x; }", "none of the fields"),
+        ("interface D { at: Date } interface N { p: int; d: D } function f(ls: Item[]): int { requires(true); const o = { x: 1, d: ls[5].at }; return o.x; }", "Date"),
+        ("interface D { at: Date } interface N { p: int; d: D } function f(ls: N[]): int { requires(true); const o = { x: 1, d: ls[5].d }; return o.x; }", "none of the fields"),
+        ("interface D { at: Date } interface N { p: int; d: D } function g(o: { x: int; d: D }): int { requires(true); return o.x; } function f(ls: Item[]): int { requires(true); return g({ x: ls[0].price, d: ls[5] }); }", "none of the fields"),
         ("function f(ls: { price: int }[], a: int): int { requires(true); const l = { ...ls[id(a)], price: 1 }; return l.price; }", "has a name"),
         ("function f(ls: Item[], a: int): int { requires(true); const {} = ls[id(a)]; return 1; }", "at least one field"),
         ("function f(xs: int[]): int { requires(true); return xs.every(x => xs[x] > 1) ? 1 : 0; }", "depends on the item"),
         ("function f(xs: int[]): int { requires(true); xs[0] = 1; return 1; }", ""),
+        ("function f(xs: int[]): int { requires(true); xs[0]! = 1; return 1; }", ""),
+        ("function f(xs: int[], a: int): int { requires(true); return a!; }", ""),
+        ("function f(ds: { at: Date }[], a: int): int { requires(true); const d = ds[id(a)]!; return 1; }", "none of the fields"),
         ("function f(xs: int[]): int { requires(true); xs[0]++; return 1; }", ""),
         ("function f(xs: int[]): int { requires(true); return xs?.[0]; }", ""),
         ("function f(xs: int[], t: \"a\"): int { requires(true); return xs[t]; }", "expected `int`"),

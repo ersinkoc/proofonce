@@ -1431,7 +1431,24 @@ enum Tree {
     Unsupported(String),
 }
 
+/// The places of lists that are read, each with where that is written.
+fn places(e: &Expr, out: &mut Vec<(VarId, String)>) {
+    e.walk(&mut |e| {
+        if let Kind::Item(list, _, place) = &e.kind {
+            out.push((*list, format!("{place:?}")));
+        }
+    });
+}
+
 impl Tree {
+    fn places(&self, out: &mut Vec<(VarId, String)>) {
+        match self {
+            Tree::One(e) => places(e, out),
+            Tree::Fields(all, _) => all.iter().for_each(|f| f.1.places(out)),
+            Tree::List(..) | Tree::Unsupported(_) => {}
+        }
+    }
+
     /// Whether any of it is more than the current value of a variable.
     fn is_written(&self) -> bool {
         match self {
@@ -1470,6 +1487,14 @@ fn at(item: &Bound, place: VarId) -> Bound {
         Bound::Object(all) => Bound::Object(all.iter().map(|(n, b)| (n.clone(), at(b, place))).collect()),
         other => other.clone(),
     }
+}
+
+/// `list[i]` in `list[i]!`. The mark only tells TypeScript that there is an item,
+/// which is proved here anyway.
+fn of_place<'e, 'a>(e: &'e js::Expression<'a>) -> Option<&'e js::Expression<'a>> {
+    let js::Expression::TSNonNullExpression(e) = e.without_parentheses() else { return None };
+    let e = e.expression.without_parentheses();
+    matches!(e, js::Expression::ComputedMemberExpression(_)).then_some(e)
 }
 
 /// The item of a list at a place that is computed.
@@ -1887,7 +1912,7 @@ impl Lower<'_> {
     /// gives an object goes to `out`, which is missing where not every value is
     /// computed each time.
     fn tree(&mut self, e: &js::Expression, mut out: Option<&mut Vec<Stmt>>) -> Res<Tree> {
-        let e = e.without_parentheses();
+        let e = of_place(e).unwrap_or(e).without_parentheses();
         if self.table(e)?.is_some() {
             return self.expr(e).map(Tree::One);
         }
@@ -1983,6 +2008,20 @@ impl Lower<'_> {
     /// order of [`Self::parameter`]. Fields are found by their names: the object
     /// may be known by another type here.
     fn fit(&self, ty: &Type, given: Tree, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
+        let mut read = vec![];
+        given.places(&mut read);
+        let before = out.len();
+        self.fit_fields(ty, given, path, span, out)?;
+        // Each item that is read has to exist, also if no field of it is left.
+        let mut kept = vec![];
+        out[before..].iter().filter(|_| !read.is_empty()).for_each(|e| places(e, &mut kept));
+        match read.iter().all(|r| kept.contains(r)) {
+            true => Ok(()),
+            false => err(span, "none of the fields of this item is used there"),
+        }
+    }
+
+    fn fit_fields(&self, ty: &Type, given: Tree, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
         match (ty, given) {
             // A value that was written here would be computed, but never checked.
             (Type::Unsupported(why), given) if given.is_written() => err(span, format!("`{path}`: {why}")),
@@ -1996,7 +2035,7 @@ impl Lower<'_> {
                 for (f, t) in fields {
                     let path = if path.is_empty() { f.clone() } else { format!("{path}.{f}") };
                     match (given.iter().position(|g| g.0 == *f), t) {
-                        (Some(i), _) => self.fit(t, given.swap_remove(i).1, &path, span, out)?,
+                        (Some(i), _) => self.fit_fields(t, given.swap_remove(i).1, &path, span, out)?,
                         (None, Type::Unsupported(_)) => {}
                         (None, _) => return err(span, format!("`{path}` does not exist here")),
                     }
@@ -2149,6 +2188,7 @@ impl Lower<'_> {
 
     /// What `e` stands for, if it is a name or a field such as `a.b.c`.
     fn place(&mut self, e: &js::Expression) -> Res<Option<Bound>> {
+        let e = of_place(e).unwrap_or(e);
         match e.without_parentheses() {
             js::Expression::ComputedMemberExpression(m) if !m.optional => match self.place(&m.object)? {
                 Some(Bound::List(list, item)) => {
@@ -2169,7 +2209,14 @@ impl Lower<'_> {
             },
             js::Expression::Identifier(id) => self.lookup(id.name.as_str(), id.span),
             js::Expression::StaticMemberExpression(m) => match self.place(&m.object)? {
-                Some(of) => self.field(&of, m.property.name.as_str(), m.span).map(Some),
+                Some(of) => match self.field(&of, m.property.name.as_str(), m.span)? {
+                    // The place would be forgotten together with the value.
+                    Bound::Unsupported(why) if is_computed(&of) => err(m.span, why),
+                    b if is_computed(&of) && !is_computed(&b) => {
+                        err(m.span, "none of the fields of this item can be used")
+                    }
+                    b => Ok(Some(b)),
+                },
                 None => Ok(None),
             },
             _ => Ok(None),
@@ -2848,6 +2895,7 @@ impl Lower<'_> {
         let boolean = |kind| Ok(Expr { kind, ty: Ty::Bool, span });
         match e {
             js::Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
+            js::Expression::TSNonNullExpression(_) if of_place(e).is_some() => self.expr(of_place(e).expect("just seen")),
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) if self.table(e)?.is_some() => {
                 self.entry(e)
             }
@@ -3268,12 +3316,7 @@ impl Lower<'_> {
                         ty => {
                             let given = self.tree(a, None)?;
                             let text = path(a).unwrap_or_default();
-                            let before = args.len();
                             self.fit(ty, given, &text, a.span(), &mut args)?;
-                            // Nothing of it would be left, although it has to be computed.
-                            if args.len() == before && self.place(a)?.is_some_and(|b| is_computed(&b)) {
-                                return err(a.span(), "none of the fields of this item is used there");
-                            }
                         }
                     }
                 }

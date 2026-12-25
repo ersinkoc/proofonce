@@ -237,14 +237,14 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - `int` and `boolean`
 - [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
 - [Objects](#objects) as parameters, results and locals
-- [Lists](#lists) as parameters: `length`, `every`, `some`, `filter(...).length`, and sums with `reduce`
+- [Lists](#lists) as parameters: `items[i]`, `length`, `every`, `some`, `filter(...).length`, and sums with `reduce`
 - [Constants](#constants), and [constant objects and lists](#constant-objects-and-lists) such as `PRICES[plan]`, also from other files
 
 **Statements:** `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `return`, `throw`, and [loops](#loops) with `while`, `for (...; ...; ...)` and `for (const item of list)`, with `break` and `continue` but without labels.
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`.
 
-Not yet: `items[i]`, `map`, `find` and making lists, changing objects, `null` and optional fields, other uses of strings, fractions, and recursion.
+Not yet: `map`, `find` and making lists, changing objects, `null` and optional fields, other uses of strings, fractions, and recursion.
 
 ### Calls
 
@@ -384,7 +384,42 @@ export function remaining(ships: Ship[]): int {
 - In code, the condition can call contracted functions: `ships.some(s => sameShip(s, ship))`, or `ships.every(isValid)` if `isValid` takes one item. What such a function promises with `ensures` is all that is known about it.
 - A list can be passed on to a contracted function, but not be changed, made or returned.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
-- Not yet: `items[i]`, `find`, `map`, and lists in lists.
+- Not yet: `find`, `map`, and lists in lists.
+
+`list[i]` is proved to exist. In JavaScript, a place outside the list gives `undefined`, which the type does not mention:
+
+```ts
+export function first(xs: int[]): int {
+  ensures(r => true);
+  return xs[0];
+}
+```
+
+```
+✗ first: 1 proved, 1 not proved
+  the list may have no item at this place
+    counterexample (executed): xs = []
+```
+
+A search can promise both what it finds and what it means to find nothing:
+
+```ts
+export function indexOf(xs: int[], a: int): int {
+  ensures(r => r === -1
+    ? !xs.some(x => x === a)
+    : r >= 0 && r < xs.length && xs[r] === a);
+
+  for (let i = 0; i < xs.length; i++) {
+    if (xs[i] === a) return i;
+  }
+  return -1;
+}
+```
+
+- Projects with `noUncheckedIndexedAccess` write `xs[i]!`, which works too. TypeScript trusts the `!`; proofonce proves that the item exists.
+- A loop with `let i = 0`, `i < ...` and `i++` that reads `list[i]` needs no `invariant` for sums, counts, largest values and searches, like `for (const item of list)`.
+- For other loops, `list.slice(0, i)` says what holds so far, followed by `every`, `some`, `reduce` or `filter(...).length`: `invariant(() => xs.slice(0, i).every(x => x <= max))`. No other `slice` is supported.
+- In a condition about all items, the place cannot depend on the item: `xs.every(x => x >= xs[0])` works, `xs.every(x => xs[x] > 0)` does not.
 
 Add things up with a loop or with `reduce`:
 

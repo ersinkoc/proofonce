@@ -387,3 +387,38 @@ fn other_returns_are_refused() {
     }
     assert!(refused(&format!("{GIVE}function f(a: int): int {{ ensures(r => true); return {e}; }}")).contains("const"));
 }
+
+/// Whether something is there can be asked without using it, but it is computed.
+#[test]
+fn nothing_that_is_computed_is_dropped() {
+    let give = "function give(n: int): { inner: { zip: int }; k: int } { requires(n > 0); ensures(r => true); return { inner: { zip: n }, k: 1 }; }
+function odd(o: { x: int; d: { q?: Date } }): int { ensures(r => r === o.x); return o.x; }
+function may(n: int): { zip: int } | undefined { requires(n > 0); ensures(r => true); return { zip: n }; }\n";
+    for (code, fail) in [
+        ("function f(on: boolean, a: int): boolean { ensures(r => true); return (on ? id(a) : undefined) !== undefined; }", Fail::CallRequires(0, 0)),
+        ("function f(on: boolean, a: int, b?: int): boolean { ensures(r => true); if (b !== undefined) return true; return b === (on ? id(a) : undefined); }", Fail::CallRequires(0, 0)),
+        ("function f(on: boolean, a: int, b?: int): boolean { ensures(r => true); if (b !== undefined) return true; return (on ? id(a) : undefined) === b; }", Fail::CallRequires(0, 0)),
+        ("function f(on: boolean, a: int, b?: int): boolean { ensures(r => true); return (b ?? (on ? id(a) : undefined)) === undefined; }", Fail::CallRequires(0, 0)),
+        ("function f(on: boolean, a: int, n: int | null): boolean { ensures(r => true); if (n !== null) return true; return n === (on ? id(a) : undefined); }", Fail::CallRequires(0, 0)),
+        ("function f(on: boolean, a: int): boolean { ensures(r => true); return (on ? a + 1 : undefined) == null; }", Fail::Overflow),
+        ("function f(on: boolean, xs: int[]): boolean { ensures(r => true); return (on ? xs[3] : undefined) === undefined; }", Fail::Place),
+        ("function f(on: boolean, p: P): boolean { ensures(r => true); return (on ? p.off! : undefined) === undefined; }", Fail::Missing),
+        ("function f(a: int): boolean { ensures(r => true); return may(a) === undefined; }", Fail::CallRequires(8, 0)),
+        ("function f(a: int): boolean { ensures(r => true); return !may(a); }", Fail::CallRequires(8, 0)),
+    ] {
+        let r = reports(&format!("{give}{code}")).pop().unwrap();
+        let same = |x: Fail| x == fail || matches!((x, fail), (Fail::CallRequires(..), Fail::CallRequires(8, _)));
+        assert!(r.problems.iter().any(|p| same(p.fail) && matches!(p.verdict, Verdict::Refuted(_))), "{code}\n{r:?}");
+    }
+    for (code, part) in [
+        ("function f(a: int): int { ensures(r => r === 1); return (a > 0 ? f(a) : undefined) === undefined ? 1 : 1; }", "recursion"),
+        ("function f(a: int): int { ensures(r => true); return odd({ x: 1, d: give(a).inner }); }", ""),
+        ("function f(a: int): int { ensures(r => true); return odd({ x: 1, d: may(a)! }); }", ""),
+    ] {
+        let msg = refused(&format!("{give}{code}"));
+        assert!(msg.contains(part), "{code}\n{msg}");
+    }
+    // The same is fine if it works.
+    let r = reports("function f(on: boolean, a: int): boolean { requires(a > 0); ensures(r => r === on); return (on ? id(a) : undefined) !== undefined; }");
+    assert!(r.iter().all(Report::ok), "{r:?}");
+}

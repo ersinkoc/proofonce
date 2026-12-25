@@ -891,6 +891,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             maybes: vec![],
             unsure: vec![],
             given: vec![],
+            computed: vec![],
             found: vec![],
             mutable: vec![],
             scopes: vec![Scope::new()],
@@ -1496,13 +1497,43 @@ enum Tree {
     Unsupported(String),
 }
 
-/// The places of lists that are read, each with where that is written.
+/// What has to work while this is computed: places of lists that are read, calls,
+/// and values that have to be there, each with where that is written.
 fn places(e: &Expr, out: &mut Vec<(VarId, String)>) {
-    e.walk(&mut |e| {
-        if let Kind::Item(list, _, place) = &e.kind {
-            out.push((*list, format!("{place:?}")));
-        }
+    e.walk(&mut |e| match &e.kind {
+        Kind::Item(list, _, place) => out.push((*list, format!("{place:?}"))),
+        // Every part of a result is the same call.
+        Kind::Call(i, args, _) => out.push((*i, format!("call {args:?}"))),
+        Kind::Needs(there, _) => out.push((0, format!("needs {there:?}"))),
+        _ => {}
     });
+}
+
+/// Expressions that do not always work.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Failing {
+    Arith,
+    Div,
+    Place,
+    Missing,
+    /// With the function that is called.
+    Call(usize),
+}
+
+fn can_fail(k: &Kind) -> Option<Failing> {
+    Some(match k {
+        Kind::Arith(..) => Failing::Arith,
+        Kind::Div(..) => Failing::Div,
+        Kind::Item(..) | Kind::Upto(..) => Failing::Place,
+        Kind::Needs(..) => Failing::Missing,
+        Kind::Call(i, ..) => Failing::Call(*i),
+        _ => return None,
+    })
+}
+
+/// Whether nothing can go wrong while this is computed.
+fn is_known(e: &Expr) -> bool {
+    matches!(e.kind, Kind::Var(_) | Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::At(..))
 }
 
 impl Tree {
@@ -1521,10 +1552,10 @@ impl Tree {
     /// Whether any of it is more than the current value of a variable.
     fn is_written(&self) -> bool {
         match self {
-            Tree::One(e) => e.span.start < e.span.end,
+            Tree::One(e) => e.span.start < e.span.end || !is_known(e) && !matches!(e.kind, Kind::Item(..)),
+            Tree::Maybe(_, there, value) => !is_known(there) || value.is_written(),
             Tree::Fields(all, written, _) => !written.is_empty() || all.iter().any(|f| f.1.is_written()),
-            // Nothing is computed for the last one, so nothing is missed.
-            Tree::List(..) | Tree::Maybe(..) | Tree::Absent(..) | Tree::Unsupported(_) => false,
+            Tree::List(..) | Tree::Absent(..) | Tree::Unsupported(_) => false,
         }
     }
 
@@ -1692,6 +1723,8 @@ struct Lower<'c> {
     unsure: Vec<(usize, usize, Span, String)>,
     /// The same for values that [`Self::fit`] gave last, by their place.
     given: Vec<(usize, Span, String)>,
+    /// Everything that was translated and can fail.
+    computed: Vec<(Failing, Span)>,
     found: Vec<Found>,
     mutable: Vec<bool>,
     scopes: Vec<Scope>,
@@ -1753,6 +1786,7 @@ impl Lower<'_> {
         for s in statements {
             self.stmt(s, &mut body)?;
         }
+        self.nothing_is_lost(&requires, &ensures, &body)?;
         Ok(Func {
             name: r.name.name.to_string(),
             objects: self.scopes[0]
@@ -1785,6 +1819,31 @@ impl Lower<'_> {
             contract_end,
             body_end: r.body.span.end - 1,
         })
+    }
+
+    /// What the source computes has to be in the translation, whether or not its
+    /// value is used: it can fail, and calls can go round in circles.
+    fn nothing_is_lost(&self, requires: &[Expr], ensures: &[Ensures], body: &[Stmt]) -> Res<()> {
+        let mut kept: HashMap<Failing, Vec<Span>> = HashMap::new();
+        let mut note = |e: &Expr| {
+            e.walk(&mut |e| {
+                if let Some(what) = can_fail(&e.kind) {
+                    kept.entry(what).or_default().push(e.span);
+                }
+            });
+        };
+        requires.iter().for_each(&mut note);
+        ensures.iter().for_each(|e| note(&e.pred));
+        crate::ast::each_expr(body, &mut note);
+        for (what, at) in &self.computed {
+            // Parts of a result are at the end of the call, or are written as `f(x).a`.
+            let part = |s: &Span| s.start == at.start && s.end > at.end && matches!(what, Failing::Call(_));
+            let same = |s: &Span| s.end == at.end || part(s);
+            if !kept.get(what).is_some_and(|all| all.iter().any(same)) {
+                return err(*at, "nothing uses what this gives; put it into a `const` first");
+            }
+        }
+        Ok(())
     }
 
     fn ensures(&mut self, c: &js::CallExpression, draft: bool) -> Res<Ensures> {
@@ -2306,7 +2365,7 @@ impl Lower<'_> {
         out[before..].iter().filter(|_| !read.is_empty()).for_each(|e| places(e, &mut kept));
         match read.iter().all(|r| kept.contains(r)) {
             true => Ok(()),
-            false => err(span, "none of the fields of this item is used there"),
+            false => err(span, "none of the fields of this item is used there; put it into a `const` first"),
         }
     }
 
@@ -2738,12 +2797,20 @@ impl Lower<'_> {
                 let sides = (self.optional(&c.consequent)?, self.optional(&c.alternate)?);
                 let end = Span::new(c.span.end, c.span.end);
                 let known = |b| Expr { kind: Kind::Bool(b), ty: Ty::Bool, span: end };
+                // It is there once it is computed, which is easy to forget if only that is asked.
+                let computed = |e: &Expr| match is_known(e) {
+                    true => known(true),
+                    false => Expr { kind: Kind::Cmp(Cmp::Eq, Box::new(e.clone()), Box::new(e.clone())), ty: Ty::Bool, span: end },
+                };
                 let side = |lower: &mut Self, o: Option<Optional>, e: &js::Expression| {
                     Ok(match o {
                         Some(Optional::Maybe(a, there, Some(value))) => Some((Some(a), there, Some(value))),
                         Some(Optional::Maybe(_, _, None)) => None,
                         Some(Optional::Absent(a)) => Some((Some(a), known(false), None)),
-                        None => Some((None, known(true), Some(lower.expr(e)?))),
+                        None => {
+                            let e = lower.expr(e)?;
+                            Some((None, computed(&e), Some(e)))
+                        }
                     })
                 };
                 // Without anything that may be missing, it is like any other value.
@@ -3569,6 +3636,12 @@ impl Lower<'_> {
     }
 
     fn expr(&mut self, e: &js::Expression) -> Res<Expr> {
+        let e = self.any_expr(e)?;
+        self.computed.extend(can_fail(&e.kind).map(|what| (what, e.span)));
+        Ok(e)
+    }
+
+    fn any_expr(&mut self, e: &js::Expression) -> Res<Expr> {
         let span = e.span();
         let int = |kind| Ok(Expr { kind, ty: Ty::Int, span });
         let boolean = |kind| Ok(Expr { kind, ty: Ty::Bool, span });
@@ -4058,6 +4131,7 @@ impl Lower<'_> {
                         (None, _) => unreachable!("counted above"),
                     }
                 }
+                self.computed.push((Failing::Call(i), c.span));
                 Ok((i, args))
             }
         }

@@ -506,7 +506,7 @@ pub fn assigned(stmts: &[Stmt], out: &mut Vec<VarId>) {
 }
 
 /// Calls `f` on every expression, proof annotations included.
-fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
+pub(crate) fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         match s {
             Stmt::Set(_, e) | Stmt::Call(_, e) | Stmt::Assert(e) => f(e),

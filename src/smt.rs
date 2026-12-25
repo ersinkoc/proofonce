@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use z3::ast::{Bool, Int};
-use z3::{Params, SatResult, Solver};
+use z3::{Params, SatResult, Solver, Tactic};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Answer {
@@ -63,7 +63,9 @@ impl Smt {
 
     fn solve(&mut self, query: &str, limit: u32) -> (Answer, Solver) {
         self.calls += 1;
-        let solver = Solver::new();
+        // `Solver::new()` picks a method by itself. For these queries it takes many
+        // times longer, and gives up on some of them in one run but not in another.
+        let solver = Tactic::new("smt").solver();
         let mut p = Params::new();
         p.set_u32("rlimit", limit);
         p.set_u32("timeout", TIMEOUT_MS);

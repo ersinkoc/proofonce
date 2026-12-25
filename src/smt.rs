@@ -91,7 +91,9 @@ impl Smt {
 
     /// Parameter values that satisfy the query, small ones if there are any.
     pub fn model(&mut self, query: &str, params: &[(String, Ty)]) -> Option<Vec<i128>> {
-        for bound in [Some(10), Some(100), Some(1000), Some(1_000_000), None] {
+        // Each try takes long for a large question.
+        let all = [Some(10), Some(100), Some(1000), Some(1_000_000), None];
+        for &bound in if query.len() > 100_000 { &all[3..] } else { &all[..] } {
             let mut q = query.to_string();
             if let Some(b) = bound {
                 for (name, _) in params.iter().filter(|p| p.1 == Ty::Int) {

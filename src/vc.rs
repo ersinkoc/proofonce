@@ -98,6 +98,11 @@ struct Lists {
     all: Vec<Rc<Quantified>>,
     /// Lists that were made from others.
     made: Vec<Rc<Made>>,
+    /// Places in lists with only some of the items: by the name of the function
+    /// that says where they are from. Nothing new comes from a place that was
+    /// itself found through one of these functions.
+    taken: Vec<(String, String)>,
+    derived: Vec<(String, String)>,
     sums: Vec<Rc<Total>>,
     compared: Vec<Rc<Compared>>,
     /// The name for what was asked before.
@@ -129,6 +134,15 @@ struct Made {
     values: Vec<Expr>,
     env: Env,
     pc: String,
+    only: Option<Only>,
+}
+
+/// Which items are taken, and functions for where an item goes and where it is from.
+#[derive(Clone)]
+struct Only {
+    holds: Expr,
+    goes: String,
+    from: String,
 }
 
 /// A sum over the items of a list, as a function of the place that it goes up to.
@@ -541,14 +555,17 @@ impl Gen<'_> {
         }
         for m in self.lists.made.clone() {
             if m.from == list || m.to == list {
-                self.tell_made(&m, place);
+                self.tell_made(&m, list, place);
             }
         }
     }
 
     /// What is at a place of a new list. Only where it is made: elsewhere its
     /// items could be numbers that there are none of.
-    fn tell_made(&mut self, m: &Made, place: &str) {
+    fn tell_made(&mut self, m: &Made, list: &str, place: &str) {
+        if let Some(only) = &m.only {
+            return self.tell_taken(m, only, list, place);
+        }
         for (column, value) in m.columns.iter().zip(&m.values) {
             let value = self.item(value, &m.env, m.place, place);
             writeln!(self.text, "(assert (=> (and {} {}) (= ({column} {place}) {value})))", m.pc, below(place, &m.to)).unwrap();
@@ -556,6 +573,52 @@ impl Gen<'_> {
         // They have the same places.
         self.add_example(&m.from, place);
         self.add_example(&m.to, place);
+    }
+
+    fn tell_taken(&mut self, m: &Made, only: &Only, list: &str, place: &str) {
+        let (goes, from, pc) = (&only.goes, &only.from, &m.pc);
+        if self.lists.derived.contains(&(from.clone(), place.to_string())) {
+            return;
+        }
+        let derive = |g: &mut Self, function: &str| {
+            let there = format!("({function} {place})");
+            g.lists.derived.push((from.clone(), there.clone()));
+            there
+        };
+        if list == m.from {
+            let there = derive(self, goes);
+            let holds = self.item(&only.holds, &m.env, m.place, place);
+            let inside = below(place, &m.from);
+            writeln!(self.text, "(assert (=> (and {pc} {inside} {holds}) (and {} (<= {there} {place}) (= ({from} {there}) {place}))))", below(&there, &m.to)).unwrap();
+            self.same_item(m, &format!("(and {inside} {holds})"), &there, place);
+            self.in_order(m, from, &there);
+            self.add_example(&m.to, &there);
+        } else {
+            let there = derive(self, from);
+            let holds = self.item(&only.holds, &m.env, m.place, &there);
+            let inside = below(place, &m.to);
+            writeln!(self.text, "(assert (=> (and {pc} {inside}) (and {} {holds} (<= {place} {there}) (= ({goes} {there}) {place}))))", below(&there, &m.from)).unwrap();
+            self.same_item(m, &inside, place, &there);
+            self.in_order(m, from, place);
+            self.add_example(&m.from, &there);
+        }
+    }
+
+    fn same_item(&mut self, m: &Made, when: &str, new: &str, old: &str) {
+        for (column, value) in m.columns.iter().zip(&m.values) {
+            let value = self.item(value, &m.env, m.place, old);
+            writeln!(self.text, "(assert (=> (and {} {when}) (= ({column} {new}) {value})))", m.pc).unwrap();
+        }
+    }
+
+    /// The items keep their order.
+    fn in_order(&mut self, m: &Made, from: &str, place: &str) {
+        let others: Vec<_> = self.lists.taken.iter().filter(|t| t.0 == from).map(|t| t.1.clone()).collect();
+        for o in others {
+            let both = format!("{} {} {}", m.pc, below(place, &m.to), below(&o, &m.to));
+            writeln!(self.text, "(assert (=> (and {both}) (= (< {place} {o}) (< ({from} {place}) ({from} {o})))))").unwrap();
+        }
+        self.lists.taken.push((from.to_string(), place.to_string()));
     }
 
     /// A list that nothing is known about but that it is one.
@@ -585,19 +648,34 @@ impl Gen<'_> {
         let mut one = env.clone();
         one[m.place] = w;
         let outside = std::mem::replace(&mut self.about_item, true);
+        let here = match &m.only {
+            Some(only) => {
+                let holds = self.eval(only, &one, &here, Mode::Code);
+                self.and(&here, &holds)
+            }
+            None => here,
+        };
         for e in &m.values {
             self.eval(e, &one, &here, Mode::Code);
         }
         self.about_item = outside;
         let to = self.declare(Ty::Int);
-        writeln!(self.text, "(assert (= {to} {from}))").unwrap();
+        let length = match &m.only {
+            Some(only) => self.ask(false, &from, &from, m.place, only, env),
+            None => from.clone(),
+        };
+        writeln!(self.text, "(assert (= {to} {length}))").unwrap();
+        let only = m.only.as_ref().map(|holds| {
+            let (goes, from) = (self.declare(Ty::Column(Item::Int)), self.declare(Ty::Column(Item::Int)));
+            Only { holds: holds.clone(), goes, from }
+        });
         let columns: Vec<_> = m.values.iter().zip(&m.new[1..]).map(|(_, &v)| self.declare(self.func.vars[v].ty)).collect();
-        let made = Rc::new(Made { from: from.clone(), to: to.clone(), columns: columns.clone(), place: m.place, values: m.values.clone(), env: env.clone(), pc: pc.to_string() });
+        let made = Rc::new(Made { from: from.clone(), to: to.clone(), columns: columns.clone(), place: m.place, values: m.values.clone(), env: env.clone(), pc: pc.to_string(), only });
         self.lists.made.push(made.clone());
         self.list(&to, &columns);
         for p in self.lists.places.clone() {
             if p.0 == from {
-                self.tell_made(&made, &p.1);
+                self.tell_made(&made, &from, &p.1);
             }
         }
         store(env, &m.new, &[vec![to], columns].concat());

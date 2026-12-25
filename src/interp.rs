@@ -147,13 +147,20 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                 m.look(length)?;
                 let mut columns = vec![vec![]; map.values.len()];
                 let mut inside = env.clone();
+                let mut taken = 0;
                 for i in 0..length {
                     inside[map.place] = i;
+                    if let Some(only) = &map.only
+                        && eval(m, only, &inside, Mode::Code)? == 0
+                    {
+                        continue;
+                    }
+                    taken += 1;
                     for (c, e) in columns.iter_mut().zip(&map.values) {
                         c.push(eval(m, e, &inside, Mode::Code)?);
                     }
                 }
-                env[map.new[0]] = length;
+                env[map.new[0]] = taken;
                 for (&v, c) in map.new[1..].iter().zip(&columns) {
                     env[v] = column(c);
                 }

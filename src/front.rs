@@ -1644,12 +1644,67 @@ fn can_fail(k: &Kind) -> Option<Failing> {
     })
 }
 
+/// Whether a call has `map(...)` in the chain before it, or is one.
+fn has_map(c: &js::CallExpression) -> bool {
+    let js::Expression::StaticMemberExpression(m) = &c.callee else { return false };
+    m.property.name == "map" || matches!(m.object.without_parentheses(), js::Expression::CallExpression(c) if has_map(c))
+}
+
+/// The condition, which also computes what `map(...)` does before it. A step that
+/// looks at such a value only sometimes, as in `y => c || y > 0`, would hide a
+/// failure. Nothing is added for those that one of `next` always computes.
+fn also(only: Option<Expr>, computed: &mut Vec<Expr>, next: &[&Expr], at: Span) -> Option<Expr> {
+    let boolean = |kind| Expr { kind, ty: Ty::Bool, span: at };
+    computed.drain(..).filter(|e| !next.iter().any(|n| always(n, &format!("{:?}", e.kind)))).fold(only, |only, e| {
+        // True, once it is computed.
+        let done = boolean(Kind::Cmp(Cmp::Eq, Box::new(e.clone()), Box::new(e)));
+        Some(match only {
+            Some(only) => boolean(Kind::And(Box::new(only), Box::new(done))),
+            None => done,
+        })
+    })
+}
+
+/// Whether `e` computes this part whenever it is computed itself.
+fn always(e: &Expr, part: &str) -> bool {
+    if format!("{:?}", e.kind) == part {
+        return true;
+    }
+    let one = |e: &Expr| always(e, part);
+    match &e.kind {
+        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) => one(a),
+        Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
+        Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
+        _ => false,
+    }
+}
+
 /// Whether nothing can go wrong while this is computed.
 fn is_known(e: &Expr) -> bool {
     matches!(e.kind, Kind::Var(_) | Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::At(..))
 }
 
 impl Tree {
+    /// The values in it whose computation can fail.
+    fn failing(&self, out: &mut Vec<Expr>) {
+        let mut one = |e: &Expr| {
+            let mut fails = false;
+            e.walk(&mut |e| fails |= can_fail(&e.kind).is_some());
+            if fails {
+                out.push(e.clone());
+            }
+        };
+        match self {
+            Tree::One(e) => one(e),
+            Tree::Fields(all, ..) => all.iter().for_each(|f| f.1.failing(out)),
+            Tree::Maybe(_, there, value) => {
+                one(there);
+                value.failing(out);
+            }
+            Tree::List(..) | Tree::Absent(..) | Tree::Unsupported(_) => {}
+        }
+    }
+
     fn places(&self, out: &mut Vec<(VarId, String)>) {
         match self {
             Tree::One(e) => places(e, out),
@@ -2170,7 +2225,7 @@ impl Lower<'_> {
             && let Some((before @ ("filter" | "map"), list, upto)) = self.on_list(part)?
         {
             return match name {
-                "find" if before == "map" => err(c.span, NAME_LIST),
+                "find" if before == "map" || has_map(part) => err(c.span, NAME_LIST),
                 "every" | "some" | "find" | "reduce" | "filter" | "map" => Ok(Some((name, list, upto))),
                 _ => err(c.span, "after `filter(...)`, only `length`, `every`, `some`, `find`, `reduce` and `filter` are supported"),
             };
@@ -2369,36 +2424,11 @@ impl Lower<'_> {
             return err(c.span, "looking through a list for each item of a list is not supported yet");
         }
         let place = self.variable(" place".into(), Ty::Int, false);
-        // The `filter(...)` and `map(...)` before it, the first one last.
-        let mut filters = vec![];
-        let mut last = c;
-        while let js::Expression::StaticMemberExpression(m) = &last.callee
-            && let js::Expression::CallExpression(part) = m.object.without_parentheses()
-            && let js::Expression::StaticMemberExpression(m) = &part.callee
-            && matches!(m.property.name.as_str(), "filter" | "map")
-        {
-            filters.push((&**part, m.property.name == "map"));
-            last = part;
-        }
+        let (item, only, mut computed) = self.layers(list, place, c)?;
         let end = Span::new(c.span.end, c.span.end);
         let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
-        let mut only: Option<Expr> = None;
-        let Bound::List(_, item) = list else { unreachable!("asked before") };
-        let mut item = at(item, place);
-        for (part, map) in filters.into_iter().rev() {
-            let [f] = part.arguments.as_slice() else { return err(part.span, ITEMS) };
-            if map {
-                let (value, _) = self.mapped(&item, place, part)?;
-                item = bound_of(value, part.span)?;
-                continue;
-            }
-            let (_, holds) = self.about_item(&item, part, argument(f)?, false)?;
-            only = Some(match only {
-                Some(first) => boolean(Kind::And(Box::new(first), Box::new(holds))),
-                None => holds,
-            });
-        }
         let (sum, value) = self.about_item(&item, c, f, sum)?;
+        let only = also(only, &mut computed, &[&value], end);
         let Some(only) = only.map(Box::new) else { return Ok((*length, sum, place, value)) };
         let every = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.property.name == "every");
         let value = match sum {
@@ -2411,6 +2441,50 @@ impl Lower<'_> {
             None => boolean(Kind::And(only, Box::new(value))),
         };
         Ok((*length, sum, place, value))
+    }
+
+    /// What the `filter(...)` and `map(...)` before a call make of the item at a
+    /// place, and when they keep it.
+    ///
+    /// The third part is what `map(...)` computes for each of them, whether or not
+    /// it is looked at later: see [`also`].
+    fn layers(&mut self, list: &Bound, place: VarId, c: &js::CallExpression) -> Res<(Bound, Option<Expr>, Vec<Expr>)> {
+        let mut before = vec![];
+        let mut last = c;
+        while let js::Expression::StaticMemberExpression(m) = &last.callee
+            && let js::Expression::CallExpression(part) = m.object.without_parentheses()
+            && let js::Expression::StaticMemberExpression(m) = &part.callee
+            && matches!(m.property.name.as_str(), "filter" | "map")
+        {
+            before.push((&**part, m.property.name == "map"));
+            last = part;
+        }
+        let Bound::List(_, item) = list else { unreachable!("asked before") };
+        let (mut item, mut only, mut computed) = (at(item, place), None, vec![]);
+        for (part, map) in before.into_iter().rev() {
+            if map {
+                let (value, _) = self.mapped(&item, place, part)?;
+                value.failing(&mut computed);
+                item = bound_of(value, part.span)?;
+            } else {
+                only = Some(self.kept(&item, only, &mut computed, part)?);
+            }
+        }
+        Ok((item, only, computed))
+    }
+
+    /// The condition of `filter(...)`, after those before it.
+    fn kept(&mut self, item: &Bound, before: Option<Expr>, computed: &mut Vec<Expr>, c: &js::CallExpression) -> Res<Expr> {
+        let [f] = c.arguments.as_slice() else { return err(c.span, ITEMS) };
+        let (_, holds) = self.about_item(item, c, argument(f)?, false)?;
+        let before = also(before, computed, &[&holds], Span::new(c.span.end, c.span.end));
+        Ok(match before {
+            Some(first) => {
+                let end = Span::new(c.span.end, c.span.end);
+                Expr { kind: Kind::And(Box::new(first), Box::new(holds)), ty: Ty::Bool, span: end }
+            }
+            None => holds,
+        })
     }
 
     /// One function for the item at this place: the variable for the sum, and the
@@ -2548,15 +2622,12 @@ impl Lower<'_> {
                 }
                 Ok(Tree::Fields(fields, written, exact))
             }
-            js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("map", ..))) => {
-                let (_, list, upto) = self.on_list(c)?.expect("just seen");
+            js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("map" | "filter", ..))) => {
+                let (name, list, upto) = self.on_list(c)?.expect("just seen");
                 match out {
-                    Some(out) => self.map(&list, upto, c, out),
+                    Some(out) => self.new_list(name == "map", &list, upto, c, out),
                     None => err(c.span, NAME_LIST),
                 }
-            }
-            js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("filter", ..))) => {
-                err(c.span, "a new list with only some of the items is not supported yet; what can follow `filter(...)` here is `length`, `every`, `some`, `find` and `reduce`")
             }
             js::Expression::CallExpression(c) if self.gives_object(c).is_some() => {
                 let Some(out) = out else {
@@ -2594,15 +2665,21 @@ impl Lower<'_> {
         }
     }
 
-    /// `list.map(item => ...)`
-    fn map(&mut self, list: &Bound, upto: Expr, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
-        let Bound::List(length, item) = list else { unreachable!("asked before") };
-        let whole = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if !matches!(m.object.without_parentheses(), js::Expression::CallExpression(_)));
-        if !whole || !matches!(upto.kind, Kind::Var(_)) || self.for_item || self.around.contains(&true) {
-            return err(c.span, "a new list is only supported as `list.map(...)` of a list that has a name, and not in loops or for each item of a list");
+    /// `list.map(item => ...)` and `list.filter(item => ...)`
+    fn new_list(&mut self, map: bool, list: &Bound, upto: Expr, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
+        let Bound::List(length, _) = list else { unreachable!("asked before") };
+        if !matches!(upto.kind, Kind::Var(_)) || self.for_item || self.around.contains(&true) {
+            return err(c.span, "a new list is not supported after `slice`, in loops, or for each item of a list");
         }
         let place = self.variable(" place".into(), Ty::Int, false);
-        let (value, at_body) = self.mapped(&at(item, place), place, c)?;
+        let (item, mut only, mut computed) = self.layers(list, place, c)?;
+        let (value, at_body) = match map {
+            true => self.mapped(&item, place, c)?,
+            false => {
+                only = Some(self.kept(&item, only, &mut computed, c)?);
+                (self.copy(&item, Span::new(c.span.end, c.span.end)), c.span)
+            }
+        };
         let ty = known(value.exact(&self.vars), &value, "");
         if let Type::Unsupported(why) = ty {
             return err(at_body, why);
@@ -2612,9 +2689,10 @@ impl Lower<'_> {
         if values.is_empty() {
             return err(at_body, "none of the fields of these items can be used");
         }
+        let only = also(only, &mut computed, &values.iter().collect::<Vec<_>>(), Span::new(c.span.end, c.span.end));
         let mut new = vec![];
         let bound = self.parameter("the list", &Type::List(Box::new(ty)), &mut new);
-        out.push(Stmt::Map(Box::new(Mapped { new, list: *length, place, values, span: c.span })));
+        out.push(Stmt::Map(Box::new(Mapped { new, list: *length, place, only, values, span: c.span })));
         Ok(self.copy(&bound, c.span))
     }
 

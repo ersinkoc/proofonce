@@ -72,6 +72,17 @@ pub fn verify(prog: &Program, index: usize, smt: &mut Smt) -> Report {
     let params: Vec<_> =
         vcs.params.iter().cloned().zip(f.params.iter().map(|&p| f.vars[p].ty)).collect();
     for o in &vcs.obligations {
+        // Proofs are found soon. If there is none, running the code is quicker than
+        // to work out an input from a question as large as this.
+        if o.abstracted
+            && o.query.len() > LARGE
+            && smt.check(&o.query, QUICK) != Answer::Unsat
+            && let Verdict::Refuted(args) = search(prog, index, o)
+        {
+            let args = smaller(prog, index, args, o);
+            report.problems.push(Problem { fail: o.fail, span: o.span, verdict: Verdict::Refuted(args) });
+            continue;
+        }
         let verdict = match smt.check(&o.query, FULL) {
             Answer::Unsat => {
                 report.proved += 1;
@@ -86,6 +97,10 @@ pub fn verify(prog: &Program, index: usize, smt: &mut Smt) -> Report {
                 }
             }
             Answer::Unknown => search(prog, index, o),
+        };
+        let verdict = match verdict {
+            Verdict::Refuted(args) => Verdict::Refuted(smaller(prog, index, args, o)),
+            other => other,
         };
         report.problems.push(Problem { fail: o.fail, span: o.span, verdict });
     }
@@ -125,6 +140,64 @@ fn replay(prog: &Program, index: usize, mut values: Vec<Value>, o: &Obligation) 
         },
         found => found,
     }
+}
+
+/// Bytes of a question from which on finding an input for it takes long.
+const LARGE: usize = 40_000;
+
+/// The same failure with shorter lists and smaller numbers, if that is possible.
+fn smaller(prog: &Program, index: usize, mut args: Vec<Value>, o: &Obligation) -> Vec<Value> {
+    let f = &prog.funcs[index];
+    let mut left = 600;
+    let mut fails = |a: &[Value]| {
+        left -= 1;
+        left > 0 && interp::run(prog, index, a, interp::QUICK) == Err(Stop::Fail(o.fail, o.span))
+    };
+    let of = |v: VarId| f.params.iter().position(|p| *p == v).expect("a parameter");
+    if f.lists.is_empty() || f.lists.iter().any(|l| args[of(l.length)] > 40) {
+        return args;
+    }
+    for l in &f.lists {
+        let mut n = 0;
+        while n < args[of(l.length)] as usize {
+            let mut less = args.clone();
+            less[of(l.length)] -= 1;
+            for &c in &l.columns {
+                let all: Vec<_> = (0..args[of(l.length)] as usize).filter(|i| *i != n).map(|i| interp::item(args[of(c)], i)).collect();
+                less[of(c)] = interp::column(&all);
+            }
+            if fails(&less) { args = less } else { n += 1 }
+        }
+    }
+    let simpler = |v: Value| [0, 1, -1, v / 2].into_iter().filter(move |x| x.abs() < v.abs());
+    for (i, &p) in f.params.iter().enumerate() {
+        if let Some(l) = f.lists.iter().find(|l| l.columns.contains(&p)) {
+            if f.vars[p].ty != Ty::Column(Item::Int) {
+                continue;
+            }
+            for n in 0..args[of(l.length)] as usize {
+                // As long as one of them does.
+                while let Some(less) = simpler(interp::item(args[i], n)).find_map(|x| {
+                    let mut all: Vec<_> = (0..args[of(l.length)] as usize).map(|n| interp::item(args[i], n)).collect();
+                    all[n] = x;
+                    let mut less = args.clone();
+                    less[i] = interp::column(&all);
+                    fails(&less).then_some(less)
+                }) {
+                    args = less;
+                }
+            }
+        } else if f.vars[p].ty == Ty::Int && !f.lists.iter().any(|l| l.length == p) {
+            while let Some(less) = simpler(args[i]).find_map(|x| {
+                let mut less = args.clone();
+                less[i] = x;
+                fails(&less).then_some(less)
+            }) {
+                args = less;
+            }
+        }
+    }
+    args
 }
 
 /// Looks for a concrete failure of one obligation without the solver.

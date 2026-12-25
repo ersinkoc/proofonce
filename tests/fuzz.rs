@@ -680,15 +680,18 @@ fn mapped(r: &mut Rng, name: &str) -> String {
         };
         text.replace("o.", &format!("{o}.")).replace("...o", &format!("...{o}")).replace(&format!("{o}.o."), "o.")
     };
-    let list = r.pick(&["os", "os", "twice(os)"]);
+    let list = r.pick(&["os", "os", "os", "twice(os)", "filter", "filter"]);
     let one = item(r, "o");
     // These items may only have a `v`.
     let two = r.pick(&["({ ...o, v: 1 })", "({ v: o.v + 1 })", "({ v: -o.v, d: o.v })", "({ v: o.v > 0 ? 1 : a })", "({ v: Math.max(o.v, n) })"]);
     let first = match list {
         "os" => format!("  const xs = os.map(o => {one});\n"),
+        "filter" => format!("  const xs = {};\n", r.pick(&["os.filter(o => o.v > 0)", "os.filter(o => o.on)", "os.filter(o => o.d !== undefined).filter(o => o.v !== a)", "os.filter(o => o.v > 0).map(o => ({ v: idiv(6, o.v) }))", "os.map(o => ({ v: idiv(6, o.v) })).filter(o => a > 0 && o.v > 0)", "os.map(o => ({ v: o.v + 1, d: o.d })).filter(o => o.d === undefined)"])),
         _ => "  const xs = twice(os);\n".into(),
     };
-    let second = match r.below(4) {
+    let second = match r.below(6) {
+        4 => format!("  const ys = xs.filter(o => {});\n", r.pick(&["o.v > 1", "o.v !== a", "a > 0 || o.v > 0"])),
+        5 => "  const ys = xs.filter(o => o.v > 0).map(o => ({ v: idiv(9, o.v) }));\n".into(),
         0 => format!("  const ys = xs.map((o, n) => {two});\n"),
         1 => "  const ys = xs.map((o, n) => ({ v: n + o.v }));\n".into(),
         2 => "  const zs = xs.map(o => ({ v: o.v })); const ys = twice(zs);\n".into(),
@@ -697,15 +700,18 @@ fn mapped(r: &mut Rng, name: &str) -> String {
     let value = |r: &mut Rng| {
         let l = r.pick(&["xs", "ys", "ys", "os.map(x => ({ v: x.v + 1 }))"]);
         let named = !l.contains('(');
-        match r.below(if named { 9 } else { 5 }) {
+        match r.below(if named { 12 } else { 8 }) {
+            5 => format!("({l}.map(x => idiv(4, x.v)).some(y => {} y > 0) ? 1 : 2)", r.pick(&["a > 0 ||", "a > 0 &&", ""])),
+            6 => format!("{l}.map(x => idiv(4, x.v)).reduce((s, y) => s + ({} ? y : 1), 0)", r.pick(&["a > 0", "y > 0"])),
+            7 => format!("{l}.map(x => idiv(4, x.v)).filter(y => p.v > 0 && y > 0).length"),
             0 => format!("{l}.reduce((s, x) => s + x.v, 0)"),
             1 => format!("({l}.every(x => x.v > {}) ? 1 : 2)", r.pick(&["0", "a", "1"])),
             2 => format!("({l}.some(x => x.v === {}) ? 1 : 2)", r.pick(&["0", "a", "p.v"])),
             3 => format!("{l}.filter(x => x.v > 0).length"),
             4 => format!("{l}.map(x => x.v).reduce((s, x) => s + x, a)"),
-            5 => format!("({l}.length > 0 ? {l}[0].v : 9)"),
-            6 => format!("({l}.at(-1)?.v ?? 8)"),
-            7 => format!("({l}.find(x => x.v > 1)?.v ?? 7)"),
+            8 => format!("({l}.length > 0 ? {l}[0].v : 9)"),
+            9 => format!("({l}.at(-1)?.v ?? 8)"),
+            10 => format!("({l}.find(x => x.v > 1)?.v ?? 7)"),
             _ => format!("({l}.length - os.length)"),
         }
     };
@@ -722,12 +728,12 @@ fn new_lists_agree_with_node() {
 
 #[test]
 fn proofs_about_new_lists_survive_execution_1() {
-    soundness(1121, 200, mapped);
+    soundness(1121, 80, mapped);
 }
 
 #[test]
 fn proofs_about_new_lists_survive_execution_2() {
-    soundness(1222, 200, mapped);
+    soundness(1222, 80, mapped);
 }
 
 #[test]

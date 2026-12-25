@@ -240,14 +240,16 @@ pub enum Stmt {
     While(Box<While>),
 }
 
-/// `list.map(item => ...)`: a new list, which is never changed.
+/// `list.filter(item => ...).map(item => ...)`: a new list, which is never changed.
 #[derive(Clone, Debug)]
 pub struct Mapped {
     /// The length of the new list and its columns.
     pub new: Vec<VarId>,
     pub list: VarId,
     pub place: VarId,
-    /// What is in each column at the place.
+    /// Which items are taken, if not all.
+    pub only: Option<Expr>,
+    /// What is in each column for the item at the place.
     pub values: Vec<Expr>,
     pub span: Span,
 }
@@ -477,7 +479,7 @@ pub fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         match s {
             Stmt::Set(_, e) | Stmt::Call(_, e) => e.walk(f),
-            Stmt::Map(m) => m.values.iter().for_each(|e| e.walk(f)),
+            Stmt::Map(m) => m.only.iter().chain(&m.values).for_each(|e| e.walk(f)),
             Stmt::Return(all, _) => all.iter().for_each(|e| e.walk(f)),
             Stmt::If(c, t, e, _) => {
                 c.walk(f);
@@ -533,7 +535,7 @@ pub(crate) fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         match s {
             Stmt::Set(_, e) | Stmt::Call(_, e) | Stmt::Assert(e) => f(e),
-            Stmt::Map(m) => m.values.iter().for_each(&mut *f),
+            Stmt::Map(m) => m.only.iter().chain(&m.values).for_each(&mut *f),
             Stmt::Return(all, _) => all.iter().for_each(&mut *f),
             Stmt::If(c, t, e, _) => {
                 f(c);

@@ -2,12 +2,14 @@
 //! not handled here is an error inside a contracted function.
 
 use crate::ast::*;
+use crate::fractions::{CONSTANTS, Facts, Traces};
 use crate::types::{self, Files, Type, Types};
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
+use oxc_syntax::scope::ScopeFlags;
 use oxc_syntax::operator::{
     AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
 };
@@ -78,44 +80,13 @@ pub struct Outline {
     pub runtime: Option<(String, u32)>,
     /// Where an import can be added, and whether another import follows there.
     pub top: (u32, bool),
-    /// Functions that this file calls with a fraction, and that fraction.
-    pub fractions: Vec<(String, String)>,
     /// Every `number` in an object type or type alias of this file, unless
     /// there is a trace of fractions.
     pub type_numbers: Vec<Span>,
+    /// Signs of fractions in this file and in the others that were given.
     pub traces: Traces,
     /// Uses of names: where, and whether it is a plain call.
     uses: Vec<(String, Span, bool)>,
-}
-
-impl Traces {
-    /// Looks for them in any kind of file, also one that cannot be verified.
-    pub fn of_file(path: &Path, src: &str) -> Result<Traces, String> {
-        let alloc = Allocator::default();
-        let kind = SourceType::from_path(path).map_err(|e| e.to_string())?;
-        let ret = Parser::new(&alloc, src, kind).parse();
-        if ret.panicked || !ret.errors.is_empty() {
-            return Err("it has a syntax error".into());
-        }
-        let mut raws = vec![];
-        for s in &ret.program.body {
-            // What is wrong with an import does not matter here.
-            let _ = top_level(s, &mut raws, &mut Library::default());
-        }
-        let mut scan = Scan::default();
-        scan.visit_program(&ret.program);
-        Ok(scan.traces(&raws))
-    }
-
-    pub fn extend(&mut self, other: &Traces) {
-        self.fields.extend(other.fields.iter().cloned());
-        self.aliases.extend(other.aliases.iter().cloned());
-    }
-
-    /// The fraction that a field of this name is set to.
-    pub fn of_field(&self, name: &str) -> Option<&str> {
-        self.fields.iter().find(|f| f.0 == name).map(|f| f.1.as_str())
-    }
 }
 
 impl Outline {
@@ -142,14 +113,6 @@ pub struct Shape {
     pub numbers: Vec<Span>,
 }
 
-/// Signs in one file that a number can be a fraction. Names are all there is to
-/// go by, so these count for every field and alias of that name.
-#[derive(Clone, Default)]
-pub struct Traces {
-    fields: Vec<(String, String)>,
-    aliases: Vec<String>,
-}
-
 pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
     outline_with(src, &Traces::default())
 }
@@ -167,10 +130,8 @@ pub fn outline_with(src: &str, more: &Traces) -> Result<Outline, Vec<Diag>> {
     }
     let mut scan = Scan::default();
     scan.visit_program(&ret.program);
-    let traces = scan.traces(&raws);
-    scan.fraction_fields.extend(more.fields.iter().cloned());
-    scan.fraction_aliases.extend(more.aliases.iter().cloned());
-    let whole = scan.whole();
+    let traces = Facts::new(&ret.program, src, more.at.as_deref()).solve(more);
+    let whole = scan.whole(&traces);
     let functions = raws
         .iter()
         .filter(|r| !r.expression)
@@ -238,7 +199,6 @@ pub fn outline_with(src: &str, more: &Traces) -> Result<Outline, Vec<Diag>> {
         import: library.start,
         runtime,
         top,
-        fractions: scan.fractions,
         type_numbers,
         traces,
         uses,
@@ -259,11 +219,12 @@ struct Raw<'b, 'a> {
     unsupported: Option<&'static str>,
 }
 
-/// `Math` functions that code outside the contracts may call as well. Methods
+/// `Math` functions that code outside the contracts may use as well. Methods
 /// inherited from `Object` can hand out or change `Math` itself.
-const PURE_MATH: [&str; 22] = [
-    "abs", "atan2", "cbrt", "ceil", "cos", "exp", "floor", "hypot", "imul", "log", "log10", "log2",
-    "max", "min", "pow", "random", "round", "sign", "sin", "sqrt", "tan", "trunc",
+const PURE_MATH: [&str; 36] = [
+    "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "clz32", "cos",
+    "cosh", "exp", "expm1", "floor", "fround", "hypot", "imul", "log", "log10", "log1p", "log2", "max",
+    "min", "pow", "random", "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc", "f16round",
 ];
 
 /// Facts about the whole file, at any depth.
@@ -271,24 +232,25 @@ const PURE_MATH: [&str; 22] = [
 struct Scan {
     markers: Vec<Span>,
     assigned: Vec<(String, Span)>,
-    bound: Vec<(String, Span)>,
-    /// Uses of `Math` other than calling a method, which could replace one.
+    /// Every name that is bound, also as a type, and the part of the file that
+    /// it is for, unless that is all of it.
+    bound: Vec<(String, Span, Option<Span>)>,
+    /// Functions and blocks around the current place, and whether `var` is for them.
+    scopes: Vec<(Span, bool)>,
+    /// The names among them that exist when the code runs, and their scope. Only
+    /// these can keep an assignment from reaching a function of the file.
+    values: HashMap<Span, Option<Span>>,
+    /// Uses of `Math` that could replace one of its functions.
     math: Vec<Span>,
     uses: Vec<(String, Span)>,
     /// Names that are called directly.
     called: Vec<Span>,
-    fractions: Vec<(String, String)>,
-    /// The same calls, with the position of the argument.
-    fraction_places: Vec<(String, usize)>,
     /// Every `number`, and what it is the type of.
     numbers: Vec<(Span, Owner)>,
     /// Every use of a type by its name, and what it is the type of.
     named: Vec<(Owner, String)>,
     /// What the type being visited belongs to.
     owner: Owner,
-    /// Type aliases that a fraction is used with.
-    fraction_aliases: Vec<String>,
-    fraction_fields: Vec<(String, String)>,
 }
 
 /// What a type is written for.
@@ -304,61 +266,70 @@ enum Owner {
 
 impl Scan {
     /// Every `number` without a trace of fractions, and what it is the type of.
-    fn whole(&self) -> Vec<(Span, Owner)> {
-        let mut fractional: Vec<Owner> =
-            self.fraction_fields.iter().map(|f| Owner::Field(f.0.clone())).collect();
-        fractional.extend(self.fraction_aliases.iter().cloned().map(Owner::Alias));
-        // An alias shares the fate of the fields it is used for.
-        let mut i = 0;
-        while i < fractional.len() {
+    fn whole(&self, traces: &Traces) -> Vec<(Span, Owner)> {
+        // An alias shares the fate of the fields and aliases it is used for.
+        let mut aliases: HashSet<&str> = HashSet::new();
+        let fractional = |owner: &Owner, aliases: &HashSet<&str>| match owner {
+            Owner::Field(name) => traces.of_field(name).is_some(),
+            Owner::Alias(name) => traces.of_alias(name) || aliases.contains(name.as_str()),
+            Owner::Other => false,
+        };
+        loop {
+            let before = aliases.len();
             for (owner, name) in &self.named {
-                let alias = Owner::Alias(name.clone());
-                if *owner == fractional[i] && !fractional.contains(&alias) {
-                    fractional.push(alias);
+                if fractional(owner, &aliases) {
+                    aliases.insert(name);
                 }
             }
-            i += 1;
-        }
-        self.numbers.iter().filter(|n| !fractional.contains(&n.1)).cloned().collect()
-    }
-
-    /// Call this once, when the whole file was visited.
-    fn traces(&mut self, raws: &[Raw]) -> Traces {
-        for (name, i) in std::mem::take(&mut self.fraction_places) {
-            for r in raws.iter().filter(|r| r.name.name == name.as_str()) {
-                self.fraction_with(r.params.items.get(i).and_then(|p| p.type_annotation.as_deref()));
+            if aliases.len() == before {
+                break;
             }
         }
-        Traces { fields: self.fraction_fields.clone(), aliases: self.fraction_aliases.clone() }
+        self.numbers.iter().filter(|n| !fractional(&n.1, &aliases)).cloned().collect()
     }
 
-    /// Remembers that a value written with this type is a fraction.
-    fn fraction_with(&mut self, t: Option<&js::TSTypeAnnotation>) {
-        if let Some(js::TSType::TSTypeReference(r)) = t.map(|t| &t.type_annotation)
-            && let js::TSTypeName::IdentifierReference(id) = &r.type_name
-        {
-            self.fraction_aliases.push(id.name.to_string());
+    fn within(&mut self, span: Span, function: bool, visit: impl FnOnce(&mut Self)) {
+        self.scopes.push((span, function));
+        visit(self);
+        self.scopes.pop();
+    }
+
+    fn values<'i, 'a: 'i>(&mut self, ids: impl IntoIterator<Item = &'i js::BindingIdentifier<'a>>, scope: Option<Span>) {
+        self.values.extend(ids.into_iter().map(|id| (id.span, scope)));
+    }
+
+    fn parameters(&mut self, params: &js::FormalParameters, function: Span) {
+        for p in &params.items {
+            self.values(p.pattern.get_binding_identifiers(), Some(function));
+        }
+        if let Some(rest) = &params.rest {
+            self.values(rest.rest.argument.get_binding_identifiers(), Some(function));
         }
     }
 
-    fn set_field(&mut self, name: &str, value: &js::Expression) {
-        if let Some(n) = literal(value).filter(|n| n.fract() != 0.0) {
-            self.fraction_fields.push((name.to_string(), n.to_string()));
-        }
+    fn scope(&self) -> Option<Span> {
+        self.scopes.last().map(|s| s.0)
+    }
+
+    /// Whether this use of a name means something that is bound around it, and
+    /// not the function of the file.
+    fn is_local(&self, name: &str, at: Span) -> bool {
+        self.bound.iter().filter(|b| b.0 == name).any(|(_, binding, _)| {
+            self.values.get(binding).copied().flatten().is_some_and(|s| s.contains_inclusive(at))
+        })
     }
 }
 
-/// The value of a number literal, with or without a sign.
-fn literal(e: &js::Expression) -> Option<f64> {
-    match e.get_inner_expression() {
-        js::Expression::NumericLiteral(n) => Some(n.value),
-        js::Expression::UnaryExpression(u) => match u.operator {
-            UnaryOperator::UnaryNegation => literal(&u.argument).map(|n| -n),
-            UnaryOperator::UnaryPlus => literal(&u.argument),
-            _ => None,
+/// Whether the operand of `delete` is `Math.x` in any spelling.
+fn deletes_from_math(e: &js::Expression) -> bool {
+    let member = match e.get_inner_expression() {
+        js::Expression::ChainExpression(c) => match &c.expression {
+            js::ChainElement::TSNonNullExpression(e) => return deletes_from_math(&e.expression),
+            c => c.as_member_expression(),
         },
-        _ => None,
-    }
+        e => e.as_member_expression(),
+    };
+    member.is_some_and(|m| is_math(m.object()))
 }
 
 fn is_math(e: &js::Expression) -> bool {
@@ -374,22 +345,110 @@ impl<'a> Visit<'a> for Scan {
         }
         if let js::Expression::Identifier(id) = &it.callee {
             self.called.push(id.span);
-            for (i, a) in it.arguments.iter().enumerate() {
-                if let Some(n) = a.as_expression().and_then(literal)
-                    && n.fract() != 0.0
-                {
-                    self.fractions.push((id.name.to_string(), n.to_string()));
-                    self.fraction_places.push((id.name.to_string(), i));
-                }
-            }
         }
-        match &it.callee {
-            js::Expression::StaticMemberExpression(m) if is_math(&m.object) && PURE_MATH.contains(&m.property.name.as_str()) =>
-            {
-                self.visit_arguments(&it.arguments);
-            }
-            _ => walk::walk_call_expression(self, it),
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_static_member_expression(&mut self, it: &js::StaticMemberExpression<'a>) {
+        let name = it.property.name.as_str();
+        // Reading these changes nothing.
+        if !is_math(&it.object) || !(PURE_MATH.contains(&name) || CONSTANTS.contains(&name)) {
+            walk::walk_static_member_expression(self, it);
         }
+    }
+
+    fn visit_unary_expression(&mut self, it: &js::UnaryExpression<'a>) {
+        if it.operator == UnaryOperator::Delete && deletes_from_math(&it.argument) {
+            self.math.push(it.span);
+        }
+        walk::walk_unary_expression(self, it);
+    }
+
+    fn visit_function(&mut self, it: &js::Function<'a>, flags: ScopeFlags) {
+        // Without a body it only describes a function to `tsc`.
+        if it.body.is_some() && !it.declare {
+            // The name of a function expression is only for itself.
+            let scope = if it.is_expression() { Some(it.span) } else { self.scope() };
+            self.values(&it.id, scope);
+            self.parameters(&it.params, it.span);
+        }
+        self.within(it.span, false, |s| walk::walk_function(s, it, flags));
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &js::ArrowFunctionExpression<'a>) {
+        self.parameters(&it.params, it.span);
+        self.within(it.span, false, |s| walk::walk_arrow_function_expression(s, it));
+    }
+
+    /// Not the same scope as the parameters: their default values do not see it.
+    fn visit_function_body(&mut self, it: &js::FunctionBody<'a>) {
+        self.within(it.span, true, |s| walk::walk_function_body(s, it));
+    }
+
+    fn visit_class(&mut self, it: &js::Class<'a>) {
+        if !it.declare {
+            let scope = if it.is_expression() { Some(it.span) } else { self.scope() };
+            self.values(&it.id, scope);
+        }
+        self.within(it.span, false, |s| walk::walk_class(s, it));
+    }
+
+    fn visit_static_block(&mut self, it: &js::StaticBlock<'a>) {
+        self.within(it.span, true, |s| walk::walk_static_block(s, it));
+    }
+
+    fn visit_block_statement(&mut self, it: &js::BlockStatement<'a>) {
+        self.within(it.span, false, |s| walk::walk_block_statement(s, it));
+    }
+
+    fn visit_switch_statement(&mut self, it: &js::SwitchStatement<'a>) {
+        // What is compared does not see the names of the cases.
+        self.visit_expression(&it.discriminant);
+        let cases = Span::new(it.discriminant.span().end, it.span.end);
+        self.within(cases, false, |s| s.visit_switch_cases(&it.cases));
+    }
+
+    fn visit_catch_clause(&mut self, it: &js::CatchClause<'a>) {
+        if let Some(p) = &it.param {
+            self.values(p.pattern.get_binding_identifiers(), Some(it.span));
+        }
+        self.within(it.span, false, |s| walk::walk_catch_clause(s, it));
+    }
+
+    fn visit_for_statement(&mut self, it: &js::ForStatement<'a>) {
+        self.within(it.span, false, |s| walk::walk_for_statement(s, it));
+    }
+
+    fn visit_for_of_statement(&mut self, it: &js::ForOfStatement<'a>) {
+        self.within(it.span, false, |s| walk::walk_for_of_statement(s, it));
+    }
+
+    fn visit_for_in_statement(&mut self, it: &js::ForInStatement<'a>) {
+        self.within(it.span, false, |s| walk::walk_for_in_statement(s, it));
+    }
+
+    fn visit_variable_declaration(&mut self, it: &js::VariableDeclaration<'a>) {
+        if !it.declare {
+            let scope = match it.kind {
+                js::VariableDeclarationKind::Var => self.scopes.iter().rev().find(|s| s.1).map(|s| s.0),
+                _ => self.scope(),
+            };
+            self.values(it.declarations.iter().flat_map(|d| d.id.get_binding_identifiers()), scope);
+        }
+        walk::walk_variable_declaration(self, it);
+    }
+
+    /// Names of parameters in types are for reading only.
+    fn visit_ts_type(&mut self, it: &js::TSType<'a>) {
+        self.within(it.span(), true, |s| walk::walk_ts_type(s, it));
+    }
+
+    fn visit_ts_interface_body(&mut self, it: &js::TSInterfaceBody<'a>) {
+        self.within(it.span, true, |s| walk::walk_ts_interface_body(s, it));
+    }
+
+    fn visit_ts_module_block(&mut self, it: &js::TSModuleBlock<'a>) {
+        self.within(it.span, true, |s| walk::walk_ts_module_block(s, it));
     }
 
     fn visit_simple_assignment_target(&mut self, it: &js::SimpleAssignmentTarget<'a>) {
@@ -403,6 +462,10 @@ impl<'a> Visit<'a> for Scan {
         ) {
             self.assigned.push((id.name.to_string(), id.span));
         }
+        let inner = it.get_expression().and_then(|e| e.get_inner_expression().as_member_expression());
+        if it.as_member_expression().or(inner).is_some_and(|m| is_math(m.object())) {
+            self.math.push(it.span());
+        }
         walk::walk_simple_assignment_target(self, it);
     }
 
@@ -415,7 +478,8 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_binding_identifier(&mut self, it: &js::BindingIdentifier<'a>) {
-        self.bound.push((it.name.to_string(), it.span));
+        let scope = self.values.get(&it.span).copied().unwrap_or(self.scope());
+        self.bound.push((it.name.to_string(), it.span, scope));
     }
 
     fn visit_ts_number_keyword(&mut self, it: &js::TSNumberKeyword) {
@@ -435,42 +499,11 @@ impl<'a> Visit<'a> for Scan {
         self.owner = outer;
     }
 
-    fn visit_variable_declarator(&mut self, it: &js::VariableDeclarator<'a>) {
-        if it.init.as_ref().and_then(literal).is_some_and(|n| n.fract() != 0.0) {
-            self.fraction_with(it.type_annotation.as_deref());
-        }
-        walk::walk_variable_declarator(self, it);
-    }
-
     fn visit_ts_property_signature(&mut self, it: &js::TSPropertySignature<'a>) {
         let field = Owner::Field(it.key.static_name().unwrap_or_default().to_string());
         let outer = std::mem::replace(&mut self.owner, field);
         walk::walk_ts_property_signature(self, it);
         self.owner = outer;
-    }
-
-    fn visit_object_property(&mut self, it: &js::ObjectProperty<'a>) {
-        if let Some(name) = it.key.static_name() {
-            self.set_field(&name, &it.value);
-        }
-        walk::walk_object_property(self, it);
-    }
-
-    fn visit_jsx_attribute(&mut self, it: &js::JSXAttribute<'a>) {
-        if let (js::JSXAttributeName::Identifier(name), Some(js::JSXAttributeValue::ExpressionContainer(e))) =
-            (&it.name, &it.value)
-            && let Some(value) = e.expression.as_expression()
-        {
-            self.set_field(name.name.as_str(), value);
-        }
-        walk::walk_jsx_attribute(self, it);
-    }
-
-    fn visit_assignment_expression(&mut self, it: &js::AssignmentExpression<'a>) {
-        if let Some(name) = it.left.as_member_expression().and_then(|m| m.static_property_name()) {
-            self.set_field(name, &it.right);
-        }
-        walk::walk_assignment_expression(self, it);
     }
 
     fn visit_identifier_reference(&mut self, it: &js::IdentifierReference<'a>) {
@@ -523,18 +556,19 @@ fn lower_program(program: &js::Program, files: &Files) -> Result<Program, Vec<Di
         index.insert(r.name.name.to_string(), i);
     }
     for (name, span) in &scan.assigned {
-        if index.contains_key(name) || RESERVED.contains(&name.as_str()) {
+        if index.contains_key(name) && !scan.is_local(name, *span) || RESERVED.contains(&name.as_str()) {
             diags.push(Diag { span: *span, msg: format!("`{name}` cannot be reassigned") });
         }
     }
-    for (name, span) in &scan.bound {
+    for (name, span, scope) in &scan.bound {
         if RESERVED.contains(&name.as_str()) && !library.spans.contains(span) {
             diags.push(Diag {
                 span: *span,
                 msg: format!("`{name}` is reserved for the verifier and cannot be redefined"),
             });
         }
-        if index.get(name).is_some_and(|&i| contracted[i].name.span != *span) {
+        // Inside a function or block it is something else, and seen as such.
+        if scope.is_none() && index.get(name).is_some_and(|&i| contracted[i].name.span != *span) {
             diags.push(Diag {
                 span: *span,
                 msg: format!("`{name}` is a contracted function; use another name here"),
@@ -542,7 +576,7 @@ fn lower_program(program: &js::Program, files: &Files) -> Result<Program, Vec<Di
         }
     }
     for span in &scan.math {
-        diags.push(Diag { span: *span, msg: "`Math` can only be used to call one of its functions".into() });
+        diags.push(Diag { span: *span, msg: "`Math` can only be used for its functions and constants".into() });
     }
 
     let types = Types::new(program, files, imports.contains("int"));

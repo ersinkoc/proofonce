@@ -6,7 +6,7 @@ use proofonce::interp::{self, Stop};
 use proofonce::smt::{Answer, QUICK, Smt};
 use proofonce::suggest::{apply, suggest};
 use proofonce::verify::{Verdict, verify};
-use proofonce::add::{Options, add};
+use proofonce::add::{Added, Options, add};
 use proofonce::front;
 use proofonce::vc;
 use std::fmt::Write;
@@ -306,7 +306,14 @@ fn additions(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
         let converted = add(&number, options, &mut smt).unwrap();
         let guard = "  requires(isInt(a, b));";
         assert!(converted.source.contains(guard), "{}", converted.source);
-        assert_eq!(converted.done[0].1[1..], added.done[0].1);
+        // Z3 sometimes gives up on a query that it answers another time, so one of
+        // them can have a draft that the other lacks. All of them have to hold.
+        let conditions = |a: &Added, skip: usize| -> Vec<String> {
+            a.done[0].1.iter().skip(skip).filter(|l| !l.starts_with("draft(")).cloned().collect()
+        };
+        assert_eq!(conditions(&converted, 1), conditions(&added, 0));
+        let q = front::parse(&converted.source).unwrap();
+        assert!(verify(&q, 0, &mut smt).ok(), "{}", converted.source);
 
         let p = front::parse(&added.source).unwrap();
         assert!(verify(&p, 0, &mut smt).ok(), "{}", added.source);
@@ -323,6 +330,8 @@ fn additions(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
             if interp::run(&before, 0, &a, 300).is_ok() {
                 let after = interp::run(&p, 0, &a, 300);
                 assert!(after.is_ok(), "{a:?} worked before: {after:?}\n{}", added.source);
+                let after = interp::run(&q, 0, &a, 300);
+                assert!(after.is_ok(), "{a:?} worked before: {after:?}\n{}", converted.source);
             }
         }
     }
@@ -564,4 +573,80 @@ fn objects_behave_like_their_fields() {
     assert!(want.len() > 3000, "only {} comparisons", want.len());
     assert_eq!(got, want.iter().map(|v| v.to_string()).collect::<Vec<_>>());
     println!("{} calls agree", want.len());
+}
+
+/// Which assignments reach a function of the file is decided by the scopes of
+/// JavaScript. What replaces it there must never be accepted here.
+#[test]
+fn scopes_agree_with_node() {
+    let bindings = [
+        "let half = 1;", "const half = 1;", "var half = 1;", "function half() {}", "class half {}",
+        "for (let half = 0; half < 1; half++) {}", "for (var half = 0; half < 1; half++) {}",
+        "for (const half of [1]) {}", "for (var half in { a: 1 }) {}",
+        "try { throw 1; } catch (half) {}", "try { throw 1; } catch { var half = 1; }",
+        "(function half() {})();", "((half) => half)(1);", "((a = 1) => { let half = a; })();",
+        "{ let half = 1; }", "{ var half = 1; }", "const { half } = { half: 1 };", "let [half] = [1];", "",
+    ];
+    // `0` to `2` are places for the assignment, `B` one for the binding.
+    let around = [
+        "0; B 1;",
+        "{ 0; B 1; } 2;",
+        "if (true) { 0; B 1; } 2;",
+        "switch (0, 1) { case 1: 1; B 2; }",
+        "switch (1) { case 1: { B } case (0, 2): 1; }",
+        "try { 0; B 1; } finally { 2; }",
+        "try { throw 1; } catch (e) { 0; B 1; } 2;",
+        "((x = 0) => { B 1; })(); 2;",
+        "(function (x = 0) { B 1; })(); 2;",
+        "(() => { 0; B 1; })(); 2;",
+        "for (let i = (0, 0); i < 1; i++) { B 1; } 2;",
+        "for (const x of [0]) { B 1; } 2;",
+        "do { B 0; } while (1, false); 2;",
+        "new (class { static { 0; B 1; } })(); 2;",
+        "new (class { x = 0; constructor(y = 1) { B 2; } })();",
+        "({ m(x = 0) { B 1; } }).m(); 2;",
+        "a: { B 0; break a; } 1;",
+    ];
+    let mut cases = vec![];
+    for b in bindings {
+        for a in around {
+            for place in ["0", "1", "2"] {
+                let mut code = String::new();
+                // Only digits that stand for a place, not those in the binding.
+                let mut last = ' ';
+                for (i, c) in a.char_indices() {
+                    let next = a[i + 1..].chars().next().unwrap_or(' ');
+                    let is_place = "([; ={".contains(last) || last == ' ';
+                    match c {
+                        'B' => code += b,
+                        '0'..='2' if is_place && ";,)]".contains(next) && !a[..i].ends_with("throw ") && !a[..i].ends_with("case ") => {
+                            code += if c.to_string() == place { "(half = 3)" } else { "0" };
+                        }
+                        c => code.push(c),
+                    }
+                    last = c;
+                }
+                if code.contains("(half = 3)") && !cases.contains(&code) {
+                    cases.push(code);
+                }
+            }
+        }
+    }
+    let list = serde_json::to_string(&cases).unwrap();
+    let script = format!(r#"for (const code of {list}) {{
+  const src = `export function half() {{ return "same"; }} function other() {{ ${{code}} }} try {{ other(); }} catch {{}} export const same = typeof half === "function" && half.toString().includes("same");`;
+  try {{ console.log((await import("data:text/javascript," + encodeURIComponent(src))).same ? "same" : "replaced"); }} catch (e) {{ console.log(e.name); }}
+}}"#);
+    let got = node("scopes", "", &script);
+    assert_eq!(got.len(), cases.len());
+    let (mut replaced, mut accepted) = (0, 0);
+    for (code, got) in cases.iter().zip(&got) {
+        let src = format!("{}export function half(n: int): int {{ requires(n >= 0); return idiv(n, 2); }}\nfunction other() {{ {code} }}\n", head("./proofonce.ts"));
+        let ok = front::parse(&src).is_ok();
+        assert!(!(ok && got == "replaced"), "{code}");
+        replaced += (got == "replaced") as usize;
+        accepted += ok as usize;
+    }
+    println!("{} cases, {replaced} replace the function, {accepted} are accepted", cases.len());
+    assert!(replaced > 100 && accepted > 100);
 }

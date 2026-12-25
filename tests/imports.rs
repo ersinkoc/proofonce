@@ -1,5 +1,6 @@
 //! Types that come from other files.
 
+use proofonce::add;
 use proofonce::front::{self, Diag};
 use proofonce::repair::repair;
 use proofonce::smt::Smt;
@@ -414,6 +415,93 @@ export function g(o: O): int {{
     assert_eq!(run(&dir, &["main.ts"]).0, 0);
 }
 
+/// The files between a fraction and a function are looked at as well.
+#[test]
+fn fractions_are_followed_through_files() {
+    let names = ["src/clamp.ts", "src/a.ts", "src/b.ts", "src/c.ts"];
+    let function = "function clamp01(value: number): number { return Math.max(0, Math.min(1, value)); }\n";
+    let direct = format!("export {function}");
+    let through = "import { clamp01 } from \"./clamp\"; export function g(x: number) { return clamp01(x); }";
+    let call = "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(n / 100);";
+    let mut wrong = vec![];
+    for (i, (clamp, rest, whole)) in [
+        // However it is exported.
+        (format!("{function}export {{ clamp01 }};\n"), ["", "", call], false),
+        (format!("{function}export {{ clamp01 as limit }};\n"), ["", "", "import { limit } from \"./clamp\"; limit(0.5);"], false),
+        (format!("{function}export default clamp01;\n"), ["", "", "import clamp01 from \"./clamp\"; clamp01(0.5);"], false),
+        // In more than one step, whatever the order of the files.
+        (direct.clone(), [through, "", "import { g } from \"./a\"; g(1 / 3);"], false),
+        (direct.clone(), ["import { g } from \"./c\"; g(1 / 3);", "", through], false),
+        (direct.clone(), [through, "import { g } from \"./a\"; export const h = (y: number) => g(y);", "import { h } from \"./b\"; h(0.1);"], false),
+        (direct.clone(), ["export { clamp01 as limit } from \"./clamp\";", "", "import { limit } from \"./a\"; limit(0.5);"], false),
+        // What an imported function gives back is known if its file is.
+        (direct.clone(), ["export const toOne = (v: number) => Math.round(v * 10) / 10;", "", "import { clamp01 } from \"./clamp\"; import { toOne } from \"./a\"; clamp01(toOne(3));"], false),
+        (direct.clone(), ["export const half = (v: number) => v / 2;", "export { half as part } from \"./a\";", "import { clamp01 } from \"./clamp\"; import { part } from \"./b\"; clamp01(part(3));"], false),
+        (direct.clone(), ["export const toOne = (v: number) => Math.round(v);", "", "import { clamp01 } from \"./clamp\"; import { toOne } from \"./a\"; clamp01(toOne(3 / 7));"], true),
+        (direct.clone(), [through, "", "import { g } from \"./a\"; g(3);"], true),
+        // An unrelated function with the same name says nothing about it.
+        (direct.clone(), ["export const roundTo = (v: number) => Math.round(v);", "", "import { clamp01 } from \"./clamp\"; import { roundTo } from \"rounding\"; clamp01(roundTo(3 / 7));"], false),
+        (direct.clone(), ["export const roundTo = (v: number) => Math.round(v);", "export { roundTo } from \"rounding\";", "import { clamp01 } from \"./clamp\"; import { roundTo } from \"./b\"; clamp01(roundTo(3 / 7));"], false),
+        // Its body is not here, or is not looked at.
+        (direct.clone(), ["export declare function toOne(v: number): number;", "", "import { clamp01 } from \"./clamp\"; import { toOne } from \"./a\"; clamp01(toOne(3 / 7));"], false),
+        (direct.clone(), ["import { rounder } from \"rounding\"; export const toOne = rounder(1);", "", "import { clamp01 } from \"./clamp\"; import { toOne } from \"./a\"; clamp01(toOne(3 / 7));"], false),
+        // Constants.
+        (direct.clone(), ["export const RATE = 0.5;", "", "import { clamp01 } from \"./clamp\"; import { RATE as r } from \"./a\"; clamp01(r);"], false),
+        (direct.clone(), ["const RATE = 1 / 3; export { RATE as SHARE };", "export { SHARE as PART } from \"./a\";", "import { clamp01 } from \"./clamp\"; import { PART } from \"./b\"; clamp01(PART * 2);"], false),
+        (direct.clone(), ["export const RATE = 0.5;", "", "import { clamp01 } from \"./clamp\"; import * as a from \"./a\"; clamp01(a.RATE);"], false),
+        (direct.clone(), ["export default 0.5;", "", "import { clamp01 } from \"./clamp\"; import rate from \"./a\"; clamp01(rate);"], false),
+        (direct.clone(), ["export const RATE = 5;", "", "import { clamp01 } from \"./clamp\"; import { RATE } from \"./a\"; clamp01(RATE);"], true),
+        (direct.clone(), ["export const RATE = 0.5;", "", "import { clamp01 } from \"./clamp\"; import { RATE } from \"./a\"; export const f = (RATE: number) => clamp01(RATE);"], true),
+        (direct.clone(), ["export enum Share { Half = 0.5 }", "", "import { clamp01 } from \"./clamp\"; import { Share } from \"./a\"; clamp01(Share.Half);"], false),
+        // Results of functions of a namespace.
+        (direct.clone(), ["export const half = (v: number) => v / 2;", "", "import { clamp01 } from \"./clamp\"; import * as a from \"./a\"; clamp01(a.half(3));"], false),
+        (direct.clone(), ["", "", "import { clamp01 } from \"./clamp\"; import * as a from \"rounding\"; clamp01(a.toOne(3 / 7));"], false),
+        (direct.clone(), ["export const toOne = (v: number) => Math.round(v);", "", "import { clamp01 } from \"./clamp\"; import * as a from \"./a\"; clamp01(a.toOne(3 / 7));"], true),
+        // A default export has any name where it is imported.
+        (format!("export default {function}"), ["", "", "import limit from \"./clamp\"; limit(0.5);"], false),
+        (format!("{function}export default clamp01;\n"), ["", "", "import limit from \"./clamp.js\"; limit(0.5);"], false),
+        (format!("{function}export {{ clamp01 as default }};\n"), ["", "", "import { default as limit } from \"./clamp\"; limit(0.5);"], false),
+        (format!("export default {function}"), ["export { default as limit } from \"./clamp\";", "", "import { limit } from \"./a\"; limit(0.5);"], false),
+        (format!("export default {function}"), ["export { default } from \"./clamp\";", "", "import limit from \"./a\"; limit(0.5);"], false),
+        (format!("export default {function}"), ["", "", "import * as c from \"./clamp\"; c.default(0.5);"], false),
+        (format!("export default {function}"), ["", "", "import limit from \"@/clamp\"; limit(0.5);"], false),
+        (direct.clone(), ["export default (v: number) => v / 2;", "", "import { clamp01 } from \"./clamp\"; import half from \"./a\"; clamp01(half(3));"], false),
+        (direct.clone(), ["export default function (v: number) { return v / 2; }", "", "import { clamp01 } from \"./clamp\"; import half from \"./a\"; clamp01(half(3));"], false),
+        (direct.clone(), ["import { clamp01 } from \"./clamp\"; export default (v: number) => clamp01(v);", "", "import limit from \"./a\"; limit(0.5);"], false),
+        (format!("export default {function}"), ["export default (v: number) => v;", "", "import other from \"./a\"; other(0.5);"], true),
+        // Handed on in two statements.
+        (direct.clone(), ["export const half = (v: number) => v / 2;", "import { half } from \"./a\"; export { half as part };", "import { clamp01 } from \"./clamp\"; import { part } from \"./b\"; clamp01(part(3));"], false),
+        (direct.clone(), ["export { limit }; import { clamp01 as limit } from \"./clamp\";", "", "import { limit } from \"./a\"; limit(0.5);"], false),
+        (direct.clone(), ["import { clamp01 } from \"./clamp\"; export default clamp01;", "", "import limit from \"./a\"; limit(0.5);"], false),
+        // Optional chains.
+        (direct.clone(), ["", "", "import { clamp01 } from \"./clamp\"; const o: any = { ratio: 0.5 }; clamp01(o?.ratio ?? 0);"], false),
+        (direct.clone(), ["", "", "import { clamp01 } from \"./clamp\"; const half = (v: number) => v / 2; clamp01(half?.(3));"], false),
+    ].into_iter().enumerate() {
+        let mut files = vec![("src/clamp.ts", clamp.as_str()), ("src/proofonce.ts", front::RUNTIME)];
+        files.extend(names[1..].iter().copied().zip(rest));
+        let dir = project(&format!("through{i}"), &files);
+        let (_, text) = run(&dir, &[&["add", "--int"][..], &names].concat());
+        if read(&dir, "src/clamp.ts").contains("clamp01(value: int): int") != whole {
+            wrong.push(format!("{i} {rest:?}\n{text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// An editor can hold a newer text than the disk.
+#[test]
+fn fractions_in_the_given_text_count_for_imported_types() {
+    let types = "export interface Item { price: number }\n";
+    let main = "import type { Item } from \"./types\";\nexport function price(item: Item): number { return Math.max(item.price, 0); }\n";
+    let dir = project("unsaved", &[("types.ts", types), ("main.ts", main), ("proofonce.ts", front::RUNTIME)]);
+    let named = [dir.join("main.ts"), dir.join("types.ts")];
+    for (extra, converted) in [("", 1), ("export const sample: Item = { price: 0.5 };\n", 0)] {
+        let options = add::Options { int: true, library: "./proofonce.ts", path: Some(&named[0]), named: &named };
+        let out = add::add(&format!("{main}{extra}"), options, &mut Smt::new(None)).unwrap();
+        assert_eq!(out.others.len(), converted, "{extra}{out:?}");
+    }
+}
+
 /// The other file can take types from this one, whose new text counts.
 #[test]
 fn files_that_import_each_other_work() {
@@ -425,4 +513,48 @@ fn files_that_import_each_other_work() {
     assert_eq!(code, 0, "{text}");
     assert!(read(&dir, "a.ts").contains("interface A { n: int }"), "{text}");
     assert!(read(&dir, "b.ts").contains("{ a: A; m: int; spare: number }"), "{text}");
+}
+
+/// Found in real projects: the callers show that the numbers are not whole.
+#[test]
+fn calls_with_computed_fractions_are_noticed() {
+    let clamp = "export function clamp01(value: number): number { return Math.max(0, Math.min(1, value)); }
+export function twice(n: number): number { return Math.max(n, n + n); }
+";
+    let named = ["add", "--int", "src/clamp.ts", "src/use.ts"];
+    for (i, using) in [
+        "import { clamp01 } from \"./clamp\"; export const f = (n: { value: number }) => clamp01(n.value / 100);",
+        "import { clamp01 as c } from \"./clamp\"; export const f = (n: number) => c(Math.abs(n / 100));",
+        "import * as u from \"./clamp\"; export const f = (n: number) => u.clamp01(n * 0.5);",
+        "import { clamp01 } from \"./clamp\"; export function f(n: number) { const share = n / 3; const rest = 1 - share; return clamp01(rest); }",
+        "import { clamp01 } from \"./clamp\"; export function f(n: number) { let x = 0; x = n / 3; return clamp01(x); }",
+        "import { clamp01 } from \"./clamp\"; export const f = () => clamp01(Math.random());",
+        "import { clamp01 } from \"./clamp\"; export const f = (n?: number) => clamp01(n ?? 0.5);",
+        "import { clamp01 } from \"./clamp\"; const o = { ratio: 1 / 3 }; export const f = () => clamp01(o.ratio);",
+        "import { clamp01 } from \"./clamp\"; function mix(amount: number) { return clamp01(amount); } mix(0.5);",
+        "import { clamp01 } from \"./clamp\"; import { limit } from \"./limit\"; export const f = (n = 0.5) => clamp01(limit(n));",
+        // The name proves nothing: this one can round to one decimal.
+        "import { clamp01 } from \"./clamp\"; import { roundTo } from \"./limit\"; export const f = (n: number) => clamp01(roundTo(n / 100));",
+        "import { clamp01 } from \"./clamp\"; class C { constructor(a: number) { clamp01(a); } } new C(1 / 3);",
+        "import { clamp01 } from \"./clamp\"; const { a: { ratio = 0.5 } } = {} as any; export const f = () => clamp01(ratio);",
+        "import { clamp01 } from \"./clamp\"; function half(n: number) { return n / 2; } export const f = (n: number) => clamp01(half(n));",
+    ].into_iter().enumerate() {
+        let dir = project(&format!("computed{i}"), &[("src/clamp.ts", clamp), ("src/use.ts", using), ("src/proofonce.ts", front::RUNTIME)]);
+        let (_, text) = run(&dir, &named);
+        assert!(text.contains("clamp01: left alone, ") && text.contains("which may not be whole"), "{using}\n{text}");
+        let now = read(&dir, "src/clamp.ts");
+        assert!(now.contains("clamp01(value: number): number {") && now.contains("twice(n: int): int {"), "{now}");
+    }
+    // Rounded values, and functions that only have the same name, say nothing.
+    for (i, using) in [
+        "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(Math.round(n / 100)) + clamp01(Math.floor(n * 1.5));",
+        "import { clamp01 } from \"./clamp\"; export function a(n: number) { const x = n / 2; return x; } export function b(x: number) { return clamp01(x); }",
+        "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(n > 0.5 ? 1 : 0) + clamp01((n / 2) | 0) + clamp01(10 / 2);",
+        "function clamp01(n: number) { return n; } export const f = (n: number) => clamp01(n / 100);",
+        "import { clamp01 } from \"./clamp\"; export const f = (n: number) => clamp01(n) / 100;",
+    ].into_iter().enumerate() {
+        let dir = project(&format!("rounded{i}"), &[("src/clamp.ts", clamp), ("src/use.ts", using), ("src/proofonce.ts", front::RUNTIME)]);
+        run(&dir, &named);
+        assert!(read(&dir, "src/clamp.ts").contains("clamp01(value: int): int {"), "{using}");
+    }
 }

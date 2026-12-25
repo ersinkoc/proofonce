@@ -358,6 +358,14 @@ impl Files {
     }
 }
 
+/// The real path of what the file at `by` imports, if it is in this project.
+pub(crate) fn module(by: &Path, from: &str) -> Option<PathBuf> {
+    if !from.starts_with('.') {
+        return None;
+    }
+    locate(&by.parent()?.join(from), from).ok().map(|p| real(&p))
+}
+
 fn locate(path: &Path, from: &str) -> Result<PathBuf, String> {
     let path = &tidy(path);
     let with = |stem: &str, ends: &[&str]| {

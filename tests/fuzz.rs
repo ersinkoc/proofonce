@@ -521,6 +521,12 @@ fn missing(r: &mut Rng, name: &str) -> String {
         }
         _ => ("int", value, claim),
     };
+    let body = format!("  const v = p;\n  const {{ d: q }} = p;\n  const {{ d: z = 2, on = true }} = p;\n{early}  {the_loop}  return {value};\n");
+    with_missing(name, ret, &claim, &body)
+}
+
+/// A function with every kind of value that may be missing, and some to call.
+fn with_missing(name: &str, ret: &str, claim: &str, body: &str) -> String {
     let small = |m: &str| format!("{m} === undefined || ({m} > -9 && {m} < 9)");
     format!(
         "interface I {{ v: int; d?: int }}
@@ -531,11 +537,7 @@ export function {name}(a: int, p: Q, n: int | null, b: int | undefined, os: Q[],
   requires({}, {}, n === null || (n > -9 && n < 9), os.every(o => {}));
   requires(p.i === undefined || (p.i.v > -9 && p.i.v < 9), !u || (u.c > -9 && u.c < 9), !u || !u.i || (u.i.v > -9 && u.i.v < 9), !u || !u.i || u.i.d === undefined || (u.i.d > -9 && u.i.d < 9), os.every(o => !o.i || (o.i.v > -9 && o.i.v < 9)));
   ensures(r => {claim});
-  const v = p;
-  const {{ d: q }} = p;
-  const {{ d: z = 2, on = true }} = p;
-{early}  {the_loop}  return {value};
-}}
+{body}}}
 function opt(x?: int): int {{ ensures(r => r === (x ?? 1)); return x === undefined ? 1 : x; }}
 function inner(x?: I): int {{ ensures(r => r === (x?.v ?? 2)); if (!x) return 2; return x.v; }}
 function some(x: Q): int | undefined {{ ensures(r => r === x.d); return x.d; }}
@@ -547,12 +549,85 @@ function pass(x: Q): int {{ ensures(r => x.d === undefined ? r === 0 : r === x.d
     )
 }
 
+/// Objects and optional values in variables that change.
+fn changing(r: &mut Rng, name: &str) -> String {
+    fn number(r: &mut Rng) -> String {
+        r.pick(&["a", "1", "s", "best.v", "best.v", "(best.d ?? 2)", "(m ?? 3)", "(w ? w.c : 4)", "(w?.i?.v ?? 5)", "(best.i?.v ?? 6)", "(o ? o.v : 7)", "(o?.d ?? 8)", "Math.max(best.v, a)", "pass(best)", "old.v"]).to_string()
+    }
+    fn test(r: &mut Rng) -> String {
+        let (x, y) = (number(r), number(r));
+        match r.below(8) {
+            0 => format!("m === {}", r.pick(&["undefined", "best.d", "a", "b"])),
+            1 => r.pick(&["!o", "o", "!w", "w && w.i", "o && !w", "best.i", "!best.i"]).into(),
+            2 => format!("o === undefined || o.v {} {x}", r.pick(&["<", ">", "==="])),
+            3 => "best.t === \"x\"".into(),
+            _ => format!("{x} {} {y}", r.pick(&["<", ">", "===", "!==", "<="])),
+        }
+    }
+    fn step(r: &mut Rng, item: &str, depth: usize) -> String {
+        let (x, y) = (number(r), number(r));
+        match r.below(if depth == 0 { 14 } else { 18 }) {
+            0 | 1 => format!("best = {item};"),
+            2 => format!("best = {{ v: best.d ?? {x}, d: best.v }};"),
+            3 => format!("best = {{ ...best, v: {x} }};"),
+            4 => format!("{{ const next = {item}; best = {{ ...next, d: best.v, t: best.t }}; }}"),
+            5 => format!("best = {} ? {item} : best;", test(r)),
+            6 => format!("o = {};", r.pick(&["undefined", "best", "p", "seek(os, a)", "os.find(o => o.v === best.v)", item])),
+            7 => format!("m = {};", r.pick(&["undefined", "b", "best.d", "best.v", "m", "some(best)", "o?.d"])),
+            8 => format!("w = {};", r.pick(&["null", "u", "{ c: best.v }", "{ c: a, i: best.i }", "{ c: w ? w.c : 1, i: w?.i }"])),
+            9 => format!("best = {{ v: {x}, i: {{ v: {y}, d: best.i?.v }} }};"),
+            10 => format!("w = {{ c: {x}, i: {{ v: w ? w.c : 0, d: w?.i?.v }} }};"),
+            11 => format!("o = {} ? undefined : {{ v: {y} }};", test(r)),
+            12 => "{ const { v: k, i: j } = best; best = p; s = k; if (j) m = j.v; }".into(),
+            13 => "{ const kept = best; best = { v: 1 }; s = kept.v; best = kept; }".into(),
+            14 | 15 => format!("if ({}) {{ {} {} }}", test(r), step(r, item, depth - 1), step(r, item, depth - 1)),
+            _ => format!("if ({}) {{ {} }} else {{ {} }}", test(r), step(r, item, depth - 1), step(r, item, depth - 1)),
+        }
+    }
+    let mut body = "  const old = p;\n  let best = p;\n  let s = 0;\n".to_string();
+    body += &format!("  let o: Q | undefined = {};\n", r.pick(&["undefined", "p", "seek(os, 1)"]));
+    body += &format!("  let m: int | undefined = {};\n  let w: W | null = {};\n", r.pick(&["undefined", "b", "1"]), r.pick(&["null", "u"]));
+    for _ in 0..1 + r.below(4) {
+        body += &format!("  {}\n", step(r, "p", 2));
+    }
+    match r.below(4) {
+        0 => body += &format!("  for (const x of os) {{ {} }}\n", step(r, "x", 2)),
+        1 => body += &format!("  for (let i = 0; i < os.length; i++) {{ {} }}\n", step(r, "os[i]", 1)),
+        _ => {}
+    }
+    if r.below(3) == 0 {
+        let claim = r.pick(&["r === undefined || r > -99", "r !== undefined", "r === undefined", "r === b || r !== undefined"]);
+        return with_missing(name, "int | undefined", claim, &format!("{body}  return {};\n", r.pick(&["m", "best.d", "o?.v", "w?.i?.d", "o?.i?.v"])));
+    }
+    let claim = r.pick(&["r > -999", "r === p.v", "r >= 0", "r !== 3", "r === a || r === p.v", "r === (p.d ?? 0)", "r <= Math.max(a, p.v)"]);
+    with_missing(name, "int", claim, &format!("{body}  return {};\n", number(r)))
+}
+
 #[test]
 fn missing_values_agree_with_node() {
-    let mut r = Rng(4711);
+    values_agree_with_node("missing", 4711, missing);
+}
+
+#[test]
+fn changing_objects_agree_with_node() {
+    values_agree_with_node("changing", 1234, changing);
+}
+
+#[test]
+fn proofs_about_changing_objects_survive_execution_1() {
+    soundness(717, 200, changing);
+}
+
+#[test]
+fn proofs_about_changing_objects_survive_execution_2() {
+    soundness(818, 200, changing);
+}
+
+fn values_agree_with_node(name: &str, seed: u64, make: fn(&mut Rng, &str) -> String) {
+    let mut r = Rng(seed);
     let (mut src, mut n) = (head("./proofonce.ts"), 0);
     while n < 300 {
-        let f = missing(&mut r, &format!("f{n}"));
+        let f = make(&mut r, &format!("f{n}"));
         // Only once in the whole file.
         let own = if n == 0 { f.clone() } else { f[f.find("export").unwrap()..f.find("function opt(").unwrap()].to_string() };
         n += 1;
@@ -611,7 +686,7 @@ fn missing_values_agree_with_node() {
             }));
         }
     }
-    let got = node("missing", &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => {{ const v = f(...x); return v === undefined ? \"undefined\" : String(v + 0); }}).join(\"\\n\"));"));
+    let got = node(name, &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => {{ const v = f(...x); return v === undefined ? \"undefined\" : String(v + 0); }}).join(\"\\n\"));"));
     assert_eq!(got.len(), want.len());
     let lines: Vec<_> = calls.lines().collect();
     for (k, ((i, want), got)) in want.iter().zip(&got).enumerate() {

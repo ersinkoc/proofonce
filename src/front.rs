@@ -976,6 +976,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             computed: vec![],
             found: vec![],
             mutable: vec![],
+            changing: vec![],
             scopes: vec![Scope::new()],
             in_contract: false,
             for_item: false,
@@ -1707,6 +1708,15 @@ fn is_read(b: &Bound) -> bool {
     }
 }
 
+fn holds_list(b: &Bound) -> bool {
+    match b {
+        Bound::List(..) => true,
+        Bound::Object(all) => all.iter().any(|f| holds_list(&f.1)),
+        Bound::Maybe(_, _, value) => holds_list(value),
+        _ => false,
+    }
+}
+
 /// Every variable in it, in the order of [`Lower::parameter`].
 fn all_vars(b: &Bound, out: &mut Vec<VarId>) {
     match b {
@@ -1823,6 +1833,8 @@ struct Lower<'c> {
     computed: Vec<(Failing, Span)>,
     found: Vec<Found>,
     mutable: Vec<bool>,
+    /// Objects that can be assigned to: their variables and their type.
+    changing: Vec<(Vec<VarId>, Type)>,
     scopes: Vec<Scope>,
     in_contract: bool,
     /// Whether this is about an item of a list.
@@ -3624,6 +3636,10 @@ impl Lower<'_> {
                     let mut values = vec![];
                     self.fit(&ty, tree, "", init.span(), &mut values)?;
                     let vars = self.bind_object(id.name.as_str(), &ty, id.span)?;
+                    // Lists are never copied, so other names for them would change as well.
+                    if mutable && !vars.is_empty() && !has_list(&ty) {
+                        self.changing.push((vars.clone(), ty));
+                    }
                     out.extend(vars.into_iter().zip(values).map(|(v, e)| Stmt::Set(v, e)));
                     continue;
                 }
@@ -3667,6 +3683,12 @@ impl Lower<'_> {
                 let js::AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
                     return err(a.span, if a.left.is_member_expression() { READ_ONLY } else { "only local variables can be assigned" });
                 };
+                if let Some((vars, ty)) = self.object_to_change(id)? {
+                    if a.operator != AssignmentOperator::Assign {
+                        return err(a.span, "only `=` is supported for an object");
+                    }
+                    return self.assign_object(&vars, &ty, &a.right, out);
+                }
                 let var = self.assignable(id)?;
                 let rhs = self.typed(&a.right, self.vars[var].ty)?;
                 let op = match a.operator {
@@ -3710,9 +3732,56 @@ impl Lower<'_> {
         Ok(())
     }
 
+    fn object_to_change(&self, id: &js::IdentifierReference) -> Res<Option<(Vec<VarId>, Type)>> {
+        let Some(bound @ (Bound::Object(_) | Bound::Maybe(..))) = self.lookup(id.name.as_str(), id.span)? else { return Ok(None) };
+        let mut vars = vec![];
+        all_vars(&bound, &mut vars);
+        Ok(self.changing.iter().find(|c| c.0 == vars).cloned())
+    }
+
+    fn assign_object(&mut self, vars: &[VarId], ty: &Type, e: &js::Expression, out: &mut Vec<Stmt>) -> Res<()> {
+        if let js::Expression::ConditionalExpression(c) = e.without_parentheses() {
+            let test = self.test(&c.test)?;
+            let (mut a, mut b) = (vec![], vec![]);
+            self.assign_object(vars, ty, &c.consequent, &mut a)?;
+            self.assign_object(vars, ty, &c.alternate, &mut b)?;
+            out.push(Stmt::If(test, a, Some(b), c.span));
+            return Ok(());
+        }
+        let tree = self.tree(e, Some(&mut *out))?;
+        if let Tree::Unsupported(why) = tree {
+            return err(e.span(), why);
+        }
+        let mut values = vec![];
+        self.fit(ty, tree, "", e.span(), &mut values)?;
+        self.set_all(vars, values, out);
+        Ok(())
+    }
+
+    /// All at once, as in `best = { a: best.b, b: best.a }`: what reads a variable
+    /// that is stored before is computed first.
+    fn set_all(&mut self, vars: &[VarId], values: Vec<Expr>, out: &mut Vec<Stmt>) {
+        let mut sets = vec![];
+        for (n, (&v, value)) in vars.iter().zip(values).enumerate() {
+            let mut late = false;
+            value.walk(&mut |e| late |= matches!(e.kind, Kind::Var(w) if vars[..n].contains(&w)));
+            if !late {
+                sets.push(Stmt::Set(v, value));
+                continue;
+            }
+            // Zero-width span: there is no expression here to edit.
+            let (ty, span) = (value.ty, Span::new(value.span.end, value.span.end));
+            let first = self.variable(" value".into(), ty, false);
+            out.push(Stmt::Set(first, value));
+            sets.push(Stmt::Set(v, Expr { kind: Kind::Var(first), ty, span }));
+        }
+        out.extend(sets);
+    }
+
     fn assignable(&self, id: &js::IdentifierReference) -> Res<VarId> {
         match self.lookup(id.name.as_str(), id.span)? {
             Some(Bound::Var(v)) if self.mutable[v] => Ok(v),
+            Some(b) if holds_list(&b) => err(id.span, format!("`{}` cannot be reassigned, because it is or has a list", id.name)),
             Some(_) => err(id.span, format!("`{}` cannot be reassigned (parameter or `const`)", id.name)),
             None => err(id.span, format!("`{}` is not a local variable", id.name)),
         }

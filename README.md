@@ -344,7 +344,7 @@ export function lineTotal(line: Line): int {
 - The type is an `interface` or `type`, written in place, in the same file, or in another file of the project: `import type { Line } from "./types"`. Re-exports are followed. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
 - A field of another type, such as a `Date`, can be there but not be used. 
 - An object can be passed on to a contracted function. Fields are matched by name.
-- Fields cannot be changed. The same object may have another name, and writing to one would change the other. Make a new one instead: `{ ...line, count: 0 }`. A field called `length` has to be written out, because `...` does not copy the one of a list.
+- Fields cannot be changed. The same object may have another name, and writing to one would change the other. Make a new one instead: `{ ...line, count: 0 }`. A variable can get another object: `let best = items[0]`, and later `best = item` or `best = { ...best, count: 0 }`. This is not possible for an object with a list in it. A field called `length` has to be written out, because `...` does not copy the one of a list.
 - Fields cannot have names that every object has, such as `constructor` or `toString`.
 
 A function can also return an object, and its contract can say how the fields belong together:

@@ -3,7 +3,7 @@
 use proofonce::add::{Added, Options, add};
 use proofonce::front;
 use proofonce::smt::Smt;
-use proofonce::verify::{Report, verify};
+use proofonce::verify::{Report, Verdict, verify};
 
 const HEAD: &str = "import { type int, requires, ensures, invariant, idiv } from \"./proofonce.ts\";\n";
 
@@ -391,7 +391,7 @@ fn objects_are_returned() {
         ("function f(a: int): {} { requires(true); return {}; }", "without fields"),
         ("function f(a: int): int { requires(a > 0 && a < 9); return a > 5 ? split(a, 1).net : split(a, 1); }", "gives an object"),
         ("function f(a: int): int { requires(true); const s = split(1, 1); s.net = 2; return s.net; }", "cannot be changed"),
-        ("function f(a: int): int { requires(true); let s = split(1, 1); s = split(2, 1); return s.net; }", "cannot be reassigned"),
+        ("function f(a: int): int { requires(true); const s = split(1, 1); s = split(2, 1); return s.net; }", "cannot be reassigned"),
         ("function f(a: int): int { requires(true); const s = split(1, 1); return s.x; }", "no field `x`"),
         ("function f(a: int): int { requires(true); return split(1, 1).x; }", "no plain field `x`"),
         ("function f(a: int): Split { requires(true); const s = f(a); return s; }", "recursion"),
@@ -431,4 +431,38 @@ export function f(gross: number, parts: number): { net: number; rest: number } {
     assert!(added.source.contains("): { net: int; rest: int } {"), "{}", added.source);
     assert!(added.source.contains("requires(parts !== 0);"), "{}", added.source);
     assert!(added.source.contains("note: number"));
+}
+
+const ITEM: &str = "interface Item { id: int; price: int } interface L { n: int; xs: int[] } ";
+
+#[test]
+fn variables_with_objects_can_change() {
+    for (good, bad) in [
+        // Every field is computed before the first one is stored.
+        ("function f(a: Item): Item { ensures(r => r.id === a.price && r.price === a.id); let b = a; b = { id: b.price, price: b.id }; return b; }", "r.price === a.id"),
+        // Other names are copies.
+        ("function f(a: Item, b: Item): int { ensures(r => r === a.price); let o = a; const old = o; const { price } = o; o = b; return price === old.price ? old.price : 0; }", "r === a.price"),
+        ("function f(a: Item, b: Item): Item { ensures(r => r.price >= a.price && r.price >= b.price); let best = a; if (b.price > a.price) best = b; return best; }", "r.price >= b.price"),
+        ("function f(a: Item, b: Item, c: boolean): Item { ensures(r => r.id === (c ? b.id : a.id)); let o = a; o = c ? b : o; return o; }", "r.id === (c ? b.id : a.id)"),
+        ("function f(a: Item): Item { ensures(r => r.id === a.id && r.price === 7); let o = a; o = { ...o, price: 7 }; return o; }", "r.price === 7"),
+        ("function f(a: Item, b: Item): int { ensures(r => r === a.id); let o = a; { let p = o; p = b; } return o.id; }", "r === a.id"),
+        ("function f(xs: Item[], u: Item | null): int { ensures(r => r === (u?.id ?? 0)); let o: Item | null = null; if (u) o = u; return o ? o.id : 0; }", "r === (u?.id ?? 0)"),
+        ("function f(items: Item[]): Item { requires(items.length > 0); ensures(r => items.every(i => i.price <= r.price)); let best = items[0]; for (const i of items) { if (i.price > best.price) best = i; } return best; }", "i.price <= r.price"),
+    ] {
+        proved(&format!("{ITEM}{good}"));
+        let wrong = bad.replacen("===", "!==", 1).replacen("<=", "<", 1).replacen(">=", "<", 1);
+        let code = format!("{ITEM}{}", good.replacen(bad, &wrong, 1));
+        let r = reports(&code).pop().unwrap();
+        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
+    }
+    for (code, why) in [
+        ("function f(a: L, b: L): int { ensures(r => true); let o = a; const xs = o.xs; o = b; return xs.length; }", "because it is or has a list"),
+        ("function f(a: Item, b: Item): int { ensures(r => true); a = b; return a.id; }", "(parameter or `const`)"),
+        ("function f(a: Item, b: Item): int { ensures(r => true); const o = a; o = b; return o.id; }", "(parameter or `const`)"),
+        ("function f(a: Item): int { ensures(r => true); let o = a; o.id = 5; return o.id; }", "fields cannot be changed"),
+        ("function f(a: Item): int { ensures(r => true); let o = a; o = null; return o.id; }", "cannot be `null` here"),
+        ("function f(a: Item, b: Item | null): int { ensures(r => true); let o = a; o = b?.id; return o.id; }", ""),
+    ] {
+        refused(&format!("{ITEM}{code}"), why);
+    }
 }

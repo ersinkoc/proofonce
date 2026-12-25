@@ -1,10 +1,11 @@
 //! What both output formats need to say about a result.
 
 use proofonce::ast::*;
+use proofonce::found::Found;
 use proofonce::interp;
 use proofonce::needs::quoted;
 use proofonce::repair::Edit;
-use proofonce::vc::Trivial;
+use proofonce::vc::{self, Trivial};
 use proofonce::verify::{Problem, Report};
 
 pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
@@ -25,6 +26,9 @@ pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
         }
         Fail::Assert => "`assert` does not hold".to_string(),
         Fail::Throw => "this `throw` should be unreachable but can run".to_string(),
+        Fail::InvariantInit | Fail::InvariantStep if p.span.start == p.span.end => {
+            "what was found out about this loop could not be proved, so nothing can be said about its result".into()
+        }
         Fail::InvariantInit => format!("`{}` does not hold when the loop starts", text(src, p.span)),
         Fail::InvariantStep => {
             format!("`{}` can hold before an iteration but not after it", text(src, p.span))
@@ -54,6 +58,25 @@ pub fn trivial(prog: &Program, f: &Func, r: &Report) -> Vec<String> {
         ))),
     };
     r.trivial.iter().map(|all| format!("return {}", result(all))).collect()
+}
+
+/// Invariants that nobody wrote, and where their loops are.
+pub fn found(f: &Func) -> Vec<(Span, String)> {
+    let one = |x: &Found| match &x.term {
+        Some(t) => {
+            let (low, high) = vc::range(f, t);
+            let most = MAX_SAFE as i128;
+            let what = match (low <= -most, high >= most) {
+                (false, false) => format!(", and each adds {low} to {high}"),
+                (false, true) => format!(", and each adds {low} or more"),
+                (true, false) => format!(", and each adds {high} at most"),
+                (true, true) => ", and nothing limits what an item adds".into(),
+            };
+            (x.span, format!("{}{what}", x.text))
+        }
+        None => (x.span, x.text.clone()),
+    };
+    f.found.iter().map(one).collect()
 }
 
 /// Why the contract of a proved function says too little for `--strict`.
@@ -170,7 +193,8 @@ pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(S
 const MOST_SHOWN: interp::Value = 20;
 
 pub fn state(prog: &Program, f: &Func, vars: &[(VarId, interp::Value)]) -> Vec<(String, Shown)> {
-    gather(vars.iter().map(|&(v, x)| (f.vars[v].name.clone(), shown(prog, f.vars[v].ty, x))))
+    // Names that start with a space are not in the source.
+    gather(vars.iter().filter(|v| !f.vars[v.0].name.starts_with(' ')).map(|&(v, x)| (f.vars[v].name.clone(), shown(prog, f.vars[v].ty, x))))
 }
 
 fn gather(vars: impl Iterator<Item = (String, Shown)>) -> Vec<(String, Shown)> {

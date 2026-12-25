@@ -1,5 +1,6 @@
 pub mod add;
 pub mod ast;
+pub mod found;
 pub mod fractions;
 pub mod front;
 pub mod interp;

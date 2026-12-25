@@ -234,9 +234,9 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - Default values of parameters that are constants, such as `size: int = 20`
 - [Calls](#calls) to other contracted functions, also in other files
 
-- [Lists](#lists) as parameters: `length`, `every`, `some` and `filter(...).length`
+- [Lists](#lists) as parameters: `for...of`, `length`, `every`, `some`, `filter(...).length` and sums with `reduce`
 
-Not yet: `for...of`, `items[i]`, `map`, `reduce` and making lists, changing objects, other uses of strings, fractions, and recursion.
+Not yet: `items[i]`, `map`, `find` and making lists, changing objects, other uses of strings, fractions, and recursion.
 
 ### Calls
 
@@ -375,7 +375,35 @@ export function remaining(ships: Ship[]): int {
 - The condition is written in place, as `item => condition` or `({ size }) => condition`. It can use parameters and local variables, but not call other functions or look through a second list.
 - A list can be passed on to a contracted function, but not be changed, made or returned.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
-- Not yet: `for...of`, `items[i]`, `reduce`, `find`, `map`, and lists in lists.
+- Not yet: `items[i]`, `find`, `map`, and lists in lists.
+
+Add things up with a loop or with `reduce`:
+
+```ts
+interface Item { price: int; qty: int }
+
+export function total(items: Item[]): int {
+  requires(items.length <= 1000);
+  requires(items.every(i => i.price >= 0 && i.price <= 100_000 && i.qty >= 1 && i.qty <= 100));
+  ensures(r => r === items.reduce((sum, i) => sum + i.price * i.qty, 0));
+
+  let sum = 0;
+  for (const { price, qty } of items) {
+    sum += price * qty;
+  }
+  return sum;
+}
+```
+
+```
+  ✓ total: 12 obligations proved
+    found 10:39  `sum` is a sum over the items so far, and each adds 0 to 10000000
+```
+
+- `for (const item of list)` needs no `decreases`, and often no `invariant`. proofonce finds sums and counts, the largest or smallest value, flags such as `ok = ok && ...`, and searches that leave the loop. It proves what it finds like an invariant that you write, and says so in the output.
+- Other variables that change in the loop need an `invariant` for what you want to know about them afterwards.
+- A sum has to stay in the safe range, so it needs limits for the items: 1000 items of at most 10,000,000 are fine. Without any limit for the length, a list can have 4,294,967,295 items.
+- `reduce` is for sums: `(sum, item) => sum + ...`, with a start value. Everything else is refused.
 
 ## What "proved" rests on
 

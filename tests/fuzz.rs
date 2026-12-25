@@ -405,6 +405,127 @@ fn list_proofs_survive_execution_2() {
     soundness(1515, 200, listing);
 }
 
+/// Loops over a list and sums, with contracts that ask for the same in other words.
+fn adding(r: &mut Rng, name: &str) -> String {
+    fn number(r: &mut Rng) -> String {
+        r.pick(&["o.n", "o.n", "o.m", "o.n * o.m", "2 * o.n", "o.n - o.m", "Math.floor(o.n / 2)", "Math.abs(o.n)", "1", "a", "(o.up ? o.n : 0)", "Math.max(o.n, o.m)", "o.n % 3"]).to_string()
+    }
+    fn test(r: &mut Rng) -> String {
+        r.pick(&["o.up", "!o.up", "o.n > a", "o.n > 0", "o.n === o.m", "o.n < 3 || o.up", "o.m !== 1 && o.n >= a", "o.n > 100"]).to_string()
+    }
+    fn step(r: &mut Rng, depth: usize) -> String {
+        let (n, c) = (number(r), test(r));
+        match r.below(if depth > 0 { 17 } else { 11 }) {
+            0 | 1 => format!("x += {n};"),
+            2 => format!("x = {n} + x;"),
+            3 => format!("x -= {n};"),
+            4 => "x++;".into(),
+            5 => format!("if (x < {n}) x = {n};"),
+            6 => format!("x = Math.min(x, {n});"),
+            7 => format!("on = on && {c};"),
+            8 => format!("if ({c}) on = {};", r.pick(&["true", "false"])),
+            9 => format!("const y = {n}; y2 = y;"),
+            10 => format!("x = {n};"),
+            11 => format!("if ({c}) {{ {} }} else {{ {} }}", step(r, depth - 1), step(r, depth - 1)),
+            12 => format!("if ({c}) {{ {} {} }}", step(r, depth - 1), r.pick(&["break;", "continue;", "return x;", "return 7;", ""])),
+            13 => format!("if ({c}) {};", r.pick(&["break", "continue", "return x", "return 0"])),
+            14 => format!("for (const p of os) {{ {} }}", step(r, 0).replace("o.", "p.").replace("const y ", "const z ").replace("= y;", "= z;")),
+            _ => format!("{} {}", step(r, 0), step(r, depth - 1).replace("const y ", "const w ").replace("= y;", "= w;")),
+        }
+    }
+    let body = step(r, 2);
+    let (n, m, c) = (number(r), number(r), test(r));
+    let sum = |n: &str| format!("os.reduce((s, o) => s + {n}, 0)");
+    let ens = match r.below(12) {
+        0 | 1 => format!("r === {} || on0", sum(&n)),
+        2 => format!("r >= {} || r < {}", sum(&n), sum(&m)),
+        3 => format!("r === os.filter(o => {c}).length"),
+        4 => format!("os.every(o => {n} <= r)"),
+        5 => format!("os.some(o => {n} === r) || r === 0"),
+        6 => format!("r !== 7 || os.some(o => {c})"),
+        7 => "r >= -100 * os.length - 10".to_string(),
+        8 => "r <= 100 * os.length + 10".to_string(),
+        9 => "r >= 0".to_string(),
+        _ => "r > -2000 && r < 2000".to_string(),
+    };
+    let first = match r.below(4) {
+        0 => sum(&n),
+        1 => format!("os.reduce((s, {{ n, m, up }}) => {}, a)", r.pick(&["s + n", "n + s - m", "up ? s + n : s", "s - 1", "s + n * m"])),
+        _ => r.pick(&["0", "0", "a", "9"]).to_string(),
+    };
+    let last = r.pick(&["return x;", "return x;", "return on ? x : 0;", "return x + y2;", "for (const { n } of os) { x -= n; } return x;", "return on ? 1 : 0;"]);
+    format!(
+        "export function {name}(a: int, on0: boolean, os: {{ n: int; m: int; up: boolean }}[]): int {{
+  requires(a >= 0 && a < 9 && os.length <= {});
+  requires(os.every(o => o.n >= {} && o.n < 9 && Math.abs(o.m) <= 9));
+  ensures(r => {ens});
+  let x = {first}, on = on0, y2 = 0;
+  for (const o of os) {{ {body} }}
+  {last}
+}}\n",
+        r.pick(&["4", "10", "4294967295"]),
+        r.pick(&["0", "-9"]),
+    )
+}
+
+/// Without products, on which Z3 can spend many seconds before it gives up.
+fn adding_simply(r: &mut Rng, name: &str) -> String {
+    loop {
+        let f = adding(r, name);
+        if !f.contains("n * ") {
+            return f;
+        }
+    }
+}
+
+#[test]
+fn sums_agree_with_node() {
+    let mut r = Rng(8080);
+    let mut src = head("./proofonce.ts");
+    src.extend((0..500).map(|i| adding(&mut r, &format!("f{i}"))));
+    let mut p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{}", &src[d[0].span.start as usize - 400..d[0].span.end as usize + 50]));
+    let (mut calls, mut want) = (String::new(), vec![]);
+    for i in 0..p.funcs.len() {
+        // Invariants stay: each run checks those that were found.
+        p.funcs[i].ensures.clear();
+        for args in interp::samples(&p, i, 40) {
+            let v = match interp::run(&p, i, &args, 1000) {
+                Ok(v) => v[0],
+                Err(e @ Stop::Fail(Fail::InvariantInit | Fail::InvariantStep, _)) => panic!("{e:?} {args:?}\n{}", p.funcs[i].name),
+                Err(_) => continue,
+            };
+            let at = interp::item;
+            let os = items(args[2], |n| format!("{{ n: {}, m: {}, up: {} }}", at(args[3], n), at(args[4], n), at(args[5], n) != 0));
+            writeln!(calls, "[{}, {}, {}, {os}],", p.funcs[i].name, args[0], args[1] != 0).unwrap();
+            want.push((i, args.clone(), v.to_string()));
+        }
+    }
+    let got = node("sums", &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => String(f(...x) + 0)).join(\"\\n\"));"));
+    assert_eq!(got.len(), want.len());
+    for ((i, args, want), got) in want.iter().zip(&got) {
+        assert_eq!(want, got, "{} {args:?}\n{src}", p.funcs[*i].name);
+    }
+    println!("{} calls agree", want.len());
+    assert!(want.len() > 5_000);
+}
+
+#[test]
+fn sum_proofs_survive_execution_1() {
+    soundness(16, 20, adding_simply);
+}
+#[test]
+fn sum_proofs_survive_execution_2() {
+    soundness(1717, 20, adding_simply);
+}
+#[test]
+fn sum_proofs_survive_execution_3() {
+    soundness(18, 20, adding_simply);
+}
+#[test]
+fn sum_proofs_survive_execution_4() {
+    soundness(1919, 20, adding_simply);
+}
+
 /// Constants that tables use.
 const BEFORE: &str = "const N = 3, X = \"x\";\n";
 
@@ -430,6 +551,11 @@ fn soundness(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
         if !src.contains("decreases(") {
             let inferred = [Fail::DecreasesNegative, Fail::DecreasesStep];
             assert!(!report.problems.iter().any(|p| inferred.contains(&p.fail)), "{src}\n{report:?}");
+        }
+        // The same for what is found about loops over a list.
+        if !src.contains("invariant(") {
+            let inferred = [Fail::InvariantInit, Fail::InvariantStep];
+            assert!(!report.problems.iter().any(|p| inferred.contains(&p.fail) && matches!(p.verdict, Verdict::Refuted(_))), "{src}\n{report:?}");
         }
         let failing = interp::samples(&p, 0, 2000)
             .into_iter()

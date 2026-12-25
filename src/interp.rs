@@ -34,8 +34,8 @@ pub fn item(column: Value, place: usize) -> Value {
     })
 }
 
-/// Longer lists are not looked at here.
-const LONGEST: Value = 10_000;
+/// Items that are looked at in one run, by [`QUICK`] ones and others.
+const ITEMS: [i64; 2] = [20_000, 1_000_000];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stop {
@@ -67,12 +67,26 @@ struct Machine<'p> {
     prog: &'p Program,
     /// Loop iterations left, shared with every function called.
     fuel: Cell<u32>,
+    /// The same for items of lists that conditions and sums look at.
+    items: Cell<i64>,
+}
+
+impl<'p> Machine<'p> {
+    fn new(prog: &'p Program, iterations: u32) -> Self {
+        Machine { prog, fuel: Cell::new(iterations), items: Cell::new(ITEMS[(iterations > QUICK) as usize]) }
+    }
+
+    fn look(&self, items: Value) -> Res<()> {
+        let left = self.items.get() as Value - items.max(0);
+        self.items.set(left.max(0) as i64);
+        if left < 0 { Err(Stop::TooLong) } else { Ok(()) }
+    }
 }
 
 /// Runs `func` and checks its contract on the way in and out. Gives a value for
 /// each of [`Func::results`].
 pub fn run(prog: &Program, func: usize, args: &[Value], iterations: u32) -> Res<Vec<Value>> {
-    enter(&Machine { prog, fuel: Cell::new(iterations) }, func, args)
+    enter(&Machine::new(prog, iterations), func, args)
 }
 
 fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Vec<Value>> {
@@ -266,11 +280,29 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             ev(last)?
         }
         Kind::At(column, place) => item(env[*column], env[*place] as usize),
-        Kind::Every(length, place, holds) | Kind::Count(length, place, holds) => {
-            let length = ev(length)?;
-            if length > LONGEST {
-                return Err(Stop::TooLong);
+        Kind::Sum(s) => {
+            let upto = ev(&s.upto)?;
+            m.look(upto)?;
+            let mut env = env.to_vec();
+            let mut sum = match &s.step {
+                Some(step) => ev(&step.start)?,
+                None => 0,
+            };
+            for i in 0..upto {
+                env[s.place] = i;
+                sum = match &s.step {
+                    Some(step) => {
+                        env[step.sum] = sum;
+                        eval(m, &step.value, &env, mode)?
+                    }
+                    None => sum.checked_add(eval(m, &s.term, &env, mode)?).ok_or(Stop::TooBig)?,
+                };
             }
+            sum
+        }
+        Kind::Every(_, length, place, holds) | Kind::Count(_, length, place, holds) => {
+            let length = ev(length)?;
+            m.look(length)?;
             let every = matches!(e.kind, Kind::Every(..));
             let (mut env, mut count) = (env.to_vec(), 0);
             for i in 0..length {
@@ -392,7 +424,6 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
         .try_fold(1usize, |n, c| n.checked_mul(c.len()))
         .unwrap_or(usize::MAX);
 
-    let machine = Machine { prog, fuel: Cell::new(0) };
     let mut out = vec![];
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     for i in 0..total.min(limit * 20) {
@@ -413,7 +444,7 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
                 c[pick]
             })
             .collect();
-        if first_broken_requires(&machine, func, &args) == Ok(None) {
+        if first_broken_requires(&Machine::new(prog, 0), func, &args) == Ok(None) {
             out.push(args);
             if out.len() == limit {
                 break;

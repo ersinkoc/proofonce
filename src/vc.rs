@@ -77,6 +77,11 @@ struct Gen<'a> {
     /// For every loop around the current place, the innermost last.
     loops: Vec<Exits>,
     lists: Lists,
+    /// Whether a question about all items is being looked at, for one of them.
+    about_item: bool,
+    ranges: Ranges,
+    /// The list that a column is of, by their SMT names.
+    columns: HashMap<String, String>,
 }
 
 /// What is known about lists. Z3 is never asked about all items. Whatever holds
@@ -86,7 +91,13 @@ struct Gen<'a> {
 struct Lists {
     /// Lengths, which tell lists apart, and places in the list.
     places: Vec<(String, String)>,
+    /// Those among them that loops and sums get to, one item after the other.
+    steps: Vec<(String, String)>,
+    /// The same for places that sums go up to.
+    ends: Vec<(String, String)>,
     all: Vec<Rc<Quantified>>,
+    sums: Vec<Rc<Total>>,
+    compared: Vec<Rc<Compared>>,
     /// The name for what was asked before.
     known: HashMap<String, String>,
 }
@@ -96,10 +107,143 @@ struct Quantified {
     every: bool,
     /// The SMT name of the answer.
     name: String,
-    length: String,
+    list: String,
+    upto: String,
     place: VarId,
     holds: Expr,
     env: Env,
+}
+
+/// A sum over the items of a list, as a function of the place that it goes up to.
+struct Total {
+    key: String,
+    name: String,
+    list: String,
+    place: VarId,
+    term: Expr,
+    env: Env,
+}
+
+/// What is added up on one side of a comparison.
+enum Side {
+    /// This number for each item.
+    Each(i128),
+    Sum(Rc<Total>),
+}
+
+/// Two sums. `above` is a condition: there is an item with more on the left.
+struct Compared {
+    list: String,
+    a: Side,
+    b: Side,
+    above: String,
+}
+
+/// Sums of one list that a new one is compared with.
+const MOST_COMPARED: usize = 6;
+
+/// Between which numbers variables and items are, going by simple conditions in
+/// `requires`. Only used to guess what may be true for sums.
+#[derive(Default)]
+struct Ranges(HashMap<String, (i128, i128)>);
+
+impl Ranges {
+    fn new(f: &Func, env: &Env) -> Ranges {
+        let mut out = Ranges::default();
+        // Twice, so that conditions can use what comes after them.
+        for _ in 0..2 {
+            f.requires.iter().for_each(|r| out.learn(r, env));
+        }
+        out
+    }
+
+    fn learn(&mut self, e: &Expr, env: &Env) {
+        match &e.kind {
+            Kind::And(a, b) => {
+                self.learn(a, env);
+                self.learn(b, env);
+            }
+            Kind::Every(_, _, _, p) => self.learn(p, env),
+            Kind::Cmp(op, a, b) if a.ty == Ty::Int => {
+                self.limit(a, *op, self.of(b, env), env);
+                self.limit(b, op.flip(), self.of(a, env), env);
+            }
+            _ => {}
+        }
+    }
+
+    fn limit(&mut self, e: &Expr, op: Cmp, by: (i128, i128), env: &Env) {
+        if let (Kind::Abs(a), Cmp::Le | Cmp::Lt | Cmp::Eq) = (&e.kind, op) {
+            self.limit(a, Cmp::Le, by, env);
+            self.limit(a, Cmp::Ge, (-by.1, -by.0), env);
+        }
+        let (Kind::Var(v) | Kind::At(v, _)) = e.kind else { return };
+        let (mut low, mut high) = self.of(e, env);
+        match op {
+            Cmp::Eq => (low, high) = (low.max(by.0), high.min(by.1)),
+            Cmp::Ne => {}
+            Cmp::Lt => high = high.min(by.1 - 1),
+            Cmp::Le => high = high.min(by.1),
+            Cmp::Gt => low = low.max(by.0 + 1),
+            Cmp::Ge => low = low.max(by.0),
+        }
+        self.0.insert(env[v].clone(), (low, high));
+    }
+
+    fn of(&self, e: &Expr, env: &Env) -> (i128, i128) {
+        const ALL: i128 = MAX_SAFE as i128;
+        const HUGE: i128 = 1 << 100;
+        let of = |e: &Expr| self.of(e, env);
+        let ends = |v: [i128; 4]| (v.into_iter().min().unwrap_or(0), v.into_iter().max().unwrap_or(0));
+        let join = |a: (i128, i128), b: (i128, i128)| (a.0.min(b.0), a.1.max(b.1));
+        let (low, high) = match &e.kind {
+            Kind::Int(n) => (*n as i128, *n as i128),
+            Kind::Var(v) | Kind::At(v, _) => self.0.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
+            Kind::Neg(a) => (-of(a).1, -of(a).0),
+            Kind::Abs(a) => {
+                let (l, h) = of(a);
+                (if l <= 0 && h >= 0 { 0 } else { l.abs().min(h.abs()) }, l.abs().max(h.abs()))
+            }
+            Kind::Arith(op, a, b) => {
+                let (a, b) = (of(a), of(b));
+                match op {
+                    Arith::Add => (a.0 + b.0, a.1 + b.1),
+                    Arith::Sub => (a.0 - b.1, a.1 - b.0),
+                    Arith::Mul => {
+                        let by = |x: i128, y: i128| x.saturating_mul(y);
+                        ends([by(a.0, b.0), by(a.0, b.1), by(a.1, b.0), by(a.1, b.1)])
+                    }
+                }
+            }
+            Kind::Div(op, a, b) => match (op, of(a), of(b)) {
+                (Div::Rem, (l, h), (d, most)) if d > 0 => {
+                    (if l < 0 { 1 - most } else { 0 }, if h > 0 { most - 1 } else { 0 })
+                }
+                (Div::Rem, ..) => (-ALL, ALL),
+                (_, (l, h), (d, e)) if d > 0 && d == e => (l.div_euclid(d), h.div_euclid(d) + (h % d != 0) as i128),
+                (_, (l, h), (d, _)) if d > 0 => (l.min(0), h.max(0)),
+                _ => (-ALL, ALL),
+            },
+            Kind::Ite(_, a, b) => join(of(a), of(b)),
+            Kind::Pick(_, rows, last) => rows.iter().fold(of(last), |r, (_, v)| join(r, of(v))),
+            Kind::Min(v) => {
+                let all: Vec<_> = v.iter().map(of).collect();
+                (all.iter().map(|r| r.0).min().unwrap_or(0), all.iter().map(|r| r.1).min().unwrap_or(0))
+            }
+            Kind::Max(v) => {
+                let all: Vec<_> = v.iter().map(of).collect();
+                (all.iter().map(|r| r.0).max().unwrap_or(0), all.iter().map(|r| r.1).max().unwrap_or(0))
+            }
+            _ => (-ALL, ALL),
+        };
+        (low.clamp(-HUGE, HUGE), high.clamp(-HUGE, HUGE))
+    }
+}
+
+/// Between which numbers something about an item seems to be.
+pub fn range(f: &Func, e: &Expr) -> (i128, i128) {
+    let env: Env = (0..f.vars.len()).map(|v| v.to_string()).collect();
+    Ranges::new(f, &env).of(e, &env)
 }
 
 pub fn generate(prog: &Program, index: usize) -> Vcs {
@@ -115,6 +259,9 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         state: vec![],
         loops: vec![],
         lists: Lists::default(),
+        about_item: false,
+        ranges: Ranges::default(),
+        columns: HashMap::new(),
     };
     let mut env = vec!["unbound".to_string(); func.vars.len()];
     let mut params = vec![];
@@ -122,11 +269,13 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         env[p] = g.fresh(func.vars[p].ty);
         params.push(env[p].clone());
     }
+    g.ranges = Ranges::new(func, &env);
     for l in &func.lists {
         let length = env[l.length].clone();
+        g.columns.extend(l.columns.iter().map(|&c| (env[c].clone(), length.clone())));
         writeln!(g.text, "(assert (and (<= 0 {length}) (<= {length} {MAX_LENGTH})))").unwrap();
         // Without any place, nothing would be known about a list that has items.
-        g.add_place(&length, "0");
+        g.add_example(&length, "0");
     }
     for r in &func.requires {
         let t = g.eval(r, &env, "true", Mode::Spec);
@@ -203,94 +352,223 @@ impl Gen<'_> {
         }
     }
 
-    /// The answer to a question about a whole list.
+    /// A place in the list that could be any.
+    fn anywhere(&mut self, list: &str) -> String {
+        let w = self.declare(Ty::Int);
+        self.add_example(list, &w);
+        w
+    }
+
+    /// The answer to a question about the items of a list before a place.
     fn quantified(&mut self, e: &Expr, env: &Env, pc: &str, mode: Mode) -> String {
-        let (Kind::Every(length, place, holds) | Kind::Count(length, place, holds)) = &e.kind else {
+        let (Kind::Every(list, upto, place, holds) | Kind::Count(list, upto, place, holds)) = &e.kind else {
             unreachable!("only for lists")
         };
         let every = matches!(e.kind, Kind::Every(..));
-        let length = self.eval(length, env, pc, mode);
+        let list = env[*list].clone();
+        let upto = self.eval(upto, env, pc, mode);
         if mode != Mode::Trusted {
             // It has to be computed without a failure for any item.
-            let w = self.declare(Ty::Int);
-            self.add_place(&length, &w);
-            let inside = self.define(Ty::Bool, below(&w, &length));
+            let w = self.anywhere(&list);
+            let inside = self.define(Ty::Bool, below(&w, &upto));
             let pc = self.and(pc, &inside);
             let mut env = env.clone();
             env[*place] = w;
+            let outside = std::mem::replace(&mut self.about_item, true);
             self.eval(holds, &env, &pc, mode);
+            self.about_item = outside;
         }
         // What is found for a few places need not be true for a real list.
         self.abstracted = true;
-        let key = format!("{every} {length} {}", asked(holds, env, *place));
+        let key = format!("{every} {list} {upto} {}", asked(holds, env, *place));
         if let Some(name) = self.lists.known.get(&key) {
             return name.clone();
         }
-        let name = self.declare(if every { Ty::Bool } else { Ty::Int });
+        let name = if every {
+            self.declare(Ty::Bool)
+        } else {
+            let one = |n| Box::new(Expr { kind: Kind::Int(n), ty: Ty::Int, span: holds.span });
+            let term = Expr { kind: Kind::Ite(holds.clone(), one(1), one(0)), ty: Ty::Int, span: holds.span };
+            self.sum(&list, &upto, *place, &term, env)
+        };
         self.lists.known.insert(key, name.clone());
         let q = Rc::new(Quantified {
             every,
             name: name.clone(),
-            length: length.clone(),
+            list: list.clone(),
+            upto: upto.clone(),
             place: *place,
             holds: (**holds).clone(),
             env: env.clone(),
         });
+        self.lists.all.push(q.clone());
         for p in self.lists.places.clone() {
-            if p.0 == length {
+            if p.0 == list {
                 self.tell(&q, &p.1);
             }
         }
-        self.lists.all.push(q.clone());
-        if !every {
-            writeln!(self.text, "(assert (and (<= 0 {name}) (<= {name} {length})))").unwrap();
-        }
         // If it is not so for all of them, there is one that shows it.
         let example = |g: &mut Self, when: String, holds: bool| {
-            let w = g.declare(Ty::Int);
-            g.add_place(&length, &w);
+            let w = g.anywhere(&list);
             let there = g.holds_at(&q, &w);
             let there = if holds { there } else { format!("(not {there})") };
-            writeln!(g.text, "(assert (=> {when} (and {} {there})))", below(&w, &length)).unwrap();
+            writeln!(g.text, "(assert (=> {when} (and {} {there})))", below(&w, &upto)).unwrap();
         };
         if every {
             example(self, format!("(not {name})"), false);
         } else {
-            example(self, format!("(< 0 {name})"), true);
-            example(self, format!("(< {name} {length})"), false);
+            writeln!(self.text, "(assert (=> (<= 0 {upto}) (and (<= 0 {name}) (<= {name} {upto}))))").unwrap();
+            example(self, format!("(and (<= 0 {upto}) (< 0 {name}))"), true);
+            example(self, format!("(and (<= 0 {upto}) (< {name} {upto}))"), false);
         }
         name
     }
 
     fn holds_at(&mut self, q: &Quantified, place: &str) -> String {
-        let mut env = q.env.clone();
-        env[q.place] = place.to_string();
-        self.eval(&q.holds, &env, "true", Mode::Trusted)
+        self.item(&q.holds, &q.env, q.place, place)
+    }
+
+    /// The value of something about an item, for the item at this place.
+    fn item(&mut self, e: &Expr, env: &Env, var: VarId, place: &str) -> String {
+        let mut env = env.clone();
+        env[var] = place.to_string();
+        let outside = std::mem::replace(&mut self.about_item, true);
+        let t = self.eval(e, &env, "true", Mode::Trusted);
+        self.about_item = outside;
+        t
     }
 
     /// Whatever is known about a list is told for this place too.
-    fn add_place(&mut self, length: &str, place: &str) {
-        let new = (length.to_string(), place.to_string());
+    fn add_example(&mut self, list: &str, place: &str) {
+        let new = (list.to_string(), place.to_string());
         if self.lists.places.contains(&new) {
             return;
         }
         self.lists.places.push(new);
         for q in self.lists.all.clone() {
-            if q.length == length {
+            if q.list == list {
                 self.tell(&q, place);
             }
         }
     }
 
+    /// The same, and what sums get there.
+    fn add_place(&mut self, list: &str, place: &str) {
+        self.add_example(list, place);
+        let new = (list.to_string(), place.to_string());
+        if self.lists.steps.contains(&new) {
+            return;
+        }
+        self.lists.steps.push(new);
+        for s in self.lists.sums.clone() {
+            if s.list == list {
+                self.next_sum(&s, place);
+            }
+        }
+        self.add_end(list, place);
+        self.add_end(list, &format!("(+ {place} 1)"));
+    }
+
     fn tell(&mut self, q: &Quantified, place: &str) {
-        let (holds, inside) = (self.holds_at(q, place), below(place, &q.length));
-        let (name, length) = (&q.name, &q.length);
+        let (holds, inside) = (self.holds_at(q, place), below(place, &q.upto));
+        let (name, upto) = (&q.name, &q.upto);
         if q.every {
             writeln!(self.text, "(assert (=> (and {name} {inside}) {holds}))").unwrap();
         } else {
             writeln!(self.text, "(assert (=> (and (= {name} 0) {inside}) (not {holds})))").unwrap();
-            writeln!(self.text, "(assert (=> (and (= {name} {length}) {inside}) {holds}))").unwrap();
+            writeln!(self.text, "(assert (=> (and (= {name} {upto}) {inside}) {holds}))").unwrap();
         }
+    }
+
+    /// The sum of `term` over the items of a list before `upto`.
+    fn sum(&mut self, list: &str, upto: &str, place: VarId, term: &Expr, env: &Env) -> String {
+        self.abstracted = true;
+        // The next item comes from here, even if nothing about it is read.
+        self.add_place(list, upto);
+        let key = format!("{list} {}", asked(term, env, place));
+        let known = self.lists.sums.iter().find(|s| s.key == key).map(|s| s.name.clone());
+        let name = known.unwrap_or_else(|| self.new_sum(list, key, place, term, env));
+        self.define(Ty::Int, format!("({name} {upto})"))
+    }
+
+    fn new_sum(&mut self, list: &str, key: String, place: VarId, term: &Expr, env: &Env) -> String {
+        let name = format!("s{}", self.next);
+        self.next += 1;
+        writeln!(self.text, "(declare-fun {name} (Int) Int)\n(assert (= ({name} 0) 0))").unwrap();
+        let s = Rc::new(Total { key, name: name.clone(), list: list.into(), place, term: term.clone(), env: env.clone() });
+        let others: Vec<_> = self.lists.sums.iter().filter(|o| o.list == list).cloned().collect();
+        self.lists.sums.push(s.clone());
+        for p in self.lists.steps.clone() {
+            if p.0 == list {
+                self.next_sum(&s, &p.1);
+            }
+        }
+        // No item adds less than `low`, or there is one that does. The second is
+        // for Z3 to rule out, so a wrong guess for `low` does no harm.
+        let (low, high) = self.ranges.of(term, env);
+        self.compare(list, Side::Each(low), Side::Sum(s.clone()));
+        self.compare(list, Side::Sum(s.clone()), Side::Each(high));
+        for o in others.into_iter().take(MOST_COMPARED) {
+            self.compare(list, Side::Sum(o.clone()), Side::Sum(s.clone()));
+            self.compare(list, Side::Sum(s.clone()), Side::Sum(o));
+        }
+        name
+    }
+
+    fn next_sum(&mut self, s: &Total, place: &str) {
+        let t = self.item(&s.term, &s.env, s.place, place);
+        let n = &s.name;
+        writeln!(self.text, "(assert (=> (<= 0 {place}) (= ({n} (+ {place} 1)) (+ ({n} {place}) {t}))))").unwrap();
+    }
+
+    /// If `a` is not above `b` for any item, it is not for their sums either.
+    fn compare(&mut self, list: &str, a: Side, b: Side) {
+        let w = self.anywhere(list);
+        let (x, y) = (self.side(&a, &w), self.side(&b, &w));
+        let above = self.define(Ty::Bool, format!("(and {} (> {x} {y}))", below(&w, list)));
+        let c = Rc::new(Compared { list: list.into(), a, b, above });
+        self.lists.compared.push(c.clone());
+        for e in self.lists.ends.clone() {
+            if e.0 == list {
+                self.compared_at(&c, &e.1);
+            }
+        }
+    }
+
+    fn side(&mut self, s: &Side, place: &str) -> String {
+        match s {
+            Side::Each(n) => big(*n),
+            Side::Sum(s) => self.item(&s.term, &s.env, s.place, place),
+        }
+    }
+
+    /// Sums up to this place are of interest.
+    fn add_end(&mut self, list: &str, end: &str) {
+        let new = (list.to_string(), end.to_string());
+        if self.lists.ends.contains(&new) {
+            return;
+        }
+        self.lists.ends.push(new);
+        for c in self.lists.compared.clone() {
+            if c.list == list {
+                self.compared_at(&c, end);
+            }
+        }
+    }
+
+    fn compared_at(&mut self, c: &Compared, end: &str) {
+        let total = |s: &Side| match s {
+            Side::Each(n) => format!("(* {} {end})", big(*n)),
+            Side::Sum(s) => format!("({} {end})", s.name),
+        };
+        let (list, above) = (&c.list, &c.above);
+        writeln!(
+            self.text,
+            "(assert (=> (and (<= 0 {end}) (<= {end} {list})) (or {above} (<= {} {}))))",
+            total(&c.a),
+            total(&c.b)
+        )
+        .unwrap();
     }
 
     /// Names a term, so that later uses do not copy it.
@@ -418,7 +696,42 @@ impl Gen<'_> {
                 self.define(e.ty, term)
             }
             Kind::Every(..) | Kind::Count(..) => self.quantified(e, env, pc, mode),
+            Kind::Sum(s) => {
+                let list = env[s.list].clone();
+                let upto = self.eval(&s.upto, env, pc, mode);
+                let start = s.step.as_ref().map(|step| self.eval(&step.start, env, pc, mode));
+                if mode != Mode::Trusted {
+                    // Every step has to work, whatever the item is.
+                    let w = self.anywhere(&list);
+                    self.add_place(&list, &w);
+                    let inside = self.define(Ty::Bool, below(&w, &upto));
+                    let pc = self.and(pc, &inside);
+                    let mut inner = env.clone();
+                    inner[s.place] = w.clone();
+                    match (&s.step, &start) {
+                        (Some(step), Some(start)) => {
+                            let before = self.sum(&list, &w, s.place, &s.term, env);
+                            inner[step.sum] = self.define(Ty::Int, format!("(+ {start} {before})"));
+                            self.eval(&step.value, &inner, &pc, mode)
+                        }
+                        _ => self.eval(&s.term, &inner, &pc, mode),
+                    };
+                }
+                let sum = self.sum(&list, &upto, s.place, &s.term, env);
+                let Some(start) = start else { return sum };
+                let r = self.define(Ty::Int, format!("(+ {start} {sum})"));
+                if mode == Mode::Code {
+                    // It is the start, or what the last step gave.
+                    self.assume(pc, &safe(&r));
+                }
+                r
+            }
             Kind::At(column, place) => {
+                if !self.about_item
+                    && let Some(list) = self.columns.get(&env[*column]).cloned()
+                {
+                    self.add_place(&list, &env[*place]);
+                }
                 let name = self.define(e.ty, format!("({} {})", env[*column], env[*place]));
                 self.typed(&name, e.ty);
                 name
@@ -770,13 +1083,17 @@ fn asked(e: &Expr, env: &Env, place: VarId) -> String {
         Kind::Max(_) => "max".into(),
         Kind::Abs(_) => "abs".into(),
         Kind::IsInt(_) => "isint".into(),
-        Kind::Every(..) | Kind::Count(..) | Kind::Call(..) => unreachable!("refused for items"),
+        Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) | Kind::Call(..) => unreachable!("refused for items"),
     };
     let inside: Vec<_> = e.children().into_iter().map(|c| asked(c, env, place)).collect();
     format!("({what} {})", inside.join(" "))
 }
 
 fn int(n: i64) -> String {
+    if n < 0 { format!("(- {})", n.unsigned_abs()) } else { n.to_string() }
+}
+
+fn big(n: i128) -> String {
     if n < 0 { format!("(- {})", n.unsigned_abs()) } else { n.to_string() }
 }
 

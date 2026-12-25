@@ -95,6 +95,11 @@ fn print_report(src: &str, prog: &Program, index: usize, r: &Report, strict: boo
     for d in &r.dead {
         println!("    warning {}  no input can reach this branch", at(src, *d));
     }
+    if r.ok() {
+        for (span, text) in explain::found(f) {
+            println!("    found {}  {text}", at(src, span));
+        }
+    }
     let (weak, draft) = if strict { ("error", "error  draft") } else { ("warning", "draft") };
     let drafts = f.ensures.iter().filter(|e| e.draft).count();
     if drafts > 0 {

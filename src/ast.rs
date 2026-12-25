@@ -174,11 +174,13 @@ pub enum Kind {
     Max(Vec<Expr>),
     /// The value in a column at the place that the second variable has.
     At(VarId, VarId),
-    /// Whether something holds for every place below the first expression. The
-    /// variable is the place, and only used by [`Kind::At`].
-    Every(Box<Expr>, VarId, Box<Expr>),
-    /// For how many of those places it holds.
-    Count(Box<Expr>, VarId, Box<Expr>),
+    /// Whether something holds for every item of a list, which is known by the
+    /// variable for its length, that comes before a place. The second variable is
+    /// the place of the item, and only used by [`Kind::At`].
+    Every(VarId, Box<Expr>, VarId, Box<Expr>),
+    /// For how many of those items it holds.
+    Count(VarId, Box<Expr>, VarId, Box<Expr>),
+    Sum(Box<Sum>),
     Abs(Box<Expr>),
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
@@ -186,6 +188,25 @@ pub enum Kind {
     /// Call to another contracted function, by index into [`Program::funcs`], and
     /// which of its [`Func::results`] is used.
     Call(usize, Vec<Expr>, usize),
+}
+
+/// The sum of something over the items of a list before a place.
+#[derive(Clone, Debug)]
+pub struct Sum {
+    pub list: VarId,
+    pub upto: Expr,
+    pub place: VarId,
+    pub term: Expr,
+    /// How the code computes it.
+    pub step: Option<Step>,
+}
+
+/// `(sum, item) => value` and the value it starts with.
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub sum: VarId,
+    pub start: Expr,
+    pub value: Expr,
 }
 
 #[derive(Clone, Debug)]
@@ -279,6 +300,8 @@ pub struct Func {
     pub objects: Vec<String>,
     /// The lists among the parameters.
     pub lists: Vec<List>,
+    /// Invariants that nobody wrote.
+    pub found: Vec<crate::found::Found>,
     /// The value that is returned, without a name, or every field of the object
     /// that is, called `field` or `field.inner`.
     pub results: Vec<(String, Ty)>,
@@ -341,7 +364,11 @@ impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         match &self.kind {
             Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => vec![],
-            Kind::Every(n, _, p) | Kind::Count(n, _, p) => vec![n, p],
+            Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) => vec![n, p],
+            Kind::Sum(s) => match &s.step {
+                Some(step) => vec![&s.upto, &step.start, &step.value],
+                None => vec![&s.upto, &s.term],
+            },
             Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Div(_, a, b)

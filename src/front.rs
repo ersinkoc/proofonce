@@ -1,7 +1,8 @@
 //! TypeScript source to the verified subset. This is an allowlist: any syntax
 //! not handled here is an error inside a contracted function.
 
-use crate::ast::*;
+use crate::ast::{self, *};
+use crate::found::{self, Found};
 use crate::fractions::{CONSTANTS, Facts, Traces};
 use crate::table::{self, Node, Step, Table, Uses};
 use crate::types::{self, Files, Module, Texts, Type, Types};
@@ -884,6 +885,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             skipped: &skipped,
             vars: vec![],
             lists: vec![],
+            found: vec![],
             mutable: vec![],
             scopes: vec![Scope::new()],
             in_contract: false,
@@ -1500,6 +1502,7 @@ struct Lower<'c> {
     skipped: &'c [String],
     vars: Vec<Var>,
     lists: Vec<List>,
+    found: Vec<Found>,
     mutable: Vec<bool>,
     scopes: Vec<Scope>,
     in_contract: bool,
@@ -1567,6 +1570,7 @@ impl Lower<'_> {
                 .filter(|(_, b)| matches!(b, Some(Bound::Object(_))))
                 .map(|(name, _)| name.clone())
                 .collect(),
+            found: self.found,
             lists: self.lists.into_iter().filter(|l| params.contains(&l.length)).collect(),
             vars: self.vars,
             params,
@@ -1717,44 +1721,88 @@ impl Lower<'_> {
 
     /// `(x => ...)` in `list.every(x => ...)`: the variable for the place, and
     /// the condition.
-    fn about_items(&mut self, list: &Bound, c: &js::CallExpression) -> Res<(Box<Expr>, VarId, Box<Expr>)> {
-        const FORM: &str = "only the form `list.every(item => condition)` is supported here";
+    fn about_items(&mut self, list: &Bound, c: &js::CallExpression) -> Res<(VarId, Box<Expr>, VarId, Box<Expr>)> {
+        let [f] = c.arguments.as_slice() else { return err(c.span, ITEMS) };
+        let (length, _, place, holds) = self.callback(list, c, argument(f)?, false)?;
+        let end = Span::new(c.span.end, c.span.end);
+        Ok((length, Box::new(Expr { kind: Kind::Var(length), ty: Ty::Int, span: end }), place, Box::new(holds)))
+    }
+
+    /// `list.reduce((sum, item) => sum + item.price, 0)`
+    fn reduce(&mut self, list: &Bound, c: &js::CallExpression) -> Res<Expr> {
+        let [f, start] = c.arguments.as_slice() else { return err(c.span, SUMS) };
+        let start = self.typed(argument(start)?, Ty::Int)?;
+        let (length, sum, place, value) = self.callback(list, c, argument(f)?, true)?;
+        let sum = sum.expect("asked for");
+        let Some(term) = found::added(&value, sum) else { return err(value.span, SUMS) };
+        let end = Span::new(c.span.end, c.span.end);
+        let upto = Expr { kind: Kind::Var(length), ty: Ty::Int, span: end };
+        let step = Some(ast::Step { sum, start, value });
+        let term = found::placed(&term, end);
+        let kind = Kind::Sum(Box::new(Sum { list: length, upto, place, term, step }));
+        Ok(Expr { kind, ty: Ty::Int, span: c.span })
+    }
+
+    /// The function that is given to a method of a list: the length of the list,
+    /// the variable for the sum, that for the place, and the value.
+    fn callback(
+        &mut self,
+        list: &Bound,
+        c: &js::CallExpression,
+        f: &js::Expression,
+        sum: bool,
+    ) -> Res<(VarId, Option<VarId>, VarId, Expr)> {
+        let form = if sum { SUMS } else { ITEMS };
         let Bound::List(length, item) = list else { unreachable!("asked before") };
         if self.for_item {
             return err(c.span, "looking through a list for each item of a list is not supported yet");
         }
         let optional = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
-        let [f] = c.arguments.as_slice() else { return err(c.span, FORM) };
-        let js::Expression::ArrowFunctionExpression(f) = argument(f)?.without_parentheses() else {
-            return err(f.span(), FORM);
+        let js::Expression::ArrowFunctionExpression(f) = f.without_parentheses() else {
+            return err(f.span(), form);
         };
-        let ([p], [js::Statement::ExpressionStatement(body)]) =
-            (f.params.items.as_slice(), f.body.statements.as_slice())
-        else {
-            return err(f.span, FORM);
+        let (sum, p) = match (sum, f.params.items.as_slice()) {
+            (false, [p]) => (None, p),
+            (true, [s, p]) => match &s.pattern {
+                js::BindingPattern::BindingIdentifier(id) if s.initializer.is_none() => (Some(&**id), p),
+                _ => return err(s.span, form),
+            },
+            _ => return err(f.span, form),
+        };
+        let [js::Statement::ExpressionStatement(body)] = f.body.statements.as_slice() else {
+            return err(f.span, form);
         };
         let plain = !c.optional && !optional && !f.r#async && f.type_parameters.is_none() && c.type_arguments.is_none();
         if !plain || !f.expression || f.params.rest.is_some() || p.initializer.is_some() {
-            return err(f.span, FORM);
+            return err(f.span, form);
         }
         let place = self.variable(" place".into(), Ty::Int, false);
         let item = at(item, place);
         let names = match &p.pattern {
             js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
             js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
-            _ => return err(p.span, FORM),
+            _ => return err(p.span, form),
         };
         self.scopes.push(Scope::new());
         for (id, bound) in names {
             self.can_bind(id.name.as_str(), id.span)?;
             self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
         }
+        let sum = match sum {
+            Some(id) => {
+                self.can_bind(id.name.as_str(), id.span)?;
+                // The name has a space, because it only means something in here.
+                let v = self.variable(format!(" {}", id.name), Ty::Int, false);
+                self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(Bound::Var(v)));
+                Some(v)
+            }
+            None => None,
+        };
         self.for_item = true;
-        let holds = self.boxed(&body.expression, Ty::Bool)?;
+        let value = self.typed(&body.expression, if sum.is_some() { Ty::Int } else { Ty::Bool })?;
         self.for_item = false;
         self.scopes.pop();
-        let end = Span::new(c.span.end, c.span.end);
-        Ok((Box::new(Expr { kind: Kind::Var(*length), ty: Ty::Int, span: end }), place, holds))
+        Ok((*length, sum, place, value))
     }
 
     /// The value of an object, field by field, or of anything else. A call that
@@ -2110,10 +2158,10 @@ impl Lower<'_> {
                 (None, false) => return err(c.span, "`continue` is only possible in a loop"),
                 _ => return err(c.span, LABEL),
             },
+            js::Statement::ForOfStatement(f) => out.push(self.for_of(f)?),
             js::Statement::DoWhileStatement(_)
-            | js::Statement::ForInStatement(_)
-            | js::Statement::ForOfStatement(_) => {
-                return err(s.span(), "only `while` and `for (...; ...; ...)` loops are supported so far");
+            | js::Statement::ForInStatement(_) => {
+                return err(s.span(), "only `while`, `for (...; ...; ...)` and `for (... of list)` loops are supported so far");
             }
             _ => return err(s.span(), "this statement is outside the verified subset"),
         }
@@ -2273,6 +2321,67 @@ impl Lower<'_> {
             decreases,
             body,
             update,
+            annotations_end,
+            span: f.span,
+        })));
+        Ok(Stmt::Block(out))
+    }
+
+    /// Becomes a `while` loop over the places of the list. A list never changes
+    /// here, so the loop ends.
+    fn for_of(&mut self, f: &js::ForOfStatement) -> Res<Stmt> {
+        let head = Span::new(f.span.start, f.body.span().start);
+        let Some(Bound::List(list, item)) = self.place(&f.right)? else {
+            return err(f.right.span(), "only a list that is a parameter, or a field of one, can be used here");
+        };
+        let js::ForStatementLeft::VariableDeclaration(v) = &f.left else {
+            return err(f.left.span(), "declare the variable with `const` here");
+        };
+        let [d] = v.declarations.as_slice() else { return err(v.span, "one variable is needed here") };
+        if f.r#await || v.kind == js::VariableDeclarationKind::Var || d.type_annotation.is_some() {
+            return err(head, "only the form `for (const item of list) { ... }` is supported");
+        }
+        let at_head = Span::new(head.end, head.end);
+        let outside = self.vars.len();
+        let index = self.variable(" place in the list".into(), Ty::Int, false);
+        let item = at(&item, index);
+        self.hoist([&**v])?;
+        let names = match &d.id {
+            js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
+            js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
+            _ => return err(d.span, "taking arrays apart is not supported"),
+        };
+        for (id, bound) in names {
+            self.can_bind(id.name.as_str(), id.span)?;
+            self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
+        }
+        let LoopBody { invariants: written, decreases, body, annotations_end } = self.loop_body(&f.body)?;
+        self.scopes.pop();
+        if let Some(d) = decreases {
+            return err(d.span, "this loop ends with the list; `decreases` is not needed");
+        }
+        let int = |kind| Expr { kind, ty: Ty::Int, span: at_head };
+        let boolean = |kind| Expr { kind, ty: Ty::Bool, span: at_head };
+        let (i, length) = (|| Box::new(int(Kind::Var(index))), || Box::new(int(Kind::Var(list))));
+        let number = |n| Box::new(int(Kind::Int(n)));
+        let around = found::Loop { vars: &mut self.vars, list, index, body: &body, outside, at: at_head };
+        let (before, found, said) = around.invariants();
+        self.mutable.resize(self.vars.len(), false);
+        self.found.extend(said);
+        let mut out = vec![Stmt::Set(index, *number(0))];
+        out.extend(before);
+        let mut invariants = vec![
+            boolean(Kind::Cmp(Cmp::Ge, i(), number(0))),
+            boolean(Kind::Cmp(Cmp::Le, i(), length())),
+        ];
+        invariants.extend(found);
+        invariants.extend(written);
+        out.push(Stmt::While(Box::new(While {
+            cond: boolean(Kind::Cmp(Cmp::Lt, i(), length())),
+            invariants,
+            decreases: int(Kind::Arith(Arith::Sub, length(), i())),
+            body,
+            update: vec![Stmt::Set(index, int(Kind::Arith(Arith::Add, i(), number(1))))],
             annotations_end,
             span: f.span,
         })));
@@ -2652,8 +2761,8 @@ impl Lower<'_> {
                 if m.optional {
                     return err(span, "this expression is outside the verified subset");
                 }
-                let (length, place, holds) = self.about_items(&list, c)?;
-                int(Kind::Count(length, place, holds))
+                let (length, upto, place, holds) = self.about_items(&list, c)?;
+                int(Kind::Count(length, upto, place, holds))
             }
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) => match (self.place(e)?, e) {
                 (Some(b @ Bound::At(..)), _) => match self.copy(&b, span) {
@@ -2928,17 +3037,18 @@ impl Lower<'_> {
             }
             if let Some((name, list)) = self.on_list(c)? {
                 let negated = match name {
+                    "reduce" => return self.reduce(&list, c),
                     "every" => false,
                     "some" => true,
                     _ => return err(c.span, LIST),
                 };
-                let (length, place, mut holds) = self.about_items(&list, c)?;
+                let (length, upto, place, mut holds) = self.about_items(&list, c)?;
                 let boolean = |kind| Expr { kind, ty: Ty::Bool, span: c.span };
                 if negated {
                     let end = Span::new(holds.span.end, holds.span.end);
                     holds = Box::new(Expr { kind: Kind::Not(holds), ty: Ty::Bool, span: end });
                 }
-                let every = Kind::Every(length, place, holds);
+                let every = Kind::Every(length, upto, place, holds);
                 return Ok(match negated {
                     false => boolean(every),
                     true => {
@@ -3091,6 +3201,8 @@ fn leaves(s: &js::Statement) -> bool {
     }
 }
 
+const ITEMS: &str = "only the form `list.every(item => condition)` is supported here";
+const SUMS: &str = "only sums such as `list.reduce((sum, item) => sum + item.price, 0)` are supported here";
 const LIST: &str = "a list can only be used with `every`, `some`, `filter(...).length` and `length` here, or passed on to a contracted function";
 const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.includes(x)`, `LIST.length` or `LIST[0]`";
 const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods";

@@ -641,9 +641,9 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
     let f = &prog.funcs[index];
     let seen: Vec<(Vec<Value>, Value)> = interp::samples(prog, index, 500)
         .into_iter()
-        .filter_map(|a| interp::run(prog, index, &a, QUICK).ok().map(|r| (a, r)))
+        .filter_map(|a| interp::run(prog, index, &a, QUICK).ok().map(|r| (a, r[0])))
         .collect();
-    if f.ret != Ty::Int || seen.is_empty() {
+    if f.plain_result() != Some(Ty::Int) || seen.is_empty() {
         return vec![];
     }
     let relevant = prog.relevant_params(index);
@@ -691,7 +691,7 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
             }
             let mut p = prog.clone();
             p.funcs[index].vars = about.vars.clone();
-            p.funcs[index].ensures = vec![Ensures { draft: true, result, pred: fact(op, x) }];
+            p.funcs[index].ensures = vec![Ensures { draft: true, result: vec![result], pred: fact(op, x) }];
             let proved = vc::generate(&p, index)
                 .obligations
                 .iter()
@@ -738,11 +738,11 @@ fn follows(
     f.params.push(result);
     f.requires.extend(kept.iter().map(|&(op, x)| fact(op, x)));
     let span = Span::default();
-    f.body = vec![Stmt::Return(Expr { kind: Kind::Var(result), ty: Ty::Int, span })];
+    f.body = vec![Stmt::Return(vec![Expr { kind: Kind::Var(result), ty: Ty::Int, span }], span)];
     // The fact is about the parameter, so the result needs a variable of its own.
     f.vars.push(Var { name: String::new(), ty: Ty::Int });
     let unused = f.vars.len() - 1;
-    f.ensures = vec![Ensures { draft: false, result: unused, pred: fact(new.0, new.1) }];
+    f.ensures = vec![Ensures { draft: false, result: vec![unused], pred: fact(new.0, new.1) }];
     let p = Program { funcs: vec![f], ..Program::default() };
     verify::holds(&p, 0, smt)
 }

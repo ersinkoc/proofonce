@@ -87,7 +87,7 @@ fn problem(c: &Checked, p: &Problem) -> Value {
         Verdict::Refuted(a) => json!({
             "type": "counterexample",
             "arguments": args(a),
-            "returned": explain::returned(c.prog, c.index, a).map(|v| value(explain::shown(c.prog, f.ret, v))),
+            "returned": explain::returned(c.prog, c.index, a).map(value),
         }),
         Verdict::Suspect { args: a, state, survived } => json!({
             "type": "not_ruled_out",
@@ -141,7 +141,7 @@ fn values(vars: Vec<(String, Shown)>) -> Value {
 fn value(x: Shown) -> Value {
     match x {
         Shown::Bool(x) => json!(x),
-        Shown::Text(x) => json!(x),
+        Shown::Text(x) | Shown::Source(x) => json!(x),
         Shown::Object(fields) => values(fields),
         // A string would look like a text.
         Shown::Int(x) => match i64::try_from(x) {

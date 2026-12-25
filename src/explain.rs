@@ -40,15 +40,19 @@ pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
 
 /// Bodies that would satisfy the contract as well, as source text.
 pub fn trivial(prog: &Program, f: &Func, r: &Report) -> Vec<String> {
-    r.trivial
-        .iter()
-        .map(|t| match t {
-            Trivial::Const(n) => format!("return {n}"),
-            Trivial::Bool(b) => format!("return {b}"),
-            Trivial::Text(i) => format!("return {}", quoted(&prog.texts[*i])),
-            Trivial::Param(p) => format!("return {}", f.vars[*p].name),
-        })
-        .collect()
+    let one = |t: &Trivial| match t {
+        Trivial::Const(n) => n.to_string(),
+        Trivial::Bool(b) => b.to_string(),
+        Trivial::Text(i) => quoted(&prog.texts[*i]),
+        Trivial::Param(p) => f.vars[*p].name.clone(),
+    };
+    let result = |all: &Vec<Trivial>| match f.plain_result() {
+        Some(_) => one(&all[0]),
+        None => written(&Shown::Object(gather(
+            f.results.iter().zip(all).map(|((name, _), t)| (name, Shown::Source(one(t)))),
+        ))),
+    };
+    r.trivial.iter().map(|all| format!("return {}", result(all))).collect()
 }
 
 /// Why the contract of a proved function says too little for `--strict`.
@@ -62,14 +66,21 @@ pub fn too_weak(f: &Func, r: &Report) -> Vec<&'static str> {
 }
 
 /// The value a function returns for a counterexample to its `ensures`.
-pub fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<interp::Value> {
+pub fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<Shown> {
     let ran = interp::run(prog, index, args, interp::PATIENT);
     if !matches!(ran, Err(interp::Stop::Fail(Fail::Ensures(_), _))) {
         return None;
     }
     let mut p = prog.clone();
     p.funcs[index].ensures.clear();
-    interp::run(&p, index, args, interp::PATIENT).ok()
+    let f = &prog.funcs[index];
+    let values = interp::run(&p, index, args, interp::PATIENT).ok()?;
+    Some(match f.plain_result() {
+        Some(ty) => shown(prog, ty, values[0]),
+        None => Shown::Object(gather(
+            f.results.iter().zip(values).map(|((name, ty), x)| (name, shown(prog, *ty, x))),
+        )),
+    })
 }
 
 /// A value as it is shown: fields are gathered into their object again.
@@ -77,7 +88,23 @@ pub enum Shown {
     Int(interp::Value),
     Bool(bool),
     Text(String),
+    /// An expression.
+    Source(String),
     Object(Vec<(String, Shown)>),
+}
+
+/// As it would be written in the source.
+pub fn written(x: &Shown) -> String {
+    match x {
+        Shown::Int(x) => x.to_string(),
+        Shown::Bool(x) => x.to_string(),
+        Shown::Text(x) => quoted(x),
+        Shown::Source(x) => x.clone(),
+        Shown::Object(fields) => {
+            let fields: Vec<_> = fields.iter().map(|(name, x)| format!("{name}: {}", written(x))).collect();
+            format!("{{ {} }}", fields.join(", "))
+        }
+    }
 }
 
 pub fn shown(prog: &Program, ty: Ty, v: interp::Value) -> Shown {
@@ -99,16 +126,20 @@ pub fn shown(prog: &Program, ty: Ty, v: interp::Value) -> Shown {
 pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(String, Shown)> {
     let f = &prog.funcs[index];
     let relevant = prog.relevant_params(index);
-    gather(prog, (0..args.len()).filter(|&i| relevant[i]).map(|i| (&f.shown[i], f.vars[f.params[i]].ty, args[i])))
+    gather(
+        (0..args.len())
+            .filter(|&i| relevant[i])
+            .map(|i| (&f.shown[i], shown(prog, f.vars[f.params[i]].ty, args[i]))),
+    )
 }
 
 pub fn state(prog: &Program, f: &Func, vars: &[(VarId, interp::Value)]) -> Vec<(String, Shown)> {
-    gather(prog, vars.iter().map(|&(v, x)| (&f.vars[v].name, f.vars[v].ty, x)))
+    gather(vars.iter().map(|&(v, x)| (&f.vars[v].name, shown(prog, f.vars[v].ty, x))))
 }
 
-fn gather<'a>(prog: &Program, vars: impl Iterator<Item = (&'a String, Ty, interp::Value)>) -> Vec<(String, Shown)> {
+fn gather<'a>(vars: impl Iterator<Item = (&'a String, Shown)>) -> Vec<(String, Shown)> {
     let mut out = vec![];
-    for (name, ty, x) in vars {
+    for (name, x) in vars {
         let mut at = &mut out;
         let mut path = name.split('.');
         let last = path.next_back().unwrap_or_default();
@@ -120,7 +151,7 @@ fn gather<'a>(prog: &Program, vars: impl Iterator<Item = (&'a String, Ty, interp
             let Shown::Object(fields) = &mut at[i].1 else { unreachable!("a value has no fields") };
             at = fields;
         }
-        at.push((last.to_string(), shown(prog, ty, x)));
+        at.push((last.to_string(), x));
     }
     out
 }

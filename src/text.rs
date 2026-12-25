@@ -1,12 +1,11 @@
 //! Output for people.
 
-use crate::explain::{self, Shown, position};
+use crate::explain::{self, Shown, position, written};
 use crate::{Applied, Checked};
 use proofonce::add::Added;
 use proofonce::ast::*;
 use proofonce::front::Diag;
 use proofonce::interp;
-use proofonce::needs::quoted;
 use proofonce::repair::{Edit, Repairs};
 use proofonce::types::shown as shown_path;
 use proofonce::verify::{Problem, Report, Verdict};
@@ -115,7 +114,7 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
     println!("    {}  {}", at(src, p.span), explain::problem(src, prog, index, p));
     show(src, p.span);
     let list = |vars: Vec<(String, Shown)>| {
-        vars.iter().map(|(name, x)| format!("{name} = {}", shown(x))).collect::<Vec<_>>().join(", ")
+        vars.iter().map(|(name, x)| format!("{name} = {}", written(x))).collect::<Vec<_>>().join(", ")
     };
     let call = |args: &[interp::Value]| {
         let args = list(explain::arguments(prog, index, args));
@@ -124,7 +123,7 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
     match &p.verdict {
         Verdict::Refuted(args) => {
             let result = explain::returned(prog, index, args)
-                .map(|v| format!("  ->  returns {}", shown(&explain::shown(prog, f.ret, v))))
+                .map(|v| format!("  ->  returns {}", written(&v)))
                 .unwrap_or_default();
             println!("      counterexample (executed): {}{result}", call(args));
         }
@@ -144,18 +143,6 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
         }
         Verdict::Unknown => println!("      undecided: found neither a proof nor a counterexample"),
         Verdict::Proved => {}
-    }
-}
-
-fn shown(x: &Shown) -> String {
-    match x {
-        Shown::Int(x) => x.to_string(),
-        Shown::Bool(x) => x.to_string(),
-        Shown::Text(x) => quoted(x),
-        Shown::Object(fields) => {
-            let fields: Vec<_> = fields.iter().map(|(name, x)| format!("{name}: {}", shown(x))).collect();
-            format!("{{ {} }}", fields.join(", "))
-        }
     }
 }
 

@@ -225,7 +225,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - Top-level `function` declarations and `const f = (...) => { ... }`
 - `int` and `boolean` parameters, results and locals
 - [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
-- Parameters that are [objects](#objects)
+- Parameters, results and locals that are [objects](#objects)
 - [Constants](#constants) of the same file
 - `break` and `continue`, without labels
 - `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `while`, `for (...; ...; ...)`, `return`, `throw`
@@ -234,7 +234,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - Default values of parameters that are constants, such as `size: int = 20`
 - Calls to other contracted functions in the same file
 
-Not yet: `for...of`, arrays, returning or changing objects, other uses of strings, fractions, recursion, and calls across files.
+Not yet: `for...of`, arrays, changing objects, other uses of strings, fractions, recursion, and calls across files.
 
 ### Constants
 
@@ -293,9 +293,29 @@ export function lineTotal(line: Line): int {
 
 - The type is an `interface` or `type`, written in place, in the same file, or in another file of the project: `import type { Line } from "./types"`. Re-exports are followed. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
 - A field of another type, such as a list, can be there but not be used. The same goes for optional fields.
-- A parameter, or an object in one, can be passed on to a contracted function. Fields are matched by name.
+- An object can be passed on to a contracted function. Fields are matched by name.
+- Fields cannot be changed. The same object may have another name, and writing to one would change the other. Make a new one instead: `{ ...line, count: 0 }`.
+
+A function can also return an object, and its contract can say how the fields belong together:
+
+```ts
+interface Split { net: int; tax: int }
+
+export function split(gross: int, percent: int): Split {
+  requires(gross >= 0 && gross <= 1_000_000);
+  requires(percent >= 0 && percent <= 100);
+  ensures(r => r.net + r.tax === gross);
+  ensures(({ net, tax }) => net >= 0 && tax >= 0);
+
+  const tax = Math.round((gross * percent) / 100);
+  return { net: gross - tax, tax };
+}
+```
+
+- Use the result with `const s = split(...)`, `const { net } = split(...)` or `split(...).net`.
+- Every field of the returned type needs a supported type. `add` writes `requires` for such functions, but no drafts yet.
+- `...` copies an object that has a name, and has to come before the fields that are written out.
 - Not yet: types from packages, path aliases such as `@/types`, default exports, and `import * as types`.
-- Fields cannot be changed. Two parameters may be the same object, so writing to one could change the other.
 
 ## What "proved" rests on
 

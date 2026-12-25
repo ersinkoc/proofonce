@@ -29,7 +29,7 @@ pub struct Fix {
     pub edit: Edit,
     /// Results on inputs the original already handled correctly: (same, all).
     pub kept: (usize, usize),
-    outputs: Vec<Option<Value>>,
+    outputs: Vec<Option<Vec<Value>>>,
 }
 
 #[derive(Debug, Default)]
@@ -198,6 +198,10 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
     let limits: Vec<&str> = std::iter::once("0").chain(ints.iter().copied()).collect();
     conditions_and_returns(&f.body, &mut |e, is_return| {
         let text = slice(src, e.span);
+        // Not in the source, such as the fields of an object that has a name.
+        if text.is_empty() {
+            return;
+        }
         if !is_return {
             tiers[1].push(Edit { span: e.span, text: format!("!({text})") });
         } else if e.ty == Ty::Int {
@@ -221,10 +225,10 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
         }
     });
 
-    let results: Vec<&str> = match f.ret {
-        Ty::Int => limits,
-        Ty::Bool => vec!["false", "true"],
-        Ty::Text(_) => vec![],
+    let results: Vec<&str> = match f.plain_result() {
+        Some(Ty::Int) => limits,
+        Some(Ty::Bool) => vec!["false", "true"],
+        Some(Ty::Text(_)) | None => vec![],
     };
     let at = Span::new(f.contract_end, f.contract_end);
     for p in &ints {
@@ -240,7 +244,7 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
 fn conditions_and_returns<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr, bool)) {
     for s in stmts {
         match s {
-            Stmt::Return(e) => f(e, true),
+            Stmt::Return(all, _) => all.iter().for_each(|e| f(e, true)),
             Stmt::If(c, t, e, _) => {
                 f(c, false);
                 conditions_and_returns(t, f);

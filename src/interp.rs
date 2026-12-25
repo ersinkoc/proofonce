@@ -40,12 +40,13 @@ struct Machine<'p> {
     fuel: Cell<u32>,
 }
 
-/// Runs `func` and checks its contract on the way in and out.
-pub fn run(prog: &Program, func: usize, args: &[Value], iterations: u32) -> Res<Value> {
+/// Runs `func` and checks its contract on the way in and out. Gives a value for
+/// each of [`Func::results`].
+pub fn run(prog: &Program, func: usize, args: &[Value], iterations: u32) -> Res<Vec<Value>> {
     enter(&Machine { prog, fuel: Cell::new(iterations) }, func, args)
 }
 
-fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Value> {
+fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Vec<Value>> {
     let f = &m.prog.funcs[func];
     let mut env = vec![0; f.vars.len()];
     for (&p, &a) in f.params.iter().zip(args) {
@@ -61,7 +62,9 @@ fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Value> {
         return Err(Stop::Fail(Fail::MissingReturn, end));
     };
     for (i, e) in f.ensures.iter().enumerate() {
-        env[e.result] = v;
+        for (&var, &v) in e.result.iter().zip(&v) {
+            env[var] = v;
+        }
         if eval(m, &e.pred, &env, Mode::Spec)? == 0 {
             return Err(Stop::Fail(Fail::Ensures(i), at));
         }
@@ -73,7 +76,7 @@ fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Value> {
 enum Flow {
     /// It goes on with what follows.
     Next,
-    Return(Value, Span),
+    Return(Vec<Value>, Span),
     Break,
     Continue,
 }
@@ -90,7 +93,16 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                 exec(m, if taken { t } else { e.as_deref().unwrap_or_default() }, env)?
             }
             Stmt::Block(b) => exec(m, b, env)?,
-            Stmt::Return(e) => Flow::Return(eval(m, e, env, Mode::Code)?, e.span),
+            Stmt::Call(all, e) => {
+                for (&v, x) in all.iter().zip(call(m, e, env, Mode::Code)?) {
+                    env[v] = x;
+                }
+                Flow::Next
+            }
+            Stmt::Return(all, span) => {
+                let values = all.iter().map(|e| eval(m, e, env, Mode::Code)).collect::<Res<_>>()?;
+                Flow::Return(values, *span)
+            }
             Stmt::Throw(span) => return Err(Stop::Fail(Fail::Throw, *span)),
             Stmt::Assert(e) => {
                 if eval(m, e, env, Mode::Spec)? == 0 {
@@ -227,14 +239,17 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             let max = MAX_SAFE as Value;
             vals.iter().all(|v| (-max..=max).contains(v)) as Value
         }
-        Kind::Call(i, args) => {
-            let args = args.iter().map(ev).collect::<Res<Vec<_>>>()?;
-            match first_broken_requires(m, *i, &args)? {
-                Some(n) => return Err(Stop::Fail(Fail::CallRequires(*i, n), e.span)),
-                None => enter(m, *i, &args)?,
-            }
-        }
+        Kind::Call(_, _, n) => call(m, e, env, mode)?[*n],
     })
+}
+
+fn call(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Vec<Value>> {
+    let Kind::Call(i, args, _) = &e.kind else { unreachable!("only for calls") };
+    let args = args.iter().map(|a| eval(m, a, env, mode)).collect::<Res<Vec<_>>>()?;
+    match first_broken_requires(m, *i, &args)? {
+        Some(n) => Err(Stop::Fail(Fail::CallRequires(*i, n), e.span)),
+        None => enter(m, *i, &args),
+    }
 }
 
 fn first_broken_requires(m: &Machine, func: usize, args: &[Value]) -> Res<Option<usize>> {

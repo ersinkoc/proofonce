@@ -38,7 +38,8 @@ pub struct Report {
     /// `Some(false)`: no input satisfies `requires`; `None`: undecided.
     pub feasible: Option<bool>,
     pub dead: Vec<Span>,
-    pub trivial: Vec<Trivial>,
+    /// Results that would do as well, by field.
+    pub trivial: Vec<Vec<Trivial>>,
 }
 
 impl Report {
@@ -141,7 +142,7 @@ fn lint(prog: &Program, index: usize, vcs: &vc::Vcs, smt: &mut Smt, report: &mut
     let samples = interp::samples(prog, index, 200);
     for (what, query) in &vcs.trivial {
         let differs = samples.iter().any(|args| {
-            let trivial = match what {
+            let value = |t: &Trivial| match t {
                 Trivial::Const(n) => *n as Value,
                 Trivial::Bool(b) => *b as Value,
                 Trivial::Text(i) => *i as Value,
@@ -149,10 +150,15 @@ fn lint(prog: &Program, index: usize, vcs: &vc::Vcs, smt: &mut Smt, report: &mut
                     args[f.params.iter().position(|q| q == p).expect("a parameter")]
                 }
             };
+            let trivial: Vec<Value> = what.iter().map(value).collect();
             matches!(interp::run(prog, index, args, interp::QUICK), Ok(v) if v != trivial)
         });
         if differs && smt.check(query, QUICK) == Answer::Unsat {
-            report.trivial.push(*what);
+            report.trivial.push(what.clone());
+            // One example is enough for an object, which has a lot of them.
+            if what.len() > 1 {
+                break;
+            }
         }
     }
 }

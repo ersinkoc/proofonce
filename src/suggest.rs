@@ -173,6 +173,13 @@ fn each_loop(
                     visible.push(*v);
                 }
             }
+            Stmt::Call(all, _) => {
+                for v in all {
+                    if !visible.contains(v) {
+                        visible.push(*v);
+                    }
+                }
+            }
             Stmt::If(_, then, other, _) => {
                 each_loop(then, visible, f);
                 each_loop(other.as_deref_mut().unwrap_or_default(), visible, f);
@@ -182,7 +189,7 @@ fn each_loop(
                 f(w, visible);
                 each_loop(&mut w.body, visible, f);
             }
-            Stmt::Return(_) | Stmt::Throw(_) | Stmt::Assert(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Return(..) | Stmt::Throw(_) | Stmt::Assert(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     visible.truncate(outside);

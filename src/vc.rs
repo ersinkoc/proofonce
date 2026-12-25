@@ -28,9 +28,9 @@ pub struct Vcs {
     pub feasible: String,
     /// Branches with a query that is unsatisfiable when the branch is dead.
     pub branches: Vec<(Span, String)>,
-    /// Trivial results with a query that is unsatisfiable when returning just
+    /// Trivial results, by field, with a query that is unsatisfiable when returning just
     /// that value would already satisfy the contract.
-    pub trivial: Vec<(Trivial, String)>,
+    pub trivial: Vec<(Vec<Trivial>, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,8 +105,11 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
     // must not leak into the facts, so the text is rolled back afterwards.
     g.abstracted = true;
     for e in &func.ensures {
-        env[e.result] = g.fresh(func.ret);
-        g.state = vec![(e.result, env[e.result].clone())];
+        g.state.clear();
+        for (&v, (_, ty)) in e.result.iter().zip(&func.results) {
+            env[v] = g.fresh(*ty);
+            g.state.push((v, env[v].clone()));
+        }
         g.eval(&e.pred, &env, "true", Mode::Spec);
     }
     g.abstracted = false;
@@ -283,15 +286,15 @@ impl Gen<'_> {
                     v.iter().map(|a| safe(&self.eval(a, env, pc, mode))).collect();
                 self.define(Ty::Bool, format!("(and true {})", all.join(" ")))
             }
-            Kind::Call(i, args) => {
-                let args: Vec<_> = args.iter().map(|a| self.eval(a, env, pc, mode)).collect();
-                self.call(*i, args, e.span, pc)
-            }
+            Kind::Call(_, _, n) => self.call(e, env, pc, mode).swap_remove(*n),
         }
     }
 
     /// The caller sees the callee's contract only, never its body.
-    fn call(&mut self, index: usize, args: Vec<String>, span: Span, pc: &str) -> String {
+    fn call(&mut self, e: &Expr, env: &Env, pc: &str, mode: Mode) -> Vec<String> {
+        let Kind::Call(index, args, _) = &e.kind else { unreachable!("only for calls") };
+        let (index, span) = (*index, e.span);
+        let args: Vec<_> = args.iter().map(|a| self.eval(a, env, pc, mode)).collect();
         let callee = &self.prog.funcs[index];
         let mut env = vec!["unbound".to_string(); callee.vars.len()];
         for (&p, a) in callee.params.iter().zip(args) {
@@ -302,13 +305,13 @@ impl Gen<'_> {
             self.oblige(Fail::CallRequires(index, n), span, pc, &t);
         }
         self.abstracted = true;
-        let result = self.fresh(callee.ret);
+        let results: Vec<_> = callee.results.iter().map(|r| self.fresh(r.1)).collect();
         for e in callee.ensures.iter().filter(|e| !e.draft) {
-            env[e.result] = result.clone();
+            store(&mut env, &e.result, &results);
             let t = self.eval(&e.pred, &env, pc, Mode::Trusted);
             self.assume(pc, &t);
         }
-        result
+        results
     }
 
     /// SMT-LIB `div`/`mod` round so that the remainder is never negative;
@@ -335,6 +338,10 @@ impl Gen<'_> {
         for s in stmts {
             match s {
                 Stmt::Set(v, e) => env[*v] = self.eval(e, &env, &pc, Mode::Code),
+                Stmt::Call(all, e) => {
+                    let results = self.call(e, &env, &pc, Mode::Code);
+                    store(&mut env, all, &results);
+                }
                 Stmt::Block(b) => (pc, env) = self.exec(b, pc, env)?,
                 Stmt::Assert(e) => {
                     let t = self.eval(e, &env, &pc, Mode::Spec);
@@ -353,13 +360,13 @@ impl Gen<'_> {
                     self.oblige(Fail::Throw, *span, &pc, "false");
                     return None;
                 }
-                Stmt::Return(e) => {
-                    let r = self.eval(e, &env, &pc, Mode::Code);
+                Stmt::Return(all, span) => {
+                    let r: Vec<_> = all.iter().map(|e| self.eval(e, &env, &pc, Mode::Code)).collect();
                     let func = self.func;
                     for (i, c) in func.ensures.iter().enumerate() {
-                        env[c.result] = r.clone();
+                        store(&mut env, &c.result, &r);
                         let t = self.eval(&c.pred, &env, &pc, Mode::Trusted);
-                        self.oblige(Fail::Ensures(i), e.span, &pc, &t);
+                        self.oblige(Fail::Ensures(i), *span, &pc, &t);
                     }
                     return None;
                 }
@@ -497,36 +504,56 @@ impl Gen<'_> {
         }
     }
 
-    fn trivial(&mut self, env: &Env) -> Vec<(Trivial, String)> {
+    fn trivial(&mut self, env: &Env) -> Vec<(Vec<Trivial>, String)> {
         let func = self.func;
         if func.ensures.iter().all(|e| e.draft) {
             return vec![];
         }
-        let mut options = match func.ret {
-            Ty::Int => vec![(Trivial::Const(0), "0".to_string())],
-            Ty::Bool => vec![
-                (Trivial::Bool(true), "true".to_string()),
-                (Trivial::Bool(false), "false".to_string()),
-            ],
-            ANY_TEXT => vec![],
-            ty => ty.members().into_iter().map(|i| (Trivial::Text(i), i.to_string())).collect(),
-        };
-        for &p in func.params.iter().filter(|p| !func.vars[**p].name.contains(' ')) {
-            if func.vars[p].ty.fits(func.ret) {
-                options.push((Trivial::Param(p), env[p].clone()));
+        let simple = |ty: Ty| {
+            let mut options = match ty {
+                Ty::Int => vec![(Trivial::Const(0), "0".to_string())],
+                Ty::Bool => vec![
+                    (Trivial::Bool(true), "true".to_string()),
+                    (Trivial::Bool(false), "false".to_string()),
+                ],
+                ANY_TEXT => vec![],
+                ty => ty.members().into_iter().map(|i| (Trivial::Text(i), i.to_string())).collect(),
+            };
+            for &p in func.params.iter().filter(|p| !func.vars[**p].name.contains(' ')) {
+                if func.vars[p].ty.fits(ty) {
+                    options.push((Trivial::Param(p), env[p].clone()));
+                }
             }
+            options
+        };
+        let fields: Vec<_> = func.results.iter().map(|r| simple(r.1)).collect();
+        // The first choice for every field, and then another one for a single field.
+        let Some(first) = fields.iter().map(|f| f.first().cloned()).collect::<Option<Vec<_>>>() else {
+            return vec![];
+        };
+        let mut options = vec![first.clone()];
+        for (n, field) in fields.iter().enumerate() {
+            for other in &field[1..] {
+                let mut all = first.clone();
+                all[n] = other.clone();
+                options.push(all);
+            }
+        }
+        if options[0].len() > 1 {
+            options.truncate(MAX_TRIVIAL);
         }
         let start = self.text.len();
         options
             .into_iter()
-            .map(|(what, term)| {
+            .map(|all| {
+                let (what, terms): (Vec<_>, Vec<_>) = all.into_iter().unzip();
                 let mut env = env.clone();
                 let all: Vec<_> = func
                     .ensures
                     .iter()
                     .filter(|c| !c.draft)
                     .map(|c| {
-                        env[c.result] = term.clone();
+                        store(&mut env, &c.result, &terms);
                         self.eval(&c.pred, &env, "true", Mode::Trusted)
                     })
                     .collect();
@@ -538,9 +565,19 @@ impl Gen<'_> {
     }
 }
 
+/// Trivial objects that are tried.
+const MAX_TRIVIAL: usize = 20;
+
+fn store(env: &mut Env, vars: &[VarId], values: &[String]) {
+    for (&v, x) in vars.iter().zip(values) {
+        env[v] = x.clone();
+    }
+}
+
 fn first_span(body: &[Stmt]) -> Option<Span> {
     match body.first()? {
-        Stmt::Set(_, e) | Stmt::Return(e) | Stmt::Assert(e) => Some(e.span),
+        Stmt::Set(_, e) | Stmt::Call(_, e) | Stmt::Assert(e) => Some(e.span),
+        Stmt::Return(_, s) => Some(*s),
         Stmt::If(_, _, _, s) => Some(*s),
         Stmt::Block(b) => first_span(b),
         Stmt::While(w) => Some(w.span),

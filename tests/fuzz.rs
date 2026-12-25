@@ -331,7 +331,7 @@ fn choices_agree_with_node() {
         p.funcs[i].ensures.clear();
         for args in interp::samples(&p, i, 60) {
             let result = match interp::run(&p, i, &args, 10) {
-                Ok(v) => v.to_string(),
+                Ok(v) => v[0].to_string(),
                 Err(Stop::Fail(Fail::MissingReturn, _)) => "undefined".into(),
                 _ => continue,
             };
@@ -453,7 +453,7 @@ fn added_contracts_hold_and_forbid_nothing_that_works_2() {
 
 /// The function's result with its postcondition ignored.
 fn value(p: &Program, i: usize, args: &[i128]) -> Option<i128> {
-    interp::run(p, i, args, 1000).ok()
+    interp::run(p, i, args, 1000).ok().map(|r| r[0])
 }
 
 #[test]
@@ -469,7 +469,7 @@ fn interpreter_agrees_with_node() {
     }
     let mut p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}"));
     for f in &mut p.funcs {
-        assert_eq!(f.ret, Ty::Int);
+        assert_eq!(f.plain_result(), Some(Ty::Int));
         f.ensures.clear();
         strip(&mut f.body);
     }
@@ -674,6 +674,103 @@ fn objects_behave_like_their_fields() {
     println!("{} calls agree", want.len());
 }
 
+/// A function that gives an object in one of many ways, and one that uses it.
+fn giving(r: &mut Rng, i: usize) -> String {
+    let (ab, abx) = (["a", "b"], ["a", "b", "x"]);
+    let part = |r: &mut Rng| int(r, &abx, 1);
+    let whole = |r: &mut Rng| match r.below(4) {
+        0 => format!("{{ p: {}, deep: {{ q: {}, up: {} }} }}", part(r), part(r), cond(r, &abx, 1)),
+        1 => format!("{{ ...s, p: {} }}", part(r)),
+        2 => format!("{{ ...s, deep: {{ up: {}, ...s.deep, q: x }} }}", if r.below(9) == 0 { "true" } else { "x > 1" }).replace("up: x > 1, ", ""),
+        _ => "s".to_string(),
+    };
+    let (one, two, three) = (whole(r), whole(r), whole(r));
+    let last = if r.below(2) == 0 { format!("return {two};") } else { format!("return {} ? {two} : {three};", cond(r, &abx, 1)) };
+    let ens = r.pick(&["r => r.p >= r.deep.q", "r => r.deep.up || r.p >= 0", "({ p, deep: { q: z } }) => p + z >= a", "r => r.p <= 1000 && r.p >= -1000", "({ deep }) => deep.q !== 7"]);
+    let from = match r.below(4) {
+        0 => format!("const t{{R}} = f{i}({}, b); return t.p + (t.deep.up ? t.deep.q : 0);", int(r, &ab, 1)),
+        1 => format!("const {{ p, deep }} = f{i}(b, a); const {{ q, up }} = deep; return up ? p : q;"),
+        2 => format!("return f{i}(a, b).deep.q - f{i}(b, a).p;"),
+        _ => format!("const o = {{ m: f{i}(a, a), n: a }}; return h(o.m, {{ q: o.n, up: b > 0 }});"),
+    };
+    let ty = if r.below(2) == 0 { ": R" } else { "" };
+    format!(
+        "export function f{i}(a: int, b: int): R {{
+  requires(Math.abs(a) <= 9 && Math.abs(b) <= 9);
+  ensures({ens});
+  const x = {};
+  const s{ty} = {{ deep: {{ up: a > b, q: x }}, p: b }};
+  if ({}) return {one};
+  {last}
+}}
+export function g{i}(a: int, b: int): int {{
+  requires(Math.abs(a) <= 9 && Math.abs(b) <= 9);
+  ensures(r => {});
+  {}
+}}\n",
+        int(r, &ab, 1),
+        cond(r, &abx, 1),
+        r.pick(&["r >= 0", "r >= -1000", "r !== 7", "true"]),
+        from.replace("{R}", ty),
+    )
+}
+
+const GIVEN: &str = "interface D { q: int; up: boolean } interface R { p: int; deep: D }
+export function h(m: R, d: D): int { requires(Math.abs(m.p) <= 10000 && Math.abs(d.q) <= 9); ensures(r => r === m.p + d.q); return m.p + d.q; }\n";
+
+#[test]
+fn returned_objects_agree_with_node_and_their_proofs() {
+    let (mut r, mut smt) = (Rng(8642), Smt::new(None));
+    let mut src = head("./proofonce.ts") + GIVEN;
+    let (mut accepted, mut tried) = (0, 0);
+    while accepted < 160 {
+        let f = giving(&mut r, accepted);
+        tried += 1;
+        if front::parse(&(head("./proofonce.ts") + GIVEN + &f)).is_ok() {
+            src += &f;
+            accepted += 1;
+        }
+    }
+    assert!(tried < 400, "most of them are refused");
+    let mut p = front::parse(&src).unwrap();
+    let (mut proved, mut refuted) = (0, 0);
+    for i in 1..p.funcs.len() {
+        let report = verify(&p, i, &mut smt);
+        if report.ok() {
+            proved += 1;
+            // A caller is proved with the contract of `f`, whether or not that holds.
+            let mut alone = p.clone();
+            alone.funcs.iter_mut().enumerate().filter(|f| f.0 != i).for_each(|f| f.1.ensures.clear());
+            let relied = p.funcs[i].callees().iter().any(|&c| c != 0 && !verify(&p, c, &mut smt).ok());
+            for a in interp::samples(&p, i, 500) {
+                let end = interp::run(&alone, i, &a, 100);
+                assert!(relied || end.is_ok(), "{a:?} {end:?}\n{}", p.funcs[i].name);
+            }
+        }
+        refuted += report.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))) as usize;
+    }
+    println!("{accepted} of {tried} accepted, {proved} proved, {refuted} refuted");
+    assert!(proved > 40 && refuted > 40);
+
+    let (mut calls, mut want) = (String::new(), vec![]);
+    p.funcs.iter_mut().for_each(|f| f.ensures.clear());
+    for i in 1..p.funcs.len() {
+        for args in interp::samples(&p, i, 60) {
+            if let Ok(v) = interp::run(&p, i, &args, 10) {
+                writeln!(calls, "[{},{},{}],", p.funcs[i].name, args[0], args[1]).unwrap();
+                want.push((i, args, v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")));
+            }
+        }
+    }
+    let show = "const show = (r) => typeof r === \"object\" ? [r.p, r.deep.q, Number(r.deep.up)].map((x) => String(x + 0)).join(\" \") : String(r + 0);";
+    let got = node("giving", &src, &format!("{show}\nconsole.log([{calls}].map(([f, a, b]) => show(f(a, b))).join(\"\\n\"));"));
+    assert_eq!(got.len(), want.len());
+    for ((i, args, want), got) in want.iter().zip(&got) {
+        assert_eq!(want, got, "{}{args:?}\n{src}", p.funcs[*i].name);
+    }
+    assert!(want.len() > 5_000);
+}
+
 /// Quotients next to a half, up to the largest dividend that is accepted.
 #[test]
 fn rounding_agrees_with_node() {
@@ -718,7 +815,7 @@ fn constants_agree_with_node() {
         let new = format!("{code}const C{n} = {value};\n");
         let used = format!("{}{new}function f(a: int): int {{ requires(true); return C{n}; }}", head("./proofonce.ts"));
         if let Ok(p) = front::parse(&used) {
-            writeln!(code, "const C{n} = {value};\nshow(C{n}, {});", interp::run(&p, 0, &[0], 10).unwrap()).unwrap();
+            writeln!(code, "const C{n} = {value};\nshow(C{n}, {});", interp::run(&p, 0, &[0], 10).unwrap()[0]).unwrap();
             names.push(format!("C{n}"));
         }
     }

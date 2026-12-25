@@ -155,7 +155,7 @@ impl Walk<'_> {
                     self.need(Fail::Round, e.span, guard, goal);
                 }
             }
-            Kind::Call(i, args) => {
+            Kind::Call(i, args, _) => {
                 let callee = &self.prog.funcs[*i];
                 let mut inner: Env = vec![None; callee.vars.len()];
                 for (&p, a) in callee.params.iter().zip(args) {
@@ -181,7 +181,14 @@ impl Walk<'_> {
                         env[*v] = substitute(e, &env);
                         next.push((env, guard));
                     }
-                    Stmt::Return(e) => self.expr(e, &env, &guard),
+                    Stmt::Call(all, e) => {
+                        self.expr(e, &env, &guard);
+                        for &v in all {
+                            env[v] = None;
+                        }
+                        next.push((env, guard));
+                    }
+                    Stmt::Return(all, _) => all.iter().for_each(|e| self.expr(e, &env, &guard)),
                     Stmt::Throw(span) => {
                         self.need(Fail::Throw, *span, &guard, Some(boolean(Kind::Bool(false))));
                     }

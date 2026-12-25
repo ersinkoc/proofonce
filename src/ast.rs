@@ -152,17 +152,21 @@ pub enum Kind {
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
     IsInt(Vec<Expr>),
-    /// Call to another contracted function, by index into [`Program::funcs`].
-    Call(usize, Vec<Expr>),
+    /// Call to another contracted function, by index into [`Program::funcs`], and
+    /// which of its [`Func::results`] is used.
+    Call(usize, Vec<Expr>, usize),
 }
 
 #[derive(Clone, Debug)]
 pub enum Stmt {
     /// Declaration or assignment; every variable is initialised before use.
     Set(VarId, Expr),
+    /// Stores every result of a [`Kind::Call`].
+    Call(Vec<VarId>, Expr),
     If(Expr, Vec<Stmt>, Option<Vec<Stmt>>, Span),
     Block(Vec<Stmt>),
-    Return(Expr),
+    /// One value for each of [`Func::results`].
+    Return(Vec<Expr>, Span),
     Throw(Span),
     Assert(Expr),
     /// Leaves the innermost loop.
@@ -207,7 +211,8 @@ pub struct Var {
 pub struct Ensures {
     /// Written as `draft`: proved, but callers and people should not rely on it.
     pub draft: bool,
-    pub result: VarId,
+    /// One variable for each of [`Func::results`].
+    pub result: Vec<VarId>,
     pub pred: Expr,
 }
 
@@ -225,7 +230,9 @@ pub struct Func {
     pub shown: Vec<String>,
     /// Names of parameters that are objects.
     pub objects: Vec<String>,
-    pub ret: Ty,
+    /// The value that is returned, without a name, or every field of the object
+    /// that is, called `field` or `field.inner`.
+    pub results: Vec<(String, Ty)>,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Ensures>,
     pub body: Vec<Stmt>,
@@ -286,7 +293,7 @@ impl Expr {
             | Kind::And(a, b)
             | Kind::Or(a, b) => vec![a, b],
             Kind::Ite(c, a, b) => vec![c, a, b],
-            Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v) => v.iter().collect(),
+            Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v, _) => v.iter().collect(),
         }
     }
 
@@ -303,7 +310,8 @@ impl Expr {
 pub fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         match s {
-            Stmt::Set(_, e) | Stmt::Return(e) => e.walk(f),
+            Stmt::Set(_, e) | Stmt::Call(_, e) => e.walk(f),
+            Stmt::Return(all, _) => all.iter().for_each(|e| e.walk(f)),
             Stmt::If(c, t, e, _) => {
                 c.walk(f);
                 walk_stmts(t, f);
@@ -331,6 +339,13 @@ pub fn assigned(stmts: &[Stmt], out: &mut Vec<VarId>) {
                     out.push(*v);
                 }
             }
+            Stmt::Call(all, _) => {
+                for v in all {
+                    if !out.contains(v) {
+                        out.push(*v);
+                    }
+                }
+            }
             Stmt::If(_, t, e, _) => {
                 assigned(t, out);
                 assigned(e.as_deref().unwrap_or_default(), out);
@@ -340,7 +355,7 @@ pub fn assigned(stmts: &[Stmt], out: &mut Vec<VarId>) {
                 assigned(&w.body, out);
                 assigned(&w.update, out);
             }
-            Stmt::Return(_) | Stmt::Throw(_) | Stmt::Assert(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Return(..) | Stmt::Throw(_) | Stmt::Assert(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
 }
@@ -349,7 +364,8 @@ pub fn assigned(stmts: &[Stmt], out: &mut Vec<VarId>) {
 fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         match s {
-            Stmt::Set(_, e) | Stmt::Return(e) | Stmt::Assert(e) => f(e),
+            Stmt::Set(_, e) | Stmt::Call(_, e) | Stmt::Assert(e) => f(e),
+            Stmt::Return(all, _) => all.iter().for_each(&mut *f),
             Stmt::If(c, t, e, _) => {
                 f(c);
                 each_expr(t, f);
@@ -389,7 +405,7 @@ impl Program {
     fn reads(&self, e: &Expr, read: &mut [bool], known: &mut HashMap<usize, Vec<bool>>) {
         match &e.kind {
             Kind::Var(v) => read[*v] = true,
-            Kind::Call(i, args) => {
+            Kind::Call(i, args, _) => {
                 if !known.contains_key(i) {
                     let relevant = self.relevance(*i, known);
                     known.insert(*i, relevant);
@@ -424,10 +440,18 @@ impl Var {
 }
 
 impl Func {
+    /// The type of the result, unless it is an object.
+    pub fn plain_result(&self) -> Option<Ty> {
+        match self.results.as_slice() {
+            [(name, ty)] if name.is_empty() => Some(*ty),
+            _ => None,
+        }
+    }
+
     pub fn callees(&self) -> Vec<usize> {
         let mut out = vec![];
         walk_stmts(&self.body, &mut |e| {
-            if let Kind::Call(i, _) = e.kind
+            if let Kind::Call(i, ..) = e.kind
                 && !out.contains(&i)
             {
                 out.push(i);

@@ -5,7 +5,7 @@ use proofonce::front;
 use proofonce::smt::Smt;
 use proofonce::verify::{Report, verify};
 
-const HEAD: &str = "import { type int, requires, ensures, invariant } from \"./proofonce.ts\";\n";
+const HEAD: &str = "import { type int, requires, ensures, invariant, idiv } from \"./proofonce.ts\";\n";
 
 fn reports(code: &str) -> Vec<Report> {
     let p = front::parse(&format!("{HEAD}{code}")).unwrap_or_else(|d| panic!("{d:?}\n{code}"));
@@ -114,22 +114,24 @@ fn objects_are_never_written_to() {
     }
     for (body, why) in [
         ("o = q;", "cannot be reassigned"),
-        ("const c = o.p;", "can only be passed on"),
-        ("const { p } = o;", "only supported as a parameter"),
+        ("const c = o.p; c.x = 1;", "fields cannot be changed"),
+        ("const { p } = o; p.x++;", "fields cannot be changed"),
+        ("const c = { ...o }; c.a = 1;", "fields cannot be changed"),
+        ("const { p } = o; { const p = 1; }", "already the name of an object"),
         ("const { a = 1 } = o;", "default values"),
         ("const { a, ...rest } = o;", "`...`"),
         ("const { [\"a\"]: b } = o;", "computed"),
-        ("if (o === q) { return 1; }", "can only be passed on"),
+        ("if (o === q) { return 1; }", "an object cannot be used here"),
         ("if (o[\"a\"] === 1) { return 1; }", "outside the verified subset"),
         ("if (o?.a === 1) { return 1; }", "outside the verified subset"),
-        ("if (true) { const o = 1; }", "is an object parameter"),
+        ("if (true) { const o = 1; }", "already the name of an object"),
         ("const { a: q } = o;", "already declared"),
         ("delete o.a;", "not supported"),
     ] {
         refused(&f(body), why);
     }
-    refused("interface O { a: int } function g(o: O): int { ensures(r => r === o.a); return o.a; } function f(a: int): int { ensures(r => true); return g({ a }); }", "can be passed on so far");
-    refused("interface O { a: int } function f(o: O): O { ensures(r => true); return o; }", "only supported as a parameter");
+    proved("interface O { a: int } function g(o: O): int { ensures(r => r === o.a); return o.a; } function f(a: int): int { ensures(r => r === a); return g({ a }); }");
+    proved("interface O { a: int } function f(o: O): O { ensures(r => r.a === o.a); return o; }");
     refused("interface O { a: int } function f({ a }: O, a: int): int { ensures(r => true); return a; }", "duplicate");
 }
 
@@ -335,4 +337,94 @@ export function f(r: O, result: O, returned: O, r1: O): int { return Math.max(r.
 ";
     let added = add(all, Options::default(), &mut Smt::new(None)).unwrap();
     assert!(added.source.contains("draft(r2 => r2 >= r1.a);"), "{}", added.source);
+}
+
+const SPLIT: &str = "interface Split { net: int; tax: int }
+interface Pair { first: Split; big: boolean; kind: \"a\" | \"b\" }
+function split(gross: int, rate: int): Split {
+  requires(gross >= 0 && gross <= 1_000_000 && rate >= 0 && rate <= 100);
+  ensures(r => r.net + r.tax === gross);
+  ensures(({ net, tax }) => net >= 0 && tax >= 0);
+  const tax = Math.floor((gross * rate) / 100);
+  return { net: gross - tax, tax };
+}
+";
+
+#[test]
+fn objects_are_returned() {
+    for code in [
+        "function f(a: int): int { requires(a >= 0 && a <= 100); ensures(r => r === a); const s = split(a, 20); return s.net + s.tax; }",
+        "function f(a: int): int { requires(a >= 0 && a <= 100); ensures(r => r <= a); const { net: n } = split(a, 20); return n; }",
+        "function f(a: int): int { requires(a >= 0 && a <= 100); ensures(r => r >= 0); return split(a, 20).tax; }",
+        "function f(a: int): Split { requires(a >= 0 && a <= 100); ensures(r => r.net + r.tax === a); return split(a, 5); }",
+        "function f(a: int): Split { ensures(r => r.net === (a > 5 ? 1 : 2) && r.tax === 3); return a > 5 ? { net: 1, tax: 3 } : { tax: 3, net: 2 }; }",
+        "function f(s: Split): Split { ensures(r => r.net === s.net && r.tax === 0); return { ...s, tax: 0 }; }",
+        "function f(a: int): Pair { requires(a >= 0 && a <= 100); ensures(r => r.first.net + r.first.tax === a && r.big === (a > 50) && r.kind !== \"b\");
+           const first = split(a, 1); return { first, big: a > 50, kind: \"a\" }; }",
+        "function f(a: int): int { requires(a >= 0 && a <= 100); ensures(r => r === a); const p = { s: split(a, 1), n: 1 }; const { s } = p; const t: Split = s; return t.net + s.tax; }",
+        "function g(s: Split): int { requires(s.net >= 0 && s.net < 9); ensures(r => r === s.net); return s.net; }
+         function f(a: int): int { requires(a > 0 && a < 9); ensures(r => r === a); return g({ net: a, tax: 1 }); }",
+        "function f(a: int): { ok: boolean; at: int } { ensures(r => r.ok || r.at === -1); if (a < 0) return { ok: false, at: -1 }; return { ok: true, at: a }; }",
+        // Another name for the same object: nothing can change it.
+        "function f(p: Pair): int { ensures(r => r === p.first.net); const c = p.first; return c.net; }",
+        "function f(n: int): Split { requires(n >= 0 && n <= 50); ensures(r => r.net === n); let c = 0; for (let i = 0; i < n; i++) { invariant(() => c === i); const s = { net: 1, tax: i }; c += s.net; } return { net: c, tax: c }; }",
+    ] {
+        proved(&format!("{SPLIT}{code}"));
+    }
+    for (code, why) in [
+        ("function f(a: int): Split { requires(true); return { net: a }; }", "`tax` does not exist here"),
+        ("function f(a: int): Split { requires(true); return { net: a, tax: 1, x: 2 }; }", "no field `x`"),
+        ("function f(a: int): Split { requires(true); return { net: a, tax: true }; }", "expected `int`"),
+        ("function f(a: int): Split { requires(true); return { net: a, net: 1, tax: 1 }; }", "given twice"),
+        // The division would run, and nobody would look at it.
+        ("function f(s: Split): Split { requires(true); return { net: idiv(1, s.tax), ...s }; }", "write `...` first"),
+        ("function g(o: { a: int; list: int[] }): int { requires(true); return 1; } function f(a: int): int { requires(true); return g({ a, list: idiv(1, a) }); }", "supported types"),
+        ("function f(a: int): Split { requires(true); return a; }", "another type"),
+        ("function f(a: int): int { requires(true); return { net: a, tax: 1 }; }", "outside the verified subset"),
+        ("function f(a: int): Split { requires(true); return { net: a, get tax() { return 1; } }; }", "plain fields"),
+        ("function f(a: int): Split { requires(true); return { net: a, [\"tax\"]: 1 }; }", "plain fields"),
+        ("function f(a: int): { l: int[] } { requires(true); return { l: 1 }; }", "`l`: supported types"),
+        ("function f(a: int): {} { requires(true); return {}; }", "without fields"),
+        ("function f(a: int): int { requires(a > 0 && a < 9); return a > 5 ? split(a, 1).net : split(a, 1); }", "gives an object"),
+        ("function f(a: int): int { requires(true); const s = split(1, 1); s.net = 2; return s.net; }", "cannot be changed"),
+        ("function f(a: int): int { requires(true); let s = split(1, 1); s = split(2, 1); return s.net; }", "cannot be reassigned"),
+        ("function f(a: int): int { requires(true); const s = split(1, 1); return s.x; }", "no field `x`"),
+        ("function f(a: int): int { requires(true); return split(1, 1).x; }", "no plain field `x`"),
+        ("function f(a: int): Split { requires(true); const s = f(a); return s; }", "recursion"),
+        ("function f(a: int): Split { requires(true); return f(a); }", "recursion"),
+        ("function f(a: int): Split { ensures((r: { net: int }) => r.net > 0); return { net: 1, tax: 1 }; }", "return type of the function"),
+        ("function f(a: int): Pair { requires(true); return { first: { net: 1, tax: 1 }, big: true, kind: \"c\" }; }", "a text that is not allowed"),
+    ] {
+        refused(&format!("{SPLIT}{code}"), why);
+    }
+}
+
+#[test]
+fn weak_contracts_of_objects_are_noticed() {
+    let weak = |ensures: &str| {
+        let code = format!("{HEAD}function f(a: int): {{ x: int; y: int }} {{ requires(a >= 0 && a < 99); ensures(r => {ensures}); return {{ x: a + 1, y: -1 }}; }}");
+        let p = front::parse(&code).unwrap();
+        let r = verify(&p, 0, &mut Smt::new(None));
+        assert!(r.ok(), "{r:?}");
+        !r.trivial.is_empty()
+    };
+    assert!(weak("r.x >= 0"));
+    // All of it can be in one field.
+    assert!(weak("r.x + r.y === a"));
+    assert!(!weak("r.x + r.y === a && r.y < 0"));
+}
+
+#[test]
+fn contracts_are_added_to_functions_that_give_objects() {
+    let code = "interface Split { net: number; tax: number; note: number }
+export function f(gross: number, parts: number): { net: number; rest: number } {
+  const net = Math.floor(gross / parts);
+  return { net, rest: gross - net };
+}
+";
+    let added = whole(code);
+    assert_eq!(added.done.len(), 1, "{:?}", added.skipped);
+    assert!(added.source.contains("): { net: int; rest: int } {"), "{}", added.source);
+    assert!(added.source.contains("requires(parts !== 0);"), "{}", added.source);
+    assert!(added.source.contains("note: number"));
 }

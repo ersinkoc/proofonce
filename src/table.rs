@@ -294,7 +294,41 @@ impl Uses {
 
     pub fn name(&mut self, id: &js::IdentifierReference) {
         // What `eval` runs can use every name.
-        self.patched |= is_builtin(&id.name) && !self.plain.contains(&id.span) || id.name == "eval";
+        let given = is_builtin(&id.name) || id.name == "globalThis";
+        self.patched |= given && !self.plain.contains(&id.span) || ["eval", "Function", "Reflect"].contains(&&*id.name);
+    }
+
+    /// A field, wherever it is named. These lead from any object to what all
+    /// objects of its kind share.
+    pub fn field(&mut self, name: &str) {
+        self.patched |= ["constructor", "__proto__"].contains(&name);
+    }
+
+    /// `x.constructor` that nobody gets, as in `x.constructor === Object`.
+    fn only_asked(&mut self, e: &js::Expression) {
+        if let js::Expression::StaticMemberExpression(m) = e.without_parentheses() {
+            self.plain.insert(m.span);
+        }
+    }
+
+    pub fn member(&mut self, m: &js::StaticMemberExpression) {
+        if m.property.name == "name" {
+            self.only_asked(&m.object);
+        }
+        if !self.plain.contains(&m.span) {
+            self.field(&m.property.name);
+        }
+        if let js::Expression::Identifier(id) = &m.object
+            && id.name == "globalThis"
+            && !is_builtin(&m.property.name)
+        {
+            self.name_in_global(&m.property.name);
+            self.plain(&m.object);
+        }
+    }
+
+    fn name_in_global(&mut self, name: &str) {
+        self.patched |= ["eval", "Function", "Reflect", "globalThis"].contains(&name);
     }
 
     pub fn new_object(&mut self, n: &js::NewExpression) {
@@ -304,12 +338,15 @@ impl Uses {
     pub fn binary(&mut self, b: &js::BinaryExpression) {
         use BinaryOperator as Op;
         if matches!(b.operator, Op::Instanceof | Op::StrictEquality | Op::StrictInequality) {
-            self.plain(&b.left);
-            self.plain(&b.right);
+            for e in [&b.left, &b.right] {
+                self.plain(e);
+                self.only_asked(e);
+            }
         }
     }
 
     pub fn call(&mut self, c: &js::CallExpression) {
+        self.patched |= matches!(of_object(&c.callee), Some("getPrototypeOf" | "setPrototypeOf"));
         self.plain(&c.callee);
         if let js::Expression::StaticMemberExpression(m) = &c.callee {
             self.plain(&m.object);

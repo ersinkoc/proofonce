@@ -406,6 +406,9 @@ impl Gen<'_> {
         };
         let list = env[*list].clone();
         let upto = self.eval(upto, env, pc, mode);
+        // What is found for a few places need not be true for a real list, and the
+        // code may stop before it gets to an item that fails.
+        self.abstracted = true;
         if mode != Mode::Trusted {
             // It has to be computed without a failure for any item.
             let w = self.anywhere(&list);
@@ -417,8 +420,6 @@ impl Gen<'_> {
             self.eval(holds, &env, &pc, mode);
             self.about_item = outside;
         }
-        // What is found for a few places need not be true for a real list.
-        self.abstracted = true;
         match e.kind {
             Kind::First(..) => self.first(&list, &upto, *place, holds, env),
             _ => self.ask(matches!(e.kind, Kind::Every(..)), &list, &upto, *place, holds, env),
@@ -776,6 +777,7 @@ impl Gen<'_> {
                 let start = s.step.as_ref().map(|step| self.eval(&step.start, env, pc, mode));
                 if mode != Mode::Trusted {
                     // Every step has to work, whatever the item is.
+                    self.abstracted = true;
                     let w = self.anywhere(&list);
                     self.add_place(&list, &w);
                     let inside = self.define(Ty::Bool, below(&w, &upto));

@@ -406,7 +406,7 @@ function small(a: int): boolean {{ ensures(r => !r || a < 9); return a < 5; }}\n
 fn missing(r: &mut Rng, name: &str) -> String {
     fn number(r: &mut Rng, depth: usize) -> String {
         if depth == 0 || r.below(5) == 0 {
-            return r.pick(&["a", "p.v", "0", "1", "2"]).to_string();
+            return r.pick(&["a", "p.v", "0", "1", "2", "z", "(on ? 1 : 0)", "(p.on ? 1 : 2)"]).to_string();
         }
         let m = r.pick(&["p.d", "p.d", "b", "n", "q", "u?.c", "u?.i?.d", "p.i?.v"]);
         let other = number(r, depth - 1);
@@ -459,7 +459,7 @@ fn missing(r: &mut Rng, name: &str) -> String {
             5 => format!("{m} {} {}", r.pick(&["===", "!=="]), r.pick(&["p.d", "b", "q", "n"])),
             6 => format!("p.t {} {}", r.pick(&["===", "!=="]), r.pick(&["\"x\"", "\"y\"", "undefined"])),
             7 => format!("p.on {} {}", r.pick(&["===", "!=="]), r.pick(&["true", "false", "undefined"])),
-            8 => "(p.on ?? false)".into(),
+            8 => r.pick(&["(p.on ?? false)", "!p.on", "(!p.on || on)", "!!p.on"]).into(),
             9 => format!("({m} !== undefined && {m} > {x})"),
             10 => format!("({m} === undefined || {m} <= {x})"),
             11 => format!("({m} {} undefined || {m}! < {x})", r.pick(&["===", "===", "!=="])),
@@ -472,7 +472,7 @@ fn missing(r: &mut Rng, name: &str) -> String {
         r.pick(&["!!u", "!u", "u !== null", "(u && u.i)", "(!u || !u.i)", "(u && a > 0)", "u?.i !== undefined", "(u && u.c > a)", "(u !== null && u.i !== undefined && u.i.v > 0)", "!(u && u.i && u.i.d === undefined)"]).to_string()
     }
     fn item(r: &mut Rng) -> String {
-        r.pick(&["o.i?.v === a", "o.i !== undefined", "(!o.i || o.i.v < 2)", "inner(o.i) > 0", "o.i!.v > 0", "o.d === undefined", "o.d !== undefined && o.d > 0", "(o.d ?? 0) < 2", "o.d === a", "o.d !== p.d", "o.t === \"x\"", "o.t !== p.t", "pass(o) > 0", "opt(o.d) === 1", "(o.d === undefined || opt(o.d) === o.d)", "o.d! > 1"]).to_string()
+        r.pick(&["o.i?.v === a", "!o.on", "(o.on && o.v > 0)", "o.i !== undefined", "(!o.i || o.i.v < 2)", "inner(o.i) > 0", "o.i!.v > 0", "o.d === undefined", "o.d !== undefined && o.d > 0", "(o.d ?? 0) < 2", "o.d === a", "o.d !== p.d", "o.t === \"x\"", "o.t !== p.t", "pass(o) > 0", "opt(o.d) === 1", "(o.d === undefined || opt(o.d) === o.d)", "o.d! > 1"]).to_string()
     }
     let value = number(r, 3);
     let early = match r.below(3) {
@@ -533,6 +533,7 @@ export function {name}(a: int, p: Q, n: int | null, b: int | undefined, os: Q[],
   ensures(r => {claim});
   const v = p;
   const {{ d: q }} = p;
+  const {{ d: z = 2, on = true }} = p;
 {early}  {the_loop}  return {value};
 }}
 function opt(x?: int): int {{ ensures(r => r === (x ?? 1)); return x === undefined ? 1 : x; }}

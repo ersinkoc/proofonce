@@ -152,6 +152,8 @@ fn fields(members: &[js::TSSignature]) -> Vec<(String, Shape)> {
         let shape = match &*name {
             // `{ __proto__: 5 }` does not make a field with the value 5.
             "__proto__" => no("a field called `__proto__` is not supported"),
+            // Every object has these, also if nobody gave them to it.
+            n if INHERITED.contains(&n) => no(&format!("a field called `{n}` is not supported, because every object has one")),
             // Conditions are written as `object.field`.
             n if !plain_name(n) => no(&format!("`{n}` is not a plain name, which is not supported")),
             // Two declarations of one name are overloads or a mistake.
@@ -165,6 +167,11 @@ fn fields(members: &[js::TSSignature]) -> Vec<(String, Shape)> {
     }
     out
 }
+
+const INHERITED: [&str; 11] = [
+    "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf",
+    "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+];
 
 /// Whether `object.name` can be written. What counts as a letter beyond ASCII
 /// is for the parser to say.

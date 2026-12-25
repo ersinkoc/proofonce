@@ -266,4 +266,7 @@ fn missing_values_are_guarded() {
     assert_eq!(of("g"), ["requires(p.left === null || isInt(p.left));", "requires(p.left !== null);", "draft(r => r === p.left!);"]);
     let a = run_with("interface A { zip: number } interface U { a?: A } export function f(u: U | null): number { return (u?.a?.zip ?? 0) + 1; }", true);
     assert_eq!(a.done[0].1, ["requires(u === null || u.a === undefined || isInt(u.a.zip));", "requires(isInt((u?.a?.zip ?? 0) + 1));"]);
+    // There is no name for what is guarded.
+    let a = run_with("export function f({ a, size = 20 }: { a: number; size?: number }): number { return a * size; }", true);
+    assert!(a.done.is_empty() && a.skipped[0].1.contains("default values"), "{:?}", a.skipped);
 }

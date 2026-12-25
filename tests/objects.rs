@@ -118,7 +118,7 @@ fn objects_are_never_written_to() {
         ("const { p } = o; p.x++;", "fields cannot be changed"),
         ("const c = { ...o }; c.a = 1;", "fields cannot be changed"),
         ("const { p } = o; { const p = 1; }", "already the name of an object"),
-        ("const { a = 1 } = o;", "default values"),
+        ("const { a = 1 } = o;", "needs no default value"),
         ("const { a, ...rest } = o;", "`...`"),
         ("const { [\"a\"]: b } = o;", "computed"),
         ("if (o === q) { return 1; }", "an object cannot be used here"),

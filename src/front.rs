@@ -84,6 +84,7 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         open: vec![types::real(&files.main())],
         units: HashMap::new(),
         constants: HashMap::new(),
+        patched: vec![],
     };
     let unit = lower_program(&ret.program, &root, &mut link)?;
     let out = Program {
@@ -99,12 +100,22 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
     reject_recursion(&out, &mut diags);
     if diags.is_empty() {
         reject_unsure(&out, &mut diags);
+        // Within one file, only what uses such methods is refused.
+        for f in out.funcs.iter().filter(|f| !f.lists.is_empty()) {
+            let own = f.source.as_ref().map_or_else(|| root.name(), |s| s.path.clone());
+            if let Some(other) = link.patched.iter().find(|p| **p != own) {
+                let msg = format!("a list cannot be used in `{}`: {other} may replace a part of `Object` or `Array`", f.name);
+                diags.push(Diag { span: if f.source.is_none() { f.name_span } else { Span::default() }, msg });
+            }
+        }
     }
     if diags.is_empty() { Ok(out) } else { Err(diags) }
 }
 
 /// What all files with functions that are used together have in common.
 struct Link<'f> {
+    /// Files that may replace the methods of lists.
+    patched: Vec<String>,
     files: &'f Files,
     texts: Texts,
     root: Rc<Module>,
@@ -575,8 +586,27 @@ impl<'a> Visit<'a> for Scan {
         walk::walk_export_specifier(self, it);
     }
 
+    fn visit_string_literal(&mut self, it: &js::StringLiteral<'a>) {
+        self.tables.field(&it.value);
+    }
+
+    fn visit_binding_property(&mut self, it: &js::BindingProperty<'a>) {
+        if let Some(name) = it.key.static_name() {
+            self.tables.field(&name);
+        }
+        walk::walk_binding_property(self, it);
+    }
+
+    fn visit_assignment_target_property_property(&mut self, it: &js::AssignmentTargetPropertyProperty<'a>) {
+        if let Some(name) = it.name.static_name() {
+            self.tables.field(&name);
+        }
+        walk::walk_assignment_target_property_property(self, it);
+    }
+
     fn visit_static_member_expression(&mut self, it: &js::StaticMemberExpression<'a>) {
         let name = it.property.name.as_str();
+        self.tables.member(it);
         // Reading these changes nothing.
         if !is_math(&it.object) || !(PURE_MATH.contains(&name) || CONSTANTS.contains(&name)) {
             walk::walk_static_member_expression(self, it);
@@ -722,6 +752,7 @@ impl<'a> Visit<'a> for Scan {
         it: &js::AssignmentTargetPropertyIdentifier<'a>,
     ) {
         self.assigned.push((it.binding.name.to_string(), it.binding.span));
+        self.tables.field(&it.binding.name);
         walk::walk_assignment_target_property_identifier(self, it);
     }
 
@@ -832,6 +863,9 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
     let types = Types::new(link.files, &link.root, m, imports.contains("int"), &link.texts);
     let places: Vec<Span> = contracted.iter().map(|r| r.span).collect();
     let constants = link.constants(program, &types, &scan, &places);
+    if constants.patched {
+        link.patched.push(m.name());
+    }
     let mut sigs = vec![];
     for r in &contracted {
         match signature(r, &types, &constants) {
@@ -1638,6 +1672,16 @@ fn all_vars(b: &Bound, out: &mut Vec<VarId>) {
     }
 }
 
+/// Whether no number, boolean or text has these fields. TypeScript takes `""` for
+/// a `{ length: number }`, and anything for a `{}`.
+fn is_object(b: &Bound) -> bool {
+    let Bound::Object(all) = b else { return false };
+    all.iter().any(|(name, b)| {
+        let given = !matches!(b, Bound::Maybe(..) | Bound::Unsupported(_) | Bound::Object(_));
+        given && name != "length"
+    })
+}
+
 /// Whether it takes a computation to get it.
 fn is_computed(b: &Bound) -> bool {
     match b {
@@ -2266,7 +2310,12 @@ impl Lower<'_> {
                                 return err(p.span, "only an object that has a name can be copied with `...`");
                             };
                             for (name, bound) in all {
-                                fields.push((name, self.copy(&bound, p.span)));
+                                // Lists and texts have one that `...` does not copy.
+                                let tree = match name == "length" {
+                                    true => Tree::Unsupported("`...` may not copy a field called `length`; write it out".into()),
+                                    false => self.copy(&bound, p.span),
+                                };
+                                fields.push((name, tree));
                             }
                         }
                     }
@@ -2419,6 +2468,9 @@ impl Lower<'_> {
                     match (given.iter().position(|g| g.0 == *f), t) {
                         (Some(i), _) => self.fit_fields(t, given.swap_remove(i).1, &path, span, out)?,
                         (None, Type::Unsupported(_)) => {}
+                        (None, Type::Maybe(Absent::Undefined, _)) if exact && self.constants.patched => {
+                            return err(span, format!("`{path}` is not given, and {PATCHED}"));
+                        }
                         (None, Type::Maybe(Absent::Undefined, ty)) if exact => absent(ty, span, out),
                         // TypeScript allows this, although anything could be in there.
                         (None, Type::Maybe(_, ty)) => {
@@ -2592,10 +2644,38 @@ impl Lower<'_> {
                     return err(p.span, "this may be missing, so it cannot be taken apart here; check it first");
                 }
                 js::BindingPattern::ObjectPattern(p) => out.extend(self.take_apart(p, &bound)?),
-                _ => return err(f.span, "default values and arrays are not supported here"),
+                js::BindingPattern::AssignmentPattern(d) => {
+                    let js::BindingPattern::BindingIdentifier(id) = &d.left else {
+                        return err(f.span, "only a plain name can have a default value here");
+                    };
+                    out.push((&**id, self.or_default(bound, &d.right)?));
+                }
+                _ => return err(f.span, "arrays are not supported here"),
             }
         }
         Ok(out)
+    }
+
+    /// `{ size = 20 }`: the default is used if the field is `undefined`.
+    fn or_default(&self, bound: Bound, default: &js::Expression) -> Res<Bound> {
+        // Without the constants of the file, because the name may mean something else here.
+        let Some(kind) = constant(default, &Constants::default(), self.types) else {
+            return err(default.span(), "a default value here must be a whole number, a boolean or a text");
+        };
+        let default = Expr { ty: literal(&kind), kind, span: default.span() };
+        match bound {
+            Bound::Maybe(Absent::Undefined, there, value) if !matches!(*value, Bound::Object(_)) => {
+                let (Tree::One(there), Tree::One(value)) = (self.copy(&there, default.span), self.copy(&value, default.span)) else {
+                    unreachable!("single values")
+                };
+                let Some(ty) = value.ty.or(default.ty) else { return err(default.span, "the default value has another type") };
+                let end = Span::new(default.span.end, default.span.end);
+                let kind = Kind::Ite(Box::new(there), Box::new(value), Box::new(default));
+                Ok(Bound::Value(Rc::new(Expr { kind, ty, span: end })))
+            }
+            Bound::Unsupported(why) => err(default.span, why),
+            _ => err(default.span, "this is never `undefined`, so it needs no default value"),
+        }
     }
 
     fn rename(&mut self, bound: &Bound, name: &str) {
@@ -3419,7 +3499,13 @@ impl Lower<'_> {
                             scope.insert(id.name.to_string(), Some(list));
                             continue;
                         }
-                        Bound::List(..) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) => return err(id.span, LIST),
+                        // With a default value.
+                        Bound::Value(e) => {
+                            let v = self.bind(id.name.as_str(), e.ty, mutable, id.span)?;
+                            out.push(Stmt::Set(v, (*e).clone()));
+                            continue;
+                        }
+                        Bound::List(..) | Bound::At(..) | Bound::Item(..) => return err(id.span, LIST),
                         Bound::Unsupported(why) => return err(id.span, why),
                     };
                     let ty = self.vars[v].ty;
@@ -3623,7 +3709,18 @@ impl Lower<'_> {
             | js::Expression::CallExpression(_)
             | js::Expression::ChainExpression(_) => {
                 match self.optional(e)? {
-                    Some(Optional::Maybe(_, there, None)) => Ok(Expr { span, ..there }),
+                    Some(Optional::Maybe(_, there, None)) => {
+                        if let Some(Bound::Maybe(_, _, value)) = self.place(e)?
+                            && !is_object(&value)
+                        {
+                            return err(span, "by its type this can also be `0` or an empty text, which count as `false`; compare it with `undefined` or `null`");
+                        }
+                        Ok(Expr { span, ..there })
+                    }
+                    // A missing boolean counts as `false`.
+                    Some(Optional::Maybe(_, there, Some(value))) if value.ty == Ty::Bool => {
+                        Ok(Expr { kind: Kind::And(Box::new(there), Box::new(value)), ty: Ty::Bool, span })
+                    }
                     _ => self.typed(e, Ty::Bool),
                 }
             }

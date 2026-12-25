@@ -39,6 +39,16 @@ fn checks_are_followed() {
         "function f(p: P): int { ensures(r => r === (p.nil ?? 1)); const n = p.nil; if (n === null) return 1; return n; }",
         "function f({ price, off }: P): int { ensures(r => off === undefined ? r === price : r === off); return off ?? price; }",
         "function f(p: P): int { ensures(r => r === (p.off ?? 0)); const { off } = p; if (off === undefined) return 0; return off; }",
+        // A missing boolean counts as `false`, and there is no `0` to take it for.
+        "function f(p: P): int { ensures(r => (r === 1) === (p.on === true)); if (p.on) return 1; return 0; }",
+        "function f(p: P): int { ensures(r => (r === 1) === (p.on === undefined || p.on === false)); return !p.on ? 1 : 0; }",
+        "function f(p: P): boolean { ensures(r => r === !(p.on ?? false)); return !p.on; }",
+        // Default values in patterns.
+        "function f({ price, off = 3 }: P): int { ensures(r => r === off); return off; }",
+        "function f({ off = 3, on = true, tier = \"none\" }: P): int { ensures(r => r === 1 || off === 3 || !on || tier === \"none\"); return off === 3 || !on || tier === \"none\" ? 2 : 1; }",
+        "function f(p: P): int { ensures(r => r === (p.off ?? 3)); const { off = 3 } = p; return off; }",
+        "function f(p: P): int { ensures(r => r === (p.off ?? -3)); let { off: x = -3 } = p; const y = x; x = 9; return y; }",
+        "function f(ps: P[]): boolean { ensures(r => r === ps.every(p => (p.off ?? 1) > 0)); return ps.every(({ off = 1 }) => off > 0); }",
         // Comparing is always possible, and says that it is there.
         "function f(p: P): int { ensures(r => r === 0 || r === 5); if (p.off === 5) return p.off; return 0; }",
         "function f(p: P): boolean { ensures(r => !r || p.tier !== undefined); return p.tier === \"gold\"; }",
@@ -124,6 +134,11 @@ fn unchecked_uses_and_wrong_claims_are_refuted() {
         ("function f(p: P): boolean { ensures(r => p.tier !== undefined || !r); return p.tier !== \"gold\"; }", Fail::Ensures(0)),
         ("function f(p: P): int { ensures(r => p.off === undefined); return 1; }", Fail::Ensures(0)),
         ("function f(p: P): boolean { ensures(r => r); return p.off === p.nil; }", Fail::Ensures(0)),
+        ("function f(p: P): boolean { ensures(r => !r || p.on !== undefined); return !p.on; }", Fail::Ensures(0)),
+        ("function f(p: P): boolean { ensures(r => true); return p.on!; }", Fail::Missing),
+        ("function f({ off = 3 }: P): int { ensures(r => r !== 3); return off; }", Fail::Ensures(0)),
+        ("function f({ off = 3 }: P): int { ensures(r => r === 3); return off; }", Fail::Ensures(0)),
+        ("function f({ off = 3 }: P): int { ensures(r => true); return off + 1; }", Fail::Overflow),
         ("function f(a?: int, b?: int): boolean { ensures(r => !r || a !== undefined); return a === b; }", Fail::Ensures(0)),
         ("function f(p: P): int { ensures(r => r === (p.nil ?? 0)); return p.nil === null ? 1 : p.nil; }", Fail::Ensures(0)),
     ] {
@@ -155,6 +170,13 @@ fn what_is_not_known_is_refused() {
         ("function f(p: P): int { ensures(r => true); if (!p.off) return 1; return 2; }", "but also `0`"),
         ("function f(p: P): int { ensures(r => true); if (p.off) return 1; return 2; }", "but also `0`"),
         ("function f(p: P): int { ensures(r => true); return id(undefined); }", "`undefined` can only"),
+        ("function f({ nil = 3 }: P): int { ensures(r => true); return nil!; }", "never `undefined`"),
+        ("function f({ price = 3 }: P): int { ensures(r => true); return price; }", "never `undefined`"),
+        ("const N = 5; function f({ off = N }: P): int { ensures(r => true); return off; }", "default value"),
+        ("function f({ off = 1 + id(3) }: P): int { ensures(r => true); return off; }", "default value"),
+        ("function f({ off = true }: P): int { ensures(r => true); return 1; }", "another type"),
+        ("function f({ at = 3 }: P): int { ensures(r => true); return 1; }", "`Date` is not declared"),
+        ("function f({ off: { x } = 3 }: P): int { ensures(r => true); return 1; }", ""),
         ("function f(): int { ensures(r => true); const x = undefined; return 1; }", "always `undefined`"),
         ("function f(): int { ensures(r => true); const x = null; return 1; }", "always `null`"),
         ("function f(p: P): int { ensures(r => true); let x = p.off; x = 1; return 1; }", "cannot be reassigned"),
@@ -421,4 +443,48 @@ function may(n: int): { zip: int } | undefined { requires(n > 0); ensures(r => t
     // The same is fine if it works.
     let r = reports("function f(on: boolean, a: int): boolean { requires(a > 0); ensures(r => r === on); return (on ? id(a) : undefined) !== undefined; }");
     assert!(r.iter().all(Report::ok), "{r:?}");
+}
+
+/// TypeScript lets more values through than the types seem to say.
+#[test]
+fn types_are_not_taken_at_their_word() {
+    for (code, part) in [
+        // A text has a `length`, and an empty one counts as `false`.
+        ("function f(u: { length: int } | undefined): int { ensures(r => r === (u === undefined ? 0 : 1)); if (u) return 1; return 0; }", "empty text"),
+        ("function f(u: {} | null): boolean { ensures(r => r === (u === null)); return !u; }", "empty text"),
+        ("function f(u: { off?: int } | null): boolean { ensures(r => r === (u === null)); return !u; }", "empty text"),
+        ("function f(us: { length: int }[]): int { ensures(r => r === 1 || us.length === 0); if (us.find(u => true)) return 1; return 0; }", "empty text"),
+        ("function g(u: { length: int }): { length: int } | null { ensures(r => r !== null); return { length: u.length }; } function f(): int { ensures(r => r === 1); return g({ length: 1 }) ? 1 : 0; }", "empty text"),
+        // Every object has these.
+        ("function f(): boolean { ensures(r => r); const o: { a: int; __lookupGetter__?: boolean } = { a: 1 }; return o.__lookupGetter__ === undefined; }", "every object has one"),
+        ("function f(o: { a: int; constructor?: int }): boolean { ensures(r => r); return o.constructor === undefined; }", "every object has one"),
+        ("(Object.prototype as any).d = 5; function f(): int { ensures(r => r === 0); const o: { a: int; d?: int } = { a: 1 }; return o.d ?? 0; }", "may replace a part"),
+        ("Object.assign(Object.getPrototypeOf({}), { d: 5 }); function f(): int { ensures(r => r === 0); const o: { a: int; d?: int } = { a: 1 }; return o.d ?? 0; }", "may replace a part"),
+        // `...` leaves out the `length` of a list.
+        ("function f(u: { length: int }): { length: int; b: int } { ensures(r => r.length === u.length); return { ...u, b: 1 }; }", "`length`"),
+    ] {
+        let msg = refused(code);
+        assert!(msg.contains(part), "{code}\n{msg}");
+    }
+    for code in [
+        "function f(u: { length: int } | undefined): int { ensures(r => r === (u === undefined ? 0 : 1)); if (u !== undefined) return 1; return 0; }",
+        "function f(u: { length: int; b: int }): { length: int; b: int } { ensures(r => r.length === 2 && r.b === u.b); return { ...u, length: 2 }; }",
+    ] {
+        let r = reports(code);
+        assert!(r.iter().all(Report::ok), "{code}\n{r:?}");
+    }
+}
+
+/// The code stops before it gets to the item that would fail.
+#[test]
+fn an_early_end_is_no_contradiction() {
+    for code in [
+        "function f(xs: int[]): boolean { requires(xs.length === 2 && xs[0] === 1); ensures(r => r); return xs.some(x => x * x === 1); }",
+        "function f(xs: int[]): boolean { requires(xs.length === 2 && xs[0] === 1); ensures(r => !r); return xs.every(x => idiv(5, x) === 1); }",
+        "function f(xs: int[]): int { requires(xs.length === 2 && xs[0] === 1); ensures(r => r === 0); return xs.findIndex(x => idiv(5, x) === 5); }",
+        "function f(ps: P[]): boolean { requires(ps.length === 2 && ps[0].off === 1); ensures(r => r); return ps.some(p => p.off! === 1); }",
+        "function f(xs: int[]): int { requires(xs.length === 2 && xs[0] === 1); ensures(r => r === 1); return xs.find(x => x * x === 1) ?? 1; }",
+    ] {
+        assert!(!reports(code).pop().unwrap().ok(), "{code}");
+    }
 }

@@ -244,6 +244,14 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
             out.skipped.push((name, "it takes a list with numbers, for which types are not converted yet; write `int` there yourself".into()));
             continue;
         }
+        // A field that is only known with its default value has no name to be guarded by.
+        let relevant = prog.relevant_params(i);
+        let unnamed = f.params.iter().zip(relevant).any(|(&p, read)| read && f.vars[p].ty == Ty::Int && f.vars[p].name.contains(' '));
+        if numeric(&name) && unnamed {
+            work = give_up(&work, &name);
+            out.skipped.push((name, "it takes apart a parameter with default values, for which types are not converted yet; write `int` there yourself".into()));
+            continue;
+        }
         let result = contract(&work, &prog, i, smt).or_else(|e| match (e, guard(&prog, i)) {
             // The guard is a contract too, and callers need one.
             (Failure::NothingToSay, Some(g)) if numeric(&name) => {

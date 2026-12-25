@@ -399,7 +399,7 @@ export function discountOf(p: Product): int {
 - Check with `=== undefined`, `=== null` or `== null`, or use `??`. `if`, `&&`, `||`, `?:` and an early `return` count as checks. TypeScript trusts `!`; proofonce proves it.
 - Objects can be missing as well, such as `user: User | null` or `address?: Address`. `if (!user) return 0;` counts as a check, and `user?.address?.zip ?? 0` needs none.
 - `p.discount === 5` works without a check. It is `false` if the value is missing.
-- `if (p.discount)` is refused for numbers, booleans and texts: it is also false for `0`. Write `if (p.discount !== undefined)`.
+- `if (p.discount)` is refused for numbers and texts: it is also false for `0` and `""`. For an optional boolean such as `verbose?: boolean`, `if (options.verbose)` is fine. Write `if (p.discount !== undefined)`.
 - An object can have more in it than its type says. If the type does not mention `discount` at all, TypeScript still accepts the object as a `Product`. proofonce does as well, unless the function that gets it reads `discount`.
 - Not yet: types with both `null` and `undefined`, lists that may be missing, taking apart an object in place that may be missing, and changing such a variable.
 
@@ -525,9 +525,9 @@ export function total(items: Item[]): int {
 - **`tsc`.** The file is expected to pass a strict type check.
 - **Integers at the border.** `int` is an alias of `number`. If unverified code calls in, guard the function with `requires(isInt(x))`.
 - **Texts at the border.** Nothing checks that a caller really passes `"gold"` or `"silver"`. If the value comes from outside, guard the function with `requires(tier === "gold" || tier === "silver")`.
-- **Plain data in objects.** Reading a field twice is expected to give the same value. TypeScript also accepts an object with a getter or a proxy there, which can answer differently each time. Such code, and values that do not have the type they claim, such as the result of `JSON.parse(...) as Order`, are not noticed; `requires(isInt(order.price))` stops a missing or fractional number.
+- **Plain data in objects.** Reading a field twice is expected to give the same value. TypeScript also accepts an object with a getter or a proxy there, which can answer differently each time, or an instance of a class, whose inherited getters are not copied by `...`. Such code, and values that do not have the type they claim, such as the result of `JSON.parse(...) as Order`, are not noticed; `requires(isInt(order.price))` stops a missing or fractional number.
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
-- **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`. The same goes for `Object.freeze` and the methods of lists, such as `indexOf`.
+- **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`. The same goes for `Object.freeze`, the methods of lists such as `indexOf`, and fields that are added to `Object.prototype`.
 - **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
 - **Lists without holes.** `Array(3)` and `[1, , 2]` have places without an item, which TypeScript does not notice.
 - **Constant objects that are left alone.** proofonce reads the file that has a constant object and the file that uses it, but not all others. After `as const` TypeScript refuses `PRICES.pro = 0` there, but not a change through another name or `any`. `Object.freeze` stops every change when the code runs.

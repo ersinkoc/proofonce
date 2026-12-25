@@ -1,6 +1,6 @@
 [package]
 name = "proofonce"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.93"
 description = "Proves TypeScript functions against their contracts, and proves the fixes it suggests"

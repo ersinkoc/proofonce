@@ -169,7 +169,7 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
                 }
             }
             // Not for the name of a constant, which is there to be used.
-            Kind::Int(n) if slice(src, e.span).starts_with(|c: char| c.is_ascii_digit() || c == '-') => {
+            Kind::Int(n) if slice(src, e.span).trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit()) => {
                 for to in [n + 1, n - 1] {
                     put(0, e.span, to.to_string());
                 }

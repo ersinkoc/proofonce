@@ -206,6 +206,17 @@ fn constants_of_the_file_have_their_value() {
         let msg = refused(&format!("{constant} function f(a: int): int {{ requires(a > 0); return N; }}"));
         assert!(msg.contains(part), "{constant}\n{msg}");
     }
+    // Contracts see what the body declares, although it has no value yet.
+    for code in [
+        "requires(a <= N); const N = 1000; return a;",
+        "ensures(r => r <= N || r > 5); const N = 1000; return a;",
+        "draft(r => r <= N || r > 5); let { N } = o; return a;",
+        "requires(a > 0); for (let i = 0; i < N; i++) {} const N = 3; return a;",
+        "requires(a > 0); while (a < 0) { invariant(() => a <= N); decreases(() => a); const N = 1; } return a;",
+    ] {
+        let msg = refused(&format!("const N = 5; function f(a: int, o: {{ N: int }}): int {{ {code} }}"));
+        assert!(msg.contains("before its declaration"), "{code}\n{msg}");
+    }
     let assigned = refused("const N = 5; function f(a: int): int { requires(a > 0); N = 6; return a; }");
     assert!(assigned.contains("not a local variable"), "{assigned}");
 }
@@ -215,6 +226,9 @@ fn repairs_keep_the_names_of_constants() {
     let r = repaired("const MAX = 100; function f(a: int): int { requires(a >= 0); ensures(r => r <= MAX); if (a > MAX + 1) return MAX; return a; }");
     assert!(!r.body.is_empty());
     assert!(r.body.iter().all(|f| !["99", "101"].contains(&f.edit.text.as_str())), "{:?}", r.body);
+    let r = repaired("const MAX = 100; function f(a: int): int { requires(a <= 0); ensures(r => r > -MAX); if (a <= -MAX) return -MAX; return a; }");
+    assert!(!r.body.is_empty());
+    assert!(r.body.iter().all(|f| !["-99", "-101"].contains(&f.edit.text.as_str())), "{:?}", r.body);
 }
 
 #[test]

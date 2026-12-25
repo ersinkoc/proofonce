@@ -1036,6 +1036,9 @@ impl Lower<'_> {
                 _ => unreachable!("refused with the signature"),
             }
         }
+        // Contracts are in the same scope as the body: a name that it declares
+        // further down must not be taken for a constant of the file.
+        self.open(&r.body.statements)?;
         let (mut requires, mut ensures) = (vec![], vec![]);
         let mut contract_end = r.body.span.start + 1;
         let mut statements = r.body.statements.iter().peekable();
@@ -1053,7 +1056,6 @@ impl Lower<'_> {
             self.in_contract = false;
             contract_end = statements.next().expect("peeked").span().end;
         }
-        self.open(&r.body.statements)?;
         let mut body = vec![];
         for s in statements {
             self.stmt(s, &mut body)?;

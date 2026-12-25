@@ -167,6 +167,10 @@ impl<'a> Ranges<'a> {
                 self.learn(b, env);
             }
             Kind::Every(_, _, _, p) => self.learn(p, env),
+            // `x === undefined || x > 0`: a missing value is never used.
+            Kind::Or(a, b) if matches!(&a.kind, Kind::Not(a) if matches!(a.kind, Kind::Var(_) | Kind::At(..))) => {
+                self.learn(b, env);
+            }
             Kind::Cmp(op, a, b) if a.ty == Ty::Int => {
                 self.limit(a, *op, self.of(b, env), env);
                 self.limit(b, op.flip(), self.of(a, env), env);
@@ -179,6 +183,15 @@ impl<'a> Ranges<'a> {
         if let (Kind::Abs(a), Cmp::Le | Cmp::Lt | Cmp::Eq) = (&e.kind, op) {
             self.limit(a, Cmp::Le, by, env);
             self.limit(a, Cmp::Ge, (-by.1, -by.0), env);
+        }
+        if let Kind::Needs(_, value) = &e.kind {
+            return self.limit(value, op, by, env);
+        }
+        // `(x ?? 0) >= 0`
+        if let Kind::Ite(_, a, b) = &e.kind
+            && matches!(b.kind, Kind::Int(_))
+        {
+            return self.limit(a, op, by, env);
         }
         let (Kind::Var(v) | Kind::At(v, _)) = e.kind else { return };
         let (mut low, mut high) = self.of(e, env);
@@ -202,6 +215,7 @@ impl<'a> Ranges<'a> {
         let (low, high) = match &e.kind {
             Kind::Int(n) => (*n as i128, *n as i128),
             Kind::Var(v) | Kind::At(v, _) | Kind::Item(_, v, _) => self.1.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
+            Kind::Needs(_, value) => of(value),
             Kind::Neg(a) => (-of(a).1, -of(a).0),
             Kind::Abs(a) => {
                 let (l, h) = of(a);
@@ -757,6 +771,13 @@ impl Gen<'_> {
                 self.typed(&name, e.ty);
                 name
             }
+            Kind::Needs(there, value) => {
+                let there = self.eval(there, env, pc, mode);
+                if mode != Mode::Trusted {
+                    self.oblige(Fail::Missing, e.span, pc, &there);
+                }
+                self.eval(value, env, pc, mode)
+            }
             Kind::Upto(list, place) => {
                 let i = self.eval(place, env, pc, mode);
                 if mode != Mode::Trusted {
@@ -1067,7 +1088,7 @@ impl Gen<'_> {
                 ANY_TEXT | Ty::Column(_) => vec![],
                 ty => ty.members().into_iter().map(|i| (Trivial::Text(i), i.to_string())).collect(),
             };
-            for &p in func.params.iter().filter(|p| !func.vars[**p].name.contains(' ')) {
+            for &p in func.params.iter().filter(|p| !func.vars[**p].name.contains([' ', '!'])) {
                 if func.vars[p].ty.fits(ty) {
                     options.push((Trivial::Param(p), env[p].clone()));
                 }
@@ -1142,12 +1163,17 @@ fn below(place: &str, length: &str) -> String {
 
 /// Text that is the same for the same question about the items of a list.
 fn asked(e: &Expr, env: &Env, place: VarId) -> String {
+    // Whether it is there is asked elsewhere.
+    if let Kind::Needs(_, value) = &e.kind {
+        return asked(value, env, place);
+    }
     let what = match &e.kind {
         Kind::Var(v) => env[*v].clone(),
         Kind::At(c, p) if *p == place => format!("{}#", env[*c]),
         Kind::At(c, p) => format!("{}#{}", env[*c], env[*p]),
         Kind::Item(_, c, _) => format!("{}[]", env[*c]),
         Kind::Upto(..) => "upto".into(),
+        Kind::Needs(..) => unreachable!("seen before"),
         Kind::Int(n) => n.to_string(),
         Kind::Bool(b) => b.to_string(),
         Kind::Text(i, _) => format!("text {i}"),

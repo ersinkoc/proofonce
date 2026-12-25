@@ -97,6 +97,9 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
     };
     let mut diags = vec![];
     reject_recursion(&out, &mut diags);
+    if diags.is_empty() {
+        reject_unsure(&out, &mut diags);
+    }
     if diags.is_empty() { Ok(out) } else { Err(diags) }
 }
 
@@ -885,6 +888,9 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             skipped: &skipped,
             vars: vec![],
             lists: vec![],
+            maybes: vec![],
+            unsure: vec![],
+            given: vec![],
             found: vec![],
             mutable: vec![],
             scopes: vec![Scope::new()],
@@ -1294,7 +1300,8 @@ fn values(ty: &Type, path: &str, out: &mut Vec<(String, Ty)>) {
                 values(t, &if path.is_empty() { f.clone() } else { format!("{path}.{f}") }, out);
             }
         }
-        Type::List(_) | Type::Unsupported(_) => {}
+        // Refused as results, see [`incomplete`].
+        Type::Maybe(..) | Type::List(_) | Type::Unsupported(_) => {}
     }
 }
 
@@ -1307,6 +1314,7 @@ fn incomplete(ty: &Type) -> Option<String> {
             fields.iter().find_map(|(f, t)| incomplete(t).map(|why| format!("`{f}`: {why}")))
         }
         Type::List(_) => Some("returning lists is not supported yet".into()),
+        Type::Maybe(a, _) => Some(format!("returning `{}` is not supported yet", a.text())),
         Type::Unsupported(why) => Some(why.clone()),
     }
 }
@@ -1326,9 +1334,6 @@ fn signature(r: &Raw, types: &Types, constants: &Constants) -> Res<Sig> {
         constants.remove(id.name.as_str());
     }
     for p in &r.params.items {
-        if p.optional {
-            return err(p.span, "optional parameters are not supported; give it a default value");
-        }
         for id in p.pattern.get_binding_identifiers() {
             if !names.insert(id.name.as_str()) {
                 return err(id.span, "duplicate parameter name");
@@ -1340,6 +1345,13 @@ fn signature(r: &Raw, types: &Types, constants: &Constants) -> Res<Sig> {
         let ty = match (types.resolve(&t.type_annotation), &p.pattern) {
             (Type::Unsupported(why), _) => return err(t.type_annotation.span(), why),
             (ty @ Type::Object(_), js::BindingPattern::ObjectPattern(_)) => ty,
+            (ty @ Type::Plain(_), js::BindingPattern::BindingIdentifier(_)) if p.optional => {
+                Type::Maybe(Absent::Undefined, Box::new(ty))
+            }
+            (Type::Maybe(Absent::Null, _), _) if p.optional => return err(p.span, types::BOTH),
+            (Type::Object(_) | Type::List(_), _) if p.optional => {
+                return err(p.span, types::maybe_object(Absent::Undefined));
+            }
             (ty, js::BindingPattern::BindingIdentifier(_)) => ty,
             _ => return err(p.span, "a parameter must be a plain name, or take apart an object"),
         };
@@ -1357,7 +1369,7 @@ fn signature(r: &Raw, types: &Types, constants: &Constants) -> Res<Sig> {
     };
     let span = ret.type_annotation.span();
     let ret = match types.resolve(&ret.type_annotation) {
-        ty @ (Type::Object(_) | Type::List(_)) => ty,
+        ty @ (Type::Object(_) | Type::List(_) | Type::Maybe(..)) => ty,
         _ => Type::Plain(ty(&ret.type_annotation, types)?),
     };
     match incomplete(&ret) {
@@ -1372,8 +1384,24 @@ fn ty(t: &js::TSType, types: &Types) -> Res<Ty> {
         Type::Plain(ty) => Ok(ty),
         Type::Object(_) => err(t.span(), "an object cannot be used here"),
         Type::List(_) => err(t.span(), LIST),
+        Type::Maybe(a, _) => err(t.span(), format!("a type with `{}` is not supported here yet", a.text())),
         Type::Unsupported(why) if why == types::SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`, `string`, and texts such as `\"a\" | \"b\"`"),
         Type::Unsupported(why) => err(t.span(), why),
+    }
+}
+
+/// An object can have more fields than its type says, which is only a problem if
+/// somebody reads them.
+fn reject_unsure(p: &Program, diags: &mut Vec<Diag>) {
+    for f in &p.funcs {
+        for (callee, n, span, msg) in &f.unsure {
+            if p.relevant_params(*callee)[*n] {
+                diags.push(match &f.source {
+                    None => Diag { span: *span, msg: msg.clone() },
+                    Some(s) => Diag { span: Span::default(), msg: format!("`{}` in {}: {msg}", f.name, s.path) },
+                });
+            }
+        }
     }
 }
 
@@ -1418,6 +1446,8 @@ enum Bound {
     At(VarId, VarId),
     /// What is in a column of a list, at the place that is computed there.
     Item(VarId, VarId, Rc<Expr>),
+    /// Whether a value is there, and the value.
+    Maybe(Absent, Box<Bound>, Box<Bound>),
     Unsupported(String),
 }
 
@@ -1425,7 +1455,12 @@ enum Bound {
 /// that are written there.
 enum Tree {
     One(Expr),
-    Fields(Vec<(String, Tree)>, Vec<String>),
+    /// With whether the object has no other fields than these.
+    Fields(Vec<(String, Tree)>, Vec<String>, bool),
+    /// A [`Bound::Maybe`].
+    Maybe(Absent, Expr, Box<Tree>),
+    /// `undefined` or `null`.
+    Absent(Absent, Span),
     /// A [`Bound::List`].
     List(VarId, Box<Bound>),
     Unsupported(String),
@@ -1444,8 +1479,12 @@ impl Tree {
     fn places(&self, out: &mut Vec<(VarId, String)>) {
         match self {
             Tree::One(e) => places(e, out),
-            Tree::Fields(all, _) => all.iter().for_each(|f| f.1.places(out)),
-            Tree::List(..) | Tree::Unsupported(_) => {}
+            Tree::Fields(all, ..) => all.iter().for_each(|f| f.1.places(out)),
+            Tree::Maybe(_, there, value) => {
+                places(there, out);
+                value.places(out);
+            }
+            Tree::List(..) | Tree::Absent(..) | Tree::Unsupported(_) => {}
         }
     }
 
@@ -1453,8 +1492,9 @@ impl Tree {
     fn is_written(&self) -> bool {
         match self {
             Tree::One(e) => e.span.start < e.span.end,
-            Tree::Fields(all, written) => !written.is_empty() || all.iter().any(|f| f.1.is_written()),
-            Tree::List(..) | Tree::Unsupported(_) => false,
+            Tree::Fields(all, written, _) => !written.is_empty() || all.iter().any(|f| f.1.is_written()),
+            // Nothing is computed for the last one, so nothing is missed.
+            Tree::List(..) | Tree::Maybe(..) | Tree::Absent(..) | Tree::Unsupported(_) => false,
         }
     }
 
@@ -1465,7 +1505,9 @@ impl Tree {
             // The fields of an object that is written down can be any `string`.
             Tree::One(e) if widens(e) => Type::Plain(ANY_TEXT),
             Tree::One(e) => Type::Plain(e.ty),
-            Tree::Fields(all, _) => Type::Object(all.iter().map(|(n, t)| (n.clone(), t.ty(vars))).collect()),
+            Tree::Maybe(a, _, value) => Type::Maybe(*a, Box::new(value.ty(vars))),
+            Tree::Absent(a, _) => Type::Unsupported(format!("this is always `{}`; write the type of the variable", a.text())),
+            Tree::Fields(all, ..) => Type::Object(all.iter().map(|(n, t)| (n.clone(), t.ty(vars))).collect()),
             Tree::Unsupported(why) => Type::Unsupported(why.clone()),
         }
     }
@@ -1485,6 +1527,7 @@ fn at(item: &Bound, place: VarId) -> Bound {
     match item {
         Bound::Var(column) => Bound::At(*column, place),
         Bound::Object(all) => Bound::Object(all.iter().map(|(n, b)| (n.clone(), at(b, place))).collect()),
+        Bound::Maybe(a, there, value) => Bound::Maybe(*a, Box::new(at(there, place)), Box::new(at(value, place))),
         other => other.clone(),
     }
 }
@@ -1504,6 +1547,9 @@ fn picked(item: &Bound, list: VarId, place: &Rc<Expr>) -> Bound {
         Bound::Object(all) => {
             Bound::Object(all.iter().map(|(n, b)| (n.clone(), picked(b, list, place))).collect())
         }
+        Bound::Maybe(a, there, value) => {
+            Bound::Maybe(*a, Box::new(picked(there, list, place)), Box::new(picked(value, list, place)))
+        }
         other => other.clone(),
     }
 }
@@ -1513,6 +1559,7 @@ fn is_read(b: &Bound) -> bool {
     match b {
         Bound::At(..) | Bound::Item(..) => true,
         Bound::Object(all) => all.iter().any(|f| is_read(&f.1)),
+        Bound::Maybe(_, there, _) => is_read(there),
         _ => false,
     }
 }
@@ -1522,6 +1569,7 @@ fn is_computed(b: &Bound) -> bool {
     match b {
         Bound::Item(..) => true,
         Bound::Object(all) => all.iter().any(|f| is_computed(&f.1)),
+        Bound::Maybe(_, there, _) => is_computed(there),
         _ => false,
     }
 }
@@ -1533,6 +1581,7 @@ fn item_type(item: &Bound, vars: &[Var]) -> Type {
             _ => unreachable!("a column"),
         },
         Bound::Object(all) => Type::Object(all.iter().map(|(n, b)| (n.clone(), item_type(b, vars))).collect()),
+        Bound::Maybe(a, _, value) => Type::Maybe(*a, Box::new(item_type(value, vars))),
         Bound::Unsupported(why) => Type::Unsupported(why.clone()),
         Bound::Table(_) | Bound::List(..) | Bound::At(..) | Bound::Item(..) => unreachable!("never in a list"),
     }
@@ -1542,6 +1591,17 @@ fn item_type(item: &Bound, vars: &[Var]) -> Type {
 enum Row {
     Node(Node),
     Bound(Bound),
+}
+
+/// The value that is there, if `there` says so.
+fn needs(there: Expr, value: Expr, span: Span) -> Expr {
+    Expr { ty: value.ty, kind: Kind::Needs(Box::new(there), Box::new(value)), span }
+}
+
+/// Something that may be missing.
+enum Optional {
+    Maybe(Absent, Expr, Expr),
+    Absent(Absent),
 }
 
 struct Lower<'c> {
@@ -1558,6 +1618,10 @@ struct Lower<'c> {
     skipped: &'c [String],
     vars: Vec<Var>,
     lists: Vec<List>,
+    maybes: Vec<Maybe>,
+    unsure: Vec<(usize, usize, Span, String)>,
+    /// The same for values that [`Self::fit`] gave last, by their place.
+    given: Vec<(usize, Span, String)>,
     found: Vec<Found>,
     mutable: Vec<bool>,
     scopes: Vec<Scope>,
@@ -1627,6 +1691,8 @@ impl Lower<'_> {
                 .map(|(name, _)| name.clone())
                 .collect(),
             found: self.found,
+            maybes: self.maybes,
+            unsure: self.unsure,
             lists: self.lists.into_iter().filter(|l| params.contains(&l.length)).collect(),
             vars: self.vars,
             params,
@@ -1747,8 +1813,20 @@ impl Lower<'_> {
                 self.lists.push(List { length, columns: params[first..].to_vec() });
                 Bound::List(length, Box::new(item))
             }
+            Type::Maybe(a, ty) => {
+                let there = self.variable(format!("({name} !== {})", a.text()), Ty::Bool, false);
+                params.push(there);
+                let value = self.parameter(&format!("{name}!"), ty, params);
+                self.maybe(*a, there, value)
+            }
             Type::Unsupported(why) => Bound::Unsupported(why.clone()),
         }
+    }
+
+    fn maybe(&mut self, absent: Absent, there: VarId, bound: Bound) -> Bound {
+        let Bound::Var(value) = bound else { unreachable!("refused with the type") };
+        self.maybes.push(Maybe { there, value, absent });
+        Bound::Maybe(absent, Box::new(Bound::Var(there)), Box::new(bound))
     }
 
     /// The same for the items of a list.
@@ -1761,6 +1839,12 @@ impl Lower<'_> {
             Type::Object(fields) => Bound::Object(
                 fields.iter().map(|(f, t)| (f.clone(), self.columns(&format!("{name}.{f}"), t, params))).collect(),
             ),
+            Type::Maybe(a, ty) => {
+                let there = self.variable(format!("({name} !== {})", a.text()), column(Ty::Bool), false);
+                params.push(there);
+                let value = self.columns(&format!("{name}!"), ty, params);
+                self.maybe(*a, there, value)
+            }
             Type::List(_) => unreachable!("lists in lists are refused with the type"),
             Type::Unsupported(why) => Bound::Unsupported(why.clone()),
         }
@@ -1824,7 +1908,8 @@ impl Lower<'_> {
         let place = self.variable(" place".into(), Ty::Int, false);
         let given = self.copy(&at(item, place), id.span);
         let mut args = vec![];
-        self.fit(ty, given, "item", id.span, &mut args)?;
+        self.pass(ty, given, "item", id.span, &mut args)?;
+        self.unsure.extend(self.given.drain(..).map(|(n, span, why)| (i, n, span, why)));
         Ok((length, None, place, Expr { kind: Kind::Call(i, args, 0), ty: Ty::Bool, span: id.span }))
     }
 
@@ -1953,7 +2038,8 @@ impl Lower<'_> {
                         }
                     }
                 }
-                Ok(Tree::Fields(fields, written))
+                let exact = !o.properties.iter().any(|p| matches!(p, js::ObjectPropertyKind::SpreadProperty(_)));
+                Ok(Tree::Fields(fields, written, exact))
             }
             js::Expression::CallExpression(c) if self.gives_object(c).is_some() => {
                 let Some(out) = out else { return err(c.span, NAME_IT) };
@@ -1969,9 +2055,15 @@ impl Lower<'_> {
             js::Expression::Identifier(_)
             | js::Expression::StaticMemberExpression(_)
             | js::Expression::ComputedMemberExpression(_) => match self.place(e)? {
-                Some(bound @ (Bound::Object(_) | Bound::List(..) | Bound::Unsupported(_))) => Ok(self.copy(&bound, e.span())),
-                _ => self.expr(e).map(Tree::One),
+                Some(bound @ (Bound::Object(_) | Bound::List(..) | Bound::Maybe(..) | Bound::Unsupported(_))) => {
+                    Ok(self.copy(&bound, e.span()))
+                }
+                _ => match self.optional(e)? {
+                    Some(Optional::Absent(a)) => Ok(Tree::Absent(a, e.span())),
+                    _ => self.expr(e).map(Tree::One),
+                },
             },
+            js::Expression::NullLiteral(_) => Ok(Tree::Absent(Absent::Null, e.span())),
             _ => self.expr(e).map(Tree::One),
         }
     }
@@ -1985,8 +2077,12 @@ impl Lower<'_> {
                 Tree::One(Expr { kind: Kind::Var(*v), ty: self.vars[*v].ty, span })
             }
             Bound::Object(all) => {
-                Tree::Fields(all.iter().map(|(n, b)| (n.clone(), self.copy(b, at))).collect(), vec![])
+                Tree::Fields(all.iter().map(|(n, b)| (n.clone(), self.copy(b, at))).collect(), vec![], false)
             }
+            Bound::Maybe(a, there, value) => match self.copy(there, at) {
+                Tree::One(there) => Tree::Maybe(*a, there, Box::new(self.copy(value, at))),
+                _ => unreachable!("a single value"),
+            },
             Bound::Table(_) => Tree::Unsupported(TABLE.into()),
             Bound::List(length, item) => Tree::List(*length, item.clone()),
             Bound::Item(list, column, place) => {
@@ -2007,7 +2103,16 @@ impl Lower<'_> {
     /// Takes the values out of `given` that a variable of this type has, in the
     /// order of [`Self::parameter`]. Fields are found by their names: the object
     /// may be known by another type here.
-    fn fit(&self, ty: &Type, given: Tree, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
+    fn fit(&mut self, ty: &Type, given: Tree, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
+        self.pass(ty, given, path, span, out)?;
+        match self.given.drain(..).next() {
+            Some((_, span, why)) => err(span, why),
+            None => Ok(()),
+        }
+    }
+
+    /// The same for an argument of a function, which may not read all of it.
+    fn pass(&mut self, ty: &Type, given: Tree, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
         let mut read = vec![];
         given.places(&mut read);
         let before = out.len();
@@ -2021,8 +2126,37 @@ impl Lower<'_> {
         }
     }
 
-    fn fit_fields(&self, ty: &Type, given: Tree, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
+    fn fit_fields(&mut self, ty: &Type, given: Tree, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
         match (ty, given) {
+            (Type::Maybe(a, _), Tree::Maybe(b, ..) | Tree::Absent(b, _)) if *a != b => {
+                err(span, format!("`{path}` can be `{}` here, but not `{}`", a.text(), b.text()))
+            }
+            (Type::Maybe(_, ty), Tree::Maybe(_, there, value)) => {
+                out.push(there);
+                self.fit_fields(ty, *value, path, span, out)
+            }
+            (Type::Maybe(_, ty), Tree::Absent(..)) => {
+                nothing(ty, span, out);
+                Ok(())
+            }
+            // The type does not say what is in there, or says something else.
+            (Type::Maybe(_, ty), Tree::Unsupported(why)) => {
+                self.given.push((out.len() + 1, span, format!("`{path}`: {why}")));
+                nothing(ty, span, out);
+                Ok(())
+            }
+            (Type::Maybe(_, ty), given) => {
+                let end = Span::new(span.end, span.end);
+                out.push(Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: end });
+                self.fit_fields(ty, given, path, span, out)
+            }
+            (Type::Plain(_), Tree::Maybe(_, there, value)) => match *value {
+                Tree::One(value) => self.fit_fields(ty, Tree::One(needs(there, value, span)), path, span, out),
+                _ => unreachable!("only single values can be missing"),
+            },
+            (Type::Plain(_) | Type::Object(_) | Type::List(_), Tree::Absent(a, at)) => {
+                err(at, format!("`{path}` cannot be `{}` here", a.text()))
+            }
             // A value that was written here would be computed, but never checked.
             (Type::Unsupported(why), given) if given.is_written() => err(span, format!("`{path}`: {why}")),
             (Type::Unsupported(_), _) => Ok(()),
@@ -2031,12 +2165,19 @@ impl Lower<'_> {
                 Ok(())
             }
             (Type::Plain(ty), Tree::One(e)) if e.span.start < e.span.end => self.want(&e, *ty),
-            (Type::Object(fields), Tree::Fields(mut given, written)) => {
+            (Type::Object(fields), Tree::Fields(mut given, written, exact)) => {
                 for (f, t) in fields {
                     let path = if path.is_empty() { f.clone() } else { format!("{path}.{f}") };
                     match (given.iter().position(|g| g.0 == *f), t) {
                         (Some(i), _) => self.fit_fields(t, given.swap_remove(i).1, &path, span, out)?,
                         (None, Type::Unsupported(_)) => {}
+                        (None, Type::Maybe(Absent::Undefined, ty)) if exact => nothing(ty, span, out),
+                        // TypeScript allows this, although anything could be in there.
+                        (None, Type::Maybe(_, ty)) => {
+                            // Whoever reads one of the two reads both.
+                            self.given.push((out.len() + 1, span, unknown(&path)));
+                            nothing(ty, span, out);
+                        }
                         (None, _) => return err(span, format!("`{path}` does not exist here")),
                     }
                 }
@@ -2046,32 +2187,53 @@ impl Lower<'_> {
                 }
             }
             (Type::List(ty), Tree::List(length, item)) => {
-                let end = Span::new(span.end, span.end);
-                let mut pass = |v: VarId| out.push(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span: end });
-                pass(length);
-                self.fit_items(ty, &item, path, span, &mut pass)
+                self.column(length, span, out);
+                self.fit_items(ty, &item, path, span, out)
             }
             (_, Tree::Unsupported(why)) => err(span, format!("`{path}`: {why}")),
             _ => err(span, format!("`{path}` has another type here")),
         }
     }
 
+    fn column(&self, v: VarId, span: Span, out: &mut Vec<Expr>) {
+        out.push(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span: Span::new(span.end, span.end) });
+    }
+
+    /// Columns that nobody may read, for a value that may be missing.
+    fn unknown_items(&mut self, ty: &Type, why: String, span: Span, out: &mut Vec<Expr>) {
+        let Type::Plain(ty) = *ty else { unreachable!("only single values can be missing") };
+        self.given.push((out.len() + 1, span, why));
+        for ty in [Ty::Bool, ty] {
+            let v = self.variable(" unknown".into(), column(ty), false);
+            self.column(v, span, out);
+        }
+    }
+
     /// Passes the columns of a list, in the order of [`Self::parameter`].
-    fn fit_items(&self, ty: &Type, given: &Bound, path: &str, span: Span, pass: &mut dyn FnMut(VarId)) -> Res<()> {
+    fn fit_items(&mut self, ty: &Type, given: &Bound, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
         match (ty, given) {
             (Type::Unsupported(_), _) => Ok(()),
             (Type::Plain(ty), Bound::Var(v)) if self.vars[*v].ty.fits(column(*ty)) => {
-                pass(*v);
+                self.column(*v, span, out);
                 Ok(())
             }
             (Type::Object(fields), Bound::Object(given)) => {
                 for (f, t) in fields {
                     match (given.iter().find(|g| g.0 == *f), t) {
-                        (Some(g), _) => self.fit_items(t, &g.1, path, span, pass)?,
+                        (Some(g), _) => self.fit_items(t, &g.1, path, span, out)?,
                         (None, Type::Unsupported(_)) => {}
+                        (None, Type::Maybe(_, ty)) => self.unknown_items(ty, unknown(&format!("{path}[].{f}")), span, out),
                         (None, _) => return err(span, format!("the items of `{path}` have no `{f}` here")),
                     }
                 }
+                Ok(())
+            }
+            (Type::Maybe(a, ty), Bound::Maybe(b, there, value)) if a == b => {
+                self.fit_items(&Type::Plain(Ty::Bool), there, path, span, out)?;
+                self.fit_items(ty, value, path, span, out)
+            }
+            (Type::Maybe(_, ty), Bound::Unsupported(why)) => {
+                self.unknown_items(ty, format!("the items of `{path}`: {why}"), span, out);
                 Ok(())
             }
             (_, Bound::Unsupported(why)) => err(span, format!("the items of `{path}`: {why}")),
@@ -2167,6 +2329,14 @@ impl Lower<'_> {
                 self.rename(&Bound::Var(*length), &format!("{name}.length"));
                 self.rename(item, &format!("{name}[]"));
             }
+            Bound::Maybe(a, there, value) => {
+                if let (Bound::Var(there), Bound::Var(value)) = (&**there, &**value)
+                    && self.vars[*value].name.starts_with(' ')
+                {
+                    self.vars[*value].name = format!("{name}!");
+                    self.vars[*there].name = format!("({name} !== {})", a.text());
+                }
+            }
             Bound::Table(_) | Bound::At(..) | Bound::Item(..) | Bound::Unsupported(_) => {}
         }
     }
@@ -2181,7 +2351,7 @@ impl Lower<'_> {
             Bound::Table(_) => err(span, TABLE),
             Bound::List(length, _) if name == "length" => Ok(Bound::Var(*length)),
             Bound::List(..) => err(span, LIST),
-            Bound::At(..) | Bound::Item(..) => err(span, "only objects have fields"),
+            Bound::At(..) | Bound::Item(..) | Bound::Maybe(..) => err(span, "only objects have fields"),
             Bound::Unsupported(why) => err(span, why.clone()),
         }
     }
@@ -2221,6 +2391,83 @@ impl Lower<'_> {
             },
             _ => Ok(None),
         }
+    }
+
+    /// What `e` is, if that may be missing.
+    fn optional(&mut self, e: &js::Expression) -> Res<Option<Optional>> {
+        let e = e.without_parentheses();
+        match e {
+            js::Expression::NullLiteral(_) => return Ok(Some(Optional::Absent(Absent::Null))),
+            js::Expression::Identifier(id) if id.name == "undefined" => {
+                return Ok(Some(Optional::Absent(Absent::Undefined)));
+            }
+            js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) if self.table(e)?.is_none() => {}
+            _ => return Ok(None),
+        }
+        let Some(b @ Bound::Maybe(..)) = self.place(e)? else { return Ok(None) };
+        match self.copy(&b, e.span()) {
+            Tree::Maybe(a, there, value) => match *value {
+                Tree::One(value) => Ok(Some(Optional::Maybe(a, there, value))),
+                _ => unreachable!("only single values can be missing"),
+            },
+            _ => unreachable!("just seen"),
+        }
+    }
+
+    /// `a === b` or `a !== b`, if one of them may be missing.
+    fn presence(&mut self, b: &js::BinaryExpression, loose: bool, equal: bool) -> Res<Option<Expr>> {
+        let (l, r) = (self.optional(&b.left)?, self.optional(&b.right)?);
+        let end = Span::new(b.span.end, b.span.end);
+        let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
+        let same = |a, b| boolean(Kind::Cmp(Cmp::Eq, Box::new(a), Box::new(b)));
+        let not = |e| boolean(Kind::Not(Box::new(e)));
+        let is = match (l, r) {
+            (None, None) => return Ok(None),
+            (Some(Optional::Maybe(x, there, _)), Some(Optional::Absent(y)))
+            | (Some(Optional::Absent(y)), Some(Optional::Maybe(x, there, _))) => {
+                if x != y && !loose {
+                    return err(end, format!("this can be `{}`, but never `{}`", x.text(), y.text()));
+                }
+                // No detour for what is written most.
+                let e = if equal { not(there) } else { there };
+                return Ok(Some(Expr { span: b.span, ..e }));
+            }
+            _ if loose => return Ok(None),
+            (Some(Optional::Absent(_)), _) | (_, Some(Optional::Absent(_))) => {
+                // The type of the other side may have a better reason.
+                for e in [&b.left, &b.right] {
+                    if self.optional(e)?.is_none() {
+                        self.expr(e)?;
+                    }
+                }
+                return err(b.span, "this is never missing here");
+            }
+            (Some(Optional::Maybe(k, x, v)), Some(Optional::Maybe(m, y, w))) => {
+                self.comparable(&v, &w)?;
+                // `null` and `undefined` differ, so both have to be there.
+                if k != m {
+                    let both = boolean(Kind::And(Box::new(x), Box::new(y)));
+                    let is = boolean(Kind::And(Box::new(same(v, w)), Box::new(both)));
+                    let kind = if equal { is.kind } else { Kind::Not(Box::new(is)) };
+                    return Ok(Some(Expr { kind, ty: Ty::Bool, span: b.span }));
+                }
+                let value = Kind::Or(Box::new(not(x.clone())), Box::new(same(v, w)));
+                boolean(Kind::And(Box::new(same(x, y)), Box::new(boolean(value))))
+            }
+            // The other side is always computed, so it cannot come after `&&`.
+            (Some(Optional::Maybe(_, there, v)), None) => {
+                let r = self.expr(&b.right)?;
+                self.comparable(&v, &r)?;
+                boolean(Kind::And(Box::new(same(v, r)), Box::new(there)))
+            }
+            (None, Some(Optional::Maybe(_, there, v))) => {
+                let l = self.expr(&b.left)?;
+                self.comparable(&l, &v)?;
+                boolean(Kind::And(Box::new(same(l, v)), Box::new(there)))
+            }
+        };
+        let kind = if equal { is.kind } else { Kind::Not(Box::new(is)) };
+        Ok(Some(Expr { kind, ty: Ty::Bool, span: b.span }))
     }
 
     fn lookup(&self, name: &str, span: Span) -> Res<Option<Bound>> {
@@ -2686,7 +2933,7 @@ impl Lower<'_> {
                 for (id, bound) in self.take_apart(p, &from)? {
                     let v = match bound {
                         Bound::Var(v) => v,
-                        Bound::Object(_) => {
+                        Bound::Object(_) | Bound::Maybe(..) => {
                             let tree = self.copy(&bound, id.span);
                             let ty = tree.ty(&self.vars);
                             let mut values = vec![];
@@ -2742,8 +2989,10 @@ impl Lower<'_> {
                 self.scopes.last_mut().expect("at least one scope").insert(id.name.to_string(), Some(list));
                 continue;
             }
+            // A value that is there now, in a variable where it could be missing.
+            let annotated = d.type_annotation.as_ref().is_some_and(|t| matches!(self.types.resolve(&t.type_annotation), Type::Maybe(..)));
             let e = match self.tree(init, Some(&mut *out))? {
-                Tree::One(e) => e,
+                Tree::One(e) if !annotated => e,
                 Tree::Unsupported(why) => return err(init.span(), why),
                 tree => {
                     let ty = match &d.type_annotation {
@@ -2753,6 +3002,7 @@ impl Lower<'_> {
                     if let Type::Unsupported(why) = ty {
                         return err(d.span, why);
                     }
+                    let ty = known(ty, &tree, "");
                     let mut values = vec![];
                     self.fit(&ty, tree, "", init.span(), &mut values)?;
                     let vars = self.bind_object(id.name.as_str(), &ty, id.span)?;
@@ -2865,6 +3115,9 @@ impl Lower<'_> {
         }
         err(e.span, match (ty, e.ty) {
             (Ty::Int, _) => "expected `int` here",
+            (Ty::Bool, _) if matches!(e.kind, Kind::Needs(..)) => {
+                "this can be missing, but also `0` or an empty text; compare it with `undefined` or `null`"
+            }
             (Ty::Bool, _) => "expected `boolean` here",
             (Ty::Text(_), Ty::Text(_)) => {
                 "this may be a text that is not allowed here; give the variable or parameter a type with fewer texts"
@@ -2896,6 +3149,14 @@ impl Lower<'_> {
         match e {
             js::Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
             js::Expression::TSNonNullExpression(_) if of_place(e).is_some() => self.expr(of_place(e).expect("just seen")),
+            js::Expression::TSNonNullExpression(n) => match self.optional(&n.expression)? {
+                Some(Optional::Maybe(_, there, value)) => Ok(needs(there, value, span)),
+                _ => err(span, "`!` is only supported for something that may be missing"),
+            },
+            js::Expression::NullLiteral(_) => err(span, "`null` can only be compared, or passed on where the type allows it"),
+            js::Expression::Identifier(id) if id.name == "undefined" => {
+                err(span, "`undefined` can only be compared, or passed on where the type allows it")
+            }
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) if self.table(e)?.is_some() => {
                 self.entry(e)
             }
@@ -2952,6 +3213,10 @@ impl Lower<'_> {
                     Tree::One(e) => Ok(Expr { span, ..e }),
                     _ => unreachable!("a single value"),
                 },
+                (Some(Bound::Maybe(..)), _) => match self.optional(e)? {
+                    Some(Optional::Maybe(_, there, value)) => Ok(needs(there, value, span)),
+                    _ => unreachable!("just seen"),
+                },
                 (Some(Bound::List(..)), _) => err(span, LIST),
                 (Some(Bound::Table(_)), _) => err(span, TABLE),
                 (Some(Bound::Var(v)), _) => Ok(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span }),
@@ -2994,11 +3259,20 @@ impl Lower<'_> {
                 UnaryOperator::LogicalNot => boolean(Kind::Not(self.boxed(&u.argument, Ty::Bool)?)),
                 _ => err(span, "this unary operator is not supported"),
             },
+            js::Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
+                let Some(Optional::Maybe(_, there, value)) = self.optional(&l.left)? else {
+                    self.expr(&l.left)?;
+                    return err(l.left.span(), "`??` is only supported after a name or field that may be missing");
+                };
+                let other = self.expr(&l.right)?;
+                let Some(ty) = value.ty.or(other.ty) else { return self.want(&other, value.ty).map(|()| other) };
+                Ok(Expr { ty, kind: Kind::Ite(Box::new(there), Box::new(value), Box::new(other)), span })
+            }
             js::Expression::LogicalExpression(l) => {
                 let make = match l.operator {
                     LogicalOperator::And => Kind::And,
                     LogicalOperator::Or => Kind::Or,
-                    LogicalOperator::Coalesce => return err(span, "`??` is not supported"),
+                    LogicalOperator::Coalesce => unreachable!("just seen"),
                 };
                 boolean(make(self.boxed(&l.left, Ty::Bool)?, self.boxed(&l.right, Ty::Bool)?))
             }
@@ -3066,6 +3340,7 @@ impl Lower<'_> {
             Row::Bound(Bound::Var(v)) => Ok(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span }),
             Row::Bound(Bound::Unsupported(why)) => err(span, why),
             Row::Bound(Bound::List(..)) => err(span, LIST),
+            Row::Bound(Bound::Maybe(..)) => err(span, "a value that may be missing cannot be looked up with a key yet"),
             Row::Bound(b @ (Bound::At(..) | Bound::Item(..))) => match self.copy(&b, span) {
                 Tree::One(e) => Ok(Expr { span, ..e }),
                 _ => unreachable!("a single value"),
@@ -3187,6 +3462,13 @@ impl Lower<'_> {
             let kind = Kind::Div(Div::Rem, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?);
             return Ok(Expr { kind, ty: Ty::Int, span: b.span });
         }
+        let loose = matches!(b.operator, Op::Equality | Op::Inequality);
+        if loose || matches!(cmp, Some(Cmp::Eq | Cmp::Ne)) {
+            let equal = matches!(b.operator, Op::Equality | Op::StrictEquality);
+            if let Some(e) = self.presence(b, loose, equal)? {
+                return Ok(e);
+            }
+        }
         if let Some(op) = cmp {
             let l = self.expr(&b.left)?;
             if !matches!(op, Cmp::Eq | Cmp::Ne) {
@@ -3303,7 +3585,8 @@ impl Lower<'_> {
                     return err(c.span, "a function that takes a list cannot be called for each item of a list yet");
                 }
                 let most = sig.params.len();
-                let least = sig.params.iter().rposition(|p| p.1.is_none()).map_or(0, |i| i + 1);
+                let needed = |p: &(Type, Option<Kind>)| p.1.is_none() && !matches!(p.0, Type::Maybe(Absent::Undefined, _));
+                let least = sig.params.iter().rposition(needed).map_or(0, |i| i + 1);
                 if !(least..=most).contains(&c.arguments.len()) {
                     let count = if least == most { most.to_string() } else { format!("{least} to {most}") };
                     return err(c.span, format!("`{name}` takes {count} arguments"));
@@ -3316,14 +3599,20 @@ impl Lower<'_> {
                         ty => {
                             let given = self.tree(a, None)?;
                             let text = path(a).unwrap_or_default();
-                            self.fit(ty, given, &text, a.span(), &mut args)?;
+                            self.pass(ty, given, &text, a.span(), &mut args)?;
+                            let given = self.given.drain(..).map(|(n, span, why)| (i, n, span, why));
+                            self.unsure.extend(given);
                         }
                     }
                 }
-                for kind in sig.params[c.arguments.len()..].iter().filter_map(|p| p.1.clone()) {
+                for (ty, default) in &sig.params[c.arguments.len()..] {
                     // Zero-width span: the value is not written here.
                     let span = Span::new(c.span.end, c.span.end);
-                    args.push(Expr { ty: literal(&kind), kind, span });
+                    match (default.clone(), ty) {
+                        (Some(kind), _) => args.push(Expr { ty: literal(&kind), kind, span }),
+                        (None, Type::Maybe(_, ty)) => nothing(ty, span, &mut args),
+                        (None, _) => unreachable!("counted above"),
+                    }
                 }
                 Ok((i, args))
             }
@@ -3392,8 +3681,44 @@ const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.incl
 const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods, and `eval` not at all";
 const NAME_IT: &str = "this gives an object; put it into a `const` first, or use one of its fields";
 
+fn unknown(path: &str) -> String {
+    format!("the type of this object does not mention `{path}`, so what is in there is not known; add the field to that type, or write `{{ ... }}` here")
+}
+
+/// The type without optional fields that the value may have without its own type
+/// saying so. They can be there, but not be used.
+fn known(ty: Type, given: &Tree, path: &str) -> Type {
+    let (Type::Object(fields), Tree::Fields(all, _, exact)) = (&ty, given) else { return ty };
+    let one = |(f, t): &(String, Type)| {
+        let path = if path.is_empty() { f.clone() } else { format!("{path}.{f}") };
+        let t = match (all.iter().find(|g| g.0 == *f), t) {
+            (Some((_, Tree::Unsupported(why))), Type::Maybe(..)) => Type::Unsupported(why.clone()),
+            (Some(g), _) => known(t.clone(), &g.1, &path),
+            (None, Type::Maybe(..)) if !exact => Type::Unsupported(unknown(&path)),
+            (None, _) => t.clone(),
+        };
+        (f.clone(), t)
+    };
+    Type::Object(fields.iter().map(one).collect())
+}
+
+/// A value that is missing, in the order of [`Lower::parameter`]. What stands for
+/// the value itself does not matter.
+fn nothing(ty: &Type, span: Span, out: &mut Vec<Expr>) {
+    let end = Span::new(span.end, span.end);
+    let Type::Plain(ty) = *ty else { unreachable!("only single values can be missing") };
+    let kind = match ty {
+        Ty::Bool => Kind::Bool(false),
+        Ty::Text(set) => Kind::Text(set.trailing_zeros() as usize, "".into()),
+        Ty::Int | Ty::Column(_) => Kind::Int(0),
+    };
+    out.push(Expr { kind: Kind::Bool(false), ty: Ty::Bool, span: end });
+    out.push(Expr { kind, ty, span: end });
+}
+
 fn same(a: &Type, b: &Type) -> bool {
     match (a, b) {
+        (Type::Maybe(a, x), Type::Maybe(b, y)) => a == b && same(x, y),
         (Type::Plain(a), Type::Plain(b)) => a == b,
         (Type::Object(a), Type::Object(b)) => {
             a.len() == b.len()

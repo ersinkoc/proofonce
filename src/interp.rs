@@ -286,6 +286,12 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             }
             item(env[*column], i as usize)
         }
+        Kind::Needs(there, value) => {
+            if ev(there)? == 0 {
+                return Err(Stop::Fail(Fail::Missing, e.span));
+            }
+            ev(value)?
+        }
         Kind::Upto(list, place) => {
             let i = ev(place)?;
             if i < 0 || i > env[*list] {

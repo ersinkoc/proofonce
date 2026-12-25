@@ -72,13 +72,13 @@ function f(b: B): int { ensures(r => true); return g(b); }",
 fn unsupported_fields_can_be_around() {
     let ty = "class C { x = 1 } enum E { A } interface Node { next: Node; v: int } interface Twice { a: int } interface Twice { b: int }
 type G<T> = { a: T };
-interface O { ok: int; name: string; list: int[]; note?: int; n: number; un: int | boolean; c: C; e: E; node: Node; g: G<int>; twice: Twice; f(): int; __proto__: int; get got(): int; other: Elsewhere }\n";
+interface O { ok: int; name: string; list: int[]; note?: Date; n: number; un: int | boolean; c: C; e: E; node: Node; g: G<int>; twice: Twice; f(): int; __proto__: int; get got(): int; other: Elsewhere }\n";
     proved(&format!("{ty}function f(o: O): int {{ ensures(r => r === o.ok); return o.ok; }}
 function g(o: O): int {{ ensures(r => r === o.node.v); return f(o) === o.ok ? o.node.v : o.node.v; }}"));
     for (field, why) in [
         ("name", "expected `int`"),
         ("list", "a list can only be used"),
-        ("note", "optional fields"),
+        ("note", "`Date` is not declared"),
         ("n", "`number` may be fractional"),
         ("un", "supported types"),
         ("c.x", "`C` is not a plain object type"),

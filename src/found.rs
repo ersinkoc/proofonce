@@ -43,6 +43,7 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
         Kind::Neg(a) => Kind::Neg(one(a)?),
         Kind::Item(l, c, i) => Kind::Item(*l, *c, one(i)?),
         Kind::Upto(l, i) => Kind::Upto(*l, one(i)?),
+        Kind::Needs(a, b) => Kind::Needs(one(a)?, one(b)?),
         Kind::Not(a) => Kind::Not(one(a)?),
         Kind::Abs(a) => Kind::Abs(one(a)?),
         Kind::Arith(op, a, b) => Kind::Arith(*op, one(a)?, one(b)?),
@@ -72,7 +73,7 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
         match &mut e.kind {
             Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => {}
             Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => go(a, at),
-            Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) => {
+            Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
                 go(a, at);
                 go(b, at);
             }
@@ -340,7 +341,12 @@ impl Loop<'_> {
                 Some(Some(Expr { kind: Kind::At(column, place), ..e.clone() }))
             };
             let mut ok = true;
-            let e = replace(e, &moved)?;
+            // The loop proves that they are there where it needs them.
+            let bare = replace(e, &|e| match &e.kind {
+                Kind::Needs(_, value) => Some(Some((**value).clone())),
+                _ => None,
+            })?;
+            let e = replace(&bare, &moved)?;
             e.walk(&mut |e| match &e.kind {
                 Kind::Var(v) => ok &= *v != index && (Some(*v) == but || !changed.contains(v)),
                 // One item would lead to another one, and that to the next.

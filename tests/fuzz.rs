@@ -1,7 +1,7 @@
 //! Random programs. "Proved" must survive execution, and execution must agree
 //! with a real JavaScript engine.
 
-use proofonce::ast::{Fail, Program, Stmt, Ty};
+use proofonce::ast::{Fail, Item, Program, Stmt, Ty};
 use proofonce::interp::{self, Stop};
 use proofonce::smt::{Answer, QUICK, Smt};
 use proofonce::suggest::{apply, suggest};
@@ -389,6 +389,153 @@ function next(a: int): int {{ ensures(r => r === a); return a; }}
 function small(a: int): boolean {{ ensures(r => !r || a < 9); return a < 5; }}\n"
     )
     .replace("near(", &format!("near_{name}(")).replace("half(", &format!("half_{name}(")).replace("next(", &format!("next_{name}(")).replace("small", &format!("small_{name}"))
+}
+
+/// Values that may be missing, in every position where they can be.
+fn missing(r: &mut Rng, name: &str) -> String {
+    fn number(r: &mut Rng, depth: usize) -> String {
+        if depth == 0 || r.below(5) == 0 {
+            return r.pick(&["a", "p.v", "0", "1", "2"]).to_string();
+        }
+        let m = r.pick(&["p.d", "p.d", "b", "n", "q"]);
+        let other = number(r, depth - 1);
+        match r.below(14) {
+            0..=2 => format!("({m} ?? {other})"),
+            3 => format!("({m} != null ? {m}! : {other})"),
+            4 => format!("({m} == null ? {other} : Math.max({m}!, {other}))"),
+            5 => format!("({} ? {m}! : {other})", test(r, depth - 1)),
+            6 => format!("opt({})", r.pick(&["p.d", "b", "q", "", "undefined", &other])),
+            7 => format!("pass({})", r.pick(&["p", "{ v: 1 }", "{ ...p, v: 2 }", "{ ...p, d: undefined }", "{ v: a, d: b }", "{ v: 0, t: p.t, d: q }", "w"])),
+            8 => format!("pass({{ v: {other}, d: {m} }})").replace("d: n", "d: 1"),
+            9 => format!("({} ? 1 : {other})", test(r, depth - 1)),
+            10 => format!("os.filter(o => {}).length", item(r)),
+            11 => r.pick(&["(os.length > 0 ? os[0].d ?? 1 : 2)", "(os.length > 0 && os[0].d !== undefined ? os[0].d : 3)", "opt(os.length > 0 ? os[0].d! : 3)"]).to_string(),
+            _ => format!("Math.max({other}, {})", number(r, depth - 1)),
+        }
+    }
+    fn test(r: &mut Rng, depth: usize) -> String {
+        let m = r.pick(&["p.d", "p.d", "b", "q"]);
+        let x = number(r, depth.min(1));
+        match r.below(15) {
+            0 => format!("{m} === undefined"),
+            1 => format!("{m} !== undefined"),
+            2 => format!("n {} null", r.pick(&["===", "!==", "==", "!="])),
+            3 => format!("{m} {} {x}", r.pick(&["===", "!=="])),
+            4 => format!("{x} {} n", r.pick(&["===", "!=="])),
+            5 => format!("{m} {} {}", r.pick(&["===", "!=="]), r.pick(&["p.d", "b", "q", "n"])),
+            6 => format!("p.t {} {}", r.pick(&["===", "!=="]), r.pick(&["\"x\"", "\"y\"", "undefined"])),
+            7 => format!("p.on {} {}", r.pick(&["===", "!=="]), r.pick(&["true", "false", "undefined"])),
+            8 => "(p.on ?? false)".into(),
+            9 => format!("({m} !== undefined && {m} > {x})"),
+            10 => format!("({m} === undefined || {m} <= {x})"),
+            11 => format!("({m} {} undefined || {m}! < {x})", r.pick(&["===", "===", "!=="])),
+            12 => format!("os.{}(o => {})", r.pick(&["every", "some"]), item(r)),
+            13 if depth > 0 => format!("!({})", test(r, depth - 1)),
+            _ => format!("{x} < {}", number(r, depth.min(1))),
+        }
+    }
+    fn item(r: &mut Rng) -> String {
+        r.pick(&["o.d === undefined", "o.d !== undefined && o.d > 0", "(o.d ?? 0) < 2", "o.d === a", "o.d !== p.d", "o.t === \"x\"", "o.t !== p.t", "pass(o) > 0", "opt(o.d) === 1", "(o.d === undefined || opt(o.d) === o.d)", "o.d! > 1"]).to_string()
+    }
+    let value = number(r, 3);
+    let early = match r.below(3) {
+        0 => format!("  if ({}) return {};\n", test(r, 1), number(r, 1)),
+        _ => String::new(),
+    };
+    let body = r.pick(&["if (o.d !== undefined) s = Math.max(s, o.d);", "if (o.d === undefined) continue; s += o.d;", "s += o.d ?? 0;", "if (o.d === p.d) s += 1;", "if (o.t !== undefined && o.d! > 0) s += 1;", "if (o.d === undefined) return 1;"]);
+    let the_loop = if r.below(2) == 0 { "let s = 0;\n".into() } else { format!("let s = 0;\n  for (const o of os) {{ {body} }}\n") };
+    let value = if the_loop.len() > 20 { format!("Math.max(s, {value})") } else { value };
+    let claim = match r.below(9) {
+        0 => "r >= 0".into(),
+        1 => "p.d === undefined || r >= 0".into(),
+        2 => "p.d !== undefined || r === 0 || b !== undefined".into(),
+        3 => format!("r !== {} || n === null", r.below(4)),
+        4 => "r >= (p.d ?? 0)".into(),
+        5 => "r === (p.d ?? 0) || r >= -9".into(),
+        6 => "p.t === undefined || r <= 99".into(),
+        _ => "r > -9999 && r < 9999".into(),
+    };
+    let small = |m: &str| format!("{m} === undefined || ({m} > -9 && {m} < 9)");
+    format!(
+        "interface Q {{ v: int; d?: int; t?: \"x\" | \"y\"; on?: boolean }}
+export function {name}(a: int, p: Q, n: int | null, b: int | undefined, os: Q[]): int {{
+  requires(a > -9 && a < 9 && p.v > -9 && p.v < 9 && os.length < 5);
+  requires({}, {}, n === null || (n > -9 && n < 9), os.every(o => {}));
+  ensures(r => {claim});
+  const w = p;
+  const {{ d: q }} = p;
+{early}  {the_loop}  return {value};
+}}
+function opt(x?: int): int {{ ensures(r => r === (x ?? 1)); return x === undefined ? 1 : x; }}
+function pass(x: Q): int {{ ensures(r => x.d === undefined ? r === 0 : r === x.d); if (x.d === undefined) return 0; return x.d; }}\n",
+        small("p.d"), small("b"), small("o.d")
+    )
+}
+
+#[test]
+fn missing_values_agree_with_node() {
+    let mut r = Rng(4711);
+    let (mut src, mut n) = (head("./proofonce.ts"), 0);
+    while n < 300 {
+        let f = missing(&mut r, &format!("f{n}"));
+        // Only once in the whole file.
+        let own = if n == 0 { f.clone() } else { f[f.find("export").unwrap()..f.find("function opt(").unwrap()].to_string() };
+        n += 1;
+        src += &own;
+    }
+    let mut p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
+    p.funcs.iter_mut().for_each(|f| f.ensures.clear());
+    let (mut calls, mut want, mut absent) = (String::new(), vec![], 0);
+    for i in (0..p.funcs.len()).filter(|&i| p.funcs[i].name.starts_with('f')) {
+        let f = &p.funcs[i];
+        let relevant = p.relevant_params(i);
+        for args in interp::samples(&p, i, 60) {
+            let Ok(v) = interp::run(&p, i, &args, 10) else { continue };
+            let of = |name: &str| f.params.iter().position(|&v| f.vars[v].name == name).unwrap_or_else(|| panic!("{name}"));
+            // An irrelevant value can be left out; what is there instead must not matter.
+            let one = |there: &str, value: &str, at: Option<usize>, or: &str| {
+                let get = |name: &str| at.map_or(args[of(name)], |n| interp::item(args[of(name)], n));
+                let x = get(value);
+                match (relevant[of(there)], get(there)) {
+                    (false, _) => "\"unused\"".into(),
+                    (_, 0) => or.to_string(),
+                    _ => match f.vars[f.params[of(value)]].ty {
+                        Ty::Bool | Ty::Column(Item::Bool) => (x != 0).to_string(),
+                        Ty::Text(_) | Ty::Column(Item::Text(_)) => format!("{:?}", p.texts[x as usize]),
+                        _ => x.to_string(),
+                    },
+                }
+            };
+            let object = |of_it: &str, at: Option<usize>| {
+                let all = ["d", "t", "on"].map(|k| (k, one(&format!("({of_it}.{k} !== undefined)"), &format!("{of_it}.{k}!"), at, "undefined")));
+                // Both ways to say that something is missing.
+                let all: Vec<_> = all.into_iter().filter(|x| x.1 != "undefined" || args[0] % 2 == 0).map(|(k, x)| format!("{k}: {x}")).collect();
+                format!("{{ v: {}, {} }}", at.map_or(args[of(&format!("{of_it}.v"))], |n| interp::item(args[of(&format!("{of_it}.v"))], n)), all.join(", "))
+            };
+            let (n, b) = (one("(n !== null)", "n!", None, "null"), one("(b !== undefined)", "b!", None, "undefined"));
+            absent += (b == "undefined") as usize;
+            let os = items(args[of("os.length")], |n| object("os[]", Some(n)));
+            writeln!(calls, "[{}, {}, {}, {n}, {b}, {os}],", f.name, args[of("a")], object("p", None)).unwrap();
+            want.push((i, (v[0]).to_string()));
+        }
+    }
+    let got = node("missing", &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => String(f(...x) + 0)).join(\"\\n\"));"));
+    assert_eq!(got.len(), want.len());
+    let lines: Vec<_> = calls.lines().collect();
+    for (k, ((i, want), got)) in want.iter().zip(&got).enumerate() {
+        assert_eq!(want, got, "{} {}\n{src}", p.funcs[*i].name, lines[k]);
+    }
+    println!("{} calls agree, {absent} without b", want.len());
+    assert!(want.len() > 3_000 && absent > 500);
+}
+
+#[test]
+fn proofs_about_missing_values_survive_execution_1() {
+    soundness(515, 200, missing);
+}
+#[test]
+fn proofs_about_missing_values_survive_execution_2() {
+    soundness(616, 200, missing);
 }
 
 /// A list as it is written in JavaScript.

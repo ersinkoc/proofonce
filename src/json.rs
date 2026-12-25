@@ -69,6 +69,7 @@ pub fn function(c: &Checked) -> Value {
 fn problem(c: &Checked, p: &Problem) -> Value {
     let f = &c.prog.funcs[c.index];
     let kind = match p.fail {
+        Fail::Missing => "missing_value",
         Fail::Place => "no_such_item",
         Fail::DivByZero => "division_by_zero",
         Fail::Overflow => "unsafe_integer",
@@ -137,11 +138,14 @@ fn insertion(src: &str, e: &Edit) -> Value {
 }
 
 fn values(vars: Vec<(String, Shown)>) -> Value {
-    Value::Object(vars.into_iter().map(|(name, x)| (name, value(x))).collect::<Map<_, _>>())
+    // A call without it is the same, and JSON has no `undefined`.
+    let vars = vars.into_iter().filter(|v| !matches!(v.1, Shown::Missing(Absent::Undefined)));
+    Value::Object(vars.map(|(name, x)| (name, value(x))).collect::<Map<_, _>>())
 }
 
 fn value(x: Shown) -> Value {
     match x {
+        Shown::Missing(_) => Value::Null,
         Shown::Bool(x) => json!(x),
         Shown::Text(x) | Shown::Source(x) => json!(x),
         Shown::Object(fields) => values(fields),

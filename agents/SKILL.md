@@ -103,6 +103,7 @@ export function sumTo(n: int): int {
 
 - Top-level functions and `const f = (...) => { ... }`, with `int`, `boolean`, `string` and texts such as `"gold" | "silver"` for parameters, results and locals; texts can only be compared with `===` and `!==`, assigned, passed on and returned
 - Parameters that are objects of an `interface` or `type`, in the same file or imported from another file of the project: read their fields, take them apart, pass them on
+- Values that may be missing: `discount?: int`, `size?: int` for a parameter, `int | null`, `int | undefined`. Check with `=== undefined`, `=== null`, or use `??`. `x!` is accepted if the value is proved to be there. `if (x)` is refused for numbers, booleans and texts, because `0` is false too. Not for objects and lists, not both `null` and `undefined`, and not as a result
 - Returning objects, with contracts such as `ensures(r => r.net + r.tax === gross)`; `const s = f(x)`, `f(x).net`, `{ ...s, tax: 0 }` with `...` first
 - `switch`, if every `case` with statements ends with `break`, `return`, `throw` or `continue`, and `default` comes last
 - `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `break` and `continue` without labels, `return`, `throw` (which must be unreachable)
@@ -115,6 +116,6 @@ export function sumTo(n: int): int {
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`; default values of parameters that are constants
 - Calls to contracted functions, in the same file or imported by name from another file of the project; those are proved as well and listed under `called_in_other_files`
 
-Not supported: `number`, fractions, other uses of strings, `map`, `find`, making or returning lists, changing objects, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
+Not supported: `number`, fractions, other uses of strings, `map`, `find`, making or returning lists, changing objects, `?.`, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

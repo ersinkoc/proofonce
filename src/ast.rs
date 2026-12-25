@@ -191,6 +191,8 @@ pub enum Kind {
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
     IsInt(Vec<Expr>),
+    /// The second value, which is only there if the first one is true.
+    Needs(Box<Expr>, Box<Expr>),
     /// Call to another contracted function, by index into [`Program::funcs`], and
     /// which of its [`Func::results`] is used.
     Call(usize, Vec<Expr>, usize),
@@ -282,6 +284,31 @@ pub struct List {
     pub columns: Vec<VarId>,
 }
 
+/// A value that may be missing: whether it is there, and what it is. The names
+/// of both are what the source would say, `(x !== undefined)` and `x!`.
+#[derive(Clone, Debug)]
+pub struct Maybe {
+    pub there: VarId,
+    pub value: VarId,
+    pub absent: Absent,
+}
+
+/// What is there instead of a missing value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Absent {
+    Undefined,
+    Null,
+}
+
+impl Absent {
+    pub fn text(self) -> &'static str {
+        match self {
+            Absent::Undefined => "undefined",
+            Absent::Null => "null",
+        }
+    }
+}
+
 pub const MAX_LENGTH: i64 = u32::MAX as i64;
 
 #[derive(Debug)]
@@ -306,6 +333,11 @@ pub struct Func {
     pub objects: Vec<String>,
     /// The lists among the parameters.
     pub lists: Vec<List>,
+    /// Everything that may be missing, also in local variables.
+    pub maybes: Vec<Maybe>,
+    /// Arguments that nothing is known about: the function, the place among its
+    /// [`Self::params`], where it is given, and why.
+    pub unsure: Vec<(usize, usize, Span, String)>,
     /// Invariants that nobody wrote.
     pub found: Vec<crate::found::Found>,
     /// The value that is returned, without a name, or every field of the object
@@ -349,6 +381,8 @@ pub enum Fail {
     DivByZero,
     /// There may be no item at this place of a list.
     Place,
+    /// The value may be `undefined` or `null`.
+    Missing,
     Overflow,
     /// The dividend is so large that JavaScript may round to the wrong side.
     Round,
@@ -382,7 +416,8 @@ impl Expr {
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
-            | Kind::Or(a, b) => vec![a, b],
+            | Kind::Or(a, b)
+            | Kind::Needs(a, b) => vec![a, b],
             Kind::Ite(c, a, b) => vec![c, a, b],
             Kind::Pick(key, rows, last) => {
                 let rows = rows.iter().flat_map(|(k, v)| [k, v]);
@@ -494,6 +529,11 @@ impl Program {
         f.requires.iter().for_each(&mut note);
         f.ensures.iter().for_each(|e| note(&e.pred));
         each_expr(&f.body, &mut note);
+        // One of them alone would not say what the value is.
+        for m in &f.maybes {
+            let any = read[m.there] || read[m.value] || !f.vars[m.value].is_field();
+            (read[m.there], read[m.value]) = (any, any);
+        }
         f.params.iter().map(|&p| read[p] || !f.vars[p].is_field()).collect()
     }
 
@@ -529,7 +569,7 @@ impl Program {
         f.params
             .iter()
             .zip(relevant)
-            .filter(|&(&p, relevant)| relevant && f.vars[p].ty == Ty::Int)
+            .filter(|&(&p, relevant)| relevant && f.vars[p].ty == Ty::Int && f.maybe(p).is_none())
             .map(|(&p, _)| f.vars[p].name.as_str())
             .collect()
     }
@@ -542,6 +582,11 @@ impl Var {
 }
 
 impl Func {
+    /// What the value of this variable belongs to, if it may be missing.
+    pub fn maybe(&self, value: VarId) -> Option<&Maybe> {
+        self.maybes.iter().find(|m| m.value == value)
+    }
+
     /// The type of the result, unless it is an object.
     pub fn plain_result(&self) -> Option<Ty> {
         match self.results.as_slice() {

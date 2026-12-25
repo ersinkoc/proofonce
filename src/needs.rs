@@ -89,6 +89,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Arith(op, a, b) => Kind::Arith(*op, sub(a)?, sub(b)?),
         Kind::Div(op, a, b) => Kind::Div(*op, sub(a)?, sub(b)?),
         Kind::Cmp(op, a, b) => Kind::Cmp(*op, sub(a)?, sub(b)?),
+        Kind::Needs(_, a) => return substitute(a, env),
         Kind::And(a, b) => Kind::And(sub(a)?, sub(b)?),
         Kind::Or(a, b) => Kind::Or(sub(a)?, sub(b)?),
         Kind::Ite(c, a, b) => Kind::Ite(sub(c)?, sub(a)?, sub(b)?),
@@ -161,6 +162,7 @@ impl Walk<'_> {
                     self.need(Fail::Round, e.span, guard, goal);
                 }
             }
+            Kind::Needs(there, _) => self.need(Fail::Missing, e.span, guard, substitute(there, env)),
             Kind::Item(list, _, i) => {
                 let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: Span::default() });
                 let goal = substitute(i, env).zip(env[*list].clone()).map(|(i, length)| {
@@ -254,6 +256,11 @@ pub fn show(f: &Func, e: &Expr) -> String {
     text(f, e, 0)
 }
 
+/// `x === undefined`, or the opposite.
+pub fn presence(f: &Func, m: &Maybe, op: &str) -> String {
+    format!("{} {op} {}", f.vars[m.value].name.trim_end_matches('!'), m.absent.text())
+}
+
 /// Adds parentheses when the expression binds weaker than `min`.
 fn text(f: &Func, e: &Expr, min: u8) -> String {
     let list = |v: &[Expr]| v.iter().map(|e| text(f, e, 0)).collect::<Vec<_>>().join(", ");
@@ -264,7 +271,19 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Int(n) => (if *n < 0 { 7 } else { 9 }, n.to_string()),
         Kind::Bool(b) => (9, b.to_string()),
         Kind::Text(_, s) => (9, quoted(s)),
-        Kind::Var(v) => (9, f.vars[*v].name.clone()),
+        Kind::Var(v) => match f.maybes.iter().find(|m| m.there == *v) {
+            Some(m) => (3, presence(f, m, "!==")),
+            None => (9, f.vars[*v].name.clone()),
+        },
+        Kind::Not(a) if matches!(a.kind, Kind::Var(v) if f.maybes.iter().any(|m| m.there == v)) => {
+            let m = f.maybes.iter().find(|m| matches!(a.kind, Kind::Var(v) if m.there == v)).expect("just seen");
+            (3, presence(f, m, "==="))
+        }
+        // `x ?? other`, which cannot stand beside `||` without parentheses.
+        Kind::Ite(c, a, b) if matches!((&c.kind, &a.kind), (Kind::Var(c), Kind::Var(a)) if f.maybe(*a).is_some_and(|m| m.there == *c)) => {
+            let Kind::Var(a) = a.kind else { unreachable!("just seen") };
+            (0, format!("{} ?? {}", f.vars[a].name.trim_end_matches('!'), text(f, b, 3)))
+        }
         Kind::Ite(c, a, b) => {
             (0, format!("{} ? {} : {}", text(f, c, 1), text(f, a, 1), text(f, b, 1)))
         }
@@ -297,6 +316,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Max(v) => (9, format!("Math.max({})", list(v))),
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),
         Kind::IsInt(v) => (9, format!("isInt({})", list(v))),
+        Kind::Needs(_, a) => return text(f, a, min),
         Kind::Call(..) => unreachable!("contracts do not contain calls"),
         Kind::At(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
     };

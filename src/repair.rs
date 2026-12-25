@@ -5,6 +5,7 @@
 
 use crate::ast::*;
 use crate::interp::{self, QUICK, Stop, Value};
+use crate::needs::presence;
 use crate::smt::Smt;
 use crate::verify::{self, Report, Verdict};
 use std::time::{Duration, Instant};
@@ -183,6 +184,14 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
                     }
                 }
             }
+            Kind::Needs(..) if e.span.start < e.span.end => {
+                let other = match e.ty {
+                    Ty::Int => "0",
+                    Ty::Bool => "false",
+                    _ => return,
+                };
+                put(0, e.span, format!("({} ?? {other})", slice(src, e.span).trim_end_matches('!')));
+            }
             Kind::Min(_) | Kind::Max(_) => {
                 let text = slice(src, e.span);
                 let to = if matches!(e.kind, Kind::Min(_)) { "Math.max" } else { "Math.min" };
@@ -231,6 +240,11 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
         Some(Ty::Text(_) | Ty::Column(_)) | None => vec![],
     };
     let at = Span::new(f.contract_end, f.contract_end);
+    for m in maybes(f) {
+        for r in &results {
+            tiers[3].push(Edit { span: at, text: format!("\n  if ({}) return {r};", presence(f, m, "===")) });
+        }
+    }
     for p in &ints {
         for test in ["=== 0", "< 0"] {
             for r in &results {
@@ -239,6 +253,14 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
         }
     }
     tiers.into_iter().flatten().collect()
+}
+
+/// The parameters, and fields of them, that may be missing and have a name.
+fn maybes(f: &Func) -> impl Iterator<Item = &Maybe> {
+    f.maybes.iter().filter(|m| {
+        let ty = f.vars[m.value].ty;
+        f.params.contains(&m.value) && !f.vars[m.value].name.contains(' ') && !matches!(ty, Ty::Column(_))
+    })
 }
 
 fn conditions_and_returns<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr, bool)) {
@@ -269,7 +291,7 @@ fn precondition(
 ) -> Option<(Edit, String, Vec<String>)> {
     let f = &prog.funcs[index];
     let ints = prog.int_params(index);
-    let mut single = vec![];
+    let mut single: Vec<String> = maybes(f).map(|m| presence(f, m, "!==")).collect();
     for p in &ints {
         single.extend([format!("{p} !== 0"), format!("{p} >= 0"), format!("{p} > 0")]);
         single.extend(ints.iter().filter(|q| *q != p).map(|q| format!("{p} <= {q}")));

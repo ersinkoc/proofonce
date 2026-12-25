@@ -238,13 +238,14 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
 - [Objects](#objects) as parameters, results and locals
 - [Lists](#lists) as parameters: `items[i]`, `length`, `every`, `some`, `filter(...).length`, and sums with `reduce`
+- [Optional fields and parameters](#missing-values), and `int | null` or `int | undefined`
 - [Constants](#constants), and [constant objects and lists](#constant-objects-and-lists) such as `PRICES[plan]`, also from other files
 
 **Statements:** `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `return`, `throw`, and [loops](#loops) with `while`, `for (...; ...; ...)` and `for (const item of list)`, with `break` and `continue` but without labels.
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`.
 
-Not yet: `map`, `find` and making lists, changing objects, `null` and optional fields, other uses of strings, fractions, and recursion.
+Not yet: `map`, `find` and making lists, changing objects, objects and lists that may be missing, other uses of strings, fractions, and recursion.
 
 ### Calls
 
@@ -341,7 +342,7 @@ export function lineTotal(line: Line): int {
 ```
 
 - The type is an `interface` or `type`, written in place, in the same file, or in another file of the project: `import type { Line } from "./types"`. Re-exports are followed. Objects in objects, `extends`, `Readonly<T>`, `{ price, count }: Line` and `const { price } = line` work too.
-- A field of another type, such as a `Date`, can be there but not be used. The same goes for optional fields.
+- A field of another type, such as a `Date`, can be there but not be used. 
 - An object can be passed on to a contracted function. Fields are matched by name.
 - Fields cannot be changed. The same object may have another name, and writing to one would change the other. Make a new one instead: `{ ...line, count: 0 }`.
 
@@ -365,6 +366,41 @@ export function split(gross: int, percent: int): Split {
 - Every field of the returned type needs a supported type. `add` writes `requires` for such functions, but no drafts yet.
 - `...` copies an object that has a name. It has to come first and only once, because an object can have more fields than its type says, and they would replace what comes before.
 - Not yet: types from packages, path aliases such as `@/types`, default exports, and `import * as types`.
+
+### Missing values
+
+```ts
+interface Product { price: int; discount?: int }
+
+export function finalPrice(p: Product): int {
+  requires(p.price >= 0 && p.price <= 1_000_000);
+  requires(p.discount === undefined || (p.discount >= 0 && p.discount <= p.price));
+  ensures(r => r >= 0 && r <= p.price);
+
+  return p.price - (p.discount ?? 0);
+}
+```
+
+A value that may be missing can be a field (`discount?: int`), a parameter (`size?: int`), or anything with the type `int | null` or `int | undefined`. Wherever it is used, proofonce proves that it is there:
+
+```ts
+export function discountOf(p: Product): int {
+  ensures(r => true);
+  return p.discount!;
+}
+```
+
+```
+✗ discountOf: 1 proved, 1 not proved
+  the value may be missing here
+    counterexample (executed): p = { discount: undefined }
+```
+
+- Check with `=== undefined`, `=== null` or `== null`, or use `??`. `if`, `&&`, `||`, `?:` and an early `return` count as checks. TypeScript trusts `!`; proofonce proves it.
+- `p.discount === 5` works without a check. It is `false` if the value is missing.
+- `if (p.discount)` is refused: it is also false for `0`. Write `if (p.discount !== undefined)`.
+- An object can have more in it than its type says. If the type does not mention `discount` at all, TypeScript still accepts the object as a `Product`. proofonce does as well, unless the function that gets it reads `discount`.
+- Not yet: types with both `null` and `undefined`, objects and lists that may be missing, `?.`, returning `undefined` or `null`, and changing such a variable.
 
 ### Lists
 

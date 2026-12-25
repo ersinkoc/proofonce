@@ -9,7 +9,7 @@ use crate::ast::*;
 use crate::fractions::{Facts, Trace, Traces};
 use crate::front::{self, Diag};
 use crate::interp::{self, QUICK, Stop, Value};
-use crate::needs::{Need, needs, show};
+use crate::needs::{Need, needs, presence, show};
 use crate::smt::{self, Answer, Smt};
 use crate::suggest;
 use crate::types::{self, Files};
@@ -343,7 +343,18 @@ fn guard(prog: &Program, index: usize) -> Option<String> {
     // The length of a list is whole anyway.
     let length = |name: &str| f.lists.iter().any(|l| f.vars[l.length].name == name);
     let ints: Vec<_> = prog.int_params(index).into_iter().filter(|n| !length(n)).collect();
-    (!ints.is_empty()).then(|| format!("requires(isInt({}));", ints.join(", ")))
+    let mut all: Vec<String> = vec![];
+    if !ints.is_empty() {
+        all.push(format!("isInt({})", ints.join(", ")));
+    }
+    let relevant = prog.relevant_params(index);
+    for (&p, _) in f.params.iter().zip(relevant).filter(|&(&p, relevant)| relevant && f.vars[p].ty == Ty::Int) {
+        if let Some(m) = f.maybe(p) {
+            let missing = presence(f, m, "===");
+            all.push(format!("{missing} || isInt({})", missing.split(' ').next().unwrap_or_default()));
+        }
+    }
+    (!all.is_empty()).then(|| format!("requires({});", all.join(", ")))
 }
 
 type Skipped = Vec<(String, String)>;

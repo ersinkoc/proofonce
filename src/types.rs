@@ -4,7 +4,7 @@
 //! Whatever cannot be followed becomes [`Type::Unsupported`]. That is only a
 //! problem for a function that uses it.
 
-use crate::ast::{ANY_TEXT, MAX_TEXTS, Ty};
+use crate::ast::{ANY_TEXT, Absent, MAX_TEXTS, Ty};
 use crate::front;
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
@@ -23,6 +23,8 @@ pub(crate) enum Type {
     /// Every field once, whether or not its type is supported.
     Object(Vec<(String, Type)>),
     List(Box<Type>),
+    /// It can be `undefined` or `null` instead.
+    Maybe(Absent, Box<Type>),
     /// Values of this type can be around, but not be used. The text says why.
     Unsupported(String),
 }
@@ -50,6 +52,7 @@ enum Shape {
     String,
     Text(Rc<str>),
     Union(Vec<Shape>),
+    Absent(Absent),
     Name(String),
     Readonly(Box<Shape>),
     Object(Vec<(String, Shape)>),
@@ -59,13 +62,33 @@ enum Shape {
     Unsupported(String),
 }
 
+pub(crate) const BOTH: &str = "a value that can be `null` and also `undefined` is not supported yet";
+
+pub(crate) fn maybe_object(a: Absent) -> String {
+    format!("an object or list that can be `{}` is not supported yet", a.text())
+}
+
 impl Shape {
+    /// `number`, or `number` that may be missing.
+    fn is_number(&self) -> bool {
+        match self {
+            Shape::Number => true,
+            Shape::Union(all) => {
+                let mut rest = all.iter().filter(|s| !matches!(s, Shape::Absent(_)));
+                matches!((rest.next(), rest.next()), (Some(s), None) if s.is_number())
+            }
+            _ => false,
+        }
+    }
+
     fn new(t: &js::TSType) -> Shape {
         let no = |why: &str| Shape::Unsupported(why.into());
         match t {
             js::TSType::TSBooleanKeyword(_) => Shape::Bool,
             js::TSType::TSNumberKeyword(_) => Shape::Number,
             js::TSType::TSStringKeyword(_) => Shape::String,
+            js::TSType::TSUndefinedKeyword(_) => Shape::Absent(Absent::Undefined),
+            js::TSType::TSNullKeyword(_) => Shape::Absent(Absent::Null),
             js::TSType::TSLiteralType(l) => match &l.literal {
                 js::TSLiteral::StringLiteral(s) if !s.lone_surrogates => Shape::Text(s.value.as_str().into()),
                 _ => no(SUPPORTED),
@@ -110,7 +133,9 @@ fn fields(members: &[js::TSSignature]) -> Vec<(String, Shape)> {
         let (key, computed, shape) = match m {
             js::TSSignature::TSPropertySignature(p) => {
                 let shape = match &p.type_annotation {
-                    _ if p.optional => no("optional fields are not supported yet"),
+                    Some(t) if p.optional => {
+                        Shape::Union(vec![Shape::Absent(Absent::Undefined), Shape::new(&t.type_annotation)])
+                    }
                     Some(t) => Shape::new(&t.type_annotation),
                     None => no("the field has no type"),
                 };
@@ -602,18 +627,38 @@ impl Types {
                 None => unsupported(TOO_MANY_TEXTS),
             },
             Shape::Union(all) => {
-                let mut set = Ty::Text(0);
+                let (mut absent, mut value) = (None, None);
                 for s in all {
                     if !spend(left) {
                         return unsupported(TOO_LARGE);
                     }
-                    set = match self.within(s, m, open, left) {
-                        Type::Plain(ty @ Ty::Text(_)) => set.or(ty).expect("both are texts"),
-                        Type::Unsupported(why) => return unsupported(why),
+                    let (missing, ty) = match s {
+                        Shape::Absent(a) => (Some(*a), None),
+                        s => match self.within(s, m, open, left) {
+                            Type::Unsupported(why) => return unsupported(why),
+                            Type::Maybe(a, ty) => (Some(a), Some(*ty)),
+                            ty => (None, Some(ty)),
+                        },
+                    };
+                    match (absent, missing) {
+                        (Some(a), Some(b)) if a != b => return unsupported(BOTH),
+                        _ => absent = absent.or(missing),
+                    }
+                    value = match (value, ty) {
+                        (a, None) => a,
+                        (None, b) => b,
+                        (Some(Type::Plain(a @ Ty::Text(_))), Some(Type::Plain(b @ Ty::Text(_)))) => {
+                            Some(Type::Plain(a.or(b).expect("both are texts")))
+                        }
                         _ => return unsupported(SUPPORTED),
                     };
                 }
-                Type::Plain(set)
+                match (absent, value) {
+                    (None, Some(ty)) => ty,
+                    (Some(a), Some(ty @ Type::Plain(_))) => Type::Maybe(a, Box::new(ty)),
+                    (Some(a), Some(_)) => unsupported(maybe_object(a)),
+                    (_, None) => unsupported(SUPPORTED),
+                }
             }
             Shape::Name(name) => self.named(name, m, open, left),
             // Fields are never written to anyway.
@@ -627,10 +672,12 @@ impl Types {
                 }
                 match self.within(s, m, open, left) {
                     Type::Unsupported(why) => unsupported(why),
+                    Type::Maybe(..) => unsupported("lists with items that may be missing are not supported yet"),
                     item if has_list(&item) => unsupported("lists in lists are not supported yet"),
                     item => Type::List(Box::new(item)),
                 }
             }
+            Shape::Absent(_) => unsupported(SUPPORTED),
             Shape::Unsupported(why) => unsupported(why.clone()),
         }
     }
@@ -763,7 +810,7 @@ impl Types {
                     inherited.extend(fields);
                 }
                 Type::Unsupported(why) => return Type::Unsupported(why),
-                Type::Plain(_) | Type::List(_) => return unsupported("this form of `extends` is not supported"),
+                Type::Plain(_) | Type::List(_) | Type::Maybe(..) => return unsupported("this form of `extends` is not supported"),
             }
         }
         self.object(inherited, own, m, open, left)
@@ -783,7 +830,7 @@ impl Types {
                 return unsupported(TOO_LARGE);
             }
             let ty = match shape {
-                Shape::Number => unsupported(format!("{FRACTIONAL} the field `{name}`{}", self.place(m))),
+                shape if shape.is_number() => unsupported(format!("{FRACTIONAL} the field `{name}`{}", self.place(m))),
                 shape => self.within(shape, m, open, left),
             };
             out.retain(|f| f.0 != *name);

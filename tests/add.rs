@@ -255,3 +255,13 @@ fn converts_locals_as_well() {
     let a = run_with("function f(a: number): number { let x: number = a; const y: number = 2; x = y; return x; }", true);
     assert!(a.source.contains("let x: int = a; const y: int = 2;"), "{}", a.source);
 }
+
+#[test]
+fn missing_values_are_guarded() {
+    let ty = "interface P { price: number; off?: number; left: number | null }";
+    let a = run_with(&format!("{ty} export function f(p: P): number {{ return p.price - (p.off ?? 0); }} export function g(p: P): number {{ return p.left!; }}"), true);
+    assert!(a.source.contains("price: int; off?: int; left: int | null"), "{}", a.source);
+    let of = |name: &str| a.done.iter().find(|d| d.0 == name).unwrap().1.clone();
+    assert_eq!(of("f"), ["requires(isInt(p.price), p.off === undefined || isInt(p.off));", "requires(isInt(p.price - (p.off ?? 0)));"]);
+    assert_eq!(of("g"), ["requires(p.left === null || isInt(p.left));", "requires(p.left !== null);", "draft(r => r === p.left!);"]);
+}

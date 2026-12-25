@@ -123,7 +123,8 @@ fn edits(src: &str, prog: &Program, index: usize, found: &[Candidate]) -> Vec<Ed
     let mut place = 0;
     each_loop(&mut prog.funcs[index].body.clone(), &mut vec![], &mut |w, _| {
         for c in found.iter().filter(|c| c.place == place) {
-            let at = Span::new(w.annotations_end, w.annotations_end);
+            let end = w.annotations_end.expect("no others are looked at");
+            let at = Span::new(end, end);
             out.push(Edit { span: at, text: format!("\n    invariant(() => {});", c.text) });
         }
         place += 1;
@@ -227,6 +228,11 @@ fn candidates(func: &Func) -> Vec<Candidate> {
             })
             .map(|(_, v)| *v)
             .collect();
+        // Without braces there is no place to write one.
+        if w.annotations_end.is_none() {
+            place += 1;
+            return;
+        }
         let (moving, still): (Vec<_>, Vec<_>) = ints.iter().partition(|v| changed.contains(v));
         let first = out.len();
         let mut add = |op: Cmp, v: VarId, kind: Kind, text: String| {

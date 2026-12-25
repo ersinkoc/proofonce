@@ -603,6 +603,86 @@ fn changing(r: &mut Rng, name: &str) -> String {
     with_missing(name, "int", claim, &format!("{body}  return {};\n", number(r)))
 }
 
+/// `filter(...)` before other methods, `forEach`, `at` and loops without braces.
+fn chained(r: &mut Rng, name: &str) -> String {
+    fn when(r: &mut Rng) -> String {
+        r.pick(&["o.v > 0", "o.v !== a", "o.on", "!o.on", "o.d !== undefined", "(o.d ?? 0) < 2", "o.i", "o.t === \"x\"", "o.v <= p.v", "o.d === b", "pass(o) > 0"]).to_string()
+    }
+    fn list(r: &mut Rng) -> String {
+        let mut out = "os".to_string();
+        for _ in 0..r.below(3) {
+            let w = when(r);
+            out += &match r.below(3) {
+                0 => format!(".filter(o => {w})"),
+                1 => format!(".filter(x => {})", w.replace("o.", "x.").replace("(o)", "(x)")),
+                _ => ".filter(({ v, d }) => v > 0 || d === 1)".into(),
+            };
+        }
+        out
+    }
+    let value = |r: &mut Rng| {
+        let l = list(r);
+        match r.below(8) {
+            0 => format!("{l}.length"),
+            1 => format!("{l}.reduce((s, o) => s + {}, {})", r.pick(&["o.v", "1", "(o.d ?? 3)", "(o.on ? 1 : o.v)"]), r.pick(&["0", "a", "5"])),
+            2 => format!("({l}.every(o => {}) ? 1 : 2)", when(r)),
+            3 => format!("({l}.some(o => {}) ? 1 : 2)", when(r)),
+            4 => format!("({l}.find(o => {}){} ?? 7)", when(r), r.pick(&["?.v", "?.d", "?.i?.v"])),
+            5 => format!("(os.at({}){} ?? 8)", r.pick(&["0", "-1", "1", "-2", "a", "-a", "p.v"]), r.pick(&["?.v", "?.d", "?.i?.v"])),
+            6 => format!("(os.at({}) === undefined ? 1 : 2)", r.pick(&["0", "-1", "a", "p.v - 1"])),
+            _ => "s".into(),
+        }
+    };
+    let step = |r: &mut Rng| {
+        let mut all = vec![];
+        for _ in 0..1 + r.below(2) {
+            let w = when(r);
+            all.push(match r.below(8) {
+                0 => format!("if ({w}) s += o.v;"),
+                1 => format!("if ({w}) return; s++;"),
+                2 => format!("if ({w}) s = i;"),
+                3 => format!("if ({w}) last = o;"),
+                4 => format!("if (last === undefined || o.v > last.v) last = o; else if ({w}) s += 1;"),
+                5 => format!("switch (o.v) {{ case 1: s = i; break; case 2: return; default: if ({w}) s = 2; }}"),
+                6 => "s += i;".into(),
+                _ => format!("const k = o.v; if ({w}) {{ s = k; }}"),
+            });
+        }
+        // One name can only be declared once.
+        if all.len() == 2 && all[0].contains("const k") && all[1].contains("const k") {
+            all.pop();
+        }
+        all.join(" ")
+    };
+    let mut body = "  let s = 0;\n  let last: Q | undefined;\n".to_string();
+    body += &match r.below(5) {
+        0 => format!("  for (const o of os) {}\n", r.pick(&["s += o.v;", "if (o.on) s += 1;", "last = o;", "if (o.v > s) s = o.v; else last = o;"])),
+        1 => "  for (let i = 0; i < os.length; i++) if (os[i].on) s = i;\n".into(),
+        2 | 3 => format!("  os.forEach((o, i) => {{ {} }});\n", step(r)),
+        _ => format!("  os.forEach({});\n", r.pick(&["({ v }) => s += v", "o => { last = o; }", "(o) => { if (o.d === undefined) return; s += o.d; }"])),
+    };
+    let (x, y) = (value(r), value(r));
+    let claim = r.pick(&["r > -999", "r >= 0", "r !== 7", "r <= os.length", "r === os.filter(o => o.on).length", "r === os.filter(o => o.v > 0).reduce((s, o) => s + o.v, 0) || r !== 4", "r < 9", "r === 0 || os.length > 0"]);
+    let (max, sum) = (format!("Math.max({x}, {y})"), format!("{x} + (last ? 1 : 0)"));
+    let result = r.pick(&["(last?.v ?? 3)", "s", &max, &x, &y, &sum]);
+    with_missing(name, "int", claim, &format!("{body}  return {result};\n"))
+}
+
+#[test]
+fn chains_agree_with_node() {
+    values_agree_with_node("chained", 99, chained);
+}
+
+#[test]
+fn proofs_about_chains_survive_execution_1() {
+    soundness(919, 50, chained);
+}
+
+#[test]
+fn proofs_about_chains_survive_execution_2() {
+    soundness(1020, 50, chained);
+}
+
 #[test]
 fn missing_values_agree_with_node() {
     values_agree_with_node("missing", 4711, missing);

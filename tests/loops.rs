@@ -260,7 +260,7 @@ fn refuses_malformed_loops() {
         ("while (n > 1) break;", "needs braces"),
         ("let i = 5; while (n > 1) { decreases(() => i); let i = 3; }", "before its declaration"),
         ("for (const x of []) {}", "only a list"),
-        ("for (let i = 0; i < n; i++) n + 1;", "needs braces"),
+        ("for (let i = 0; i < n; i++) n + 1;", "not supported as a statement"),
         ("let i = 0; for (i = 1; i < n; i++) {}", "with `let`"),
         ("for (let i = 0; i < n; i++) {} const x = i;", "not a parameter or local"),
         ("for (let i = i; i < n; i++) {}", "before its declaration"),

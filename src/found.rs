@@ -470,7 +470,12 @@ impl Loop<'_> {
                 parts.iter().filter(|c| !divides(c)).filter_map(|c| about(&simple(c), None)).for_each(&mut and);
                 for (&v, value) in group.iter().zip(values) {
                     let is = Expr { kind: Kind::Var(v), ty: vars[v].ty, span: Span::default() };
-                    and(cmp(Cmp::Eq, is, about(value, None).filter(|e| !divides(e))?));
+                    // The place itself can be kept as well.
+                    let value = match value.kind {
+                        Kind::Var(w) if w == index => int(Kind::Var(place)),
+                        _ => about(value, None).filter(|e| !divides(e))?,
+                    };
+                    and(cmp(Cmp::Eq, is, value));
                 }
                 if !some.iter().any(|s| same(s, &one)) {
                     some.push(one);

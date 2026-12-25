@@ -977,6 +977,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             found: vec![],
             mutable: vec![],
             changing: vec![],
+            each: vec![],
             scopes: vec![Scope::new()],
             in_contract: false,
             for_item: false,
@@ -1835,6 +1836,8 @@ struct Lower<'c> {
     mutable: Vec<bool>,
     /// Objects that can be assigned to: their name, variables and type.
     changing: Vec<(String, Vec<VarId>, Type)>,
+    /// For every `forEach` around this, how many of `around` are not in it.
+    each: Vec<usize>,
     scopes: Vec<Scope>,
     in_contract: bool,
     /// Whether this is about an item of a list.
@@ -2105,6 +2108,16 @@ impl Lower<'_> {
     /// this is.
     fn on_list<'e, 'a>(&mut self, c: &'e js::CallExpression<'a>) -> Res<Option<(&'e str, Bound, Expr)>> {
         let js::Expression::StaticMemberExpression(m) = &c.callee else { return Ok(None) };
+        let name = m.property.name.as_str();
+        // `list.filter(...).reduce(...)`: see [`Self::callback`] for the conditions.
+        if let js::Expression::CallExpression(part) = m.object.without_parentheses()
+            && let Some(("filter", list, upto)) = self.on_list(part)?
+        {
+            return match name {
+                "every" | "some" | "find" | "reduce" | "filter" => Ok(Some((name, list, upto))),
+                _ => err(c.span, "after `filter(...)`, only `length`, `every`, `some`, `find`, `reduce` and `filter` are supported"),
+            };
+        }
         // `list.slice(0, n)`, which is only a part of it.
         if let js::Expression::CallExpression(part) = m.object.without_parentheses()
             && let js::Expression::StaticMemberExpression(s) = &part.callee
@@ -2120,13 +2133,16 @@ impl Lower<'_> {
             let to = self.typed(argument(to)?, Ty::Int)?;
             let span = to.span;
             let upto = Expr { kind: Kind::Upto(length, Box::new(to)), ty: Ty::Int, span };
-            return Ok(Some((m.property.name.as_str(), b, upto)));
+            if matches!(name, "at" | "forEach") {
+                return err(c.span, SLICE);
+            }
+            return Ok(Some((name, b, upto)));
         }
         Ok(match self.place(&m.object)? {
             Some(b @ Bound::List(length, _)) => {
                 self.unpatched(c.span)?;
                 let end = Span::new(c.span.end, c.span.end);
-                Some((m.property.name.as_str(), b, Expr { kind: Kind::Var(length), ty: Ty::Int, span: end }))
+                Some((name, b, Expr { kind: Kind::Var(length), ty: Ty::Int, span: end }))
             }
             _ => None,
         })
@@ -2184,8 +2200,11 @@ impl Lower<'_> {
     /// `list.find(...)`, if that is what this is: the place, and the item there.
     /// With `out`, the place gets a variable, so that it is only asked for once.
     fn find(&mut self, c: &js::CallExpression, out: Option<&mut Vec<Stmt>>) -> Res<Option<Bound>> {
-        let Some(("find", list, upto)) = self.on_list(c)? else { return Ok(None) };
-        let mut at = self.first("find", &list, upto, c)?;
+        let Some((name @ ("find" | "at"), list, upto)) = self.on_list(c)? else { return Ok(None) };
+        let mut at = match name {
+            "at" => self.counted(c, upto)?,
+            _ => self.first("find", &list, upto, c)?,
+        };
         let end = Span::new(c.span.end, c.span.end);
         if let Some(out) = out {
             let v = self.variable(" found".into(), Ty::Int, false);
@@ -2193,9 +2212,34 @@ impl Lower<'_> {
             at = Expr { kind: Kind::Var(v), ty: Ty::Int, span: end };
         }
         let Bound::List(length, item) = &list else { unreachable!("asked before") };
-        let there = found_at(&at, end);
+        let there = match name {
+            "at" => {
+                let cmp = |op, a: &Expr, kind| Box::new(Expr {
+                    kind: Kind::Cmp(op, Box::new(a.clone()), Box::new(Expr { kind, ty: Ty::Int, span: end })),
+                    ty: Ty::Bool,
+                    span: end,
+                });
+                let both = Kind::And(cmp(Cmp::Ge, &at, Kind::Int(0)), cmp(Cmp::Lt, &at, Kind::Var(*length)));
+                Expr { kind: both, ty: Ty::Bool, span: end }
+            }
+            _ => found_at(&at, end),
+        };
         let item = self.or_anything(&there, &picked(item, *length, &Rc::new(at)), end);
         Ok(Some(Bound::Maybe(Absent::Undefined, Box::new(Bound::Value(Rc::new(there))), Box::new(item))))
+    }
+
+    /// The place in `list.at(i)`, which counts from the end if it is negative.
+    fn counted(&mut self, c: &js::CallExpression, length: Expr) -> Res<Expr> {
+        let [i] = c.arguments.as_slice() else { return err(c.span, "`at` takes one place here") };
+        if c.optional || c.type_arguments.is_some() || matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional) {
+            return err(c.span, "this form of call is not supported");
+        }
+        let i = self.typed(argument(i)?, Ty::Int)?;
+        let end = length.span;
+        let int = |kind| Expr { kind, ty: Ty::Int, span: end };
+        let from_end = Box::new(int(Kind::Arith(Arith::Add, Box::new(length), Box::new(i.clone()))));
+        let negative = Kind::Cmp(Cmp::Lt, Box::new(i.clone()), Box::new(int(Kind::Int(0))));
+        Ok(int(Kind::Ite(Box::new(Expr { kind: negative, ty: Ty::Bool, span: end }), from_end, Box::new(i))))
     }
 
     /// These values if the condition holds, and otherwise some that nobody uses.
@@ -2219,10 +2263,10 @@ impl Lower<'_> {
     /// `list.every(isValid)`, with a contracted function.
     fn named_callback(
         &mut self,
-        length: VarId,
         item: &Bound,
         id: &js::IdentifierReference,
-    ) -> Res<(VarId, Option<VarId>, VarId, Expr)> {
+        place: VarId,
+    ) -> Res<Expr> {
         let name = id.name.as_str();
         let index = self.index.get(name).copied().filter(|_| !self.in_contract);
         let (None, Some(i)) = (self.lookup(name, id.span)?, index) else { return err(id.span, ITEMS) };
@@ -2234,12 +2278,11 @@ impl Lower<'_> {
         if has_list(ty) {
             return err(id.span, "a function that takes a list cannot be called for each item of a list yet");
         }
-        let place = self.variable(" place".into(), Ty::Int, false);
         let given = self.copy(&at(item, place), id.span);
         let mut args = vec![];
         self.pass(ty, given, "item", id.span, &mut args)?;
         self.unsure.extend(self.given.drain(..).map(|(n, span, why)| (i, n, span, why)));
-        Ok((length, None, place, Expr { kind: Kind::Call(i, args, 0), ty: Ty::Bool, span: id.span }))
+        Ok(Expr { kind: Kind::Call(i, args, 0), ty: Ty::Bool, span: id.span })
     }
 
     /// `list.reduce((sum, item) => sum + item.price, 0)`
@@ -2265,15 +2308,63 @@ impl Lower<'_> {
         f: &js::Expression,
         sum: bool,
     ) -> Res<(VarId, Option<VarId>, VarId, Expr)> {
-        let form = if sum { SUMS } else { ITEMS };
-        let Bound::List(length, item) = list else { unreachable!("asked before") };
+        let Bound::List(length, _) = list else { unreachable!("asked before") };
         if self.for_item {
             return err(c.span, "looking through a list for each item of a list is not supported yet");
         }
+        let place = self.variable(" place".into(), Ty::Int, false);
+        // The conditions of `filter(...)` before it, the first one last.
+        let mut filters = vec![];
+        let mut last = c;
+        while let js::Expression::StaticMemberExpression(m) = &last.callee
+            && let js::Expression::CallExpression(part) = m.object.without_parentheses()
+            && matches!(&part.callee, js::Expression::StaticMemberExpression(m) if m.property.name == "filter")
+        {
+            filters.push(&**part);
+            last = part;
+        }
+        let end = Span::new(c.span.end, c.span.end);
+        let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
+        let mut only: Option<Expr> = None;
+        for part in filters.into_iter().rev() {
+            let [f] = part.arguments.as_slice() else { return err(part.span, ITEMS) };
+            let (_, holds) = self.about_item(list, part, argument(f)?, false, place)?;
+            only = Some(match only {
+                Some(first) => boolean(Kind::And(Box::new(first), Box::new(holds))),
+                None => holds,
+            });
+        }
+        let (sum, value) = self.about_item(list, c, f, sum, place)?;
+        let Some(only) = only.map(Box::new) else { return Ok((*length, sum, place, value)) };
+        let every = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.property.name == "every");
+        let value = match sum {
+            // Other items leave the sum as it is.
+            Some(sum) => {
+                let same = Box::new(Expr { kind: Kind::Var(sum), ty: Ty::Int, span: end });
+                Expr { kind: Kind::Ite(only, Box::new(value), same), ty: Ty::Int, span: end }
+            }
+            None if every => boolean(Kind::Or(Box::new(boolean(Kind::Not(only))), Box::new(value))),
+            None => boolean(Kind::And(only, Box::new(value))),
+        };
+        Ok((*length, sum, place, value))
+    }
+
+    /// One function for the item at this place: the variable for the sum, and the
+    /// value.
+    fn about_item(
+        &mut self,
+        list: &Bound,
+        c: &js::CallExpression,
+        f: &js::Expression,
+        sum: bool,
+        place: VarId,
+    ) -> Res<(Option<VarId>, Expr)> {
+        let form = if sum { SUMS } else { ITEMS };
+        let Bound::List(_, item) = list else { unreachable!("asked before") };
         let optional = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
         let f = match f.without_parentheses() {
             js::Expression::Identifier(id) if !sum && !c.optional && !optional && c.type_arguments.is_none() => {
-                return self.named_callback(*length, item, id);
+                return self.named_callback(item, id, place).map(|e| (None, e));
             }
             js::Expression::ArrowFunctionExpression(f) => f,
             f => return err(f.span(), form),
@@ -2293,7 +2384,6 @@ impl Lower<'_> {
         if !plain || !f.expression || f.params.rest.is_some() || p.initializer.is_some() {
             return err(f.span, form);
         }
-        let place = self.variable(" place".into(), Ty::Int, false);
         let item = at(item, place);
         let names = match &p.pattern {
             js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
@@ -2316,10 +2406,13 @@ impl Lower<'_> {
             None => None,
         };
         self.for_item = true;
-        let value = self.typed(&body.expression, if sum.is_some() { Ty::Int } else { Ty::Bool })?;
+        let value = match sum {
+            Some(_) => self.typed(&body.expression, Ty::Int)?,
+            None => self.test(&body.expression)?,
+        };
         self.for_item = false;
         self.scopes.pop();
-        Ok((*length, sum, place, value))
+        Ok((sum, value))
     }
 
     /// The value of an object, field by field, or of anything else. A call that
@@ -3143,6 +3236,13 @@ impl Lower<'_> {
         match s {
             js::Statement::EmptyStatement(_) => {}
             js::Statement::BlockStatement(_) => out.push(Stmt::Block(self.block(s)?)),
+            js::Statement::ReturnStatement(r) if !self.each.is_empty() => {
+                let inside = self.each.last().expect("just seen");
+                if r.argument.is_some() || self.around[*inside..].contains(&true) {
+                    return err(r.span, "in `forEach`, only `return;` outside of other loops is supported, which goes on with the next item");
+                }
+                out.push(Stmt::Continue(r.span));
+            }
             js::Statement::ReturnStatement(r) => match &r.argument {
                 Some(e) => self.give_back(e, out)?,
                 None if matches!(self.sigs[self.own].ret, Type::Maybe(Absent::Undefined, _)) => {
@@ -3165,6 +3265,9 @@ impl Lower<'_> {
             js::Statement::WhileStatement(w) => out.push(self.while_loop(w)?),
             js::Statement::ForStatement(f) => out.push(self.for_loop(f)?),
             js::Statement::SwitchStatement(s) => self.switch(s, out)?,
+            js::Statement::BreakStatement(_) | js::Statement::ContinueStatement(_) if self.leaves_each(s) => {
+                return err(s.span(), "`forEach` cannot be left like this; use `return;` for the next item, or `for (const item of list)`");
+            }
             js::Statement::BreakStatement(b) => match (&b.label, self.around.last()) {
                 (None, Some(true)) => out.push(Stmt::Break(b.span)),
                 (None, _) => return err(b.span, "in a `switch`, `break` is only supported at the end of a `case`"),
@@ -3183,6 +3286,13 @@ impl Lower<'_> {
             _ => return err(s.span(), "this statement is outside the verified subset"),
         }
         Ok(())
+    }
+
+    /// Whether `break` or `continue` is for a loop outside the innermost `forEach`.
+    fn leaves_each(&self, s: &js::Statement) -> bool {
+        let Some(&n) = self.each.last() else { return false };
+        let of_switch = matches!(s, js::Statement::BreakStatement(_)) && self.around.len() > n;
+        !of_switch && !self.around[n..].contains(&true)
     }
 
     /// Becomes a chain of `if`, which tries the cases in the same order.
@@ -3271,6 +3381,9 @@ impl Lower<'_> {
         let cond = self.test(&w.test)?;
         let LoopBody { invariants, decreases, body, annotations_end } = self.loop_body(&w.body)?;
         let Some(decreases) = decreases else {
+            if annotations_end.is_none() {
+                return err(w.body.span(), "the loop body needs braces");
+            }
             return err(
                 Span::new(w.span.start, w.test.span().end + 1),
                 format!("the loop needs {DECREASES}"),
@@ -3394,8 +3507,59 @@ impl Lower<'_> {
             self.can_bind(id.name.as_str(), id.span)?;
             self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
         }
-        let LoopBody { invariants: written, decreases, body, annotations_end } = self.loop_body(&f.body)?;
+        let body = self.loop_body(&f.body)?;
         self.scopes.pop();
+        self.each_item(list, index, outside, body, at_head, f.span)
+    }
+
+    /// `list.forEach(item => { ... })`, which is the same loop with `return` for
+    /// `continue`.
+    fn for_each(&mut self, list: &Bound, c: &js::CallExpression) -> Res<Stmt> {
+        const FORM: &str = "only the form `list.forEach(item => { ... })` or `list.forEach((item, i) => { ... })` is supported";
+        let Bound::List(length, item) = list else { unreachable!("asked before") };
+        let ([f], false, None) = (c.arguments.as_slice(), c.optional, &c.type_arguments) else { return err(c.span, FORM) };
+        let js::Expression::ArrowFunctionExpression(f) = argument(f)?.without_parentheses() else { return err(c.span, FORM) };
+        let (p, i) = match f.params.items.as_slice() {
+            [p] => (p, None),
+            [p, i] => (p, Some(i)),
+            _ => return err(f.span, FORM),
+        };
+        let plain = !f.r#async && f.type_parameters.is_none() && f.params.rest.is_none();
+        if !plain || p.initializer.is_some() || i.is_some_and(|i| i.initializer.is_some()) {
+            return err(f.span, FORM);
+        }
+        let outside = self.vars.len();
+        let index = self.variable(" place in the list".into(), Ty::Int, false);
+        let item = at(item, index);
+        let mut names = match &p.pattern {
+            js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
+            js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
+            _ => return err(p.span, FORM),
+        };
+        match i.map(|i| &i.pattern) {
+            Some(js::BindingPattern::BindingIdentifier(id)) => {
+                let place = Expr { kind: Kind::Var(index), ty: Ty::Int, span: Span::new(id.span.end, id.span.end) };
+                names.push((&**id, Bound::Value(Rc::new(place))));
+            }
+            Some(_) => return err(f.span, FORM),
+            None => {}
+        }
+        self.scopes.push(Scope::new());
+        for (id, bound) in names {
+            self.can_bind(id.name.as_str(), id.span)?;
+            self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
+        }
+        let start = (!f.expression).then_some(f.body.span.start + 1);
+        self.each.push(self.around.len() + 1);
+        let body = self.loop_statements(&f.body.statements, start)?;
+        self.each.pop();
+        self.scopes.pop();
+        let head = Span::new(f.body.span.start, f.body.span.start);
+        self.each_item(*length, index, outside, body, head, c.span)
+    }
+
+    fn each_item(&mut self, list: VarId, index: VarId, outside: usize, body: LoopBody, at_head: Span, span: Span) -> Res<Stmt> {
+        let LoopBody { invariants: written, decreases, body, annotations_end } = body;
         if let Some(d) = decreases {
             return err(d.span, "this loop ends with the list; `decreases` is not needed");
         }
@@ -3422,7 +3586,7 @@ impl Lower<'_> {
             body,
             update: vec![Stmt::Set(index, int(Kind::Arith(Arith::Add, i(), number(1))))],
             annotations_end,
-            span: f.span,
+            span,
         })));
         Ok(Stmt::Block(out))
     }
@@ -3472,13 +3636,17 @@ impl Lower<'_> {
 
     /// Annotations at the start of a loop body, and the rest of it.
     fn loop_body(&mut self, s: &js::Statement) -> Res<LoopBody> {
-        let js::Statement::BlockStatement(b) = s else {
-            return err(s.span(), "the loop body needs braces");
-        };
-        self.open(&b.body)?;
+        match s {
+            js::Statement::BlockStatement(b) => self.loop_statements(&b.body, Some(b.span.start + 1)),
+            s => self.loop_statements(std::slice::from_ref(s), None),
+        }
+    }
+
+    /// `annotations_end` is where they would start, if there can be any.
+    fn loop_statements(&mut self, body: &[js::Statement], mut annotations_end: Option<u32>) -> Res<LoopBody> {
+        self.open(body)?;
         let (mut invariants, mut decreases) = (vec![], None);
-        let mut annotations_end = b.span.start + 1;
-        let mut statements = b.body.iter().peekable();
+        let mut statements = body.iter().peekable();
         while let Some((name, c)) =
             statements.peek().and_then(|s| annotation(s, &["invariant", "decreases"]))
         {
@@ -3488,7 +3656,7 @@ impl Lower<'_> {
             } else if decreases.replace(self.thunk(c, Ty::Int)?).is_some() {
                 return err(c.span, "a loop takes one `decreases`");
             }
-            annotations_end = statements.next().expect("peeked").span().end;
+            annotations_end = Some(statements.next().expect("peeked").span().end);
         }
         self.around.push(true);
         let mut body = vec![];
@@ -3693,6 +3861,10 @@ impl Lower<'_> {
                 let a = self.test(argument(a)?)?;
                 self.in_contract = false;
                 out.push(Stmt::Assert(a));
+            }
+            js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("forEach", ..))) => {
+                let (_, list, _) = self.on_list(c)?.expect("just seen");
+                out.push(self.for_each(&list, c)?);
             }
             js::Expression::CallExpression(c) if matches!(callee(c), Some("requires" | "ensures" | "draft")) => {
                 return err(c.span, "`requires`, `ensures` and `draft` must come first in the function");
@@ -4286,7 +4458,7 @@ impl Lower<'_> {
                         let first = self.first(name, &list, upto, c)?;
                         return Ok(Expr { span: c.span, ..found_at(&first, end) });
                     }
-                    "find" => match self.optional_call(c)? {
+                    "find" | "at" => match self.optional_call(c)? {
                         Some(Optional::Maybe(_, there, Some(value))) => return Ok(needs(there, value, c.span)),
                         _ => return err(c.span, "an object cannot be used here; use its fields"),
                     },
@@ -4564,7 +4736,7 @@ struct LoopBody {
     invariants: Vec<Expr>,
     decreases: Option<Expr>,
     body: Vec<Stmt>,
-    annotations_end: u32,
+    annotations_end: Option<u32>,
 }
 
 /// A loop variable that moves by one towards a bound the loop does not change.

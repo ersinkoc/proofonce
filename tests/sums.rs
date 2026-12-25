@@ -117,7 +117,7 @@ fn other_loops_and_sums_are_refused() {
         ("for (const xs of xs) {}", "before its declaration"), ("for (const { xs } of xs) {}", "before its declaration"), ("const q = xs; for (let q of q) {}", "before its declaration"),
         ("for (const x of [1, 2]) {}", "only a list"), ("for (let x in xs) {}", "only `while`"), ("for (var x of xs) {}", "only the form"), ("let y = 0; for (y of xs) {}", "`const`"),
         ("for (const x of xs) { xs.push(1); }", ""), ("for (const x of xs) { x = 1; }", ""), ("for (let x of xs) { x++; }", ""), ("for (const x of xs) { decreases(() => a); }", "not needed"),
-        ("for (const x of xs) return x;", "braces"), ("for (const x of xs) {} return x;", "not a parameter"), ("for (const x of xs) { const x = 1; const y = x; const z = x2; }", ""),
+        ("for (const x of xs) {} return x;", "not a parameter"), ("for (const x of xs) { const x = 1; const y = x; const z = x2; }", ""),
         ("return xs.reduce((s, x) => s * x, 1);", "only sums"), ("return xs.reduce((s, x) => x, 1);", "only sums"), ("return xs.reduce((s, x) => s + s, 1);", "only sums"), ("return xs.reduce((s, x) => s + x);", "only sums"),
         ("return xs.reduce((s, x, i) => s + x, 0);", "only sums"), ("return xs.reduce((s, x) => { return s + x; }, 0);", "only sums"), ("return xs.reduce((s = 1, x) => s + x, 0);", "only sums"), ("return xs.reduce(add, 0);", "only sums"),
         ("return xs.reduce((s, x) => s > 5 ? s + x : s, 0);", "only sums"), ("return xs.reduce((s, x) => s + xs.length + xs.reduce((t, y) => t + y, 0), 0);", "for each item"), ("return xs.reduce((x, x) => x + x, 0);", ""),

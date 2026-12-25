@@ -248,8 +248,9 @@ pub struct While {
     pub body: Vec<Stmt>,
     /// Runs after the body, also when that ends with `continue`.
     pub update: Vec<Stmt>,
-    /// Byte offset just after the last annotation (or the opening brace).
-    pub annotations_end: u32,
+    /// Byte offset just after the last annotation (or the opening brace). Without
+    /// braces there is no place for any.
+    pub annotations_end: Option<u32>,
     pub span: Span,
 }
 

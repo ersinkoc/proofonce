@@ -237,7 +237,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - `int` and `boolean`
 - [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
 - [Objects](#objects) as parameters, results and locals
-- [Lists](#lists) as parameters: `items[i]`, `length`, `find`, `includes`, `every`, `some`, `filter(...).length`, and sums with `reduce`
+- [Lists](#lists) as parameters: `items[i]`, `length`, `find`, `includes`, `every`, `some`, `filter(...)`, `forEach`, `at`, and sums with `reduce`
 - [Values that may be missing](#missing-values): optional fields and parameters, `int | null`, `User | undefined`, with `??` and `?.`
 - [Constants](#constants), and [constant objects and lists](#constant-objects-and-lists) such as `PRICES[plan]`, also from other files
 
@@ -437,6 +437,9 @@ export function remaining(ships: Ship[]): int {
 - `length`, `every`, `some` and `filter(...).length` of a parameter, or of a field of one, in code and in contracts. The items are `int`, `boolean`, texts, or objects with such fields.
 - The condition is written in place, as `item => condition` or `({ size }) => condition`. It can use parameters and local variables, but not look through a second list.
 - In code, the condition can call contracted functions: `ships.some(s => sameShip(s, ship))`, or `ships.every(isValid)` if `isValid` takes one item. What such a function promises with `ensures` is all that is known about it.
+- `filter(...)` can come before `every`, `some`, `find`, `reduce` and another `filter`: `items.filter(i => i.on).reduce((sum, i) => sum + i.price, 0)`.
+- `items.at(-1)` is the last item, or `undefined`.
+- `items.forEach(item => { ... })` and `items.forEach((item, i) => { ... })` are like `for (const item of items)`. `return;` goes on with the next item.
 - A list can be passed on to a contracted function, but not be changed, made or returned.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
 - Not yet: `map`, lists in lists, and looking through one list for each item of another.

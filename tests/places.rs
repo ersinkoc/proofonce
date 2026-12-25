@@ -121,7 +121,7 @@ fn computed_places_are_never_dropped() {
         ("function f(xs: int[]): int { requires(true); return xs.slice(1, 2).length; }", ""),
         ("function f(xs: int[]): boolean { requires(true); return xs.slice(1, 2).every(x => x > 1); }", "slice(0, n)"),
         ("function f(xs: int[]): boolean { requires(true); return xs.slice(0).every(x => x > 1); }", "slice(0, n)"),
-        ("function f(xs: int[]): int { requires(true); return xs.at(-1); }", ""),
+        ("function f(xs: int[]): int { requires(true); return xs.at(0.5)!; }", ""),
     ] {
         let msg = refused(code);
         assert!(msg.contains(part), "{code}\n{msg}");

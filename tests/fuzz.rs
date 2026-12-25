@@ -6,7 +6,7 @@ use proofonce::interp::{self, Stop};
 use proofonce::smt::{Answer, QUICK, Smt};
 use proofonce::suggest::{apply, suggest};
 use proofonce::verify::{Verdict, verify};
-use proofonce::add::{Options, add};
+use proofonce::add::{Added, Options, add};
 use proofonce::front;
 use proofonce::vc;
 use std::fmt::Write;
@@ -306,7 +306,14 @@ fn additions(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
         let converted = add(&number, options, &mut smt).unwrap();
         let guard = "  requires(isInt(a, b));";
         assert!(converted.source.contains(guard), "{}", converted.source);
-        assert_eq!(converted.done[0].1[1..], added.done[0].1);
+        // Z3 sometimes gives up on a query that it answers another time, so one of
+        // them can have a draft that the other lacks. All of them have to hold.
+        let conditions = |a: &Added, skip: usize| -> Vec<String> {
+            a.done[0].1.iter().skip(skip).filter(|l| !l.starts_with("draft(")).cloned().collect()
+        };
+        assert_eq!(conditions(&converted, 1), conditions(&added, 0));
+        let q = front::parse(&converted.source).unwrap();
+        assert!(verify(&q, 0, &mut smt).ok(), "{}", converted.source);
 
         let p = front::parse(&added.source).unwrap();
         assert!(verify(&p, 0, &mut smt).ok(), "{}", added.source);
@@ -323,6 +330,8 @@ fn additions(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
             if interp::run(&before, 0, &a, 300).is_ok() {
                 let after = interp::run(&p, 0, &a, 300);
                 assert!(after.is_ok(), "{a:?} worked before: {after:?}\n{}", added.source);
+                let after = interp::run(&q, 0, &a, 300);
+                assert!(after.is_ok(), "{a:?} worked before: {after:?}\n{}", converted.source);
             }
         }
     }

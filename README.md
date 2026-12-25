@@ -341,7 +341,7 @@ export function split(gross: int, percent: int): Split {
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
 - **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
-- **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths`, `rootDirs` and `moduleSuffixes` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere. Types, functions and constants in other files are found the way `tsc` finds them without such settings.
+- **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths`, `rootDirs` and `moduleSuffixes` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere. Types, functions and constants in other files are found the way `tsc` finds them without such settings. So `./tax.js` means `tax.ts` if there is one, and a `tax.js` next to it is expected to be compiled from it.
 - **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.
 
 Proofs replace unit tests of pure logic. They do not replace tests of databases, networks or user interfaces.

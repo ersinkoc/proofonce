@@ -540,9 +540,6 @@ impl Types {
     /// Where the value `name` that is imported from `from` is declared.
     pub(crate) fn value(&self, from: &str, name: &str) -> Result<(Rc<Module>, String), String> {
         match self.find(&self.main, from, name, true, &mut vec![]).map_err(Lost::why)? {
-            Origin::Declared(m, _) if m.path.to_str().is_some_and(described) => {
-                Err(format!("{} only describes it; what runs cannot be checked", m.name()))
-            }
             Origin::Declared(m, name) => Ok((m, name)),
             Origin::Library(..) => Err("it is not a function or a constant".into()),
         }
@@ -671,6 +668,10 @@ impl Types {
         let path = self.files.find(&by.path, from).map_err(Lost::Other)?;
         if value {
             runs(&by.path, from, &path).map_err(Lost::Other)?;
+            if path.to_str().is_none_or(described) {
+                let file = shown(&path);
+                return Err(Lost::Other(format!("{file} only describes it; what runs cannot be checked")));
+            }
         }
         let m = self.files.load(&path, &self.root).map_err(Lost::Other)?;
         let missing = || Lost::Missing(format!("{} does not export `{name}`", m.name()));

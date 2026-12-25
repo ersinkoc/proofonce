@@ -707,6 +707,10 @@ fn values_come_from_the_file_that_runs() {
         ("only.js", "export const N = 2;"),
         ("through.ts", "export { N } from \"./only.js\";"),
         ("odd.ts", "export * from \"./ta%78.ts\";"),
+        ("named.d.ts", "export { N } from \"./tax\";"),
+        ("star.d.ts", "export * from \"./tax\";"),
+        ("again.d.ts", "import { N } from \"./tax\"; export { N };"),
+        ("hop.ts", "export * from \"./star.js\";"),
     ]);
     parse(&dir, &main("./tax.ts")).unwrap();
     for (from, reason) in [
@@ -715,6 +719,11 @@ fn values_come_from_the_file_that_runs() {
         ("./only.js", "only.d.ts only describes"),
         ("./only", "only.d.ts only describes"),
         ("./through", "only.d.ts only describes"),
+        // What stands in between runs as well.
+        ("./named.js", "named.d.ts only describes"),
+        ("./star.js", "star.d.ts only describes"),
+        ("./again.js", "again.d.ts only describes"),
+        ("./hop", "star.d.ts only describes"),
     ] {
         let got = why(parse(&dir, &main(from)));
         assert!(got.contains(reason), "{from}: {got}");

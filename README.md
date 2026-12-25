@@ -245,7 +245,8 @@ import { split } from "./tax.ts";
 ```
 
 - What is called is proved as well, even if its file is not named on the command line. So `proofonce src/cart.ts` only succeeds if `split` keeps its promises too. For the reasons of a failure, and for `--fix`, name its file.
-- Re-exports and `import { split as cut }` are followed.
+- `--strict` applies to what is called too.
+- Re-exports and `import { split as cut }` are followed. A `.d.ts` file is not enough: it only describes the code that runs.
 - Not yet: functions from packages, path aliases, default exports, `import * as tax`, and two files that call each other's functions.
 
 ### Constants

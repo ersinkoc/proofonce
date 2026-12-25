@@ -445,6 +445,24 @@ fn locate(path: &Path, from: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("`{from}` was not found, or is not TypeScript"))
 }
 
+/// Whether this is a file that only declares what is in another.
+fn described(path: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| path.ends_with(e))
+}
+
+/// Whether Node takes the same file. It reads paths as URLs, and starts from the
+/// real place of the importing file.
+fn runs(by: &Path, from: &str, found: &Path) -> Result<(), String> {
+    if !from.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@' | '+' | '$')) {
+        return Err(format!("import it by a plain path, not `{from}`"));
+    }
+    let there = real(by).parent().map(|d| locate(&d.join(from), from));
+    match there {
+        Some(Ok(p)) if real(&p) == real(found) => Ok(()),
+        _ => Err(format!("`{from}` leads to another file, because {} is reached through a link", shown(by))),
+    }
+}
+
 /// Without `.` and, where possible, `..`.
 pub(crate) fn tidy(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -521,7 +539,10 @@ impl Types {
 
     /// Where the value `name` that is imported from `from` is declared.
     pub(crate) fn value(&self, from: &str, name: &str) -> Result<(Rc<Module>, String), String> {
-        match self.find(&self.main, from, name, &mut vec![]).map_err(Lost::why)? {
+        match self.find(&self.main, from, name, true, &mut vec![]).map_err(Lost::why)? {
+            Origin::Declared(m, _) if m.path.to_str().is_some_and(described) => {
+                Err(format!("{} only describes it; what runs cannot be checked", m.name()))
+            }
             Origin::Declared(m, name) => Ok((m, name)),
             Origin::Library(..) => Err("it is not a function or a constant".into()),
         }
@@ -614,7 +635,7 @@ impl Types {
             Declared::Unsupported(why) => unsupported(format!("`{name}` {why}")),
             Declared::Alias(s) => self.within(s, m, open, left),
             Declared::Interface { extends, own } => self.interface(extends, own, m, open, left),
-            Declared::Import { from, name: there } => match self.find(m, from, there, &mut vec![]) {
+            Declared::Import { from, name: there } => match self.find(m, from, there, false, &mut vec![]) {
                 Ok(Origin::Declared(m, name)) => self.named(&name, &m, open, left),
                 Ok(Origin::Library(by, from)) => match self.files.library(&by.path, &from) {
                     Ok(()) => Type::Plain(Ty::Int),
@@ -627,12 +648,14 @@ impl Types {
         out
     }
 
-    /// Follows an import or a re-export to the file with the declaration.
+    /// Follows an import or a re-export to the file with the declaration. A value
+    /// needs more care than a type: the file has to be the one that Node runs.
     fn find(
         &self,
         by: &Rc<Module>,
         from: &str,
         name: &str,
+        value: bool,
         seen: &mut Vec<(*const Module, String)>,
     ) -> Result<Origin, Lost> {
         if front::is_library(from) {
@@ -646,6 +669,9 @@ impl Types {
             return Err(Lost::Other(format!("imports from packages or path aliases, such as `{from}`, are not supported yet")));
         }
         let path = self.files.find(&by.path, from).map_err(Lost::Other)?;
+        if value {
+            runs(&by.path, from, &path).map_err(Lost::Other)?;
+        }
         let m = self.files.load(&path, &self.root).map_err(Lost::Other)?;
         let missing = || Lost::Missing(format!("{} does not export `{name}`", m.name()));
         if name == "default" {
@@ -661,10 +687,10 @@ impl Types {
         }
         seen.push(step);
         match m.exports.get(name) {
-            Some((Some(from), name)) => return self.find(&m, from, name, seen),
+            Some((Some(from), name)) => return self.find(&m, from, name, value, seen),
             Some((None, local)) => {
                 return match m.declared.get(local).map(Vec::as_slice) {
-                    Some([Declared::Import { from, name }]) => self.find(&m, from, name, seen),
+                    Some([Declared::Import { from, name }]) => self.find(&m, from, name, value, seen),
                     _ => Ok(Origin::Declared(m.clone(), local.clone())),
                 };
             }
@@ -672,7 +698,7 @@ impl Types {
         }
         let mut found: Option<Origin> = None;
         for from in &m.stars {
-            match self.find(&m, from, name, seen) {
+            match self.find(&m, from, name, value, seen) {
                 Ok(_) if found.is_some() => {
                     return Err(Lost::Other(format!("{} exports `{name}` from more than one file", m.name())));
                 }

@@ -401,14 +401,19 @@ fn check_source(
     others.dedup();
     let mut imported = vec![];
     for i in others {
-        let ok = verify(&prog, i, smt).ok();
+        let report = verify(&prog, i, smt);
+        let ok = report.ok();
+        let thin = opt.strict && !explain::too_weak(&prog.funcs[i], &report).is_empty();
         if !ok {
             failed.push(i);
+        } else if thin {
+            weak.push(i);
         }
         let f = &prog.funcs[i];
+        let status = if !ok { "not_proved" } else if thin { "too_weak" } else { "proved" };
         let from = f.source.as_ref().map_or("", |s| s.path.as_str());
         if opt.json {
-            imported.push(json!({ "name": f.name, "path": from, "status": if ok { "proved" } else { "not_proved" } }));
+            imported.push(json!({ "name": f.name, "path": from, "status": status }));
         } else if ok {
             println!("  ✓ {} in {from}: proved as well, because it is called", f.name);
         } else {

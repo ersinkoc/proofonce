@@ -695,3 +695,63 @@ fn called_functions_are_proved_too() {
     assert_eq!(code, Some(0), "{text}");
     assert!(read(&dir, "main.ts").contains("requires(a >= 0"), "{}", read(&dir, "main.ts"));
 }
+
+/// What is read has to be what runs.
+#[test]
+fn values_come_from_the_file_that_runs() {
+    let main = |from: &str| format!("import {{ N }} from \"{from}\"; function f(a: int): int {{ requires(a > 0); return N; }}");
+    let dir = project("runs", &[
+        ("ta%78.ts", "export const N = 1;"),
+        ("tax.ts", "export const N = 2;"),
+        ("only.d.ts", "export const N = 1;"),
+        ("only.js", "export const N = 2;"),
+        ("through.ts", "export { N } from \"./only.js\";"),
+        ("odd.ts", "export * from \"./ta%78.ts\";"),
+    ]);
+    parse(&dir, &main("./tax.ts")).unwrap();
+    for (from, reason) in [
+        ("./ta%78.ts", "plain path"),
+        ("./odd.ts", "plain path"),
+        ("./only.js", "only.d.ts only describes"),
+        ("./only", "only.d.ts only describes"),
+        ("./through", "only.d.ts only describes"),
+    ] {
+        let got = why(parse(&dir, &main(from)));
+        assert!(got.contains(reason), "{from}: {got}");
+    }
+    // The same for functions; types can still come from there.
+    let dir = project("described", &[("tax.d.ts", TAX), ("tax.js", "export const split = () => 0;"), ("base.ts", "export const FULL = 100;")]);
+    let got = why(parse(&dir, "import { split } from \"./tax.js\"; function f(a: int): int { requires(a === 1); return split(a).net; }"));
+    assert!(got.contains("tax.d.ts only describes"), "{got}");
+    parse(&dir, "import type { Split } from \"./tax.js\"; function f(s: Split): int { ensures(r => r === s.net); return s.net; }").unwrap();
+}
+
+/// Node looks for imports next to the real file, not next to a link to it.
+#[cfg(unix)]
+#[test]
+fn links_do_not_lead_to_another_file() {
+    let dir = project("links", &[("real/main.ts", ""), ("real/n.ts", "export const N = 2;"), ("n.ts", "export const N = 1;")]);
+    std::os::unix::fs::symlink(dir.join("real/main.ts"), dir.join("main.ts")).unwrap();
+    let got = why(parse(&dir, "import { N } from \"./n.ts\"; function f(a: int): int { requires(a > 0); return N; }"));
+    assert!(got.contains("a link"), "{got}");
+}
+
+#[test]
+fn strict_looks_at_called_functions_as_well() {
+    let main = format!("{HEAD}import {{ g }} from \"./g.ts\";\nexport function f(a: int): int {{\n  requires(a > 0 && a < 9);\n  ensures(r => r === a);\n  return a + g(a) * 0;\n}}\n");
+    let g = |ensures: &str| format!("{HEAD}export function g(a: int): int {{\n  requires(a > 0 && a < 9);\n  {ensures}\n  return a + 1;\n}}\n");
+    for (name, ensures, code) in [("strict_weak", "ensures(r => r >= 0);", 1), ("strict_fine", "ensures(r => r === a + 1);", 0)] {
+        let dir = project(name, &[("main.ts", &main), ("g.ts", &g(ensures))]);
+        let run = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_proofonce")).current_dir(&dir).args(args).output().unwrap();
+            (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+        };
+        assert_eq!(run(&["--no-cache", "main.ts"]).0, 0);
+        let (got, text) = run(&["--no-cache", "--strict", "main.ts"]);
+        assert_eq!(got, code, "{text}");
+        assert_eq!(text.contains("too weak for --strict: g"), code == 1, "{text}");
+        let json: Value = serde_json::from_str(&run(&["--no-cache", "--strict", "--json", "main.ts"]).1).unwrap();
+        let status = if code == 1 { "too_weak" } else { "proved" };
+        assert_eq!(json["files"][0]["called_in_other_files"][0]["status"], json!(status));
+    }
+}

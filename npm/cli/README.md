@@ -37,7 +37,7 @@ It also finds values that nobody checked. After `const item = items.find(i => i.
 
 ```text
 the value may be missing here
-  counterexample (executed): items = []
+  counterexample (executed): items = [{ price: 0, qty: 0 }]
 ```
 
 It covers whole numbers, booleans, texts such as `"gold" | "silver"`, objects, lists, optional values, `null` and `undefined`, constants, loops and calls across files. Early prototype. See the [documentation](https://github.com/ersinkoc/proofonce#readme) for what it can verify and what a proof rests on.

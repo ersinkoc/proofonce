@@ -61,10 +61,10 @@ pub fn trivial(prog: &Program, f: &Func, r: &Report) -> Vec<String> {
 }
 
 /// Invariants that nobody wrote, and where their loops are.
-pub fn found(f: &Func) -> Vec<(Span, String)> {
+pub fn found(prog: &Program, f: &Func) -> Vec<(Span, String)> {
     let one = |x: &Found| match &x.term {
         Some(t) => {
-            let (low, high) = vc::range(f, t);
+            let (low, high) = vc::range(prog, f, t);
             let most = MAX_SAFE as i128;
             let what = match (low <= -most, high >= most) {
                 (false, false) => format!(", and each adds {low} to {high}"),

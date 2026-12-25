@@ -79,7 +79,7 @@ struct Gen<'a> {
     lists: Lists,
     /// Whether a question about all items is being looked at, for one of them.
     about_item: bool,
-    ranges: Ranges,
+    ranges: Ranges<'a>,
     /// The list that a column is of, by their SMT names.
     columns: HashMap<String, String>,
 }
@@ -100,6 +100,8 @@ struct Lists {
     compared: Vec<Rc<Compared>>,
     /// The name for what was asked before.
     known: HashMap<String, String>,
+    /// Functions that are called, as they were declared.
+    functions: Vec<(usize, usize)>,
     /// The names of terms.
     terms: HashMap<String, String>,
 }
@@ -146,12 +148,11 @@ const MOST_COMPARED: usize = 6;
 
 /// Between which numbers variables and items are, going by simple conditions in
 /// `requires`. Only used to guess what may be true for sums.
-#[derive(Default)]
-struct Ranges(HashMap<String, (i128, i128)>);
+struct Ranges<'a>(&'a Program, HashMap<String, (i128, i128)>);
 
-impl Ranges {
-    fn new(f: &Func, env: &Env) -> Ranges {
-        let mut out = Ranges::default();
+impl<'a> Ranges<'a> {
+    fn new(prog: &'a Program, f: &Func, env: &Env) -> Ranges<'a> {
+        let mut out = Ranges(prog, HashMap::new());
         // Twice, so that conditions can use what comes after them.
         for _ in 0..2 {
             f.requires.iter().for_each(|r| out.learn(r, env));
@@ -189,7 +190,7 @@ impl Ranges {
             Cmp::Gt => low = low.max(by.0 + 1),
             Cmp::Ge => low = low.max(by.0),
         }
-        self.0.insert(env[v].clone(), (low, high));
+        self.1.insert(env[v].clone(), (low, high));
     }
 
     fn of(&self, e: &Expr, env: &Env) -> (i128, i128) {
@@ -200,7 +201,7 @@ impl Ranges {
         let join = |a: (i128, i128), b: (i128, i128)| (a.0.min(b.0), a.1.max(b.1));
         let (low, high) = match &e.kind {
             Kind::Int(n) => (*n as i128, *n as i128),
-            Kind::Var(v) | Kind::At(v, _) => self.0.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
+            Kind::Var(v) | Kind::At(v, _) => self.1.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
             Kind::Neg(a) => (-of(a).1, -of(a).0),
             Kind::Abs(a) => {
                 let (l, h) = of(a);
@@ -227,6 +228,17 @@ impl Ranges {
                 _ => (-ALL, ALL),
             },
             Kind::Ite(_, a, b) => join(of(a), of(b)),
+            // Going by what the function promises, whatever its arguments are.
+            Kind::Call(i, _, n) => {
+                let callee = &self.0.funcs[*i];
+                let mut inner: Env = (0..callee.vars.len()).map(|v| v.to_string()).collect();
+                let mut ranges = Ranges(self.0, HashMap::new());
+                for e in callee.ensures.iter().filter(|e| !e.draft) {
+                    inner[e.result[*n]] = "result".into();
+                    ranges.learn(&e.pred, &inner);
+                }
+                ranges.1.get("result").copied().unwrap_or((-ALL, ALL))
+            }
             Kind::Pick(_, rows, last) => rows.iter().fold(of(last), |r, (_, v)| join(r, of(v))),
             Kind::Min(v) => {
                 let all: Vec<_> = v.iter().map(of).collect();
@@ -243,9 +255,9 @@ impl Ranges {
 }
 
 /// Between which numbers something about an item seems to be.
-pub fn range(f: &Func, e: &Expr) -> (i128, i128) {
+pub fn range(prog: &Program, f: &Func, e: &Expr) -> (i128, i128) {
     let env: Env = (0..f.vars.len()).map(|v| v.to_string()).collect();
-    Ranges::new(f, &env).of(e, &env)
+    Ranges::new(prog, f, &env).of(e, &env)
 }
 
 pub fn generate(prog: &Program, index: usize) -> Vcs {
@@ -262,7 +274,7 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         loops: vec![],
         lists: Lists::default(),
         about_item: false,
-        ranges: Ranges::default(),
+        ranges: Ranges(prog, HashMap::new()),
         columns: HashMap::new(),
     };
     let mut env = vec!["unbound".to_string(); func.vars.len()];
@@ -271,7 +283,7 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         env[p] = g.fresh(func.vars[p].ty);
         params.push(env[p].clone());
     }
-    g.ranges = Ranges::new(func, &env);
+    g.ranges = Ranges::new(prog, func, &env);
     for l in &func.lists {
         let length = env[l.length].clone();
         g.columns.extend(l.columns.iter().map(|&c| (env[c].clone(), length.clone())));
@@ -765,6 +777,29 @@ impl Gen<'_> {
         }
     }
 
+    /// A result of a function. Verified functions only depend on their arguments,
+    /// so the same call gives the same.
+    fn result(&mut self, func: usize, n: usize, args: &[String]) -> String {
+        let callee = &self.prog.funcs[func];
+        let ty = callee.results[n].1;
+        let sort = |ty| if ty == Ty::Bool { "Bool" } else { "Int" };
+        let known = self.lists.functions.iter().position(|f| *f == (func, n));
+        // Numbered as they come, so that it does not matter where they are written.
+        let name = format!("f{}", known.unwrap_or(self.lists.functions.len()));
+        if known.is_none() {
+            let sorts: Vec<_> = callee.params.iter().map(|&p| sort(callee.vars[p].ty)).collect();
+            writeln!(self.text, "(declare-fun {name} ({}) {})", sorts.join(" "), sort(ty)).unwrap();
+            self.lists.functions.push((func, n));
+        }
+        let r = if args.is_empty() {
+            name
+        } else {
+            self.define(ty, format!("({name} {})", args.join(" ")))
+        };
+        self.typed(&r, ty);
+        r
+    }
+
     /// The caller sees the callee's contract only, never its body.
     fn call(&mut self, e: &Expr, env: &Env, pc: &str, mode: Mode) -> Vec<String> {
         let Kind::Call(index, args, _) = &e.kind else { unreachable!("only for calls") };
@@ -775,16 +810,28 @@ impl Gen<'_> {
         for (&p, a) in callee.params.iter().zip(args) {
             env[p] = a;
         }
+        // Without an obligation, nothing is known about calls that are not allowed.
+        let mut allowed = "true".to_string();
         for (n, r) in callee.requires.iter().enumerate() {
             let t = self.eval(r, &env, pc, Mode::Trusted);
-            self.oblige(Fail::CallRequires(index, n), span, pc, &t);
+            if mode == Mode::Trusted {
+                allowed = self.and(&allowed, &t);
+            } else {
+                self.oblige(Fail::CallRequires(index, n), span, pc, &t);
+            }
         }
         self.abstracted = true;
-        let results: Vec<_> = callee.results.iter().map(|r| self.fresh(r.1)).collect();
+        let results: Vec<_> = if callee.lists.is_empty() {
+            let args: Vec<_> = callee.params.iter().map(|&p| env[p].clone()).collect();
+            (0..callee.results.len()).map(|n| self.result(index, n, &args)).collect()
+        } else {
+            callee.results.iter().map(|r| self.fresh(r.1)).collect()
+        };
+        let pc = self.and(pc, &allowed);
         for e in callee.ensures.iter().filter(|e| !e.draft) {
             store(&mut env, &e.result, &results);
-            let t = self.eval(&e.pred, &env, pc, Mode::Trusted);
-            self.assume(pc, &t);
+            let t = self.eval(&e.pred, &env, &pc, Mode::Trusted);
+            self.assume(&pc, &t);
         }
         results
     }
@@ -1091,7 +1138,8 @@ fn asked(e: &Expr, env: &Env, place: VarId) -> String {
         Kind::Max(_) => "max".into(),
         Kind::Abs(_) => "abs".into(),
         Kind::IsInt(_) => "isint".into(),
-        Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) | Kind::Call(..) => unreachable!("refused for items"),
+        Kind::Call(i, _, n) => format!("call {i} {n}"),
+        Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("refused for items"),
     };
     let inside: Vec<_> = e.children().into_iter().map(|c| asked(c, env, place)).collect();
     format!("({what} {})", inside.join(" "))

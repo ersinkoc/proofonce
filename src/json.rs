@@ -54,7 +54,7 @@ pub fn function(c: &Checked) -> Value {
         "problems": r.problems.iter().map(|p| problem(c, p)).collect::<Vec<_>>(),
         "fixes": c.fixes.map(|r| fixes(c.src, r)),
         "missing_invariants": c.invariants.map(|e| e.iter().map(|e| insertion(c.src, e)).collect::<Vec<_>>()),
-        "found_about_loops": explain::found(f).into_iter().map(|(at, text)| json!({ "line": position(c.src, at).0, "text": text })).collect::<Vec<_>>(),
+        "found_about_loops": explain::found(c.prog, f).into_iter().map(|(at, text)| json!({ "line": position(c.src, at).0, "text": text })).collect::<Vec<_>>(),
         "unconfirmed_drafts": drafts.map(|e| explain::text(c.src, e.pred.span)).collect::<Vec<_>>(),
         "says_nothing_about_result": f.ensures.is_empty(),
         "also_satisfied_by": explain::trivial(c.prog, f, r),

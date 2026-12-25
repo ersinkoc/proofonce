@@ -55,7 +55,8 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
         Kind::Min(v) => Kind::Min(all(v)?),
         Kind::Max(v) => Kind::Max(all(v)?),
         Kind::IsInt(v) => Kind::IsInt(all(v)?),
-        Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) | Kind::Call(..) => return None,
+        Kind::Call(i, args, n) => Kind::Call(*i, all(args)?, *n),
+        Kind::Every(..) | Kind::Count(..) | Kind::Sum(_) => return None,
     };
     Some(Expr { kind, ty: e.ty, span: e.span })
 }

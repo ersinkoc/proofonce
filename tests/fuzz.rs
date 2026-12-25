@@ -294,11 +294,24 @@ fn head(path: &str) -> String {
     format!("import {{ type int, requires, ensures, invariant, decreases, idiv }} from \"{path}\";\n")
 }
 
+/// Says the same as the functions that [`listing`] calls, where that is known.
+fn whole_without_calls(c: &str) -> String {
+    let mut out = c.to_string();
+    while let Some(i) = out.find("near(") {
+        let end = i + out[i..].find(')').unwrap();
+        let (a, b) = out[i + 5..end].split_once(", ").unwrap();
+        out = format!("{}({a} >= {b} - 1 && {a} <= {b} + 1){}", &out[..i], &out[end + 1..]);
+    }
+    if out.contains("half") || out.contains("small") { "true".into() } else { out }
+}
+
 /// Questions about lists, in every position where a condition can be.
 fn listing(r: &mut Rng, name: &str) -> String {
     fn about(r: &mut Rng, item: usize) -> String {
         let number = ["x", "n", "o.n"][item];
-        let one = match (r.below(5), item) {
+        let one = match (r.below(7), item) {
+            (5, _) => format!("near({number}, a)"),
+            (6, _) => format!("half({number}) {} 1", r.pick(&["<", ">", "==="])),
             (0, 1) => "up".to_string(),
             (0, 2) => "!o.up".to_string(),
             (1, 1) => format!("t === {}", r.pick(&["\"p\"", "\"q\""])),
@@ -335,15 +348,23 @@ fn listing(r: &mut Rng, name: &str) -> String {
             2 | 3 => format!("{list}.some({arrow} => {p})"),
             4 => format!("({list}.filter({arrow} => {p}).length {} {})", r.pick(&["===", "<", ">=", "!=="]), r.pick(&["0", "1", "xs.length", "os.length", "a"])),
             5 => format!("({list}.length {} {})", r.pick(&["===", "<", ">=", "!=="]), r.pick(&["0", "1", "2", "a"])),
-            _ => "(a > 1)".to_string(),
+            _ => r.pick(&["(a > 1)", "xs.every(small)", "xs.some(small)", "near(a, 1)"]).to_string(),
         }
     }
-    let (given, wanted, first, second) = (whole(r, 1), whole(r, 1), whole(r, 1), whole(r, 1));
+    // Contracts cannot call functions.
+    let plain = |r: &mut Rng| loop {
+        let c = whole(r, 1);
+        if !["near", "half", "small"].iter().any(|f| c.contains(f)) {
+            return c;
+        }
+    };
+    let (given, wanted, first, second) = (plain(r), plain(r), whole(r, 1), whole(r, 1));
     // Often something that follows from what is given.
     let wanted = match r.below(5) {
+        0 if first != whole_without_calls(&first) => format!("r === ({})", whole_without_calls(&first)),
         0 => format!("r === {first}"),
         1 => format!("(r || !{given})"),
-        2 => format!("!r || {second} || {wanted}"),
+        2 => format!("!r || {} || {wanted}", whole_without_calls(&second)),
         _ => format!("r === {wanted}"),
     };
     let result = match r.below(4) {
@@ -358,8 +379,12 @@ fn listing(r: &mut Rng, name: &str) -> String {
   ensures(r => {wanted});
   if ({second}) return {result};
   return {first};
-}}\n"
+}}
+function near(a: int, b: int): boolean {{ requires(b > -99 && b < 99); ensures(r => r === (a >= b - 1 && a <= b + 1)); return a >= b - 1 && b + 1 >= a; }}
+function half(a: int): int {{ requires(a > -9007199254740991); ensures(r => 2 * r <= a && a <= 2 * r + 1); return Math.floor(a / 2); }}
+function small(a: int): boolean {{ ensures(r => !r || a < 9); return a < 5; }}\n"
     )
+    .replace("near(", &format!("near_{name}(")).replace("half(", &format!("half_{name}(")).replace("small", &format!("small_{name}"))
 }
 
 /// A list as it is written in JavaScript.
@@ -376,6 +401,9 @@ fn lists_agree_with_node() {
     let (mut calls, mut want) = (String::new(), vec![]);
     for i in 0..p.funcs.len() {
         p.funcs[i].ensures.clear();
+        if p.funcs[i].lists.is_empty() {
+            continue;
+        }
         for args in interp::samples(&p, i, 40) {
             let Ok(v) = interp::run(&p, i, &args, 10) else { continue };
             let at = interp::item;
@@ -547,6 +575,9 @@ fn soundness(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
         let p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
         // `verify` itself panics if a counterexample does not replay.
         let report = verify(&p, 0, &mut smt);
+        for i in 1..p.funcs.len() {
+            assert!(verify(&p, i, &mut smt).ok(), "a proof can only rest on functions that are proved\n{src}");
+        }
         // Inferred annotations must always hold. Hand-written measures go wrong here.
         if !src.contains("decreases(") {
             let inferred = [Fail::DecreasesNegative, Fail::DecreasesStep];

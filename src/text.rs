@@ -96,7 +96,7 @@ fn print_report(src: &str, prog: &Program, index: usize, r: &Report, strict: boo
         println!("    warning {}  no input can reach this branch", at(src, *d));
     }
     if r.ok() {
-        for (span, text) in explain::found(f) {
+        for (span, text) in explain::found(prog, f) {
             println!("    found {}  {text}", at(src, span));
         }
     }

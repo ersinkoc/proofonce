@@ -108,7 +108,7 @@ export function sumTo(n: int): int {
 - `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `break` and `continue` without labels, `return`, `throw` (which must be unreachable)
 - `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
 - Top-level `const` with a whole number, a boolean or a text, such as `24 * 60`, in the same file or imported by name
-- Lists as parameters: `length`, `every`, `some` and `filter(...).length`, with a condition written in place such as `s => s.size > 0`, and sums with `reduce((sum, i) => sum + i.price, 0)`, also in contracts
+- Lists as parameters: `length`, `every`, `some` and `filter(...).length`, with a condition written in place such as `s => s.size > 0`, which in code can call contracted functions, and sums with `reduce((sum, i) => sum + i.price, 0)`, also in contracts
 - `for (const item of list) { ... }` over such a list. Sums, counts, largest values, flags and searches need no `invariant`. A sum needs limits in `requires`: for `list.length`, and with `every` for what each item adds
 - Constant objects and lists: `RATES.gold`, `RATES[tier]` if the type of `tier` lists the keys, `ORDER.indexOf(x)`, `ORDER.includes(x)`, `ORDER.length`, `ORDER[0]`. If something else in the file uses the object, or it is exported, wrap it in `Object.freeze({ ... })`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`; default values of parameters that are constants

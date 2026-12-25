@@ -380,7 +380,8 @@ export function remaining(ships: Ship[]): int {
 ```
 
 - `length`, `every`, `some` and `filter(...).length` of a parameter, or of a field of one, in code and in contracts. The items are `int`, `boolean`, texts, or objects with such fields.
-- The condition is written in place, as `item => condition` or `({ size }) => condition`. It can use parameters and local variables, but not call other functions or look through a second list.
+- The condition is written in place, as `item => condition` or `({ size }) => condition`. It can use parameters and local variables, but not look through a second list.
+- In code, the condition can call contracted functions: `ships.some(s => sameShip(s, ship))`, or `ships.every(isValid)` if `isValid` takes one item. What such a function promises with `ensures` is all that is known about it.
 - A list can be passed on to a contracted function, but not be changed, made or returned.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
 - Not yet: `items[i]`, `find`, `map`, and lists in lists.

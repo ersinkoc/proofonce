@@ -793,7 +793,7 @@ impl Types {
     }
 }
 
-fn has_list(t: &Type) -> bool {
+pub(crate) fn has_list(t: &Type) -> bool {
     match t {
         Type::List(_) => true,
         Type::Object(fields) => fields.iter().any(|f| has_list(&f.1)),

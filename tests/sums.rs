@@ -108,7 +108,7 @@ fn what_was_found_is_said() {
     let p = front::parse(&format!("{HEAD}function f(lines: Line[]): int {{ {FEW} ensures(r => r >= 0); let total = 0; let max = 0; for (const l of lines) {{ total += l.price * l.count; if (l.price > max) max = l.price; }} return total; }}")).unwrap();
     let said: Vec<&str> = p.funcs[0].found.iter().map(|f| f.text.as_str()).collect();
     assert_eq!(said, ["`total` is a sum over the items so far", "`max` is the largest value so far"]);
-    assert_eq!(proofonce::vc::range(&p.funcs[0], p.funcs[0].found[0].term.as_ref().unwrap()), (0, 10_000_000));
+    assert_eq!(proofonce::vc::range(&p, &p.funcs[0], p.funcs[0].found[0].term.as_ref().unwrap()), (0, 10_000_000));
 }
 
 #[test]

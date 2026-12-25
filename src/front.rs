@@ -5,7 +5,7 @@ use crate::ast::{self, *};
 use crate::found::{self, Found};
 use crate::fractions::{CONSTANTS, Facts, Traces};
 use crate::table::{self, Node, Step, Table, Uses};
-use crate::types::{self, Files, Module, Texts, Type, Types};
+use crate::types::{self, has_list, Files, Module, Texts, Type, Types};
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
 use oxc_ast_visit::{Visit, walk};
@@ -1728,6 +1728,31 @@ impl Lower<'_> {
         Ok((length, Box::new(Expr { kind: Kind::Var(length), ty: Ty::Int, span: end }), place, Box::new(holds)))
     }
 
+    /// `list.every(isValid)`, with a contracted function.
+    fn named_callback(
+        &mut self,
+        length: VarId,
+        item: &Bound,
+        id: &js::IdentifierReference,
+    ) -> Res<(VarId, Option<VarId>, VarId, Expr)> {
+        let name = id.name.as_str();
+        let index = self.index.get(name).copied().filter(|_| !self.in_contract);
+        let (None, Some(i)) = (self.lookup(name, id.span)?, index) else { return err(id.span, ITEMS) };
+        let sigs = self.sigs;
+        // It also gets the place and the list, which another parameter would take.
+        let ([(ty, _)], Type::Plain(Ty::Bool)) = (sigs[i].params.as_slice(), &sigs[i].ret) else {
+            return err(id.span, format!("`{name}` has to take one item and return a `boolean` here"));
+        };
+        if has_list(ty) {
+            return err(id.span, "a function that takes a list cannot be called for each item of a list yet");
+        }
+        let place = self.variable(" place".into(), Ty::Int, false);
+        let given = self.copy(&at(item, place), id.span);
+        let mut args = vec![];
+        self.fit(ty, given, "item", id.span, &mut args)?;
+        Ok((length, None, place, Expr { kind: Kind::Call(i, args, 0), ty: Ty::Bool, span: id.span }))
+    }
+
     /// `list.reduce((sum, item) => sum + item.price, 0)`
     fn reduce(&mut self, list: &Bound, c: &js::CallExpression) -> Res<Expr> {
         let [f, start] = c.arguments.as_slice() else { return err(c.span, SUMS) };
@@ -1758,8 +1783,12 @@ impl Lower<'_> {
             return err(c.span, "looking through a list for each item of a list is not supported yet");
         }
         let optional = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
-        let js::Expression::ArrowFunctionExpression(f) = f.without_parentheses() else {
-            return err(f.span(), form);
+        let f = match f.without_parentheses() {
+            js::Expression::Identifier(id) if !sum && !c.optional && !optional && c.type_arguments.is_none() => {
+                return self.named_callback(*length, item, id);
+            }
+            js::Expression::ArrowFunctionExpression(f) => f,
+            f => return err(f.span(), form),
         };
         let (sum, p) = match (sum, f.params.items.as_slice()) {
             (false, [p]) => (None, p),
@@ -3112,14 +3141,14 @@ impl Lower<'_> {
                         },
                     );
                 };
-                if self.for_item {
-                    return err(c.span, "calls for each item of a list are not supported yet; compare the fields here");
-                }
                 if self.in_contract {
                     return err(c.span, "function calls inside contracts are not supported yet");
                 }
                 let sigs = self.sigs;
                 let sig = &sigs[i];
+                if self.for_item && sig.params.iter().any(|p| has_list(&p.0)) {
+                    return err(c.span, "a function that takes a list cannot be called for each item of a list yet");
+                }
                 let most = sig.params.len();
                 let least = sig.params.iter().rposition(|p| p.1.is_none()).map_or(0, |i| i + 1);
                 if !(least..=most).contains(&c.arguments.len()) {

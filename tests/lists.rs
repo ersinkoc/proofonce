@@ -113,19 +113,55 @@ fn loops_keep_what_is_known_about_lists() {
     assert!(!fails("function f(xs: int[], n: int): boolean { requires(n > 0 && n < 9); ensures(r => r); let last = 0; const all = xs.every(x => x > last); for (let i = 0; i < n; i++) { last = i + 1; } return all === xs.every(x => x > last); }").is_empty());
 }
 
+const SAME: &str = "interface C { x: int; y: int; z?: int }
+function same(a: C, b: C): boolean { ensures(r => r === (a.x === b.x && a.y === b.y)); return a.x === b.x && a.y === b.y; }
+function ratio(a: int, b: int): int { requires(b > 0 && a >= 0 && a < 1000); ensures(r => r >= 0 && r <= 1000); ensures(r => a !== 0 || r === 0); return idiv(a, b); }
+function big(a: int): boolean { ensures(r => !r || a > 100); return a > 200; }
+";
+
+#[test]
+fn functions_are_called_for_each_item() {
+    for code in [
+        "function f(c: C, all: C[]): boolean { ensures(r => r === !all.every(o => o.x !== c.x || o.y !== c.y)); return all.some(o => same(o, c)); }",
+        "function f(c: C, all: C[]): boolean { ensures(r => r === all.some(o => o.x === c.x && o.y === c.y)); for (const o of all) { if (same(o, c)) return true; } return false; }",
+        "function f(c: C, all: C[]): int { ensures(r => r === all.filter(o => o.x === c.x && o.y === c.y).length); let n = 0; for (const o of all) { if (same(c, o)) n++; } return n; }",
+        "function f(xs: int[]): boolean { ensures(r => !r || xs.every(x => x > 100)); return xs.every(big); }",
+        "function f(xs: int[]): int { requires(xs.length < 100 && xs.every(x => x >= 0 && x < 1000)); ensures(r => r <= 100_000); return xs.reduce((s, x) => s + ratio(x, 2), 0) > 5 ? 1 : 0; }",
+        // The same call gives the same.
+        "function f(a: int): boolean { ensures(r => r); return big(a) === big(a); }",
+        "function f(xs: int[]): boolean { ensures(r => r); return xs.every(big) === !xs.some(x => !big(x)); }",
+    ] {
+        proved(&format!("{SAME}{code}"));
+    }
+    for (code, fail) in [
+        // Only the contract counts: it does not say when `big` is true.
+        ("function f(xs: int[]): boolean { requires(xs.length > 0 && xs.every(x => x > 150)); ensures(r => r); return xs.every(big); }", Fail::Ensures(0)),
+        ("function f(xs: int[]): boolean { requires(xs.length < 9); ensures(r => true); return xs.every(x => ratio(x, 2) > 1); }", Fail::CallRequires(1, 0)),
+        ("function f(xs: int[]): boolean { requires(xs.every(x => x >= 0 && x < 1000)); ensures(r => true); return xs.every(x => ratio(1, x) > 1); }", Fail::CallRequires(1, 0)),
+        ("function f(c: C, all: C[]): boolean { ensures(r => r === all.every(o => o.x === c.x)); return all.every(o => same(o, c)); }", Fail::Ensures(0)),
+    ] {
+        let r = reports(&format!("{SAME}{code}")).pop().unwrap();
+        assert!(r.problems.iter().any(|p| p.fail == fail), "{code}\n{r:?}");
+    }
+    // A call that is not allowed says nothing, and cannot help a proof.
+    let r = reports(&format!("{SAME}function f(xs: int[]): boolean {{ ensures(r => r); return !xs.some(x => ratio(x, 0) > 1000); }}")).pop().unwrap();
+    assert!(!r.ok());
+}
+
 #[test]
 fn other_uses_are_refused() {
     for (code, part) in [
         ("return xs[0];", ""), ("return xs[a];", ""), ("xs.push(1); return 1;", ""), ("xs[0] = 1; return 1;", ""), ("xs.length = 0; return 1;", "cannot be changed"),
         ("const ys = xs; ys.sort(); return 1;", ""), ("let ys = xs; return 1;", ""), ("return xs.every((x, i) => x > i) ? 1 : 2;", "only the form"), ("return xs.every(x => { return x > 1; }) ? 1 : 2;", "only the form"),
-        ("return xs.every(x => ys.some(y => y === x)) ? 1 : 2;", "for each item"), ("return xs.every(ok) ? 1 : 2;", "only the form"), ("return xs?.every(x => x > 1) ? 1 : 2;", ""),
-        ("return xs.every?.(x => x > 1) ? 1 : 2;", ""), ("return xs.every(x => ok(x)) ? 1 : 2;", "calls for each item"), ("return xs.every((x = 1) => x > 1) ? 1 : 2;", "only the form"),
+        ("return xs.every(x => ys.some(y => y === x)) ? 1 : 2;", "for each item"), ("return xs?.every(x => x > 1) ? 1 : 2;", ""),
+        ("return xs.every?.(x => x > 1) ? 1 : 2;", ""), ("return xs.every(ok2) ? 1 : 2;", "only the form"), ("return xs.every(both) ? 1 : 2;", "one item"), ("return xs.every(whole) ? 1 : 2;", "one item"), ("return xs.every(x => long(xs)) ? 1 : 2;", "takes a list"), ("const ok = 1; return xs.every(ok) ? 1 : 2;", "only the form"), ("return xs.some(x => recursive(x)) ? 1 : 2;", ""),
+        ("return xs.every((x = 1) => x > 1) ? 1 : 2;", "only the form"),
         ("return xs.every((...x) => true) ? 1 : 2;", "only the form"), ("return xs.every(async x => x > 1) ? 1 : 2;", "only the form"), ("return xs.every(x => x > 1, 5) ? 1 : 2;", "only the form"),
         ("return xs.every(x => x) ? 1 : 2;", "boolean"), ("return xs.filter(x => x > 1).filter(x => x < 5).length;", ""), ("return xs.filter(x => x > 1)[0];", ""), ("return xs === ys ? 1 : 2;", "list"),
         ("return xs.map(x => x + 1).length;", ""), ("let n = 0; return xs.every(x => (n = x) > 1) ? 1 : 2;", ""), ("return xs.every(x => x++ > 1) ? 1 : 2;", ""), ("return xs.length2;", "list"),
         ("return x;", "not a parameter") , ("const b = xs.every(x => x > 1); return x;", "not a parameter"),
     ] {
-        let msg = refused(&format!("function ok(a: int): boolean {{ requires(a > 0); return true; }} function f(xs: int[], ys: int[], a: int): int {{ requires(a > 0); {code} }}"));
+        let msg = refused(&format!("function ok(a: int): boolean {{ requires(a > 0); return true; }} function both(a: int, b: int = 1): boolean {{ requires(a > 0); return true; }} function whole(a: int): int {{ requires(a > 0); return a; }} function long(xs: int[]): boolean {{ requires(xs.length > 0); return true; }} function f(xs: int[], ys: int[], a: int): int {{ requires(a > 0); {code} }}"));
         assert!(msg.contains(part), "{code}\n{msg}");
     }
     assert!(refused("function f(xs: int[]): int[] { requires(true); return xs; }").contains("returning lists"));

@@ -174,6 +174,50 @@ fn refuses_what_it_cannot_model() {
 }
 
 #[test]
+fn constants_of_the_file_have_their_value() {
+    let ok = "const HOUR = 60 * 60, DAY = 24 * HOUR;
+        export const LOWEST = -(DAY as int);
+        const OPEN: boolean = true;
+        function f(a: int): int { requires(a >= LOWEST && a <= DAY); ensures(r => r >= 0 && r <= 86400); return a < 0 && OPEN ? -a : Math.abs(a); }";
+    assert!(reports(ok)[0].ok());
+    // The nearest declaration counts.
+    let hidden = "const N = 5; const r = 1;
+        function f(N: int): int { ensures(r => r === N); return N; }
+        function g(a: int): int { requires(a === N); ensures(r => r === 7); const M = a; { const N = 7; if (M === 5) return N; } return N; }";
+    assert!(reports(hidden).iter().all(|r| r.ok()));
+    assert_eq!(fails("const N = 0; function f(a: int): int { ensures(r => true); return a % N; }"), [Fail::DivByZero]);
+    for (constant, part) in [
+        ("let N = 5;", "`const`"),
+        ("var N = 5;", "`const`"),
+        ("declare const N: int;", "`const`"),
+        ("const N = 1.5;", "`const`"),
+        ("const N = 10 / 2;", "`const`"),
+        ("const N = Date.now();", "`const`"),
+        ("const N = \"5\";", "`const`"),
+        ("const { N } = { N: 5 };", "`const`"),
+        ("const N = 9007199254740993;", "`const`"),
+        ("const N = 9007199254740991 + 2 - 2;", "`const`"),
+        // This throws when the file is loaded.
+        ("const N = M; const M = 5;", "`const`"),
+        ("import { N } from \"./n.ts\";", "constant of this file"),
+        ("const N = true;", "expected `int`"),
+        ("{ const N = 5; }", "constant of this file"),
+    ] {
+        let msg = refused(&format!("{constant} function f(a: int): int {{ requires(a > 0); return N; }}"));
+        assert!(msg.contains(part), "{constant}\n{msg}");
+    }
+    let assigned = refused("const N = 5; function f(a: int): int { requires(a > 0); N = 6; return a; }");
+    assert!(assigned.contains("not a local variable"), "{assigned}");
+}
+
+#[test]
+fn repairs_keep_the_names_of_constants() {
+    let r = repaired("const MAX = 100; function f(a: int): int { requires(a >= 0); ensures(r => r <= MAX); if (a > MAX + 1) return MAX; return a; }");
+    assert!(!r.body.is_empty());
+    assert!(r.body.iter().all(|f| !["99", "101"].contains(&f.edit.text.as_str())), "{:?}", r.body);
+}
+
+#[test]
 fn syntax_errors_are_reported() {
     assert!(front::parse("function f( {").is_err());
 }

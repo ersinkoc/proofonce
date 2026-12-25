@@ -575,6 +575,33 @@ fn objects_behave_like_their_fields() {
     println!("{} calls agree", want.len());
 }
 
+#[test]
+fn constants_agree_with_node() {
+    let mut r = Rng(77);
+    let (mut code, mut names) = (String::new(), vec!["1".to_string(), "9007199254740991".into()]);
+    for n in 0..300 {
+        let known: Vec<&str> = names.iter().map(String::as_str).collect();
+        let a = |r: &mut Rng| match r.below(3) {
+            0 => r.pick(&["0", "2", "-7", "60", "1_000", "0x10", "1e6", "94906267"]).to_string(),
+            _ => r.pick(&known).to_string(),
+        };
+        let (x, y) = (a(&mut r), a(&mut r));
+        let op = r.pick(&["+", "-", "*"]);
+        let value = if r.below(4) == 0 { format!("-({x} {op} {y})") } else { format!("({x}) {op} ({y})") };
+        // Those with an unknown value would spoil all that use them.
+        let new = format!("{code}const C{n} = {value};\n");
+        let used = format!("{}{new}function f(a: int): int {{ requires(true); return C{n}; }}", head("./proofonce.ts"));
+        if let Ok(p) = front::parse(&used) {
+            writeln!(code, "const C{n} = {value};\nshow(C{n}, {});", interp::run(&p, 0, &[0], 10).unwrap()).unwrap();
+            names.push(format!("C{n}"));
+        }
+    }
+    let script = format!("const show = (js, ours) => console.log(js === ours ? \"same\" : `${{js}} is not ${{ours}}`);\n{code}");
+    let got = node("constants", "", &script);
+    assert_eq!(got.len(), names.len() - 2);
+    assert!(got.len() > 100 && got.iter().all(|l| l == "same"), "{got:?}");
+}
+
 /// Which assignments reach a function of the file is decided by the scopes of
 /// JavaScript. What replaces it there must never be accepted here.
 #[test]

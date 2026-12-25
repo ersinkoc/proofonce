@@ -580,6 +580,7 @@ fn lower_program(program: &js::Program, files: &Files) -> Result<Program, Vec<Di
     }
 
     let types = Types::new(program, files, imports.contains("int"));
+    let constants = constants(program);
     let mut sigs = vec![];
     for r in &contracted {
         match signature(r, &types) {
@@ -595,6 +596,7 @@ fn lower_program(program: &js::Program, files: &Files) -> Result<Program, Vec<Di
             index: &index,
             sigs: &sigs,
             types: &types,
+            constants: &constants,
             imports: &imports,
             skipped: &out.skipped,
             vars: vec![],
@@ -851,6 +853,64 @@ fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 
     }
 }
 
+/// Variables of the file itself. `None` if the value is not known, or can change.
+type Constants = HashMap<String, Option<Kind>>;
+
+fn constants(program: &js::Program) -> Constants {
+    let mut out = Constants::new();
+    for s in &program.body {
+        let v = match s {
+            js::Statement::VariableDeclaration(v) => v,
+            js::Statement::ExportNamedDeclaration(d) => match &d.declaration {
+                Some(js::Declaration::VariableDeclaration(v)) => v,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        for d in &v.declarations {
+            let fixed = v.kind == js::VariableDeclarationKind::Const && !v.declare;
+            let value = match (&d.id, &d.init) {
+                // Only constants further up are known here, as when the file is loaded.
+                (js::BindingPattern::BindingIdentifier(_), Some(e)) if fixed => constant(e, &out),
+                _ => None,
+            };
+            for id in d.id.get_binding_identifiers() {
+                let twice = out.contains_key(id.name.as_str());
+                out.insert(id.name.to_string(), value.clone().filter(|_| !twice));
+            }
+        }
+    }
+    out
+}
+
+/// The value of an expression that is the same every time. No step may leave the
+/// safe range, where JavaScript would start to round.
+fn constant(e: &js::Expression, known: &Constants) -> Option<Kind> {
+    let int = |e: &js::Expression| match constant(e, known)? {
+        Kind::Int(n) => Some(n),
+        _ => None,
+    };
+    let n = match e.get_inner_expression() {
+        js::Expression::BooleanLiteral(b) => return Some(Kind::Bool(b.value)),
+        js::Expression::Identifier(id) => return known.get(id.name.as_str())?.clone(),
+        js::Expression::NumericLiteral(n) if n.value.fract() == 0.0 && n.value <= MAX_SAFE as f64 => {
+            n.value as i64
+        }
+        js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => -int(&u.argument)?,
+        js::Expression::BinaryExpression(b) => {
+            let (x, y) = (int(&b.left)?, int(&b.right)?);
+            match b.operator {
+                BinaryOperator::Addition => x.checked_add(y)?,
+                BinaryOperator::Subtraction => x.checked_sub(y)?,
+                BinaryOperator::Multiplication => x.checked_mul(y)?,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (-MAX_SAFE..=MAX_SAFE).contains(&n).then_some(Kind::Int(n))
+}
+
 struct Sig {
     params: Vec<(Type, Span)>,
     ret: Ty,
@@ -939,6 +999,7 @@ struct Lower<'c> {
     index: &'c HashMap<String, usize>,
     sigs: &'c [Sig],
     types: &'c Types,
+    constants: &'c Constants,
     imports: &'c HashSet<String>,
     skipped: &'c [String],
     vars: Vec<Var>,
@@ -1595,9 +1656,20 @@ impl Lower<'_> {
                     err(span, "an object can only be passed on to a contracted function; use its fields here")
                 }
                 (Some(Bound::Unsupported(why)), _) => err(span, why),
-                (None, js::Expression::Identifier(id)) => {
-                    err(span, format!("`{}` is not a parameter or local of this function", id.name))
-                }
+                (None, js::Expression::Identifier(id)) => match self.constants.get(id.name.as_str()) {
+                    Some(Some(kind)) => {
+                        let ty = if matches!(kind, Kind::Bool(_)) { Ty::Bool } else { Ty::Int };
+                        Ok(Expr { kind: kind.clone(), ty, span })
+                    }
+                    Some(None) => err(
+                        span,
+                        format!("`{}` can only be used here if it is a `const` with a whole number or a boolean, such as `24 * 60`", id.name),
+                    ),
+                    None => err(
+                        span,
+                        format!("`{}` is not a parameter or local of this function, or a constant of this file", id.name),
+                    ),
+                },
                 _ => err(span, "this expression is outside the verified subset"),
             },
             js::Expression::UnaryExpression(u) => match u.operator {

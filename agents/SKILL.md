@@ -103,9 +103,10 @@ export function sumTo(n: int): int {
 - Parameters that are objects of an `interface` or `type`, in the same file or imported from another file of the project: read their fields, take them apart, pass them on
 - `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `return`, `throw` (which must be unreachable)
 - `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
+- Top-level `const` with a whole number or a boolean, such as `24 * 60`, in the same file
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
 - Calls to contracted functions in the same file
 
-Not supported: `number`, fractions, strings, arrays, returning or changing objects, types from packages, calls to functions in other files, recursion, `break`, `continue`. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
+Not supported: `number`, fractions, strings, arrays, returning or changing objects, types from packages, functions and constants from other files, recursion, `break`, `continue`. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

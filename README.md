@@ -213,6 +213,7 @@ A test runs again on every build. A proof stays valid until the question changes
 | Comments, formatting, names | No |
 | The body of a function you call | Not the caller |
 | The contract of a function you call | Yes |
+| The value of a constant you use | Yes |
 | The Z3 version | Yes |
 
 Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep that directory out of the repository: a cache that travels with the source would let a pull request bring its own fake proofs. The [CI workflow](.github/workflows/ci.yml) of this project shows a setup in which pull requests read the main branch's cache and never save one.
@@ -222,12 +223,31 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - Top-level `function` declarations and `const f = (...) => { ... }`
 - `int` and `boolean` parameters, results and locals
 - Parameters that are [objects](#objects)
+- [Constants](#constants) of the same file
 - `let`, `const`, assignment, `if`, `while`, `for (...; ...; ...)`, `return`, `throw`
 - `+ - * %`, comparisons, `&& || !`, `?:`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil` or `trunc` of `a / b`
 - Calls to other contracted functions in the same file
 
 Not yet: `break` and `continue`, `for...of`, arrays, returning or changing objects, strings, fractions, recursion, and calls across files.
+
+### Constants
+
+```ts
+const DAY = 24 * 60 * 60;
+
+export function fullDays(seconds: int): int {
+  requires(isInt(seconds) && seconds >= 0);
+  ensures(r => r * DAY <= seconds && seconds < (r + 1) * DAY);
+
+  return idiv(seconds, DAY);
+}
+```
+
+- A top-level `const` can be used if its value is a whole number or a boolean, written with literals, `+`, `-`, `*` and constants above it. Contracts can use it too.
+- The value is part of the proof: when it changes, the functions that use it are proved again.
+- `add` writes the value into the contracts it makes, not the name.
+- Not yet: constants from other files, `enum`, and fields of constant objects.
 
 ### Objects
 
@@ -256,6 +276,7 @@ export function lineTotal(line: Line): int {
 - **Plain data in objects.** Reading a field twice is expected to give the same value. TypeScript also accepts an object with a getter or a proxy there, which can answer differently each time. Such code, and values that do not have the type they claim, such as the result of `JSON.parse(...) as Order`, are not noticed; `requires(isInt(order.price))` stops a missing or fractional number.
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`.
+- **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
 - **Plain module resolution.** `proofonce` is looked up the way Node does it. `paths`, `rootDirs` and `moduleSuffixes` in `tsconfig.json`, bundler aliases and `--preserve-symlinks` can point the import elsewhere. Types in other files are found the way `tsc` finds them without such settings.
 - **proofonce and Z3 themselves.** Neither is verified. The test suite generates random functions, runs the proved ones looking for failures, and compares its own interpreter with Node.
 

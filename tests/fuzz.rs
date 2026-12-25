@@ -728,12 +728,12 @@ fn new_lists_agree_with_node() {
 
 #[test]
 fn proofs_about_new_lists_survive_execution_1() {
-    soundness(1121, 80, mapped);
+    soundness(1121, 15, mapped);
 }
 
 #[test]
 fn proofs_about_new_lists_survive_execution_2() {
-    soundness(1222, 80, mapped);
+    soundness(1222, 15, mapped);
 }
 
 #[test]

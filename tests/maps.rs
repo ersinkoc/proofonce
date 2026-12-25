@@ -53,12 +53,10 @@ fn wrong_claims_about_them_are_refuted() {
         // What cannot be computed on a path that is never taken says nothing about others.
         r#"function f(xs: int[], c: boolean): int { requires(!c && xs.length > 0); ensures(r => r === 0); if (c) { const ys = xs.map(x => 9007199254740991 + 1); return ys[0]; } return 1; }"#,
         r#"function f(xs: int[]): int { requires(xs.length > 1); ensures(r => r === 0); const ys = xs.map((x, i) => i); return ys[1]; }"#,
-        // Each contract has to make sense on its own, or after those before it.
-        r#"function f(xs: int[]): int[] { ensures(r => r.length === 0 || xs[0] === r[0]); ensures(r => r.length === xs.length); return xs; }"#,
         r#"function f(xs: int[]): int { ensures(r => true); return xs.map(x => idiv(100, x)).filter(y => y > 1).length; }"#,
     ] {
         let r = reports(code).pop().unwrap();
-        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_) | Verdict::Suspect { .. })), "{r:?}\n{code}");
+        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
     }
 }
 
@@ -121,4 +119,29 @@ fn what_is_not_supported_is_refused() {
             Err(d) => assert!(d[0].msg.contains(why), "{d:?}\n{code}"),
         }
     }
+}
+
+/// `map` cannot be written in loops, but functions that use it can be called there.
+#[test]
+fn lists_of_calls_can_be_made_in_loops() {
+    for code in [
+        r#"interface R { rows: int[]; n: int } function twice(xs: int[]): int[] { ensures(r => r.length === xs.length); return xs.map(x => 1); } function rows(xs: int[]): R { ensures(r => r.n === r.rows.length); return { rows: xs.map(x => 1), n: xs.length }; } function f(xs: int[]): int { ensures(r => true); let s = 0; for (const x of xs) { if (x > 0) { const ys = twice(xs); s = ys.length; } } return s; }"#,
+        r#"interface R { rows: int[]; n: int } function twice(xs: int[]): int[] { ensures(r => r.length === xs.length); return xs.map(x => 1); } function rows(xs: int[]): R { ensures(r => r.n === r.rows.length); return { rows: xs.map(x => 1), n: xs.length }; } function f(xs: int[]): int { ensures(r => true); let s = 0; for (const x of xs) { const ys = twice(xs); if (x > 0) break; s = ys.length; } return s; }"#,
+        r#"interface R { rows: int[]; n: int } function twice(xs: int[]): int[] { ensures(r => r.length === xs.length); return xs.map(x => 1); } function rows(xs: int[]): R { ensures(r => r.n === r.rows.length); return { rows: xs.map(x => 1), n: xs.length }; } function f(xs: int[]): int { ensures(r => true); let s = 0; for (const x of xs) { if (x > 5) { const ys = twice(xs); if (ys.length > 2) break; } else { const { rows: q } = rows(xs); s = q.length; } } return s; }"#,
+        r#"interface R { rows: int[]; n: int } function twice(xs: int[]): int[] { ensures(r => r.length === xs.length); return xs.map(x => 1); } function rows(xs: int[]): R { ensures(r => r.n === r.rows.length); return { rows: xs.map(x => 1), n: xs.length }; } function f(xs: int[]): int { ensures(r => true); let s = 0; xs.forEach(x => { if (x > 1) return; const ys = twice(xs); s = ys.length; }); return s; }"#,
+        r#"interface R { rows: int[]; n: int } function twice(xs: int[]): int[] { ensures(r => r.length === xs.length); return xs.map(x => 1); } function rows(xs: int[]): R { ensures(r => r.n === r.rows.length); return { rows: xs.map(x => 1), n: xs.length }; } function f(xs: int[], c: boolean): int { ensures(r => r === xs.length); if (c) { const ys = twice(xs); return ys.length; } else { const ys = xs; return ys.length; } }"#,
+        r#"interface R { rows: int[]; n: int } function twice(xs: int[]): int[] { ensures(r => r.length === xs.length); return xs.map(x => 1); } function rows(xs: int[]): R { ensures(r => r.n === r.rows.length); return { rows: xs.map(x => 1), n: xs.length }; } function f(xs: int[], k: int): int { ensures(r => true); let s = 0; switch (k) { case 1: { const ys = twice(xs); s = ys.length; break; } default: { const ys = rows(xs); s = ys.n; } } const zs = twice(xs); return zs.length; }"#,
+    ] {
+        let r = reports(code);
+        assert!(r.iter().all(Report::ok), "{r:?}\n{code}");
+    }
+}
+
+/// Each contract has to make sense on its own, or after those before it.
+#[test]
+fn contracts_rely_on_those_before_them() {
+    let (length, first) = ("ensures(r => r.length === xs.length);", "ensures(r => r.length === 0 || xs[0] === r[0]);");
+    let ok = |a: &str, b: &str| reports(&format!("function f(xs: int[]): int[] {{ {a} {b} return xs; }}"))[0].ok();
+    assert!(ok(length, first));
+    assert!(!ok(first, length));
 }

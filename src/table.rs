@@ -185,6 +185,11 @@ fn of_object<'b>(callee: &'b js::Expression) -> Option<&'b str> {
 /// Names for the object that has all global names.
 const GLOBAL: [&str; 4] = ["globalThis", "global", "window", "self"];
 
+/// Names in the global object with which a part of `Object` or `Array` can be replaced.
+fn leads_on(name: &str) -> bool {
+    is_builtin(name) || GLOBAL.contains(&name) || ["eval", "Function", "Reflect"].contains(&name)
+}
+
 fn is_builtin(name: &str) -> bool {
     name == "Object" || name == "Array"
 }
@@ -301,6 +306,13 @@ impl Uses {
         // What `eval` runs can use every name.
         let given = is_builtin(&id.name) || id.name == "globalThis";
         self.patched |= given && !self.plain.contains(&id.span) || ["eval", "Function", "Reflect"].contains(&&*id.name);
+        // Whoever gets the global object can replace everything in it.
+        self.global(id, GLOBAL[1..].contains(&&*id.name) && !self.plain.contains(&id.span));
+    }
+
+    /// `typeof window` only asks whether it is there.
+    pub fn type_of(&mut self, e: &js::Expression) {
+        self.plain(e);
     }
 
     /// A field, wherever it is named. These lead from any object to what all
@@ -326,7 +338,10 @@ impl Uses {
         if let js::Expression::Identifier(id) = &m.object
             && GLOBAL.contains(&&*id.name)
         {
-            self.global(id, is_builtin(&m.property.name));
+            self.global(id, leads_on(&m.property.name));
+            if id.name != "globalThis" {
+                self.plain(&m.object);
+            }
         }
         if let js::Expression::Identifier(id) = &m.object
             && id.name == "globalThis"
@@ -342,7 +357,10 @@ impl Uses {
         if let js::Expression::Identifier(id) = &m.object
             && GLOBAL.contains(&&*id.name)
         {
-            self.global(id, !matches!(&m.expression, js::Expression::StringLiteral(s) if !is_builtin(&s.value)));
+            self.global(id, !matches!(&m.expression, js::Expression::StringLiteral(s) if !leads_on(&s.value)));
+            if id.name != "globalThis" {
+                self.plain(&m.object);
+            }
         }
     }
 

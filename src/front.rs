@@ -644,6 +644,9 @@ impl<'a> Visit<'a> for Scan {
         if it.operator == UnaryOperator::Delete && deletes_from_math(&it.argument) {
             self.math.push(it.span);
         }
+        if it.operator == UnaryOperator::Typeof {
+            self.tables.type_of(&it.argument);
+        }
         self.tables.unary(it);
         walk::walk_unary_expression(self, it);
     }

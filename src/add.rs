@@ -349,9 +349,11 @@ fn guard(prog: &Program, index: usize) -> Option<String> {
     }
     let relevant = prog.relevant_params(index);
     for (&p, _) in f.params.iter().zip(relevant).filter(|&(&p, relevant)| relevant && f.vars[p].ty == Ty::Int) {
-        if let Some(m) = f.maybe(p) {
-            let missing = presence(f, m, "===");
-            all.push(format!("{missing} || isInt({})", missing.split(' ').next().unwrap_or_default()));
+        // The outermost comes last there, and first in the condition.
+        let around: Vec<_> = f.maybes.iter().rev().filter(|m| m.values.contains(&p)).collect();
+        if !around.is_empty() {
+            let missing: Vec<_> = around.iter().map(|m| presence(f, m, "===")).collect();
+            all.push(format!("{} || isInt({})", missing.join(" || "), f.vars[p].name.replace('!', "")));
         }
     }
     (!all.is_empty()).then(|| format!("requires({});", all.join(", ")))

@@ -101,6 +101,14 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
     e
 }
 
+/// Without asking whether anything is there.
+fn bare(e: &Expr) -> Option<Expr> {
+    replace(e, &|e| match &e.kind {
+        Kind::Needs(_, value) => Some(bare(value)),
+        _ => None,
+    })
+}
+
 fn same(a: &Expr, b: &Expr) -> bool {
     let text = |e| format!("{:?}", placed(e, Span::default()));
     text(a) == text(b)
@@ -278,8 +286,34 @@ pub fn added(e: &Expr, v: VarId) -> Option<Expr> {
     }
 }
 
-/// The values that `v` is replaced by if they are larger, or smaller.
-fn extreme(e: &Expr, v: VarId) -> Option<(bool, Vec<Expr>)> {
+/// The values that `v` is replaced by if they are larger, or smaller, and when
+/// they are looked at.
+fn extreme(e: &Expr, v: VarId) -> Option<(bool, Vec<(Expr, Expr)>)> {
+    let always = || boolean(Kind::Bool(true));
+    if let Some((larger, all)) = plain_extreme(e, v) {
+        return Some((larger, all.into_iter().map(|t| (always(), t)).collect()));
+    }
+    let Kind::Ite(c, a, b) = &e.kind else { return None };
+    let old = |e: &Expr| matches!(e.kind, Kind::Var(w) if w == v);
+    let only = |when: Expr, (larger, all): (bool, Vec<(Expr, Expr)>)| {
+        let both = |w: Expr| simple(&boolean(Kind::And(Box::new(when.clone()), Box::new(w))));
+        (larger, all.into_iter().map(|(w, t)| (both(w), t)).collect())
+    };
+    if !mentions(c, v) {
+        return match (old(a), old(b)) {
+            (false, true) => extreme(a, v).map(|x| only((**c).clone(), x)),
+            (true, false) => extreme(b, v).map(|x| only(not((**c).clone()), x)),
+            _ => None,
+        };
+    }
+    // `when && x > v ? x : v`
+    let (Kind::And(p, q), true) = (&c.kind, old(b)) else { return None };
+    let (when, rest) = if mentions(p, v) { (q, p) } else { (p, q) };
+    let inner = Expr { kind: Kind::Ite(rest.clone(), a.clone(), b.clone()), ..e.clone() };
+    (!mentions(when, v)).then(|| extreme(&inner, v)).flatten().map(|x| only((**when).clone(), x))
+}
+
+fn plain_extreme(e: &Expr, v: VarId) -> Option<(bool, Vec<Expr>)> {
     let old = |e: &Expr| matches!(e.kind, Kind::Var(w) if w == v);
     match &e.kind {
         Kind::Max(all) | Kind::Min(all) if all.iter().filter(|e| old(e)).count() == 1 => {
@@ -342,10 +376,7 @@ impl Loop<'_> {
             };
             let mut ok = true;
             // The loop proves that they are there where it needs them.
-            let bare = replace(e, &|e| match &e.kind {
-                Kind::Needs(_, value) => Some(Some((**value).clone())),
-                _ => None,
-            })?;
+            let bare = bare(e)?;
             let e = replace(&bare, &moved)?;
             e.walk(&mut |e| match &e.kind {
                 Kind::Var(v) => ok &= *v != index && (Some(*v) == but || !changed.contains(v)),
@@ -407,12 +438,13 @@ impl Loop<'_> {
                 say(format!("`{name}` is a sum over the items so far"), Some(term));
             } else if let Some((larger, others)) = extreme(&value, v) {
                 let (op, word) = if larger { (Cmp::Le, "largest") } else { (Cmp::Ge, "smallest") };
-                let Some(others) = others.iter().map(|t| about(t, None)).collect::<Option<Vec<_>>>() else { continue };
+                let Some(others) = others.iter().map(|(w, t)| Some((about(w, None)?, about(t, None)?))).collect::<Option<Vec<_>>>() else { continue };
                 new.push(cmp(op, was.clone(), is.clone()));
                 let mut origin = cmp(Cmp::Eq, is.clone(), was.clone());
-                for t in others {
-                    new.push(every(cmp(op, t.clone(), is.clone())));
-                    let one = not(every(cmp(Cmp::Ne, t, is.clone())));
+                for (when, t) in others {
+                    let then = |e: Expr| simple(&boolean(Kind::Or(Box::new(not(when.clone())), Box::new(e))));
+                    new.push(every(then(cmp(op, t.clone(), is.clone()))));
+                    let one = not(every(then(cmp(Cmp::Ne, t, is.clone()))));
                     origin = boolean(Kind::Or(Box::new(origin), Box::new(one)));
                 }
                 new.push(origin);

@@ -170,7 +170,7 @@ fn refuses_what_it_cannot_model() {
         ("function f(a: int): int { requires(true); return Math.sqrt(a); }", "Math.sqrt"),
         ("function f(a: int): int { const b = a; requires(b > 0); return b; }", "must come first"),
         ("async function f(a: int): int { requires(true); return a; }", "async"),
-        ("function f(a?: int[]): int { requires(true); return 1; }", "can be `undefined` is not supported"),
+        ("function f(a?: int[]): int { requires(true); return 1; }", "that can be `undefined` is not supported"),
         ("function f(a: int, b: int = a): int { requires(true); return b; }", "default value"),
         ("const N = 5; function f(N: int, b: int = N): int { requires(true); return b; }", "default value"),
         ("const N = 5; function f(b: int = N, N: int = 1): int { requires(true); return b; }", "default value"),

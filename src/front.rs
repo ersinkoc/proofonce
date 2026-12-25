@@ -1344,14 +1344,12 @@ fn signature(r: &Raw, types: &Types, constants: &Constants) -> Res<Sig> {
         };
         let ty = match (types.resolve(&t.type_annotation), &p.pattern) {
             (Type::Unsupported(why), _) => return err(t.type_annotation.span(), why),
-            (ty @ Type::Object(_), js::BindingPattern::ObjectPattern(_)) => ty,
-            (ty @ Type::Plain(_), js::BindingPattern::BindingIdentifier(_)) if p.optional => {
+            (ty @ Type::Object(_), js::BindingPattern::ObjectPattern(_)) if !p.optional => ty,
+            (ty, _) if p.optional && has_list(&ty) => return err(p.span, types::maybe_list(Absent::Undefined)),
+            (ty @ (Type::Plain(_) | Type::Object(_)), js::BindingPattern::BindingIdentifier(_)) if p.optional => {
                 Type::Maybe(Absent::Undefined, Box::new(ty))
             }
             (Type::Maybe(Absent::Null, _), _) if p.optional => return err(p.span, types::BOTH),
-            (Type::Object(_) | Type::List(_), _) if p.optional => {
-                return err(p.span, types::maybe_object(Absent::Undefined));
-            }
             (ty, js::BindingPattern::BindingIdentifier(_)) => ty,
             _ => return err(p.span, "a parameter must be a plain name, or take apart an object"),
         };
@@ -1446,8 +1444,10 @@ enum Bound {
     At(VarId, VarId),
     /// What is in a column of a list, at the place that is computed there.
     Item(VarId, VarId, Rc<Expr>),
-    /// Whether a value is there, and the value.
+    /// Whether a value or object is there, and what it is.
     Maybe(Absent, Box<Bound>, Box<Bound>),
+    /// Something that has to be computed.
+    Value(Rc<Expr>),
     Unsupported(String),
 }
 
@@ -1557,17 +1557,30 @@ fn picked(item: &Bound, list: VarId, place: &Rc<Expr>) -> Bound {
 /// Whether a value has to be read before it can have a name of its own.
 fn is_read(b: &Bound) -> bool {
     match b {
-        Bound::At(..) | Bound::Item(..) => true,
+        Bound::At(..) | Bound::Item(..) | Bound::Value(_) => true,
         Bound::Object(all) => all.iter().any(|f| is_read(&f.1)),
-        Bound::Maybe(_, there, _) => is_read(there),
+        Bound::Maybe(_, there, value) => is_read(there) || is_read(value),
         _ => false,
+    }
+}
+
+/// Every variable in it, in the order of [`Lower::parameter`].
+fn all_vars(b: &Bound, out: &mut Vec<VarId>) {
+    match b {
+        Bound::Var(v) => out.push(*v),
+        Bound::Object(all) => all.iter().for_each(|f| all_vars(&f.1, out)),
+        Bound::Maybe(_, there, value) => {
+            all_vars(there, out);
+            all_vars(value, out);
+        }
+        _ => {}
     }
 }
 
 /// Whether it takes a computation to get it.
 fn is_computed(b: &Bound) -> bool {
     match b {
-        Bound::Item(..) => true,
+        Bound::Item(..) | Bound::Value(_) => true,
         Bound::Object(all) => all.iter().any(|f| is_computed(&f.1)),
         Bound::Maybe(_, there, _) => is_computed(there),
         _ => false,
@@ -1583,7 +1596,7 @@ fn item_type(item: &Bound, vars: &[Var]) -> Type {
         Bound::Object(all) => Type::Object(all.iter().map(|(n, b)| (n.clone(), item_type(b, vars))).collect()),
         Bound::Maybe(a, _, value) => Type::Maybe(*a, Box::new(item_type(value, vars))),
         Bound::Unsupported(why) => Type::Unsupported(why.clone()),
-        Bound::Table(_) | Bound::List(..) | Bound::At(..) | Bound::Item(..) => unreachable!("never in a list"),
+        Bound::Table(_) | Bound::List(..) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) => unreachable!("never in a list"),
     }
 }
 
@@ -1598,9 +1611,31 @@ fn needs(there: Expr, value: Expr, span: Span) -> Expr {
     Expr { ty: value.ty, kind: Kind::Needs(Box::new(there), Box::new(value)), span }
 }
 
+/// The same for every part of an object.
+fn tree_needs(there: &Expr, given: Tree, span: Span) -> Tree {
+    let inside = |t: Tree| tree_needs(there, t, span);
+    match given {
+        Tree::One(e) => Tree::One(needs(there.clone(), e, span)),
+        Tree::Fields(all, written, exact) => {
+            Tree::Fields(all.into_iter().map(|(n, t)| (n, inside(t))).collect(), written, exact)
+        }
+        Tree::Maybe(a, inner, value) => {
+            Tree::Maybe(a, needs(there.clone(), inner, span), Box::new(inside(*value)))
+        }
+        other => other,
+    }
+}
+
+/// The value in a condition of the form `x !== undefined`.
+fn both(a: Expr, b: Expr) -> Expr {
+    let span = b.span;
+    Expr { kind: Kind::And(Box::new(a), Box::new(b)), ty: Ty::Bool, span }
+}
+
 /// Something that may be missing.
 enum Optional {
-    Maybe(Absent, Expr, Expr),
+    /// The value is missing here if it is an object.
+    Maybe(Absent, Expr, Option<Expr>),
     Absent(Absent),
 }
 
@@ -1671,7 +1706,7 @@ impl Lower<'_> {
             match call.0 {
                 "requires" => {
                     for a in &call.1.arguments {
-                        requires.push(self.typed(argument(a)?, Ty::Bool)?);
+                        requires.push(self.test(argument(a)?)?);
                     }
                 }
                 name => ensures.push(self.ensures(call.1, name == "draft")?),
@@ -1761,7 +1796,7 @@ impl Lower<'_> {
             _ => return err(c.span, shape),
         }
         self.scopes.push(scope);
-        let pred = self.typed(&body.expression, Ty::Bool)?;
+        let pred = self.test(&body.expression)?;
         self.scopes.pop();
         Ok(Ensures { draft, result, pred })
     }
@@ -1824,8 +1859,9 @@ impl Lower<'_> {
     }
 
     fn maybe(&mut self, absent: Absent, there: VarId, bound: Bound) -> Bound {
-        let Bound::Var(value) = bound else { unreachable!("refused with the type") };
-        self.maybes.push(Maybe { there, value, absent });
+        let mut values = vec![];
+        all_vars(&bound, &mut values);
+        self.maybes.push(Maybe { there, values, object: matches!(bound, Bound::Object(_)), absent });
         Bound::Maybe(absent, Box::new(Bound::Var(there)), Box::new(bound))
     }
 
@@ -1998,6 +2034,11 @@ impl Lower<'_> {
     /// computed each time.
     fn tree(&mut self, e: &js::Expression, mut out: Option<&mut Vec<Stmt>>) -> Res<Tree> {
         let e = of_place(e).unwrap_or(e).without_parentheses();
+        if let js::Expression::ChainExpression(_) | js::Expression::TSNonNullExpression(_) = e
+            && let Some(bound) = self.place(e)?
+        {
+            return Ok(self.copy(&bound, e.span()));
+        }
         if self.table(e)?.is_some() {
             return self.expr(e).map(Tree::One);
         }
@@ -2029,7 +2070,12 @@ impl Lower<'_> {
                             if o.properties[0].span() != p.span {
                                 return err(p.span, "`...` has to come first, and only once");
                             }
-                            let Some(Bound::Object(all)) = self.place(&p.argument)?.filter(|b| !is_computed(b)) else {
+                            // Nothing of a missing object would be copied, but nobody means that.
+                            let from = match self.place(&p.argument)? {
+                                Some(b @ Bound::Maybe(..)) if !is_computed(&b) => Some(self.present(b, p.argument.span())),
+                                b => b.filter(|b| !is_computed(b)),
+                            };
+                            let Some(Bound::Object(all)) = from else {
                                 return err(p.span, "only an object that has a name can be copied with `...`");
                             };
                             for (name, bound) in all {
@@ -2096,6 +2142,7 @@ impl Lower<'_> {
                 let span = Span::new(at.end, at.end);
                 Tree::One(Expr { kind: Kind::At(*column, *place), ty: item.ty(), span })
             }
+            Bound::Value(e) => Tree::One((**e).clone()),
             Bound::Unsupported(why) => Tree::Unsupported(why.clone()),
         }
     }
@@ -2136,13 +2183,13 @@ impl Lower<'_> {
                 self.fit_fields(ty, *value, path, span, out)
             }
             (Type::Maybe(_, ty), Tree::Absent(..)) => {
-                nothing(ty, span, out);
+                absent(ty, span, out);
                 Ok(())
             }
             // The type does not say what is in there, or says something else.
             (Type::Maybe(_, ty), Tree::Unsupported(why)) => {
-                self.given.push((out.len() + 1, span, format!("`{path}`: {why}")));
-                nothing(ty, span, out);
+                self.given.push((out.len(), span, format!("`{path}`: {why}")));
+                absent(ty, span, out);
                 Ok(())
             }
             (Type::Maybe(_, ty), given) => {
@@ -2150,10 +2197,15 @@ impl Lower<'_> {
                 out.push(Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: end });
                 self.fit_fields(ty, given, path, span, out)
             }
-            (Type::Plain(_), Tree::Maybe(_, there, value)) => match *value {
-                Tree::One(value) => self.fit_fields(ty, Tree::One(needs(there, value, span)), path, span, out),
-                _ => unreachable!("only single values can be missing"),
-            },
+            (Type::Plain(_) | Type::Object(_), Tree::Maybe(_, there, value)) => {
+                let before = out.len();
+                self.fit_fields(ty, tree_needs(&there, *value, span), path, span, out)?;
+                // That it is there would be forgotten together with the values.
+                match out.len() > before {
+                    true => Ok(()),
+                    false => err(span, format!("none of the fields of `{path}` is used there")),
+                }
+            }
             (Type::Plain(_) | Type::Object(_) | Type::List(_), Tree::Absent(a, at)) => {
                 err(at, format!("`{path}` cannot be `{}` here", a.text()))
             }
@@ -2171,12 +2223,12 @@ impl Lower<'_> {
                     match (given.iter().position(|g| g.0 == *f), t) {
                         (Some(i), _) => self.fit_fields(t, given.swap_remove(i).1, &path, span, out)?,
                         (None, Type::Unsupported(_)) => {}
-                        (None, Type::Maybe(Absent::Undefined, ty)) if exact => nothing(ty, span, out),
+                        (None, Type::Maybe(Absent::Undefined, ty)) if exact => absent(ty, span, out),
                         // TypeScript allows this, although anything could be in there.
                         (None, Type::Maybe(_, ty)) => {
-                            // Whoever reads one of the two reads both.
-                            self.given.push((out.len() + 1, span, unknown(&path)));
-                            nothing(ty, span, out);
+                            // Whoever reads anything in there also reads whether it is there.
+                            self.given.push((out.len(), span, unknown(&path)));
+                            absent(ty, span, out);
                         }
                         (None, _) => return err(span, format!("`{path}` does not exist here")),
                     }
@@ -2201,9 +2253,10 @@ impl Lower<'_> {
 
     /// Columns that nobody may read, for a value that may be missing.
     fn unknown_items(&mut self, ty: &Type, why: String, span: Span, out: &mut Vec<Expr>) {
-        let Type::Plain(ty) = *ty else { unreachable!("only single values can be missing") };
-        self.given.push((out.len() + 1, span, why));
-        for ty in [Ty::Bool, ty] {
+        self.given.push((out.len(), span, why));
+        let mut all = vec![];
+        absent(ty, span, &mut all);
+        for ty in all.into_iter().map(|e| e.ty) {
             let v = self.variable(" unknown".into(), column(ty), false);
             self.column(v, span, out);
         }
@@ -2268,7 +2321,7 @@ impl Lower<'_> {
             return Ok(());
         }
         if let js::Expression::ConditionalExpression(c) = e.without_parentheses() {
-            let test = self.typed(&c.test, Ty::Bool)?;
+            let test = self.test(&c.test)?;
             let (mut a, mut b) = (vec![], vec![]);
             self.give_back(&c.consequent, &mut a)?;
             self.give_back(&c.alternate, &mut b)?;
@@ -2308,6 +2361,9 @@ impl Lower<'_> {
             let bound = self.field(from, &name, f.span)?;
             match &f.value {
                 js::BindingPattern::BindingIdentifier(id) => out.push((&**id, bound)),
+                js::BindingPattern::ObjectPattern(p) if matches!(bound, Bound::Maybe(..)) => {
+                    return err(p.span, "this may be missing, so it cannot be taken apart here; check it first");
+                }
                 js::BindingPattern::ObjectPattern(p) => out.extend(self.take_apart(p, &bound)?),
                 _ => return err(f.span, "default values and arrays are not supported here"),
             }
@@ -2330,14 +2386,37 @@ impl Lower<'_> {
                 self.rename(item, &format!("{name}[]"));
             }
             Bound::Maybe(a, there, value) => {
-                if let (Bound::Var(there), Bound::Var(value)) = (&**there, &**value)
-                    && self.vars[*value].name.starts_with(' ')
+                if let Bound::Var(there) = **there
+                    && self.vars[there].name.starts_with("( ")
                 {
-                    self.vars[*value].name = format!("{name}!");
-                    self.vars[*there].name = format!("({name} !== {})", a.text());
+                    self.vars[there].name = format!("({name} !== {})", a.text());
+                    self.rename(value, &format!("{name}!"));
                 }
             }
-            Bound::Table(_) | Bound::At(..) | Bound::Item(..) | Bound::Unsupported(_) => {}
+            Bound::Table(_) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Unsupported(_) => {}
+        }
+    }
+
+    /// An object that has to be there, if it is one that may be missing.
+    fn present(&self, b: Bound, span: Span) -> Bound {
+        let Bound::Maybe(a, there, value) = b else { return b };
+        if !matches!(*value, Bound::Object(_)) {
+            return Bound::Maybe(a, there, value);
+        }
+        let Tree::One(there) = self.copy(&there, span) else { unreachable!("a single value") };
+        self.inside(&there, &value, span)
+    }
+
+    fn inside(&self, there: &Expr, b: &Bound, span: Span) -> Bound {
+        let one = |b: &Bound| self.inside(there, b, span);
+        match b {
+            Bound::Object(all) => Bound::Object(all.iter().map(|(n, b)| (n.clone(), one(b))).collect()),
+            Bound::Maybe(a, there, value) => Bound::Maybe(*a, Box::new(one(there)), Box::new(one(value))),
+            Bound::Unsupported(_) => b.clone(),
+            b => match self.copy(b, span) {
+                Tree::One(e) => Bound::Value(Rc::new(needs(there.clone(), e, span))),
+                _ => unreachable!("refused with the type"),
+            },
         }
     }
 
@@ -2351,7 +2430,12 @@ impl Lower<'_> {
             Bound::Table(_) => err(span, TABLE),
             Bound::List(length, _) if name == "length" => Ok(Bound::Var(*length)),
             Bound::List(..) => err(span, LIST),
-            Bound::At(..) | Bound::Item(..) | Bound::Maybe(..) => err(span, "only objects have fields"),
+            Bound::Maybe(..) if matches!(self.present(of.clone(), span), Bound::Object(_)) => {
+                self.field(&self.present(of.clone(), span), name, span)
+            }
+            Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Maybe(..) => {
+                err(span, "only objects have fields")
+            }
             Bound::Unsupported(why) => err(span, why.clone()),
         }
     }
@@ -2378,6 +2462,41 @@ impl Lower<'_> {
                 _ => Ok(None),
             },
             js::Expression::Identifier(id) => self.lookup(id.name.as_str(), id.span),
+            js::Expression::TSNonNullExpression(n) => match self.place(&n.expression)? {
+                Some(b @ Bound::Maybe(..)) => {
+                    let of_object = matches!(&b, Bound::Maybe(_, _, value) if matches!(**value, Bound::Object(_)));
+                    if !of_object {
+                        return Ok(None);
+                    }
+                    // That it is there would be forgotten without any value in it.
+                    match self.present(b, n.span) {
+                        b if is_computed(&b) => Ok(Some(b)),
+                        _ => err(n.span, "none of the fields of this object can be used"),
+                    }
+                }
+                _ => Ok(None),
+            },
+            js::Expression::ChainExpression(c) => {
+                let Some(m) = c.expression.as_member_expression() else { return Ok(None) };
+                let Some((there, bound)) = self.chain(m)? else { return Ok(None) };
+                let Some(there) = there else {
+                    return err(c.span, "this is never missing here; use `.` instead of `?.`");
+                };
+                // What `?.` finds is `undefined` if the object is missing, also if that is `null`.
+                let value = |e| Box::new(Bound::Value(Rc::new(e)));
+                Ok(Some(match bound {
+                    Bound::Maybe(Absent::Null, ..) => return err(c.span, types::BOTH),
+                    Bound::Maybe(a, inner, bound) => {
+                        let Tree::One(inner) = self.copy(&inner, c.span) else { unreachable!("a single value") };
+                        Bound::Maybe(a, value(both(there, inner)), bound)
+                    }
+                    Bound::Unsupported(why) => return err(c.span, why),
+                    Bound::List(..) | Bound::Table(_) => return err(c.span, LIST),
+                    bound => Bound::Maybe(Absent::Undefined, value(there), Box::new(bound)),
+                }))
+            }
+            // Those in a chain never get here.
+            js::Expression::StaticMemberExpression(m) if m.optional => err(m.span, "`!` is not supported after `?.`"),
             js::Expression::StaticMemberExpression(m) => match self.place(&m.object)? {
                 Some(of) => match self.field(&of, m.property.name.as_str(), m.span)? {
                     // The place would be forgotten together with the value.
@@ -2393,6 +2512,33 @@ impl Lower<'_> {
         }
     }
 
+    /// `a?.b.c`: whether everything before a `?.` is there, and what the rest is.
+    fn chain(&mut self, m: &js::MemberExpression) -> Res<Option<(Option<Expr>, Bound)>> {
+        let js::MemberExpression::StaticMemberExpression(m) = m else { return Ok(None) };
+        let before = match m.object.as_member_expression() {
+            Some(inner) if !matches!(m.object, js::Expression::ParenthesizedExpression(_)) => match self.chain(inner)? {
+                Some(b) => Some(b),
+                None => self.place(&m.object)?.map(|b| (None, b)),
+            },
+            _ => self.place(&m.object)?.map(|b| (None, b)),
+        };
+        let Some((there, of)) = before else { return Ok(None) };
+        let (there, of) = match of {
+            Bound::Maybe(_, flag, value) if m.optional => {
+                let Tree::One(flag) = self.copy(&flag, m.span) else { unreachable!("a single value") };
+                let flag = match there {
+                    Some(there) => both(there, flag),
+                    None => flag,
+                };
+                (Some(flag), *value)
+            }
+            _ if m.optional => return err(m.span, "this is never missing here; use `.` instead of `?.`"),
+            of => (there, of),
+        };
+        let bound = self.field(&of, m.property.name.as_str(), m.span)?;
+        Ok(Some((there, bound)))
+    }
+
     /// What `e` is, if that may be missing.
     fn optional(&mut self, e: &js::Expression) -> Res<Option<Optional>> {
         let e = e.without_parentheses();
@@ -2401,14 +2547,15 @@ impl Lower<'_> {
             js::Expression::Identifier(id) if id.name == "undefined" => {
                 return Ok(Some(Optional::Absent(Absent::Undefined)));
             }
+            js::Expression::ChainExpression(_) => {}
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) if self.table(e)?.is_none() => {}
             _ => return Ok(None),
         }
         let Some(b @ Bound::Maybe(..)) = self.place(e)? else { return Ok(None) };
         match self.copy(&b, e.span()) {
             Tree::Maybe(a, there, value) => match *value {
-                Tree::One(value) => Ok(Some(Optional::Maybe(a, there, value))),
-                _ => unreachable!("only single values can be missing"),
+                Tree::One(value) => Ok(Some(Optional::Maybe(a, there, Some(value)))),
+                _ => Ok(Some(Optional::Maybe(a, there, None))),
             },
             _ => unreachable!("just seen"),
         }
@@ -2442,7 +2589,10 @@ impl Lower<'_> {
                 }
                 return err(b.span, "this is never missing here");
             }
-            (Some(Optional::Maybe(k, x, v)), Some(Optional::Maybe(m, y, w))) => {
+            (Some(Optional::Maybe(_, _, None)), _) | (_, Some(Optional::Maybe(_, _, None))) => {
+                return err(b.span, "objects can only be compared with `undefined` or `null`");
+            }
+            (Some(Optional::Maybe(k, x, Some(v))), Some(Optional::Maybe(m, y, Some(w)))) => {
                 self.comparable(&v, &w)?;
                 // `null` and `undefined` differ, so both have to be there.
                 if k != m {
@@ -2455,12 +2605,12 @@ impl Lower<'_> {
                 boolean(Kind::And(Box::new(same(x, y)), Box::new(boolean(value))))
             }
             // The other side is always computed, so it cannot come after `&&`.
-            (Some(Optional::Maybe(_, there, v)), None) => {
+            (Some(Optional::Maybe(_, there, Some(v))), None) => {
                 let r = self.expr(&b.right)?;
                 self.comparable(&v, &r)?;
                 boolean(Kind::And(Box::new(same(v, r)), Box::new(there)))
             }
-            (None, Some(Optional::Maybe(_, there, v))) => {
+            (None, Some(Optional::Maybe(_, there, Some(v)))) => {
                 let l = self.expr(&b.left)?;
                 self.comparable(&l, &v)?;
                 boolean(Kind::And(Box::new(same(l, v)), Box::new(there)))
@@ -2535,7 +2685,7 @@ impl Lower<'_> {
             },
             js::Statement::ThrowStatement(t) => out.push(Stmt::Throw(t.span)),
             js::Statement::IfStatement(i) => {
-                let c = self.typed(&i.test, Ty::Bool)?;
+                let c = self.test(&i.test)?;
                 let then = self.block(&i.consequent)?;
                 let other = i.alternate.as_ref().map(|s| self.block(s)).transpose()?;
                 out.push(Stmt::If(c, then, other, i.span));
@@ -2648,7 +2798,7 @@ impl Lower<'_> {
     }
 
     fn while_loop(&mut self, w: &js::WhileStatement) -> Res<Stmt> {
-        let cond = self.typed(&w.test, Ty::Bool)?;
+        let cond = self.test(&w.test)?;
         let LoopBody { invariants, decreases, body, annotations_end } = self.loop_body(&w.body)?;
         let Some(decreases) = decreases else {
             return err(
@@ -2683,7 +2833,7 @@ impl Lower<'_> {
         }
         let head = Span::new(f.span.start, f.body.span().start);
         let cond = match &f.test {
-            Some(c) => self.typed(c, Ty::Bool)?,
+            Some(c) => self.test(c)?,
             None => Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: Span::new(head.end, head.end) },
         };
         let LoopBody { invariants: written, mut decreases, body, annotations_end } =
@@ -2915,10 +3065,13 @@ impl Lower<'_> {
                 if p.properties.is_empty() {
                     return err(p.span, "take at least one field");
                 }
-                let from = match self.place(init)? {
+                let from = match self.place(init)?.map(|b| self.present(b, init.span())) {
                     Some(from) if !is_read(&from) => from,
-                    _ => {
-                        let tree = self.tree(init, Some(&mut *out))?;
+                    from => {
+                        let tree = match (self.tree(init, Some(&mut *out))?, from) {
+                            (Tree::Maybe(..), Some(from)) => self.copy(&from, init.span()),
+                            (tree, _) => tree,
+                        };
                         let ty = tree.ty(&self.vars);
                         let (mut vars, mut values) = (vec![], vec![]);
                         let bound = self.parameter("the object", &ty, &mut vars);
@@ -2949,7 +3102,7 @@ impl Lower<'_> {
                             scope.insert(id.name.to_string(), Some(list));
                             continue;
                         }
-                        Bound::List(..) | Bound::At(..) | Bound::Item(..) => return err(id.span, LIST),
+                        Bound::List(..) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) => return err(id.span, LIST),
                         Bound::Unsupported(why) => return err(id.span, why),
                     };
                     let ty = self.vars[v].ty;
@@ -3033,7 +3186,7 @@ impl Lower<'_> {
                     return err(c.span, "`assert` takes one condition");
                 };
                 self.in_contract = true;
-                let a = self.typed(argument(a)?, Ty::Bool)?;
+                let a = self.test(argument(a)?)?;
                 self.in_contract = false;
                 out.push(Stmt::Assert(a));
             }
@@ -3138,6 +3291,26 @@ impl Lower<'_> {
         Ok(e)
     }
 
+    /// A condition, which only asks whether something counts as true. An object
+    /// does if it is there.
+    fn test(&mut self, e: &js::Expression) -> Res<Expr> {
+        let span = e.span();
+        match e.without_parentheses() {
+            js::Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce => {
+                let (a, b) = (Box::new(self.test(&l.left)?), Box::new(self.test(&l.right)?));
+                let kind = if l.operator == LogicalOperator::And { Kind::And(a, b) } else { Kind::Or(a, b) };
+                Ok(Expr { kind, ty: Ty::Bool, span })
+            }
+            js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) | js::Expression::ChainExpression(_) => {
+                match self.optional(e)? {
+                    Some(Optional::Maybe(_, there, None)) => Ok(Expr { span, ..there }),
+                    _ => self.typed(e, Ty::Bool),
+                }
+            }
+            _ => self.typed(e, Ty::Bool),
+        }
+    }
+
     fn boxed(&mut self, e: &js::Expression, ty: Ty) -> Res<Box<Expr>> {
         self.typed(e, ty).map(Box::new)
     }
@@ -3150,7 +3323,8 @@ impl Lower<'_> {
             js::Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
             js::Expression::TSNonNullExpression(_) if of_place(e).is_some() => self.expr(of_place(e).expect("just seen")),
             js::Expression::TSNonNullExpression(n) => match self.optional(&n.expression)? {
-                Some(Optional::Maybe(_, there, value)) => Ok(needs(there, value, span)),
+                Some(Optional::Maybe(_, there, Some(value))) => Ok(needs(there, value, span)),
+                Some(Optional::Maybe(..)) => err(span, "an object cannot be used here; use its fields"),
                 _ => err(span, "`!` is only supported for something that may be missing"),
             },
             js::Expression::NullLiteral(_) => err(span, "`null` can only be compared, or passed on where the type allows it"),
@@ -3208,14 +3382,16 @@ impl Lower<'_> {
                 let (length, upto, place, holds) = self.about_items(&list, upto, c)?;
                 int(Kind::Count(length, upto, place, holds))
             }
-            js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) => match (self.place(e)?, e) {
-                (Some(b @ (Bound::At(..) | Bound::Item(..))), _) => match self.copy(&b, span) {
+            js::Expression::Identifier(_)
+            | js::Expression::StaticMemberExpression(_)
+            | js::Expression::ChainExpression(_) => match (self.place(e)?, e) {
+                (Some(b @ (Bound::At(..) | Bound::Item(..) | Bound::Value(_))), _) => match self.copy(&b, span) {
                     Tree::One(e) => Ok(Expr { span, ..e }),
                     _ => unreachable!("a single value"),
                 },
                 (Some(Bound::Maybe(..)), _) => match self.optional(e)? {
-                    Some(Optional::Maybe(_, there, value)) => Ok(needs(there, value, span)),
-                    _ => unreachable!("just seen"),
+                    Some(Optional::Maybe(_, there, Some(value))) => Ok(needs(there, value, span)),
+                    _ => err(span, "an object cannot be used here; use its fields"),
                 },
                 (Some(Bound::List(..)), _) => err(span, LIST),
                 (Some(Bound::Table(_)), _) => err(span, TABLE),
@@ -3256,11 +3432,11 @@ impl Lower<'_> {
                         _ => int(Kind::Neg(Box::new(a))),
                     }
                 }
-                UnaryOperator::LogicalNot => boolean(Kind::Not(self.boxed(&u.argument, Ty::Bool)?)),
+                UnaryOperator::LogicalNot => boolean(Kind::Not(Box::new(self.test(&u.argument)?))),
                 _ => err(span, "this unary operator is not supported"),
             },
             js::Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
-                let Some(Optional::Maybe(_, there, value)) = self.optional(&l.left)? else {
+                let Some(Optional::Maybe(_, there, Some(value))) = self.optional(&l.left)? else {
                     self.expr(&l.left)?;
                     return err(l.left.span(), "`??` is only supported after a name or field that may be missing");
                 };
@@ -3277,7 +3453,7 @@ impl Lower<'_> {
                 boolean(make(self.boxed(&l.left, Ty::Bool)?, self.boxed(&l.right, Ty::Bool)?))
             }
             js::Expression::ConditionalExpression(c) => {
-                let test = self.boxed(&c.test, Ty::Bool)?;
+                let test = Box::new(self.test(&c.test)?);
                 let a = self.expr(&c.consequent)?;
                 let b = self.expr(&c.alternate)?;
                 let Some(ty) = a.ty.or(b.ty) else { return self.want(&b, a.ty).map(|()| b) };
@@ -3341,7 +3517,7 @@ impl Lower<'_> {
             Row::Bound(Bound::Unsupported(why)) => err(span, why),
             Row::Bound(Bound::List(..)) => err(span, LIST),
             Row::Bound(Bound::Maybe(..)) => err(span, "a value that may be missing cannot be looked up with a key yet"),
-            Row::Bound(b @ (Bound::At(..) | Bound::Item(..))) => match self.copy(&b, span) {
+            Row::Bound(b @ (Bound::At(..) | Bound::Item(..) | Bound::Value(_))) => match self.copy(&b, span) {
                 Tree::One(e) => Ok(Expr { span, ..e }),
                 _ => unreachable!("a single value"),
             },
@@ -3610,7 +3786,7 @@ impl Lower<'_> {
                     let span = Span::new(c.span.end, c.span.end);
                     match (default.clone(), ty) {
                         (Some(kind), _) => args.push(Expr { ty: literal(&kind), kind, span }),
-                        (None, Type::Maybe(_, ty)) => nothing(ty, span, &mut args),
+                        (None, Type::Maybe(_, ty)) => absent(ty, span, &mut args),
                         (None, _) => unreachable!("counted above"),
                     }
                 }
@@ -3688,6 +3864,13 @@ fn unknown(path: &str) -> String {
 /// The type without optional fields that the value may have without its own type
 /// saying so. They can be there, but not be used.
 fn known(ty: Type, given: &Tree, path: &str) -> Type {
+    if let Type::Maybe(a, inner) = ty {
+        let given = match given {
+            Tree::Maybe(_, _, value) => value,
+            given => given,
+        };
+        return Type::Maybe(a, Box::new(known(*inner, given, path)));
+    }
     let (Type::Object(fields), Tree::Fields(all, _, exact)) = (&ty, given) else { return ty };
     let one = |(f, t): &(String, Type)| {
         let path = if path.is_empty() { f.clone() } else { format!("{path}.{f}") };
@@ -3704,15 +3887,25 @@ fn known(ty: Type, given: &Tree, path: &str) -> Type {
 
 /// A value that is missing, in the order of [`Lower::parameter`]. What stands for
 /// the value itself does not matter.
-fn nothing(ty: &Type, span: Span, out: &mut Vec<Expr>) {
+fn absent(ty: &Type, span: Span, out: &mut Vec<Expr>) {
     let end = Span::new(span.end, span.end);
-    let Type::Plain(ty) = *ty else { unreachable!("only single values can be missing") };
+    out.push(Expr { kind: Kind::Bool(false), ty: Ty::Bool, span: end });
+    anything(ty, end, out);
+}
+
+fn anything(ty: &Type, end: Span, out: &mut Vec<Expr>) {
+    let ty = match ty {
+        Type::Plain(ty) => *ty,
+        Type::Object(all) => return all.iter().for_each(|f| anything(&f.1, end, out)),
+        Type::Maybe(_, ty) => return absent(ty, end, out),
+        Type::List(_) => unreachable!("refused with the type"),
+        Type::Unsupported(_) => return,
+    };
     let kind = match ty {
         Ty::Bool => Kind::Bool(false),
         Ty::Text(set) => Kind::Text(set.trailing_zeros() as usize, "".into()),
         Ty::Int | Ty::Column(_) => Kind::Int(0),
     };
-    out.push(Expr { kind: Kind::Bool(false), ty: Ty::Bool, span: end });
     out.push(Expr { kind, ty, span: end });
 }
 

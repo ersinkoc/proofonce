@@ -123,7 +123,7 @@ fn objects_are_never_written_to() {
         ("const { [\"a\"]: b } = o;", "computed"),
         ("if (o === q) { return 1; }", "an object cannot be used here"),
         ("o[\"a\"] = 1;", "fields cannot be changed"),
-        ("if (o?.a === 1) { return 1; }", "outside the verified subset"),
+        ("if (o?.a === 1) { return 1; }", "never missing here"),
         ("if (true) { const o = 1; }", "already the name of an object"),
         ("const { a: q } = o;", "already declared"),
         ("delete o.a;", "not supported"),

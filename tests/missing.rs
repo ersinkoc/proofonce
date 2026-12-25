@@ -160,8 +160,8 @@ fn what_is_not_known_is_refused() {
         ("function f(p: P): int { ensures(r => true); let x = p.off; x = 1; return 1; }", "cannot be reassigned"),
         ("function f(a: int | null | undefined): int { ensures(r => true); return 1; }", "also `undefined`"),
         ("function f(a?: int | null): int { ensures(r => true); return 1; }", "also `undefined`"),
-        ("function f(p: P | null): int { ensures(r => true); return 1; }", "can be `null` is not supported"),
-        ("function f(p?: P): int { ensures(r => true); return 1; }", "can be `undefined` is not supported"),
+        ("function f(xs: int[] | null): int { ensures(r => true); return 1; }", "that can be `null` is not supported"),
+        ("function f(b?: { xs: int[] }): int { ensures(r => true); return 1; }", "that can be `undefined` is not supported"),
         ("function f(xs: (int | undefined)[]): int { ensures(r => true); return 1; }", "items that may be missing"),
         ("function f(a: int): int | undefined { ensures(r => true); return a; }", "returning `undefined`"),
         ("function f(a: int): { x?: int } { ensures(r => true); return { x: a }; }", "returning `undefined`"),
@@ -170,6 +170,119 @@ fn what_is_not_known_is_refused() {
         ("function f(undefined: int): int { requires(true); return 1; }", ""),
     ] {
         let msg = refused(code);
+        assert!(msg.contains(part), "{code}\n{msg}");
+    }
+}
+
+const USER: &str = "interface A { zip: int; floor?: int } interface E { at: Date } interface N { k: int; e: E }
+interface Us { age: int; addr?: A; e?: E; n?: N; up?: A | undefined }
+function zip(a?: A): int { ensures(r => r === (a?.zip ?? 3)); if (!a) return 3; return a.zip; }
+function plain(a: A): int { ensures(r => r === a.zip); return a.zip; }
+function nothing(e: E): int { ensures(r => r === 1); return 1; }
+function maybe(e: E | undefined): boolean { ensures(r => r === (e === undefined)); return e === undefined; }\n";
+
+#[test]
+fn objects_can_be_missing() {
+    for code in [
+        "function f(u: Us | null): int { ensures(r => u === null ? r === 0 : r === u.age); if (!u) return 0; return u.age; }",
+        "function f(u?: Us): int { ensures(r => r === (u?.age ?? 0)); return u ? u.age : 0; }",
+        "function f(u: Us | null): int { ensures(r => r === (u?.addr?.floor ?? 7)); if (u && u.addr && u.addr.floor !== undefined) return u.addr.floor; return 7; }",
+        "function f(u: Us | null): int { ensures(r => r === (u?.addr?.zip ?? 7)); const a = u?.addr; if (a === undefined) return 7; const { zip } = a; return zip; }",
+        "function f(u: Us | null): boolean { ensures(r => r === (u !== null && u.age === 5)); return u?.age === 5; }",
+        "function f(u: Us | null): boolean { ensures(r => r === (u === null || u.addr === undefined)); return u?.addr === undefined; }",
+        "function f(u: Us | null): boolean { ensures(r => r === (u !== null && u.addr !== undefined && u.addr.zip > 3)); const a = u?.addr; return a !== undefined && a.zip > 3; }",
+        "function f(u: Us): int { ensures(r => r === (u.addr?.zip ?? 3)); return zip(u.addr); }",
+        "function f(u: Us): int { requires(u.addr !== undefined); ensures(r => r === u.addr!.zip); return plain(u.addr); }",
+        "function f(): int { ensures(r => r === 3); return zip() + zip(undefined) - zip(undefined); }",
+        "function f(): int { ensures(r => r === 8); return zip({ zip: 5 }) + zip(); }",
+        "function f(u: Us | null): int { ensures(r => u === null || r === u.age); if (u === null) return 1; const v = { ...u, addr: undefined }; return v.age; }",
+        "function f(u: Us): int { ensures(r => r === (u.addr?.zip ?? 3)); const a: A | undefined = u.addr; return zip(a); }",
+        "function f(us: Us[]): boolean { ensures(r => r === us.every(u => u.addr?.zip === 1)); return !us.some(u => !u.addr || u.addr.zip !== 1); }",
+        "function f(us: Us[]): int { ensures(r => us.every(u => (u.addr?.zip ?? 0) <= r)); let m = 0; for (const u of us) { if (u.addr && u.addr.zip > m) m = u.addr.zip; } return m; }",
+        "function f(us: Us[]): int { requires(us.length < 99 && us.every(u => u.addr === undefined || (u.addr.zip > 0 && u.addr.zip < 9))); ensures(r => r === us.reduce((s, u) => s + (u.addr?.zip ?? 0), 0)); let s = 0; for (const u of us) { if (!u.addr) continue; s += u.addr.zip; } return s; }",
+        "function f(us: Us[]): int { requires(us.length > 0); ensures(r => r === (us[0].addr?.zip ?? 3)); return zip(us[0].addr); }",
+        "function f(u: Us): boolean { ensures(r => r === (u.e === undefined)); return maybe(u.e); }",
+    ] {
+        let r = reports(&format!("{USER}{code}"));
+        assert!(r.iter().all(Report::ok), "{code}\n{r:?}");
+    }
+}
+
+#[test]
+fn missing_objects_are_noticed() {
+    for (code, fail) in [
+        ("function f(u: Us | null): int { ensures(r => true); return u!.age; }", Fail::Missing),
+        ("function f(u: Us | null): int { ensures(r => true); return u!.addr?.zip ?? 1; }", Fail::Missing),
+        ("function f(u: Us): int { ensures(r => true); return u.addr!.zip; }", Fail::Missing),
+        ("function f(u: Us): int { ensures(r => true); return u.addr!.floor ?? 1; }", Fail::Missing),
+        ("function f(u: Us): boolean { ensures(r => true); return u.addr!.floor === undefined; }", Fail::Missing),
+        ("function f(u: Us): int { ensures(r => true); const { zip } = u.addr!; return 1; }", Fail::Missing),
+        ("function f(u: Us): int { ensures(r => true); const a = u.addr!; return 1; }", Fail::Missing),
+        ("function f(u: Us): int { ensures(r => true); return plain(u.addr!); }", Fail::Missing),
+        ("function f(u: Us): int { ensures(r => true); return plain(u.addr); }", Fail::Missing),
+        ("function f(u: Us): int { ensures(r => true); const a: A = u.addr; return 1; }", Fail::Missing),
+        ("function f(u: Us | null): int { ensures(r => true); const a = u!.addr; return 1; }", Fail::Missing),
+        ("function f(u: Us | null): int { ensures(r => true); return zip(u!.addr); }", Fail::Missing),
+        ("function f(u: Us | null): int { ensures(r => true); const v = { ...u!, age: 1 }; return v.age; }", Fail::Missing),
+        ("function f(u: Us | null): int { requires(u!.age > 0); ensures(r => true); return 1; }", Fail::Missing),
+        ("function f(u: Us | null): int { ensures(r => u!.age === r); return 1; }", Fail::Missing),
+        ("function f(us: Us[]): boolean { ensures(r => true); return us.every(u => u.addr!.zip > 0); }", Fail::Missing),
+        ("function f(us: Us[]): int { ensures(r => true); return us[0].addr?.zip ?? 1; }", Fail::Place),
+        ("function f(us: Us[]): int { ensures(r => true); return zip(us[0].addr); }", Fail::Place),
+        ("function f(us: Us[]): int { ensures(r => true); const a = us[0].addr; return 1; }", Fail::Place),
+        ("function f(u: Us | null): int { ensures(r => r !== 3); return u?.addr?.zip ?? 3; }", Fail::Ensures(0)),
+        ("function f(u: Us | null): boolean { ensures(r => !r || u !== null); return u?.addr === undefined; }", Fail::Ensures(0)),
+        ("function f(u: Us | null): boolean { ensures(r => r || u !== null); return u?.age === 5; }", Fail::Ensures(0)),
+        ("function f(u: Us): int { ensures(r => r !== 3); return zip(u.addr); }", Fail::Ensures(0)),
+    ] {
+        // `...u!` may be refused as well.
+        let code = format!("{USER}{code}");
+        let Ok(_) = front::parse(&format!("{HEAD}{code}")) else {
+            assert!(code.contains("...u!"), "{code}\n{}", refused(&code));
+            continue;
+        };
+        let r = reports(&code).pop().unwrap();
+        assert!(r.problems.iter().any(|p| p.fail == fail && matches!(p.verdict, Verdict::Refuted(_) | Verdict::Suspect { .. })), "{code}\n{r:?}");
+    }
+}
+
+#[test]
+fn nothing_about_missing_objects_is_dropped() {
+    for (code, part) in [
+        ("function f(u: Us): int { ensures(r => true); return nothing(u.e!); }", "can be used"),
+        ("function f(u: Us): int { ensures(r => true); if (u.e === undefined) return nothing(u.e); return 1; }", "none of the fields"),
+        ("function f(u: Us): int { ensures(r => true); const e = u.e!; return 1; }", ""),
+        ("function f(u: Us): int { ensures(r => true); const e = u.n!.e; return 1; }", ""),
+        ("function f(u: Us): int { ensures(r => true); const o = { a: 1, e: u.n!.e }; return o.a; }", ""),
+        ("function f(u: Us): int { ensures(r => true); return nothing(u.n!.e); }", ""),
+        ("function f(u: Us): int { ensures(r => true); const { n: { k } } = u; return 1; }", "check it first"),
+        ("function f({ n: { k } }: Us): int { ensures(r => true); return 1; }", "check it first"),
+        ("function f(us: Us[]): boolean { ensures(r => true); return us.every(({ n: { k } }) => true); }", "check it first"),
+        ("function f({ age }: Us | null): int { ensures(r => true); return 1; }", "plain name"),
+        ("function f({ age }?: Us): int { ensures(r => true); return 1; }", ""),
+        ("function f(u: Us | null, v: Us | null): boolean { ensures(r => true); return u === v; }", "objects can only be compared"),
+        ("function f(u: Us | null): int { ensures(r => true); return u; }", "use its fields"),
+        // This is `undefined`, and not `false`, if there is no `u`.
+        ("function f(u: Us | null): boolean { ensures(r => true); return (u && u.age > 3) === false; }", "use its fields"),
+        ("function f(u: Us | null): boolean { ensures(r => true); return u && u.age > 3; }", "use its fields"),
+        ("function f(u: Us): int { ensures(r => true); return u?.age ?? 1; }", "never missing"),
+        ("function f(u: Us): int { ensures(r => true); return u.age?.zip ?? 1; }", ""),
+        ("function f(u: Us | null): int { ensures(r => true); return u?.addr!.zip; }", ""),
+        ("function f(u: Us | null): int { ensures(r => true); return (u?.addr).zip; }", "MISSING"),
+        ("function f(u: Us | null): int { ensures(r => true); return u?.[\"age\"] ?? 1; }", ""),
+        ("function f(u: Us | null): int { ensures(r => true); return u?.missing ?? 1; }", "no field"),
+        ("function f(u: Us | null): int { ensures(r => true); let v = u; v = null; return 1; }", "cannot be reassigned"),
+        ("function f(u: { m: int | null } | null): int { ensures(r => true); return u?.m ?? 1; }", "also `undefined`"),
+        ("function g(q?: { b?: int }): int { ensures(r => true); return q?.b ?? 1; } function f(x: { a: int }): int { ensures(r => true); return g(x); }", "does not mention"),
+        ("function g(q?: { b?: int }): int { ensures(r => true); return q?.b ?? 1; } function f(x: { y: { a: int } }): int { ensures(r => true); const q: { b?: int } | undefined = x.y; return g(q); }", "does not mention"),
+    ] {
+        let code = format!("{USER}{code}");
+        if part == "MISSING" {
+            let r = reports(&code).pop().unwrap();
+            assert!(r.problems.iter().any(|p| p.fail == Fail::Missing), "{code}\n{r:?}");
+            continue;
+        }
+        let msg = refused(&code);
         assert!(msg.contains(part), "{code}\n{msg}");
     }
 }

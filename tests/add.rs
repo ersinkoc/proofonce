@@ -264,4 +264,6 @@ fn missing_values_are_guarded() {
     let of = |name: &str| a.done.iter().find(|d| d.0 == name).unwrap().1.clone();
     assert_eq!(of("f"), ["requires(isInt(p.price), p.off === undefined || isInt(p.off));", "requires(isInt(p.price - (p.off ?? 0)));"]);
     assert_eq!(of("g"), ["requires(p.left === null || isInt(p.left));", "requires(p.left !== null);", "draft(r => r === p.left!);"]);
+    let a = run_with("interface A { zip: number } interface U { a?: A } export function f(u: U | null): number { return (u?.a?.zip ?? 0) + 1; }", true);
+    assert_eq!(a.done[0].1, ["requires(u === null || u.a === undefined || isInt(u.a.zip));", "requires(isInt((u?.a?.zip ?? 0) + 1));"]);
 }

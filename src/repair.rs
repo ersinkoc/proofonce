@@ -190,7 +190,11 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
                     Ty::Bool => "false",
                     _ => return,
                 };
-                put(0, e.span, format!("({} ?? {other})", slice(src, e.span).trim_end_matches('!')));
+                let text = slice(src, e.span).trim_end_matches('!');
+                put(0, e.span, format!("({text} ?? {other})"));
+                if let Some((object, field)) = text.rsplit_once('.') {
+                    put(0, e.span, format!("({}?.{field} ?? {other})", object.trim_end_matches('!')));
+                }
             }
             Kind::Min(_) | Kind::Max(_) => {
                 let text = slice(src, e.span);
@@ -258,8 +262,8 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
 /// The parameters, and fields of them, that may be missing and have a name.
 fn maybes(f: &Func) -> impl Iterator<Item = &Maybe> {
     f.maybes.iter().filter(|m| {
-        let ty = f.vars[m.value].ty;
-        f.params.contains(&m.value) && !f.vars[m.value].name.contains(' ') && !matches!(ty, Ty::Column(_))
+        let Var { name, ty } = &f.vars[m.there];
+        f.params.contains(&m.there) && !Maybe::path(name).contains(' ') && *ty == Ty::Bool
     })
 }
 

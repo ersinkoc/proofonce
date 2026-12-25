@@ -256,9 +256,25 @@ pub fn show(f: &Func, e: &Expr) -> String {
     text(f, e, 0)
 }
 
+/// Whether `c` says that everything around the variable `a` is there.
+fn is_choice(f: &Func, c: &Expr, a: &Expr) -> bool {
+    let Kind::Var(v) = a.kind else { return false };
+    let mut asked = vec![];
+    let mut todo = vec![c];
+    while let Some(e) = todo.pop() {
+        match &e.kind {
+            Kind::Var(v) => asked.push(*v),
+            Kind::And(a, b) => todo.extend([&**a, &**b]),
+            _ => return false,
+        }
+    }
+    let around: Vec<_> = f.maybes.iter().filter(|m| m.values.contains(&v)).map(|m| m.there).collect();
+    !around.is_empty() && asked.len() == around.len() && around.iter().all(|v| asked.contains(v))
+}
+
 /// `x === undefined`, or the opposite.
 pub fn presence(f: &Func, m: &Maybe, op: &str) -> String {
-    format!("{} {op} {}", f.vars[m.value].name.trim_end_matches('!'), m.absent.text())
+    format!("{} {op} {}", Maybe::path(&f.vars[m.there].name).replace('!', ""), m.absent.text())
 }
 
 /// Adds parentheses when the expression binds weaker than `min`.
@@ -279,10 +295,11 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
             let m = f.maybes.iter().find(|m| matches!(a.kind, Kind::Var(v) if m.there == v)).expect("just seen");
             (3, presence(f, m, "==="))
         }
-        // `x ?? other`, which cannot stand beside `||` without parentheses.
-        Kind::Ite(c, a, b) if matches!((&c.kind, &a.kind), (Kind::Var(c), Kind::Var(a)) if f.maybe(*a).is_some_and(|m| m.there == *c)) => {
+        // `x?.y ?? other`, which cannot stand beside `||` without parentheses.
+        Kind::Ite(c, a, b) if is_choice(f, c, a) => {
             let Kind::Var(a) = a.kind else { unreachable!("just seen") };
-            (0, format!("{} ?? {}", f.vars[a].name.trim_end_matches('!'), text(f, b, 3)))
+            let path = f.vars[a].name.trim_end_matches('!').replace("!.", "?.");
+            (0, format!("{path} ?? {}", text(f, b, 3)))
         }
         Kind::Ite(c, a, b) => {
             (0, format!("{} ? {} : {}", text(f, c, 1), text(f, a, 1), text(f, b, 1)))

@@ -64,8 +64,8 @@ enum Shape {
 
 pub(crate) const BOTH: &str = "a value that can be `null` and also `undefined` is not supported yet";
 
-pub(crate) fn maybe_object(a: Absent) -> String {
-    format!("an object or list that can be `{}` is not supported yet", a.text())
+pub(crate) fn maybe_list(a: Absent) -> String {
+    format!("a list, or an object with one, that can be `{}` is not supported yet", a.text())
 }
 
 impl Shape {
@@ -655,8 +655,8 @@ impl Types {
                 }
                 match (absent, value) {
                     (None, Some(ty)) => ty,
-                    (Some(a), Some(ty @ Type::Plain(_))) => Type::Maybe(a, Box::new(ty)),
-                    (Some(a), Some(_)) => unsupported(maybe_object(a)),
+                    (Some(a), Some(ty)) if has_list(&ty) => unsupported(maybe_list(a)),
+                    (Some(a), Some(ty)) => Type::Maybe(a, Box::new(ty)),
                     (_, None) => unsupported(SUPPORTED),
                 }
             }
@@ -844,6 +844,7 @@ pub(crate) fn has_list(t: &Type) -> bool {
     match t {
         Type::List(_) => true,
         Type::Object(fields) => fields.iter().any(|f| has_list(&f.1)),
+        Type::Maybe(_, ty) => has_list(ty),
         _ => false,
     }
 }

@@ -397,9 +397,19 @@ fn missing(r: &mut Rng, name: &str) -> String {
         if depth == 0 || r.below(5) == 0 {
             return r.pick(&["a", "p.v", "0", "1", "2"]).to_string();
         }
-        let m = r.pick(&["p.d", "p.d", "b", "n", "q"]);
+        let m = r.pick(&["p.d", "p.d", "b", "n", "q", "u?.c", "u?.i?.d", "p.i?.v"]);
         let other = number(r, depth - 1);
-        match r.below(14) {
+        // `!` cannot follow a chain.
+        if m.contains('?') {
+            return match r.below(3) {
+                0 => format!("opt({m})"),
+                1 => format!("deep({})", r.pick(&["u", "null", "{ c: a }", "{ c: 1, i: { v: 2, d: b } }", "{ c: a, i: p.i }"])),
+                _ => format!("({m} ?? {other})"),
+            };
+        }
+        match r.below(16) {
+            14 => format!("({} ? u{}.c : {other})", object(r), r.pick(&["", "!"])).replace("u.c", "u!.c"),
+            15 => format!("({} ? inner(u!.i) : {other})", object(r)),
             0..=2 => format!("({m} ?? {other})"),
             3 => format!("({m} != null ? {m}! : {other})"),
             4 => format!("({m} == null ? {other} : Math.max({m}!, {other}))"),
@@ -416,7 +426,11 @@ fn missing(r: &mut Rng, name: &str) -> String {
     fn test(r: &mut Rng, depth: usize) -> String {
         let m = r.pick(&["p.d", "p.d", "b", "q"]);
         let x = number(r, depth.min(1));
-        match r.below(15) {
+        match r.below(19) {
+            15 => object(r),
+            16 => format!("u?.i?.d {} {x}", r.pick(&["===", "!=="])),
+            17 => format!("u?.c {} {}", r.pick(&["===", "!=="]), r.pick(&["undefined", "a", "p.d", "n"])),
+            18 => format!("p.i?.v {} undefined", r.pick(&["===", "!==", "==", "!="])),
             0 => format!("{m} === undefined"),
             1 => format!("{m} !== undefined"),
             2 => format!("n {} null", r.pick(&["===", "!==", "==", "!="])),
@@ -434,18 +448,23 @@ fn missing(r: &mut Rng, name: &str) -> String {
             _ => format!("{x} < {}", number(r, depth.min(1))),
         }
     }
+    fn object(r: &mut Rng) -> String {
+        r.pick(&["!!u", "!u", "u !== null", "(u && u.i)", "(!u || !u.i)", "(u && a > 0)", "u?.i !== undefined", "(u && u.c > a)", "(u !== null && u.i !== undefined && u.i.v > 0)", "!(u && u.i && u.i.d === undefined)"]).to_string()
+    }
     fn item(r: &mut Rng) -> String {
-        r.pick(&["o.d === undefined", "o.d !== undefined && o.d > 0", "(o.d ?? 0) < 2", "o.d === a", "o.d !== p.d", "o.t === \"x\"", "o.t !== p.t", "pass(o) > 0", "opt(o.d) === 1", "(o.d === undefined || opt(o.d) === o.d)", "o.d! > 1"]).to_string()
+        r.pick(&["o.i?.v === a", "o.i !== undefined", "(!o.i || o.i.v < 2)", "inner(o.i) > 0", "o.i!.v > 0", "o.d === undefined", "o.d !== undefined && o.d > 0", "(o.d ?? 0) < 2", "o.d === a", "o.d !== p.d", "o.t === \"x\"", "o.t !== p.t", "pass(o) > 0", "opt(o.d) === 1", "(o.d === undefined || opt(o.d) === o.d)", "o.d! > 1"]).to_string()
     }
     let value = number(r, 3);
     let early = match r.below(3) {
         0 => format!("  if ({}) return {};\n", test(r, 1), number(r, 1)),
         _ => String::new(),
     };
-    let body = r.pick(&["if (o.d !== undefined) s = Math.max(s, o.d);", "if (o.d === undefined) continue; s += o.d;", "s += o.d ?? 0;", "if (o.d === p.d) s += 1;", "if (o.t !== undefined && o.d! > 0) s += 1;", "if (o.d === undefined) return 1;"]);
+    let body = r.pick(&["if (o.d !== undefined) s = Math.max(s, o.d);", "if (o.d === undefined) continue; s += o.d;", "s += o.d ?? 0;", "if (o.d === p.d) s += 1;", "if (o.t !== undefined && o.d! > 0) s += 1;", "if (o.d === undefined) return 1;", "if (o.i && o.i.v > s) s = o.i.v;", "const i = o.i; if (!i) continue; s += i.v;", "s += o.i?.v ?? 0;"]);
     let the_loop = if r.below(2) == 0 { "let s = 0;\n".into() } else { format!("let s = 0;\n  for (const o of os) {{ {body} }}\n") };
     let value = if the_loop.len() > 20 { format!("Math.max(s, {value})") } else { value };
-    let claim = match r.below(9) {
+    let claim = match r.below(11) {
+        9 => "u !== null || r >= -9".into(),
+        10 => "r >= (u?.i?.v ?? 0) || p.i === undefined".into(),
         0 => "r >= 0".into(),
         1 => "p.d === undefined || r >= 0".into(),
         2 => "p.d !== undefined || r === 0 || b !== undefined".into(),
@@ -457,16 +476,21 @@ fn missing(r: &mut Rng, name: &str) -> String {
     };
     let small = |m: &str| format!("{m} === undefined || ({m} > -9 && {m} < 9)");
     format!(
-        "interface Q {{ v: int; d?: int; t?: \"x\" | \"y\"; on?: boolean }}
-export function {name}(a: int, p: Q, n: int | null, b: int | undefined, os: Q[]): int {{
+        "interface I {{ v: int; d?: int }}
+interface Q {{ v: int; d?: int; t?: \"x\" | \"y\"; on?: boolean; i?: I }}
+interface W {{ c: int; i?: I }}
+export function {name}(a: int, p: Q, n: int | null, b: int | undefined, os: Q[], u: W | null): int {{
   requires(a > -9 && a < 9 && p.v > -9 && p.v < 9 && os.length < 5);
   requires({}, {}, n === null || (n > -9 && n < 9), os.every(o => {}));
+  requires(p.i === undefined || (p.i.v > -9 && p.i.v < 9), !u || (u.c > -9 && u.c < 9), !u || !u.i || (u.i.v > -9 && u.i.v < 9), !u || !u.i || u.i.d === undefined || (u.i.d > -9 && u.i.d < 9), os.every(o => !o.i || (o.i.v > -9 && o.i.v < 9)));
   ensures(r => {claim});
   const w = p;
   const {{ d: q }} = p;
 {early}  {the_loop}  return {value};
 }}
 function opt(x?: int): int {{ ensures(r => r === (x ?? 1)); return x === undefined ? 1 : x; }}
+function inner(x?: I): int {{ ensures(r => r === (x?.v ?? 2)); if (!x) return 2; return x.v; }}
+function deep(x: W | null): int {{ ensures(r => r === (x?.i?.d ?? 4)); if (x && x.i) return x.i.d ?? 4; return 4; }}
 function pass(x: Q): int {{ ensures(r => x.d === undefined ? r === 0 : r === x.d); if (x.d === undefined) return 0; return x.d; }}\n",
         small("p.d"), small("b"), small("o.d")
     )
@@ -506,16 +530,29 @@ fn missing_values_agree_with_node() {
                     },
                 }
             };
+            let plain = |name: &str, at: Option<usize>| at.map_or(args[of(name)], |n| interp::item(args[of(name)], n));
+            let inner = |name: &str, at: Option<usize>, or: &str| {
+                let there = format!("({name} !== undefined)");
+                match (relevant[of(&there)], plain(&there, at)) {
+                    (true, 0) => or.to_string(),
+                    _ => format!("{{ v: {}, d: {} }}", plain(&format!("{name}!.v"), at), one(&format!("({name}!.d !== undefined)"), &format!("{name}!.d!"), at, "undefined")),
+                }
+            };
             let object = |of_it: &str, at: Option<usize>| {
                 let all = ["d", "t", "on"].map(|k| (k, one(&format!("({of_it}.{k} !== undefined)"), &format!("{of_it}.{k}!"), at, "undefined")));
                 // Both ways to say that something is missing.
                 let all: Vec<_> = all.into_iter().filter(|x| x.1 != "undefined" || args[0] % 2 == 0).map(|(k, x)| format!("{k}: {x}")).collect();
-                format!("{{ v: {}, {} }}", at.map_or(args[of(&format!("{of_it}.v"))], |n| interp::item(args[of(&format!("{of_it}.v"))], n)), all.join(", "))
+                let i = inner(&format!("{of_it}.i"), at, "undefined");
+                format!("{{ v: {}, i: {i}, {} }}", plain(&format!("{of_it}.v"), at), all.join(", "))
             };
             let (n, b) = (one("(n !== null)", "n!", None, "null"), one("(b !== undefined)", "b!", None, "undefined"));
             absent += (b == "undefined") as usize;
             let os = items(args[of("os.length")], |n| object("os[]", Some(n)));
-            writeln!(calls, "[{}, {}, {}, {n}, {b}, {os}],", f.name, args[of("a")], object("p", None)).unwrap();
+            let u = match args[of("(u !== null)")] {
+                0 => "null".to_string(),
+                _ => format!("{{ c: {}, i: {} }}", plain("u!.c", None), inner("u!.i", None, "undefined")),
+            };
+            writeln!(calls, "[{}, {}, {}, {n}, {b}, {os}, {u}],", f.name, args[of("a")], object("p", None)).unwrap();
             want.push((i, (v[0]).to_string()));
         }
     }

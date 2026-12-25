@@ -238,14 +238,14 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
 - [Objects](#objects) as parameters, results and locals
 - [Lists](#lists) as parameters: `items[i]`, `length`, `every`, `some`, `filter(...).length`, and sums with `reduce`
-- [Optional fields and parameters](#missing-values), and `int | null` or `int | undefined`
+- [Values that may be missing](#missing-values): optional fields and parameters, `int | null`, `User | undefined`, with `??` and `?.`
 - [Constants](#constants), and [constant objects and lists](#constant-objects-and-lists) such as `PRICES[plan]`, also from other files
 
 **Statements:** `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `return`, `throw`, and [loops](#loops) with `while`, `for (...; ...; ...)` and `for (const item of list)`, with `break` and `continue` but without labels.
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`.
 
-Not yet: `map`, `find` and making lists, changing objects, objects and lists that may be missing, other uses of strings, fractions, and recursion.
+Not yet: `map`, `find` and making lists, changing objects, lists that may be missing, other uses of strings, fractions, and recursion.
 
 ### Calls
 
@@ -397,10 +397,11 @@ export function discountOf(p: Product): int {
 ```
 
 - Check with `=== undefined`, `=== null` or `== null`, or use `??`. `if`, `&&`, `||`, `?:` and an early `return` count as checks. TypeScript trusts `!`; proofonce proves it.
+- Objects can be missing as well, such as `user: User | null` or `address?: Address`. `if (!user) return 0;` counts as a check, and `user?.address?.zip ?? 0` needs none.
 - `p.discount === 5` works without a check. It is `false` if the value is missing.
-- `if (p.discount)` is refused: it is also false for `0`. Write `if (p.discount !== undefined)`.
+- `if (p.discount)` is refused for numbers, booleans and texts: it is also false for `0`. Write `if (p.discount !== undefined)`.
 - An object can have more in it than its type says. If the type does not mention `discount` at all, TypeScript still accepts the object as a `Product`. proofonce does as well, unless the function that gets it reads `discount`.
-- Not yet: types with both `null` and `undefined`, objects and lists that may be missing, `?.`, returning `undefined` or `null`, and changing such a variable.
+- Not yet: types with both `null` and `undefined`, lists that may be missing, taking apart an object in place that may be missing, returning `undefined` or `null`, and changing such a variable.
 
 ### Lists
 

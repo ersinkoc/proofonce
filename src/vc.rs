@@ -150,6 +150,14 @@ const MOST_COMPARED: usize = 6;
 /// `requires`. Only used to guess what may be true for sums.
 struct Ranges<'a>(&'a Program, HashMap<String, (i128, i128)>);
 
+fn says_missing(e: &Expr) -> bool {
+    match &e.kind {
+        Kind::Not(a) => matches!(a.kind, Kind::Var(_) | Kind::At(..) | Kind::Needs(..)),
+        Kind::Or(a, b) => says_missing(a) && says_missing(b),
+        _ => false,
+    }
+}
+
 impl<'a> Ranges<'a> {
     fn new(prog: &'a Program, f: &Func, env: &Env) -> Ranges<'a> {
         let mut out = Ranges(prog, HashMap::new());
@@ -168,7 +176,7 @@ impl<'a> Ranges<'a> {
             }
             Kind::Every(_, _, _, p) => self.learn(p, env),
             // `x === undefined || x > 0`: a missing value is never used.
-            Kind::Or(a, b) if matches!(&a.kind, Kind::Not(a) if matches!(a.kind, Kind::Var(_) | Kind::At(..))) => {
+            Kind::Or(a, b) if says_missing(a) => {
                 self.learn(b, env);
             }
             Kind::Cmp(op, a, b) if a.ty == Ty::Int => {

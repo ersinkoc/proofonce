@@ -284,13 +284,23 @@ pub struct List {
     pub columns: Vec<VarId>,
 }
 
-/// A value that may be missing: whether it is there, and what it is. The names
-/// of both are what the source would say, `(x !== undefined)` and `x!`.
+/// Something that may be missing: whether it is there, and what it is. The names
+/// are what the source would say, `(x !== undefined)`, and `x!` or `x!.field`.
 #[derive(Clone, Debug)]
 pub struct Maybe {
     pub there: VarId,
-    pub value: VarId,
+    /// Everything in it, which can be missing as well.
+    pub values: Vec<VarId>,
+    /// Whether it is an object.
+    pub object: bool,
     pub absent: Absent,
+}
+
+impl Maybe {
+    /// `x` in `(x !== undefined)`, as it is called there.
+    pub fn path(called: &str) -> &str {
+        called.trim_start_matches('(').rsplit_once(" !== ").map_or(called, |x| x.0)
+    }
 }
 
 /// What is there instead of a missing value.
@@ -531,8 +541,10 @@ impl Program {
         each_expr(&f.body, &mut note);
         // One of them alone would not say what the value is.
         for m in &f.maybes {
-            let any = read[m.there] || read[m.value] || !f.vars[m.value].is_field();
-            (read[m.there], read[m.value]) = (any, any);
+            read[m.there] |= m.values.iter().any(|&v| read[v] || !f.vars[v].is_field());
+            if !m.object {
+                m.values.iter().for_each(|&v| read[v] |= read[m.there]);
+            }
         }
         f.params.iter().map(|&p| read[p] || !f.vars[p].is_field()).collect()
     }
@@ -582,9 +594,9 @@ impl Var {
 }
 
 impl Func {
-    /// What the value of this variable belongs to, if it may be missing.
+    /// The innermost thing that this belongs to and that may be missing.
     pub fn maybe(&self, value: VarId) -> Option<&Maybe> {
-        self.maybes.iter().find(|m| m.value == value)
+        self.maybes.iter().find(|m| m.values.contains(&value))
     }
 
     /// The type of the result, unless it is an object.

@@ -33,7 +33,14 @@ export function total(items: Item[]): int {
 
 Without `i.qty <= 100` it is not: the sum could leave the range in which JavaScript counts exactly, and the command shows a cart that does.
 
-It covers whole numbers, booleans, texts such as `"gold" | "silver"`, objects, lists, constants, loops and calls across files. Early prototype. See the [documentation](https://github.com/ersinkoc/proofonce#readme) for what it can verify and what a proof rests on.
+It also finds values that nobody checked. After `const item = items.find(i => i.qty > 5)`, using `item!.price` gives
+
+```text
+the value may be missing here
+  counterexample (executed): items = []
+```
+
+It covers whole numbers, booleans, texts such as `"gold" | "silver"`, objects, lists, optional values, `null` and `undefined`, constants, loops and calls across files. Early prototype. See the [documentation](https://github.com/ersinkoc/proofonce#readme) for what it can verify and what a proof rests on.
 
 Ready-made binaries exist for Windows x64, macOS 13.3 or newer (Apple Silicon and Intel) and Linux x64 and arm64 with glibc 2.28 or newer. Nothing is downloaded or run during installation; npm picks the package for your system.
 

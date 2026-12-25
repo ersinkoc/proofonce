@@ -586,7 +586,7 @@ fn shop(name: &str, more: &[(&str, &str)]) -> PathBuf {
     let mut files = vec![("tax.ts", TAX), ("base.ts", base), ("index.ts", index)];
     files.retain(|f| !more.iter().any(|m| m.0 == f.0));
     files.extend(more);
-    project(name, &files)
+    project(&format!("shop_{name}"), &files)
 }
 
 fn why(r: Result<proofonce::ast::Program, Vec<Diag>>) -> String {

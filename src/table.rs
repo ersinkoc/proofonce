@@ -182,6 +182,9 @@ fn of_object<'b>(callee: &'b js::Expression) -> Option<&'b str> {
     }
 }
 
+/// Names for the object that has all global names.
+const GLOBAL: [&str; 4] = ["globalThis", "global", "window", "self"];
+
 fn is_builtin(name: &str) -> bool {
     name == "Object" || name == "Array"
 }
@@ -319,11 +322,26 @@ impl Uses {
             self.field(&m.property.name);
         }
         if let js::Expression::Identifier(id) = &m.object
+            && GLOBAL.contains(&&*id.name)
+        {
+            // Only the first of these names is never used for something else.
+            self.patched |= is_builtin(&m.property.name);
+        }
+        if let js::Expression::Identifier(id) = &m.object
             && id.name == "globalThis"
             && !is_builtin(&m.property.name)
         {
             self.name_in_global(&m.property.name);
             self.plain(&m.object);
+        }
+    }
+
+    /// `x[...]`, where the name in the brackets may only be known later.
+    pub fn computed(&mut self, m: &js::ComputedMemberExpression) {
+        let global = matches!(&m.object, js::Expression::Identifier(id) if GLOBAL.contains(&&*id.name));
+        self.patched |= global && !matches!(m.expression, js::Expression::StringLiteral(_));
+        if let (true, js::Expression::StringLiteral(s)) = (global, &m.expression) {
+            self.patched |= is_builtin(&s.value);
         }
     }
 

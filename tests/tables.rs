@@ -210,7 +210,7 @@ fn other_objects_with_the_same_methods_are_noticed() {
         "delete (Array.prototype as any).indexOf;", "class A { p = Array.prototype; }", "const { prototype } = Array;", "(Object) = 1;", "patch(Array);", "eval(\"LIST.push(9)\");", "(0, eval)(\"1\");", "const e = eval;",
         "(Object.getPrototypeOf([]) as any).indexOf = () => 7;", "Object.assign(Object.getPrototypeOf([]), { find: () => 1 });", "([] as any).constructor.prototype.every = () => true;", "([] as any).__proto__.indexOf = () => 7;",
         "Reflect.set(Reflect.getPrototypeOf([])!, \"some\", () => true);", "const { constructor: A } = [] as any; A.prototype.find = 1;", "let A: any; ({ constructor: A } = [] as any); A.prototype.find = 1;", "([] as any)[\"constructor\"].prototype.slice = 1;",
-        "Function(\"Array.prototype.find = 1\")();", "(globalThis as any)[\"Arr\" + \"ay\"].prototype.find = 1;", "globalThis.Array.prototype.find = 1 as any;", "const g = globalThis;",
+        "Function(\"Array.prototype.find = 1\")();", "(globalThis as any)[\"Arr\" + \"ay\"].prototype.find = 1;", "globalThis.Array.prototype.find = 1 as any;", "const g = globalThis;", "([] as any)[`constructor`].prototype.find = 1;", "declare const global: any; global.Array.prototype.find = 1;", "declare const window: any; window[\"Object\"].freeze = 1;", "declare const self: any, k: string; self[k].prototype.find = 1;",
     ] {
         let lists = [
             "return xs.every(x => x > 1) ? 1 : 0;", "return xs.slice(0, 0).some(x => x > 1) ? 1 : 0;", "return xs.filter(x => x > 1).length;", "return xs.find(x => x > 1) ?? 1;",
@@ -223,7 +223,7 @@ fn other_objects_with_the_same_methods_are_noticed() {
         }
     }
     for fine in [
-        "const c = (x: any) => x instanceof Array || x.constructor === Object || Array.isArray(x);", "const n = new Array(3), m = Array(3), o = Object(1);", "Object.assign({}, { a: 1 });", "const w = (x: any) => x.constructor.name + (x.constructor !== Array);", "class B { constructor() {} }", "globalThis.setTimeout;",
+        "const c = (x: any) => x instanceof Array || x.constructor === Object || Array.isArray(x);", "const n = new Array(3), m = Array(3), o = Object(1);", "Object.assign({}, { a: 1 });", "const w = (x: any) => x.constructor.name + (x.constructor !== Array);", "class B { constructor() {} }", "globalThis.setTimeout;", "const self = { a: 1 }; self.a;", "const t = `a ${1}`;",
         "const h = (x: object, k: string) => Object.prototype.hasOwnProperty.call(x, k);", "let x: Array<int> = [], y: typeof Array;", "interface L extends Array<int> { x: int }", "Array.from([1]).map(x => x);",
     ] {
         for code in [format!("{frozen}{fine} {RATE}"), format!("{fine} {local}")] {
@@ -274,5 +274,18 @@ fn another_file_can_replace_methods() {
         if let Err(d) = p {
             assert!(d[0].msg.contains("lib.ts may replace"), "{d:?}");
         }
+    }
+    // The same goes for everything else that relies on it.
+    for (n, body, ok) in [
+        (0, "const l = [1, 2]; return l.includes(one(1));", false),
+        (1, "const o: { a: int; d?: int } = { a: one(1) }; return o.d === undefined;", false),
+        (2, "return LIST.indexOf(one(1)) >= 0;", false),
+        (3, "return one(1) === 1;", true),
+        (4, "return one(xs.length > 0 ? 1 : 1) === 1;", true),
+    ] {
+        let main = format!("import {{ type int, requires, ensures }} from \"./proofonce.ts\"; import {{ one }} from \"./lib.ts\"; const LIST = Object.freeze([1, 2]); export function f(xs: int[]): boolean {{ ensures(r => r); {body} }}");
+        let dir = project(&format!("relies-{n}"), &[("main.ts", &main), ("lib.ts", &format!("{lib} (Object.prototype as any).d = 5;"))]);
+        let p = front::parse_at(&main, &Files::around(&dir.join("main.ts")));
+        assert_eq!(p.is_ok(), ok, "{body}: {:?}", p.err());
     }
 }

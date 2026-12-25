@@ -15,6 +15,7 @@ use oxc_syntax::scope::ScopeFlags;
 use oxc_syntax::operator::{
     AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -100,11 +101,10 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
     reject_recursion(&out, &mut diags);
     if diags.is_empty() {
         reject_unsure(&out, &mut diags);
-        // Within one file, only what uses such methods is refused.
-        for f in out.funcs.iter().filter(|f| !f.lists.is_empty()) {
+        for f in out.funcs.iter().filter(|f| f.relies) {
             let own = f.source.as_ref().map_or_else(|| root.name(), |s| s.path.clone());
             if let Some(other) = link.patched.iter().find(|p| **p != own) {
-                let msg = format!("a list cannot be used in `{}`: {other} may replace a part of `Object` or `Array`", f.name);
+                let msg = format!("`{}` relies on `Object` and `Array`, and {other} may replace a part of them", f.name);
                 diags.push(Diag { span: if f.source.is_none() { f.name_span } else { Span::default() }, msg });
             }
         }
@@ -586,6 +586,18 @@ impl<'a> Visit<'a> for Scan {
         walk::walk_export_specifier(self, it);
     }
 
+    fn visit_template_literal(&mut self, it: &js::TemplateLiteral<'a>) {
+        for part in &it.quasis {
+            self.tables.field(&part.value.raw);
+        }
+        walk::walk_template_literal(self, it);
+    }
+
+    fn visit_computed_member_expression(&mut self, it: &js::ComputedMemberExpression<'a>) {
+        self.tables.computed(it);
+        walk::walk_computed_member_expression(self, it);
+    }
+
     fn visit_string_literal(&mut self, it: &js::StringLiteral<'a>) {
         self.tables.field(&it.value);
     }
@@ -923,6 +935,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             vars: vec![],
             lists: vec![],
             maybes: vec![],
+            relies: Cell::new(false),
             unsure: vec![],
             given: vec![],
             computed: vec![],
@@ -1764,6 +1777,8 @@ struct Lower<'c> {
     vars: Vec<Var>,
     lists: Vec<List>,
     maybes: Vec<Maybe>,
+    /// See [`Func::relies`].
+    relies: Cell<bool>,
     unsure: Vec<(usize, usize, Span, String)>,
     /// The same for values that [`Self::fit`] gave last, by their place.
     given: Vec<(usize, Span, String)>,
@@ -1840,6 +1855,7 @@ impl Lower<'_> {
                 .collect(),
             found: self.found,
             maybes: self.maybes,
+            relies: self.relies.get(),
             unsure: self.unsure,
             lists: self.lists.into_iter().filter(|l| params.contains(&l.length)).collect(),
             vars: self.vars,
@@ -2031,6 +2047,7 @@ impl Lower<'_> {
 
     /// The methods of lists are only known as long as nobody replaces them.
     fn unpatched(&self, span: Span) -> Res<()> {
+        self.relies.set(true);
         if self.constants.patched { err(span, format!("a list cannot be used: {PATCHED}")) } else { Ok(()) }
     }
 
@@ -2471,7 +2488,10 @@ impl Lower<'_> {
                         (None, Type::Maybe(Absent::Undefined, _)) if exact && self.constants.patched => {
                             return err(span, format!("`{path}` is not given, and {PATCHED}"));
                         }
-                        (None, Type::Maybe(Absent::Undefined, ty)) if exact => absent(ty, span, out),
+                        (None, Type::Maybe(Absent::Undefined, ty)) if exact => {
+                            self.relies.set(true);
+                            absent(ty, span, out);
+                        }
                         // TypeScript allows this, although anything could be in there.
                         (None, Type::Maybe(_, ty)) => {
                             // Whoever reads anything in there also reads whether it is there.
@@ -3899,10 +3919,16 @@ impl Lower<'_> {
         let js::Expression::Identifier(id) = at else { return Ok(None) };
         let name = id.name.as_str();
         match self.lookup(name, id.span)? {
-            Some(Bound::Table(t)) => Ok(Some(t)),
+            Some(Bound::Table(t)) => {
+                self.relies.set(true);
+                Ok(Some(t))
+            }
             Some(_) => Ok(None),
             None => match self.constants.tables.get(name) {
-                Some(Ok(t)) => Ok(Some(t.clone())),
+                Some(Ok(t)) => {
+                    self.relies.set(true);
+                    Ok(Some(t.clone()))
+                }
                 Some(Err(why)) => err(id.span, format!("`{name}` cannot be used: {why}")),
                 None => Ok(None),
             },

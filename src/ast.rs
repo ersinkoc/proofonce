@@ -350,6 +350,8 @@ pub struct Func {
     /// Arguments that nothing is known about: the function, the place among its
     /// [`Self::params`], where it is given, and why.
     pub unsure: Vec<(usize, usize, Span, String)>,
+    /// Whether it relies on `Object` and `Array` being as they always are.
+    pub relies: bool,
     /// Invariants that nobody wrote.
     pub found: Vec<crate::found::Found>,
     /// The value that is returned, without a name, or every field of the object

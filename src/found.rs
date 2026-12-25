@@ -188,6 +188,7 @@ fn run(stmts: &[&Stmt], mut env: Env, paths: &mut usize) -> Option<Tree> {
                 env.insert(*v, value);
             }
             Stmt::Call(all, _) => env.extend(all.iter().map(|v| (*v, None))),
+            Stmt::Map(m) => env.extend(m.new.iter().map(|v| (*v, None))),
             Stmt::Assert(_) => {}
             Stmt::Block(b) => return then_rest(b, env, paths),
             Stmt::If(c, a, b, _) => {

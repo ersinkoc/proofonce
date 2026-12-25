@@ -388,7 +388,7 @@ fn objects_are_returned() {
         ("function f(a: int): int { requires(true); return { net: a, tax: 1 }; }", "outside the verified subset"),
         ("function f(a: int): Split { requires(true); return { net: a, get tax() { return 1; } }; }", "plain fields"),
         ("function f(a: int): Split { requires(true); return { net: a, [\"tax\"]: 1 }; }", "plain fields"),
-        ("function f(a: int): { l: int[] } { requires(true); return { l: 1 }; }", "`l`: returning lists"),
+        ("function f(a: int): { l: int[] } { requires(true); return { l: 1 }; }", "`l`"),
         ("function f(a: int): {} { requires(true); return {}; }", "without fields"),
         ("function f(a: int): int { requires(a > 0 && a < 9); return a > 5 ? split(a, 1).net : split(a, 1); }", "gives an object"),
         ("function f(a: int): int { requires(true); const s = split(1, 1); s.net = 2; return s.net; }", "cannot be changed"),

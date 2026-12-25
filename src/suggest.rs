@@ -181,6 +181,7 @@ fn each_loop(
                     }
                 }
             }
+            Stmt::Map(_) => {}
             Stmt::If(_, then, other, _) => {
                 each_loop(then, visible, f);
                 each_loop(other.as_deref_mut().unwrap_or_default(), visible, f);

@@ -96,6 +96,8 @@ struct Lists {
     /// The same for places that sums go up to.
     ends: Vec<(String, String)>,
     all: Vec<Rc<Quantified>>,
+    /// Lists that were made from others.
+    made: Vec<Rc<Made>>,
     sums: Vec<Rc<Total>>,
     compared: Vec<Rc<Compared>>,
     /// The name for what was asked before.
@@ -116,6 +118,17 @@ struct Quantified {
     place: VarId,
     holds: Expr,
     env: Env,
+}
+
+/// A [`Mapped`] list, by the SMT names of the two lengths.
+struct Made {
+    from: String,
+    to: String,
+    columns: Vec<String>,
+    place: VarId,
+    values: Vec<Expr>,
+    env: Env,
+    pc: String,
 }
 
 /// A sum over the items of a list, as a function of the place that it goes up to.
@@ -324,13 +337,20 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
     // Definedness of `ensures` for an arbitrary result; the clauses themselves
     // must not leak into the facts, so the text is rolled back afterwards.
     g.abstracted = true;
+    let result = g.results(func);
     for e in &func.ensures {
         g.state.clear();
-        for (&v, (_, ty)) in e.result.iter().zip(&func.results) {
-            env[v] = g.fresh(*ty);
-            g.state.push((v, env[v].clone()));
+        for (&v, name) in e.result.iter().zip(result.clone()) {
+            if !matches!(func.vars[v].ty, Ty::Column(_)) {
+                g.state.push((v, name.clone()));
+            }
+            env[v] = name;
         }
-        g.eval(&e.pred, &env, "true", Mode::Spec);
+        let t = g.eval(&e.pred, &env, "true", Mode::Spec);
+        // Each of them is proved, so the next one can rely on it.
+        if !e.draft {
+            g.assume("true", &t);
+        }
     }
     g.abstracted = abstracted;
     g.state.clear();
@@ -519,6 +539,68 @@ impl Gen<'_> {
                 self.tell(&q, place);
             }
         }
+        for m in self.lists.made.clone() {
+            if m.from == list || m.to == list {
+                self.tell_made(&m, place);
+            }
+        }
+    }
+
+    /// What is at a place of a new list. Only where it is made: elsewhere its
+    /// items could be numbers that there are none of.
+    fn tell_made(&mut self, m: &Made, place: &str) {
+        for (column, value) in m.columns.iter().zip(&m.values) {
+            let value = self.item(value, &m.env, m.place, place);
+            writeln!(self.text, "(assert (=> (and {} {}) (= ({column} {place}) {value})))", m.pc, below(place, &m.to)).unwrap();
+        }
+        // They have the same places.
+        self.add_example(&m.from, place);
+        self.add_example(&m.to, place);
+    }
+
+    /// A list that nothing is known about but that it is one.
+    fn list(&mut self, length: &str, columns: &[String]) {
+        writeln!(self.text, "(assert (and (<= 0 {length}) (<= {length} {MAX_LENGTH})))").unwrap();
+        self.columns.extend(columns.iter().map(|c| (c.clone(), length.to_string())));
+        self.add_example(length, "0");
+    }
+
+    /// New values for the results of a function.
+    fn results(&mut self, func: &Func) -> Vec<String> {
+        let all: Vec<_> = func.results.iter().map(|r| self.fresh(r.1)).collect();
+        for l in &func.made {
+            let columns: Vec<_> = l.columns.iter().map(|&c| all[c].clone()).collect();
+            self.list(&all[l.length], &columns);
+        }
+        all
+    }
+
+    fn map(&mut self, m: &Mapped, env: &mut Env, pc: &str) {
+        self.abstracted = true;
+        let from = env[m.list].clone();
+        // Every item has to be computed without a failure.
+        let w = self.anywhere(&from);
+        let inside = self.define(Ty::Bool, below(&w, &from));
+        let here = self.and(pc, &inside);
+        let mut one = env.clone();
+        one[m.place] = w;
+        let outside = std::mem::replace(&mut self.about_item, true);
+        for e in &m.values {
+            self.eval(e, &one, &here, Mode::Code);
+        }
+        self.about_item = outside;
+        let to = self.declare(Ty::Int);
+        writeln!(self.text, "(assert (= {to} {from}))").unwrap();
+        let columns: Vec<_> = m.values.iter().zip(&m.new[1..]).map(|(_, &v)| self.declare(self.func.vars[v].ty)).collect();
+        let made = Rc::new(Made { from: from.clone(), to: to.clone(), columns: columns.clone(), place: m.place, values: m.values.clone(), env: env.clone(), pc: pc.to_string() });
+        self.lists.made.push(made.clone());
+        self.list(&to, &columns);
+        for p in self.lists.places.clone() {
+            if p.0 == from {
+                self.tell_made(&made, &p.1);
+            }
+        }
+        store(env, &m.new, &[vec![to], columns].concat());
     }
 
     /// The same, and what sums get there.
@@ -912,11 +994,11 @@ impl Gen<'_> {
         let key = format!("call {index} {}", callee.params.iter().map(|&p| env[p].as_str()).collect::<Vec<_>>().join(" "));
         let results: Vec<_> = if let Some(known) = self.lists.known.get(&key) {
             known.split(' ').map(String::from).collect()
-        } else if callee.lists.is_empty() {
+        } else if callee.lists.is_empty() && callee.made.is_empty() {
             let args: Vec<_> = callee.params.iter().map(|&p| env[p].clone()).collect();
             (0..callee.results.len()).map(|n| self.result(index, n, &args)).collect()
         } else {
-            let new: Vec<_> = callee.results.iter().map(|r| self.fresh(r.1)).collect();
+            let new = self.results(callee);
             self.lists.known.insert(key, new.join(" "));
             new
         };
@@ -957,6 +1039,7 @@ impl Gen<'_> {
                     let results = self.call(e, &env, &pc, Mode::Code);
                     store(&mut env, all, &results);
                 }
+                Stmt::Map(m) => self.map(m, &mut env, &pc),
                 Stmt::Block(b) => (pc, env) = self.exec(b, pc, env)?,
                 Stmt::Assert(e) => {
                     let t = self.eval(e, &env, &pc, Mode::Spec);
@@ -1206,6 +1289,7 @@ fn store(env: &mut Env, vars: &[VarId], values: &[String]) {
 fn first_span(body: &[Stmt]) -> Option<Span> {
     match body.first()? {
         Stmt::Set(_, e) | Stmt::Call(_, e) | Stmt::Assert(e) => Some(e.span),
+        Stmt::Map(m) => Some(m.span),
         Stmt::Return(_, s) => Some(*s),
         Stmt::If(_, _, _, s) => Some(*s),
         Stmt::Block(b) => first_span(b),

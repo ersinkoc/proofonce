@@ -668,6 +668,68 @@ fn chained(r: &mut Rng, name: &str) -> String {
     with_missing(name, "int", claim, &format!("{body}  return {result};\n"))
 }
 
+/// New lists, also from other functions.
+fn mapped(r: &mut Rng, name: &str) -> String {
+    let item = |r: &mut Rng, o: &str| {
+        let plain = |r: &mut Rng| r.pick(&["o.v", "o.v + 1", "-o.v", "(o.d ?? 0)", "a", "(o.on ? 1 : o.v)", "o.v * 2", "opt(o.d)", "Math.max(o.v, a)", "(o.i?.v ?? 3)"]).to_string();
+        let text = match r.below(4) {
+            0 => "({ ...o, v: 1 })".to_string(),
+            1 => format!("({{ v: {}, d: o.d, on: o.on }})", plain(r)),
+            2 => format!("({{ v: {}, i: {{ v: {} }} }})", plain(r), plain(r)),
+            _ => format!("({{ v: {} }})", plain(r)),
+        };
+        text.replace("o.", &format!("{o}.")).replace("...o", &format!("...{o}")).replace(&format!("{o}.o."), "o.")
+    };
+    let list = r.pick(&["os", "os", "twice(os)"]);
+    let one = item(r, "o");
+    // These items may only have a `v`.
+    let two = r.pick(&["({ ...o, v: 1 })", "({ v: o.v + 1 })", "({ v: -o.v, d: o.v })", "({ v: o.v > 0 ? 1 : a })", "({ v: Math.max(o.v, n) })"]);
+    let first = match list {
+        "os" => format!("  const xs = os.map(o => {one});\n"),
+        _ => "  const xs = twice(os);\n".into(),
+    };
+    let second = match r.below(4) {
+        0 => format!("  const ys = xs.map((o, n) => {two});\n"),
+        1 => "  const ys = xs.map((o, n) => ({ v: n + o.v }));\n".into(),
+        2 => "  const zs = xs.map(o => ({ v: o.v })); const ys = twice(zs);\n".into(),
+        _ => "  const ys = xs;\n".into(),
+    };
+    let value = |r: &mut Rng| {
+        let l = r.pick(&["xs", "ys", "ys", "os.map(x => ({ v: x.v + 1 }))"]);
+        let named = !l.contains('(');
+        match r.below(if named { 9 } else { 5 }) {
+            0 => format!("{l}.reduce((s, x) => s + x.v, 0)"),
+            1 => format!("({l}.every(x => x.v > {}) ? 1 : 2)", r.pick(&["0", "a", "1"])),
+            2 => format!("({l}.some(x => x.v === {}) ? 1 : 2)", r.pick(&["0", "a", "p.v"])),
+            3 => format!("{l}.filter(x => x.v > 0).length"),
+            4 => format!("{l}.map(x => x.v).reduce((s, x) => s + x, a)"),
+            5 => format!("({l}.length > 0 ? {l}[0].v : 9)"),
+            6 => format!("({l}.at(-1)?.v ?? 8)"),
+            7 => format!("({l}.find(x => x.v > 1)?.v ?? 7)"),
+            _ => format!("({l}.length - os.length)"),
+        }
+    };
+    let (x, y) = (value(r), value(r));
+    let claim = r.pick(&["r > -999", "r >= 0", "r !== 2", "r <= os.length", "r === os.reduce((s, o) => s + o.v, 0) || r !== 3", "r < 9", "r === 0 || os.length > 0", "r === 9 || os.length > 0"]);
+    let code = with_missing(name, "int", claim, &format!("{first}{second}  return {};\n", r.pick(&[&x, &format!("{x} + {y}")])));
+    code + "function twice(xs: { v: int }[]): { v: int }[] { requires(xs.every(x => x.v > -99 && x.v < 99)); ensures(r => r.length === xs.length); ensures(r => !xs.every(x => x.v > 0) || r.every(x => x.v > 1)); return xs.map(x => ({ v: x.v + x.v })); }\n"
+}
+
+#[test]
+fn new_lists_agree_with_node() {
+    values_agree_with_node("mapped", 77, mapped);
+}
+
+#[test]
+fn proofs_about_new_lists_survive_execution_1() {
+    soundness(1121, 200, mapped);
+}
+
+#[test]
+fn proofs_about_new_lists_survive_execution_2() {
+    soundness(1222, 200, mapped);
+}
+
 #[test]
 fn chains_agree_with_node() {
     values_agree_with_node("chained", 99, chained);

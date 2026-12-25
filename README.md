@@ -440,9 +440,11 @@ export function remaining(ships: Ship[]): int {
 - `filter(...)` can come before `every`, `some`, `find`, `reduce` and another `filter`: `items.filter(i => i.on).reduce((sum, i) => sum + i.price, 0)`.
 - `items.at(-1)` is the last item, or `undefined`.
 - `items.forEach(item => { ... })` and `items.forEach((item, i) => { ... })` are like `for (const item of items)`. `return;` goes on with the next item.
-- A list can be passed on to a contracted function, but not be changed, made or returned.
+- `items.map(item => ...)` makes a new list, with plain values or objects: `const rows = items.map(i => ({ id: i.id, cost: i.price }))`. Give it a name with `const`, or return it. This is not possible in loops yet.
+- Functions can take and return lists. Say what the caller needs to know, first the length: `ensures(rows => rows.length === items.length)`, and then `ensures(rows => rows.every(r => r.cost >= 0))`. Each `ensures` can rely on those before it.
+- Lists cannot be changed, as with `push` or `sort`.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
-- Not yet: `map`, lists in lists, and looking through one list for each item of another.
+- Not yet: returning only some of the items with `filter`, writing down a list as in `[a, b]`, lists in lists, and looking through one list for each item of another.
 
 `find`, `findIndex`, `indexOf` and `includes` work too. What `find` gives [may be missing](#missing-values), and is the first item that fits:
 

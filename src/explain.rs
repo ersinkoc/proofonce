@@ -105,16 +105,49 @@ pub fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<
     Some(match f.plain_result() {
         Some(ty) => shown(prog, ty, values[0]),
         None => {
-            let all: Vec<_> = f.results.iter().zip(&values).map(|((_, ty), x)| shown(prog, *ty, *x)).collect();
+            // A list takes the place of its length.
+            let all: Vec<_> = f.results.iter().enumerate().map(|(n, (_, ty))| match f.made.iter().find(|l| l.length == n || l.columns.contains(&n)) {
+                Some(l) if l.length == n => made(prog, f, l, &values),
+                Some(_) => Shown::Bool(false),
+                None => shown(prog, *ty, values[n]),
+            }).collect();
             whole(f, all.into_iter(), &|n| Some(values[n]))
         }
     })
 }
 
+/// A list in a result.
+fn made(prog: &Program, f: &Func, l: &List, values: &[interp::Value]) -> Shown {
+    let length = values[l.length];
+    if length > MOST_SHOWN {
+        return Shown::Source(format!("a list with {length} items"));
+    }
+    let items = (0..length as usize).map(|n| {
+        let mut fields = gather(l.columns.iter().filter_map(|&c| {
+            let (name, Ty::Column(item)) = &f.results[c] else { unreachable!("a column") };
+            let (_, field) = name.rsplit_once("[].").or_else(|| name.rsplit_once("[]")).expect("the name of a column");
+            let x = shown(prog, item.ty(), interp::item(values[c], n));
+            present(&f.absent_results, c, field, x, &|v| Some(interp::item(values[v], n)))
+        }));
+        match fields.as_slice() {
+            [(name, _)] if name.is_empty() => fields.remove(0).1,
+            _ => Shown::Object(fields),
+        }
+    });
+    Shown::List(items.collect())
+}
+
 /// A result that consists of these values.
 fn whole(f: &Func, all: impl Iterator<Item = Shown>, get: &dyn Fn(usize) -> Option<interp::Value>) -> Shown {
-    let named = f.results.iter().zip(all).enumerate();
-    let mut out = gather(named.filter_map(|(n, ((name, _), x))| present(&f.absent_results, n, name, x, get)));
+    let inside = |n: usize| f.made.iter().any(|l| l.columns.contains(&n));
+    let is_list = |n: usize| f.made.iter().any(|l| l.length == n);
+    let named = f.results.iter().zip(all).enumerate().filter(|(n, _)| !inside(*n));
+    let named = named.map(|(n, ((name, ty), x))| match is_list(n) {
+        // `rows.length`, or only `length`
+        true => (n, ((name.strip_suffix("length").expect("its name").trim_end_matches('.').to_string(), *ty), x)),
+        false => (n, ((name.clone(), *ty), x)),
+    });
+    let mut out = gather(named.filter_map(|(n, ((name, _), x))| present(&f.absent_results, n, &name, x, get)));
     // Without a name it is all of it, and not a field.
     if out.first().is_some_and(|x| x.0.is_empty()) { out.remove(0).1 } else { Shown::Object(out) }
 }

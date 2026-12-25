@@ -181,7 +181,6 @@ fn other_uses_are_refused() {
         let msg = refused(&format!("function ok(a: int): boolean {{ requires(a > 0); return true; }} function both(a: int, b: int = 1): boolean {{ requires(a > 0); return true; }} function whole(a: int): int {{ requires(a > 0); return a; }} function long(xs: int[]): boolean {{ requires(xs.length > 0); return true; }} function f(xs: int[], ys: int[], a: int): int {{ requires(a > 0); {code} }}"));
         assert!(msg.contains(part), "{code}\n{msg}");
     }
-    assert!(refused("function f(xs: int[]): int[] { requires(true); return xs; }").contains("returning lists"));
     assert!(refused("function f(xs: number[]): int { requires(true); return xs.length; }").contains("fraction"));
     assert!(refused("function f(xs: Ship[]): int { requires(true); return xs.length; }").contains("lists in lists"));
     assert!(refused("function g(xs: { a: int }[]): int { requires(true); return 1; } function f(xs: { b: int }[]): int { requires(true); return g(xs); }").contains("have no `a`"));

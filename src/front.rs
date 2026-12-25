@@ -1390,8 +1390,33 @@ fn values(ty: &Type, path: &str, out: &mut Vec<(String, Ty)>) {
             out.push((format!("({path} !== {})", a.text()), Ty::Bool));
             values(ty, &format!("{path}!"), out);
         }
+        Type::List(item) => {
+            out.push((if path.is_empty() { "length".into() } else { format!("{path}.length") }, Ty::Int));
+            let first = out.len();
+            values(item, &format!("{path}[]"), out);
+            out[first..].iter_mut().for_each(|v| v.1 = column(v.1));
+        }
         // Refused as results, see [`incomplete`].
-        Type::List(_) | Type::Unsupported(_) => {}
+        Type::Unsupported(_) => {}
+    }
+}
+
+/// The lists in a type, by the places of [`values`].
+fn made(ty: &Type, next: &mut usize, out: &mut Vec<List>) {
+    match ty {
+        Type::Plain(_) => *next += 1,
+        Type::Object(fields) => fields.iter().for_each(|f| made(&f.1, next, out)),
+        Type::Maybe(_, ty) => {
+            *next += 1;
+            made(ty, next, out);
+        }
+        Type::List(item) => {
+            let length = *next;
+            *next += 1;
+            made(item, next, out);
+            out.push(List { length, columns: (length + 1..*next).collect() });
+        }
+        Type::Unsupported(_) => {}
     }
 }
 
@@ -1407,7 +1432,11 @@ fn absent_values(ty: &Type, next: &mut usize, out: &mut Vec<Maybe>) {
             let object = matches!(**ty, Type::Object(_));
             out.push(Maybe { there, values: (there + 1..*next).collect(), object, absent: *absent });
         }
-        Type::List(_) | Type::Unsupported(_) => {}
+        Type::List(item) => {
+            *next += 1;
+            absent_values(item, next, out);
+        }
+        Type::Unsupported(_) => {}
     }
 }
 
@@ -1428,7 +1457,7 @@ fn incomplete(ty: &Type) -> Option<String> {
         Type::Object(fields) => {
             fields.iter().find_map(|(f, t)| incomplete(t).map(|why| format!("`{f}`: {why}")))
         }
-        Type::List(_) => Some("returning lists is not supported yet".into()),
+        Type::List(item) => incomplete(item),
         Type::Maybe(_, ty) => incomplete(ty),
         Type::Unsupported(why) => Some(why.clone()),
     }
@@ -1643,6 +1672,16 @@ impl Tree {
         }
     }
 
+    /// The type of what is there for good, which can say which texts it has.
+    fn exact(&self, vars: &[Var]) -> Type {
+        match self {
+            Tree::One(e) => Type::Plain(e.ty),
+            Tree::Fields(all, ..) => Type::Object(all.iter().map(|(n, t)| (n.clone(), t.exact(vars))).collect()),
+            Tree::Maybe(a, _, value) => Type::Maybe(*a, Box::new(value.exact(vars))),
+            other => other.ty(vars),
+        }
+    }
+
     /// The type of a variable that starts with this value.
     fn ty(&self, vars: &[Var]) -> Type {
         match self {
@@ -1664,6 +1703,18 @@ fn column(ty: Ty) -> Ty {
         Ty::Bool => Item::Bool,
         Ty::Text(set) => Item::Text(set),
         Ty::Column(item) => item,
+    })
+}
+
+/// Something that is computed, as if it had a name.
+fn bound_of(tree: Tree, span: Span) -> Res<Bound> {
+    Ok(match tree {
+        Tree::One(e) => Bound::Value(Rc::new(e)),
+        Tree::Fields(all, ..) => Bound::Object(all.into_iter().map(|(n, t)| Ok((n, bound_of(t, span)?))).collect::<Res<_>>()?),
+        Tree::Maybe(a, there, value) => Bound::Maybe(a, Box::new(Bound::Value(Rc::new(there))), Box::new(bound_of(*value, span)?)),
+        Tree::Unsupported(why) => Bound::Unsupported(why),
+        Tree::Absent(a, _) => return err(span, format!("this is always `{}`", a.text())),
+        Tree::List(..) => return err(span, "lists in lists are not supported yet"),
     })
 }
 
@@ -1919,6 +1970,11 @@ impl Lower<'_> {
                 values(&sig.ret, "", &mut all);
                 all
             },
+            made: {
+                let mut all = vec![];
+                made(&sig.ret, &mut 0, &mut all);
+                all
+            },
             absent_results: {
                 let mut all = vec![];
                 absent_values(&sig.ret, &mut 0, &mut all);
@@ -2111,10 +2167,11 @@ impl Lower<'_> {
         let name = m.property.name.as_str();
         // `list.filter(...).reduce(...)`: see [`Self::callback`] for the conditions.
         if let js::Expression::CallExpression(part) = m.object.without_parentheses()
-            && let Some(("filter", list, upto)) = self.on_list(part)?
+            && let Some((before @ ("filter" | "map"), list, upto)) = self.on_list(part)?
         {
             return match name {
-                "every" | "some" | "find" | "reduce" | "filter" => Ok(Some((name, list, upto))),
+                "find" if before == "map" => err(c.span, NAME_LIST),
+                "every" | "some" | "find" | "reduce" | "filter" | "map" => Ok(Some((name, list, upto))),
                 _ => err(c.span, "after `filter(...)`, only `length`, `every`, `some`, `find`, `reduce` and `filter` are supported"),
             };
         }
@@ -2265,7 +2322,6 @@ impl Lower<'_> {
         &mut self,
         item: &Bound,
         id: &js::IdentifierReference,
-        place: VarId,
     ) -> Res<Expr> {
         let name = id.name.as_str();
         let index = self.index.get(name).copied().filter(|_| !self.in_contract);
@@ -2278,7 +2334,7 @@ impl Lower<'_> {
         if has_list(ty) {
             return err(id.span, "a function that takes a list cannot be called for each item of a list yet");
         }
-        let given = self.copy(&at(item, place), id.span);
+        let given = self.copy(item, id.span);
         let mut args = vec![];
         self.pass(ty, given, "item", id.span, &mut args)?;
         self.unsure.extend(self.given.drain(..).map(|(n, span, why)| (i, n, span, why)));
@@ -2313,28 +2369,36 @@ impl Lower<'_> {
             return err(c.span, "looking through a list for each item of a list is not supported yet");
         }
         let place = self.variable(" place".into(), Ty::Int, false);
-        // The conditions of `filter(...)` before it, the first one last.
+        // The `filter(...)` and `map(...)` before it, the first one last.
         let mut filters = vec![];
         let mut last = c;
         while let js::Expression::StaticMemberExpression(m) = &last.callee
             && let js::Expression::CallExpression(part) = m.object.without_parentheses()
-            && matches!(&part.callee, js::Expression::StaticMemberExpression(m) if m.property.name == "filter")
+            && let js::Expression::StaticMemberExpression(m) = &part.callee
+            && matches!(m.property.name.as_str(), "filter" | "map")
         {
-            filters.push(&**part);
+            filters.push((&**part, m.property.name == "map"));
             last = part;
         }
         let end = Span::new(c.span.end, c.span.end);
         let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
         let mut only: Option<Expr> = None;
-        for part in filters.into_iter().rev() {
+        let Bound::List(_, item) = list else { unreachable!("asked before") };
+        let mut item = at(item, place);
+        for (part, map) in filters.into_iter().rev() {
             let [f] = part.arguments.as_slice() else { return err(part.span, ITEMS) };
-            let (_, holds) = self.about_item(list, part, argument(f)?, false, place)?;
+            if map {
+                let (value, _) = self.mapped(&item, place, part)?;
+                item = bound_of(value, part.span)?;
+                continue;
+            }
+            let (_, holds) = self.about_item(&item, part, argument(f)?, false)?;
             only = Some(match only {
                 Some(first) => boolean(Kind::And(Box::new(first), Box::new(holds))),
                 None => holds,
             });
         }
-        let (sum, value) = self.about_item(list, c, f, sum, place)?;
+        let (sum, value) = self.about_item(&item, c, f, sum)?;
         let Some(only) = only.map(Box::new) else { return Ok((*length, sum, place, value)) };
         let every = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.property.name == "every");
         let value = match sum {
@@ -2353,18 +2417,16 @@ impl Lower<'_> {
     /// value.
     fn about_item(
         &mut self,
-        list: &Bound,
+        item: &Bound,
         c: &js::CallExpression,
         f: &js::Expression,
         sum: bool,
-        place: VarId,
     ) -> Res<(Option<VarId>, Expr)> {
         let form = if sum { SUMS } else { ITEMS };
-        let Bound::List(_, item) = list else { unreachable!("asked before") };
         let optional = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
         let f = match f.without_parentheses() {
             js::Expression::Identifier(id) if !sum && !c.optional && !optional && c.type_arguments.is_none() => {
-                return self.named_callback(item, id, place).map(|e| (None, e));
+                return self.named_callback(item, id).map(|e| (None, e));
             }
             js::Expression::ArrowFunctionExpression(f) => f,
             f => return err(f.span(), form),
@@ -2384,10 +2446,9 @@ impl Lower<'_> {
         if !plain || !f.expression || f.params.rest.is_some() || p.initializer.is_some() {
             return err(f.span, form);
         }
-        let item = at(item, place);
         let names = match &p.pattern {
-            js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
-            js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
+            js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item.clone())],
+            js::BindingPattern::ObjectPattern(p) => self.take_apart(p, item)?,
             _ => return err(p.span, form),
         };
         self.scopes.push(Scope::new());
@@ -2487,6 +2548,16 @@ impl Lower<'_> {
                 }
                 Ok(Tree::Fields(fields, written, exact))
             }
+            js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("map", ..))) => {
+                let (_, list, upto) = self.on_list(c)?.expect("just seen");
+                match out {
+                    Some(out) => self.map(&list, upto, c, out),
+                    None => err(c.span, NAME_LIST),
+                }
+            }
+            js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("filter", ..))) => {
+                err(c.span, "a new list with only some of the items is not supported yet; what can follow `filter(...)` here is `length`, `every`, `some`, `find` and `reduce`")
+            }
             js::Expression::CallExpression(c) if self.gives_object(c).is_some() => {
                 let Some(out) = out else {
                     return match self.given(c)? {
@@ -2520,6 +2591,81 @@ impl Lower<'_> {
                 _ => self.expr(e).map(Tree::One),
             },
             _ => self.expr(e).map(Tree::One),
+        }
+    }
+
+    /// `list.map(item => ...)`
+    fn map(&mut self, list: &Bound, upto: Expr, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
+        let Bound::List(length, item) = list else { unreachable!("asked before") };
+        let whole = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if !matches!(m.object.without_parentheses(), js::Expression::CallExpression(_)));
+        if !whole || !matches!(upto.kind, Kind::Var(_)) || self.for_item || self.around.contains(&true) {
+            return err(c.span, "a new list is only supported as `list.map(...)` of a list that has a name, and not in loops or for each item of a list");
+        }
+        let place = self.variable(" place".into(), Ty::Int, false);
+        let (value, at_body) = self.mapped(&at(item, place), place, c)?;
+        let ty = known(value.exact(&self.vars), &value, "");
+        if let Type::Unsupported(why) = ty {
+            return err(at_body, why);
+        }
+        let mut values = vec![];
+        self.fit(&ty, value, "", at_body, &mut values)?;
+        if values.is_empty() {
+            return err(at_body, "none of the fields of these items can be used");
+        }
+        let mut new = vec![];
+        let bound = self.parameter("the list", &Type::List(Box::new(ty)), &mut new);
+        out.push(Stmt::Map(Box::new(Mapped { new, list: *length, place, values, span: c.span })));
+        Ok(self.copy(&bound, c.span))
+    }
+
+    /// What `map(...)` makes of the item at a place, and where that is written.
+    fn mapped(&mut self, item: &Bound, place: VarId, c: &js::CallExpression) -> Res<(Tree, Span)> {
+        const FORM: &str = "only the form `list.map(item => value)` or `list.map((item, i) => value)` is supported";
+        let optional = c.optional || matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
+        let ([f], false, None) = (c.arguments.as_slice(), optional, &c.type_arguments) else { return err(c.span, FORM) };
+        let js::Expression::ArrowFunctionExpression(f) = argument(f)?.without_parentheses() else { return err(c.span, FORM) };
+        let (p, i) = match f.params.items.as_slice() {
+            [p] => (p, None),
+            [p, i] => (p, Some(i)),
+            _ => return err(f.span, FORM),
+        };
+        let [js::Statement::ExpressionStatement(body)] = f.body.statements.as_slice() else { return err(f.span, FORM) };
+        let plain = f.expression && !f.r#async && f.type_parameters.is_none() && f.params.rest.is_none();
+        if !plain || p.initializer.is_some() || i.is_some_and(|i| i.initializer.is_some()) {
+            return err(f.span, FORM);
+        }
+        let mut names = match &p.pattern {
+            js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item.clone())],
+            js::BindingPattern::ObjectPattern(p) => self.take_apart(p, item)?,
+            _ => return err(p.span, FORM),
+        };
+        match i.map(|i| &i.pattern) {
+            Some(js::BindingPattern::BindingIdentifier(id)) => {
+                // After `filter(...)` the places are others.
+                if !matches!(&c.callee, js::Expression::StaticMemberExpression(m) if !matches!(m.object.without_parentheses(), js::Expression::CallExpression(_))) {
+                    return err(id.span, "the place is only known for a list that has a name");
+                }
+                let i = Expr { kind: Kind::Var(place), ty: Ty::Int, span: Span::new(id.span.end, id.span.end) };
+                names.push((&**id, Bound::Value(Rc::new(i))));
+            }
+            Some(_) => return err(f.span, FORM),
+            None => {}
+        }
+        self.scopes.push(Scope::new());
+        for (id, bound) in names {
+            self.can_bind(id.name.as_str(), id.span)?;
+            self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
+        }
+        self.for_item = true;
+        let value = self.tree(&body.expression, None)?;
+        self.for_item = false;
+        self.scopes.pop();
+        let at_body = body.expression.span();
+        match &value {
+            Tree::Unsupported(why) => err(at_body, why.clone()),
+            Tree::Maybe(..) | Tree::Absent(..) => err(at_body, "lists with items that may be missing are not supported yet"),
+            Tree::List(..) => err(at_body, "lists in lists are not supported yet"),
+            _ => Ok((value, at_body)),
         }
     }
 
@@ -2713,13 +2859,17 @@ impl Lower<'_> {
     fn gives_object(&self, c: &js::CallExpression) -> Option<usize> {
         let name = callee(c)?;
         let local = self.scopes.iter().any(|s| s.contains_key(name));
-        self.index.get(name).copied().filter(|&i| !local && matches!(self.sigs[i].ret, Type::Object(_) | Type::Maybe(..)))
+        self.index.get(name).copied().filter(|&i| !local && matches!(self.sigs[i].ret, Type::Object(_) | Type::Maybe(..) | Type::List(_)))
     }
 
     /// What a call gives, if that is an object or may be missing. Every part of it
     /// is the same call.
     fn given(&mut self, c: &js::CallExpression) -> Res<Option<Bound>> {
         let Some(i) = self.gives_object(c) else { return Ok(None) };
+        // That needs a name, which the caller asks for.
+        if has_list(&self.sigs[i].ret) {
+            return Ok(None);
+        }
         let (_, args) = self.arguments(c)?;
         let mut size = 0;
         args.iter().for_each(|a| a.walk(&mut |_| size += 1));
@@ -4151,6 +4301,8 @@ impl Lower<'_> {
             | js::Expression::StaticMemberExpression(_)
             | js::Expression::ChainExpression(_) => match (self.place(e)?, e) {
                 (Some(b @ (Bound::At(..) | Bound::Item(..) | Bound::Value(_))), _) => match self.copy(&b, span) {
+                    // It is computed where it was written, in `map(...)`.
+                    Tree::One(e) if matches!(b, Bound::Value(_)) && e.span.start < e.span.end => Ok(e),
                     Tree::One(e) => Ok(Expr { span, ..e }),
                     _ => unreachable!("a single value"),
                 },
@@ -4642,6 +4794,7 @@ const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.incl
 const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods, and `eval` not at all";
 /// Longer expressions are not copied into each part of a value that may be missing.
 const MOST_COPIED: usize = 2000;
+const NAME_LIST: &str = "give the new list a name first: `const rows = list.map(...)`";
 const NAME_IT: &str = "this gives an object; put it into a `const` first, or use one of its fields";
 
 fn unknown(path: &str) -> String {

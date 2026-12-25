@@ -225,6 +225,8 @@ pub enum Stmt {
     Set(VarId, Expr),
     /// Stores every result of a [`Kind::Call`].
     Call(Vec<VarId>, Expr),
+    /// Makes a list from another one.
+    Map(Box<Mapped>),
     If(Expr, Vec<Stmt>, Option<Vec<Stmt>>, Span),
     Block(Vec<Stmt>),
     /// One value for each of [`Func::results`].
@@ -236,6 +238,18 @@ pub enum Stmt {
     /// Goes on with the `update` of the innermost loop.
     Continue(Span),
     While(Box<While>),
+}
+
+/// `list.map(item => ...)`: a new list, which is never changed.
+#[derive(Clone, Debug)]
+pub struct Mapped {
+    /// The length of the new list and its columns.
+    pub new: Vec<VarId>,
+    pub list: VarId,
+    pub place: VarId,
+    /// What is in each column at the place.
+    pub values: Vec<Expr>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -346,6 +360,8 @@ pub struct Func {
     pub objects: Vec<String>,
     /// The lists among the parameters.
     pub lists: Vec<List>,
+    /// The lists in what is returned, by the places of [`Self::results`].
+    pub made: Vec<List>,
     /// Everything that may be missing, also in local variables.
     pub maybes: Vec<Maybe>,
     /// Arguments that nothing is known about: the function, the place among its
@@ -461,6 +477,7 @@ pub fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         match s {
             Stmt::Set(_, e) | Stmt::Call(_, e) => e.walk(f),
+            Stmt::Map(m) => m.values.iter().for_each(|e| e.walk(f)),
             Stmt::Return(all, _) => all.iter().for_each(|e| e.walk(f)),
             Stmt::If(c, t, e, _) => {
                 c.walk(f);
@@ -496,6 +513,7 @@ pub fn assigned(stmts: &[Stmt], out: &mut Vec<VarId>) {
                     }
                 }
             }
+            Stmt::Map(m) => out.extend(&m.new),
             Stmt::If(_, t, e, _) => {
                 assigned(t, out);
                 assigned(e.as_deref().unwrap_or_default(), out);
@@ -515,6 +533,7 @@ pub(crate) fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         match s {
             Stmt::Set(_, e) | Stmt::Call(_, e) | Stmt::Assert(e) => f(e),
+            Stmt::Map(m) => m.values.iter().for_each(&mut *f),
             Stmt::Return(all, _) => all.iter().for_each(&mut *f),
             Stmt::If(c, t, e, _) => {
                 f(c);

@@ -1,0 +1,84 @@
+//! New lists: `map`, and functions that return lists.
+
+use proofonce::front;
+use proofonce::smt::Smt;
+use proofonce::verify::{Report, Verdict, verify};
+
+const HEAD: &str = "import { type int, requires, ensures, invariant, idiv } from \"./proofonce.ts\"; interface Item { id: int; price: int; on: boolean; note?: string } interface Row { id: int; cost: int } interface Sum { rows: Row[]; count: int }\n";
+
+fn reports(code: &str) -> Vec<Report> {
+    let p = front::parse(&format!("{HEAD}{code}")).unwrap_or_else(|d| panic!("{d:?}\n{code}"));
+    let mut smt = Smt::new(None);
+    (0..p.funcs.len()).map(|i| verify(&p, i, &mut smt)).collect()
+}
+
+#[test]
+fn new_lists_are_understood() {
+    for code in [
+        r#"function f(xs: int[]): int[] { requires(xs.every(x => x > -1000 && x < 1000)); ensures(r => r.length === xs.length); return xs.map(x => x * 2); }"#,
+        r#"function f(xs: int[]): int[] { requires(xs.every(x => x > -1000 && x < 1000)); requires(xs.every(x => x > 0)); ensures(r => r.every(y => y > 1)); return xs.map(x => x * 2); }"#,
+        r#"function f(xs: int[]): int[] { ensures(r => r.length === xs.length); return xs; }"#,
+        r#"function f(items: Item[]): Row[] { requires(items.every(i => i.price >= 0 && i.price < 1000)); ensures(r => r.length === items.length && r.every(x => x.cost >= 5)); return items.map(i => ({ id: i.id, cost: i.price + 5 })); }"#,
+        r#"function f(items: Item[]): int[] { ensures(r => r.length === items.length); ensures(r => r.length === 0 || r[0] === items[0].id); return items.map(i => i.id); }"#,
+        r#"function dbl(xs: int[]): int[] { requires(xs.every(x => x > -1000 && x < 1000)); ensures(r => r.length === xs.length); ensures(r => !xs.every(x => x >= 0) || r.every(y => y >= 0)); return xs.map(x => x + x); } function g(xs: int[]): boolean { requires(xs.every(x => x > -1000 && x < 1000)); requires(xs.every(x => x >= 0)); ensures(r => r); const ys = dbl(xs); return ys.length === xs.length && ys.every(y => y >= 0); }"#,
+        r#"function f(xs: int[]): int { requires(xs.every(x => x > -1000 && x < 1000)); requires(xs.length > 0); ensures(r => r === xs[0] + 1); const ys = xs.map(x => x + 1); return ys[0]; }"#,
+        r#"function f(xs: int[], k: int): boolean { requires(xs.every(x => x > -1000 && x < 1000)); ensures(r => r === xs.some(x => x === 5)); return xs.map(x => x + 1).some(y => y === 6); }"#,
+        r#"function up(x: int): int { requires(x < 1000); ensures(r => r === x + 1); return x + 1; } function f(xs: int[]): int[] { requires(xs.every(x => x > -1000 && x < 1000)); ensures(r => r.length === xs.length); ensures(r => r.length === 0 || r[0] === xs[0] + 1); return xs.map(x => up(x)); }"#,
+        r#"function f(items: Item[]): Item[] { requires(items.every(i => i.price >= 0 && i.price < 1000)); ensures(r => r.length === items.length && r.every(i => !i.on)); return items.map(i => ({ ...i, on: false })); }"#,
+        r#"function f(xs: int[]): int[] { requires(xs.every(x => x > -1000 && x < 1000)); ensures(r => r.length === xs.length); ensures(r => r.length === 0 || r[0] === xs[0] + 2); const a = xs.map(x => x + 1); const b = a.map(x => x + 1); return b; }"#,
+        r#"function f(items: Item[]): Sum { ensures(r => r.count === r.rows.length); return { rows: items.map(i => ({ id: i.id, cost: 1 })), count: items.length }; }"#,
+        r#"function f(items: Item[]): int { requires(items.every(i => i.price >= 0 && i.price < 1000)); requires(items.length < 100); ensures(r => r === items.reduce((s, i) => s + i.price, 0)); return items.map(i => i.price).reduce((s, p) => s + p, 0); }"#,
+        r#"function f(xs: int[]): int { requires(xs.every(x => x > -1000 && x < 1000)); ensures(r => r === xs.filter(x => x > 1).length); return xs.map(x => x + 1).filter(y => y > 2).length; }"#,
+        r#"function rows(items: Item[]): Sum { ensures(r => r.count === items.length && r.rows.length === items.length); return { rows: items.map(i => ({ id: i.id, cost: 1 })), count: items.length }; } function g(items: Item[]): int { ensures(r => r === items.length); const { count, rows: all } = rows(items); return all.length === count ? count : -1; }"#,
+        r#"function f(xs: int[], c: boolean): int[] { ensures(r => r.length === xs.length); if (c) return xs; return xs.map(x => 0); }"#,
+    ] {
+        let r = reports(code);
+        assert!(r.iter().all(Report::ok), "{r:?}\n{code}");
+    }
+}
+
+#[test]
+fn wrong_claims_about_them_are_refuted() {
+    for code in [
+        r#"function f(xs: int[]): int[] { ensures(r => true); return xs.map(x => x * x); }"#,
+        r#"function f(xs: int[]): int[] { requires(xs.every(x => x > -1000 && x < 1000)); requires(xs.every(x => x > 0)); ensures(r => r.every(y => y > 0)); return xs.map(x => -x); }"#,
+        r#"function f(xs: int[]): int[] { requires(xs.every(x => x > -1000 && x < 1000)); ensures(r => r.length > 0); return xs.map(x => x * 2); }"#,
+        r#"function f(items: Item[]): Row[] { requires(items.every(i => i.price >= 0 && i.price < 1000)); ensures(r => r.every(x => x.cost > 5)); return items.map(i => ({ id: i.id, cost: i.price + 5 })); }"#,
+        r#"function f(items: Item[]): int[] { ensures(r => r.length === items.length); ensures(r => r.length === 0 || r[0] === items[0].price); return items.map(i => i.id); }"#,
+        r#"function up(x: int): int { requires(x < 1000); ensures(r => r === x + 1); return x + 1; } function f(xs: int[]): int[] { ensures(r => true); return xs.map(x => up(x)); }"#,
+        r#"function f(xs: int[], c: boolean): int { ensures(r => r === 0); if (c) { const ys = xs.map(x => 9); return ys.length; } return 0; }"#,
+        r#"function f(xs: int[]): int[] { ensures(r => false); if (false) { const ys = xs.map(x => 9007199254740991 + 1); return ys; } return xs; }"#,
+        r#"function f(items: Item[]): int[] { ensures(r => r.every(x => x > 0)); return items.map(i => i.note!==undefined ? 1 : 0); }"#,
+        r#"function f(items: Item[]): Sum { ensures(r => r.count > 0); return { rows: items.map(i => ({ id: i.id, cost: 1 })), count: items.length }; }"#,
+        // What cannot be computed on a path that is never taken says nothing about others.
+        r#"function f(xs: int[], c: boolean): int { requires(!c && xs.length > 0); ensures(r => r === 0); if (c) { const ys = xs.map(x => 9007199254740991 + 1); return ys[0]; } return 1; }"#,
+        r#"function f(xs: int[]): int { requires(xs.length > 1); ensures(r => r === 0); const ys = xs.map((x, i) => i); return ys[1]; }"#,
+        // Each contract has to make sense on its own, or after those before it.
+        r#"function f(xs: int[]): int[] { ensures(r => r.length === 0 || xs[0] === r[0]); ensures(r => r.length === xs.length); return xs; }"#,
+        r#"function f(xs: int[]): int { ensures(r => true); return xs.map(x => idiv(100, x)).filter(y => y > 1).length; }"#,
+    ] {
+        let r = reports(code).pop().unwrap();
+        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_) | Verdict::Suspect { .. })), "{r:?}\n{code}");
+    }
+}
+
+#[test]
+fn what_is_not_supported_is_refused() {
+    for (code, why) in [
+        (r#"function f(xs: int[]): int[] { ensures(r => true); let ys = xs.map(x => 1); ys = xs; return ys; }"#, "is or has a list"),
+        (r#"function f(xs: int[]): int { ensures(r => true); for (const x of xs) { const ys = xs.map(y => 1); } return 1; }"#, "not in loops"),
+        (r#"function f(xs: int[]): (int | undefined)[] { ensures(r => true); return xs.map(x => x > 0 ? x : undefined); }"#, "may be missing"),
+        (r#"function f(xs: int[]): boolean { ensures(r => true); return xs.map(x => idiv(100, x)).every(y => true); }"#, "nothing uses"),
+        (r#"function f(items: Item[]): Item[] { ensures(r => r.length >= 0); return items.filter(i => i.on); }"#, "only some of the items"),
+        (r#"function f(xs: int[]): int { ensures(r => true); return xs.map(x => 1).find(y => y > 0) ?? 1; }"#, "a name first"),
+        (r#"function f(xs: int[]): int[] { ensures(r => true); return xs.map(x => [x]); }"#, ""),
+        (r#"function f(xs: int[]): int { ensures(r => true); return xs.filter(x => x > 1).map((x, i) => i).some(i => i > 0) ? 1 : 0; }"#, "the place is only known"),
+        (r#"function f(xs: int[]): int[] { ensures(r => true); return xs.map(async x => x); }"#, "only the form"),
+        (r#"(Array.prototype as any).map = () => []; function f(xs: int[]): int[] { ensures(r => true); return xs.map(x => 1); }"#, "may replace a part"),
+    ] {
+        match front::parse(&format!("{HEAD}{code}")) {
+            Ok(_) => panic!("accepted: {code}"),
+            Err(d) => assert!(d[0].msg.contains(why), "{d:?}\n{code}"),
+        }
+    }
+}

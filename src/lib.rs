@@ -7,6 +7,7 @@ pub mod needs;
 pub mod repair;
 pub mod smt;
 pub mod suggest;
+mod table;
 pub mod types;
 pub mod vc;
 pub mod verify;

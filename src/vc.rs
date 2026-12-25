@@ -269,6 +269,15 @@ impl Gen<'_> {
                 let b = self.eval(b, env, &else_pc, mode);
                 self.define(e.ty, format!("(ite {c} {a} {b})"))
             }
+            Kind::Pick(key, rows, last) => {
+                let key = self.eval(key, env, pc, mode);
+                let last = self.eval(last, env, pc, mode);
+                let term = rows.iter().rev().fold(last, |rest, (k, v)| {
+                    let (k, v) = (self.eval(k, env, pc, mode), self.eval(v, env, pc, mode));
+                    format!("(ite (= {key} {k}) {v} {rest})")
+                });
+                self.define(e.ty, term)
+            }
             Kind::Min(v) | Kind::Max(v) => {
                 let op = if matches!(e.kind, Kind::Min(_)) { "<=" } else { ">=" };
                 let terms: Vec<_> = v.iter().map(|a| self.eval(a, env, pc, mode)).collect();

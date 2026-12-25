@@ -550,6 +550,11 @@ impl Types {
         self.files.library(&self.main.path, from)
     }
 
+    /// The text at a place.
+    pub(crate) fn known(&self, place: usize) -> Rc<str> {
+        self.texts.borrow()[place].clone()
+    }
+
     /// The place of a text among those of the program; `None` if there are too many.
     pub(crate) fn text(&self, s: &str) -> Option<usize> {
         let mut texts = self.texts.borrow_mut();

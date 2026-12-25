@@ -212,6 +212,56 @@ fn choosing(r: &mut Rng, name: &str) -> String {
     )
 }
 
+/// Constant objects and lists.
+fn looking_up(r: &mut Rng, name: &str) -> String {
+    let number = |r: &mut Rng| r.pick(&["0", "1", "-1", "2", "5", "-7", "N"]).to_string();
+    let text = |r: &mut Rng| r.pick(&["\"x\"", "\"y\"", "\"z\"", "\"\"", "X"]).to_string();
+    let list = |r: &mut Rng, item: &dyn Fn(&mut Rng) -> String| {
+        (0..r.below(5)).map(|_| item(r)).collect::<Vec<_>>().join(", ")
+    };
+    let (numbers, texts, local) = (list(r, &number), list(r, &text), list(r, &text));
+    let mut fields = ["x", "y", "z"].map(|k| format!("{k}: {{ n: {}, t: {}, deep: {{ b: {} }} }}", number(r), text(r), r.pick(&["true", "false"])));
+    let mut flat = ["x", "\"y\"", "z"].map(|k| format!("{k}: {}", number(r)));
+    let (i, j) = (r.below(3), r.below(3));
+    fields.swap(0, i);
+    flat.swap(1, j);
+    let some = |r: &mut Rng, depth: usize| -> String {
+        let key = r.pick(&["t", "t", "T[t].t", "(a > b ? t : \"y\")", "\"z\""]);
+        match r.below(9) {
+            0 | 1 => format!("F[{}]", r.pick(&["t", "(a > 0 ? \"x\" : t)", "\"x\""])),
+            2 => format!("T[{}].n", r.pick(&["t", "(b > 2 ? \"z\" : t)"])),
+            3 => format!("NUMBERS.indexOf({})", int(r, &["a", "b"], depth)),
+            4 => format!("TEXTS.indexOf({})", r.pick(&["t", "s", key])),
+            5 => format!("local.indexOf({})", r.pick(&["t", "s", key])),
+            6 => format!("(T[t].deep.b ? {} : TEXTS.length)", int(r, &["a", "b"], depth)),
+            7 => format!("(TEXTS.includes({}) ? 3 : T.y.n)", r.pick(&["t", "s"])),
+            _ => format!("(NUMBERS.includes({}) && T[t].t !== s ? F.x : o[t])", r.pick(&["a", "b", "a + b"])),
+        }
+    };
+    let (one, two) = (some(r, 1), some(r, 0));
+    let ens = r.pick(&["r >= -8", "r >= 0", "r !== 5", "t === \"x\" || r <= a", "r >= -40 && r <= 40", "r >= F[t]", "true", "TEXTS.includes(t) || r > 0"]);
+    format!(
+        "export function {name}(a: int, b: int, t: \"x\" | \"y\" | \"z\", s: string): int {{
+  requires(Math.abs(a) <= 9 && Math.abs(b) <= 9);
+  ensures(r => {ens});
+  const local = [{local}];
+  const o = {{ y: b, x: a, z: F.y }};
+  let x = {one};
+  if ({}) x = {two};
+  return x {} {};
+}}
+const F = {{ {} }}, T = {{ {} }}, NUMBERS = [{numbers}], TEXTS = [{texts}];\n",
+        cond(r, &["a", "b", "x"], 1),
+        r.pick(&["+", "-", "*"]),
+        r.pick(&["1", "b", "F[t]"]),
+        flat.join(", "),
+        fields.join(", "),
+    )
+    .replace("F[", &format!("F{name}[")).replace("F.", &format!("F{name}.")).replace("const F ", &format!("const F{name} "))
+    .replace("T[", &format!("T{name}[")).replace("T.", &format!("T{name}.")).replace(", T =", &format!(", T{name} ="))
+    .replace("NUMBERS", &format!("NUMBERS{name}")).replace("TEXTS", &format!("TEXTS{name}"))
+}
+
 /// The next function that is accepted.
 fn accepted(r: &mut Rng, name: &str) -> String {
     loop {
@@ -242,6 +292,18 @@ fn strip(stmts: &mut [Stmt]) {
 
 fn head(path: &str) -> String {
     format!("import {{ type int, requires, ensures, invariant, decreases, idiv }} from \"{path}\";\n")
+}
+
+/// Constants that tables use.
+const BEFORE: &str = "const N = 3, X = \"x\";\n";
+
+fn acceptable(r: &mut Rng, name: &str) -> String {
+    loop {
+        let f = format!("{BEFORE}{}", looking_up(r, name));
+        if front::parse(&(head("./proofonce.ts") + &f)).is_ok() {
+            return f;
+        }
+    }
 }
 
 fn soundness(seed: u64, count: usize, make: fn(&mut Rng, &str) -> String) {
@@ -319,12 +381,10 @@ fn choice_proofs_survive_execution_2() {
     soundness(1010, 150, accepted);
 }
 
-#[test]
-fn choices_agree_with_node() {
-    let mut r = Rng(2468);
-    let all: Vec<String> = (0..1500).map(|i| choosing(&mut r, &format!("f{i}"))).collect();
-    let mut src = head("./proofonce.ts");
-    src.extend(all.iter().filter(|f| front::parse(&(head("./proofonce.ts") + f)).is_ok()).map(String::as_str));
+fn agree_with_node(name: &str, before: &str, all: Vec<String>, calls_at_least: usize) {
+    let before = head("./proofonce.ts") + before;
+    let mut src = before.clone();
+    src.extend(all.iter().filter(|f| front::parse(&(before.clone() + f)).is_ok()).map(String::as_str));
     let mut p = front::parse(&src).unwrap();
     let (mut calls, mut want) = (String::new(), vec![]);
     for i in 0..p.funcs.len() {
@@ -340,13 +400,98 @@ fn choices_agree_with_node() {
             want.push((i, args, result));
         }
     }
-    let got = node("choices", &src, &format!("console.log([{calls}].map(([f, ...x]) => String(f(...x))).join(\"\\n\"));"));
+    let got = node(name, &src, &format!("console.log([{calls}].map(([f, ...x]) => String(f(...x))).join(\"\\n\"));"));
     assert_eq!(got.len(), want.len());
     for ((i, args, want), got) in want.iter().zip(&got) {
         assert_eq!(want, got, "{}{args:?}\n{src}", p.funcs[*i].name);
     }
     println!("{} of {} functions accepted, {} calls agree", p.funcs.len(), all.len(), want.len());
-    assert!(p.funcs.len() > 200 && want.len() > 5_000);
+    assert!(p.funcs.len() > 200 && want.len() > calls_at_least);
+}
+
+#[test]
+fn choices_agree_with_node() {
+    let mut r = Rng(2468);
+    agree_with_node("choices", "", (0..1500).map(|i| choosing(&mut r, &format!("f{i}"))).collect(), 5_000);
+}
+
+#[test]
+fn tables_agree_with_node() {
+    let mut r = Rng(8642);
+    agree_with_node("tables", BEFORE, (0..600).map(|i| looking_up(&mut r, &format!("f{i}"))).collect(), 5_000);
+}
+
+#[test]
+fn table_proofs_survive_execution_1() {
+    soundness(12, 150, acceptable);
+}
+#[test]
+fn table_proofs_survive_execution_2() {
+    soundness(1313, 150, acceptable);
+}
+
+/// Whatever changes a table when it runs has to be noticed.
+#[test]
+fn changes_of_tables_agree_with_node() {
+    let places = [
+        "T", "(T)", "(T as any)", "T!", "T.gold", "T[\"gold\"]", "T[k]", "T[`gold`]", "T?.gold", "(T.gold as any)", "T.deep", "T.deep.x", "T[\"deep\"]!.x",
+        "T?.deep.x", "T[d]", "T[d].x", "T[d][x]", "T.list", "T.list[0]", "T[\"list\"]", "T[l]", "T.f", "T.unknown", "T.unknown.x", "T.gone", "T[x = \"x\"]", "T.list.length",
+    ];
+    let uses = [
+        "@ = 5", "@ += 5", "@ ||= 5", "@ &&= 5", "@ ??= 5", "@++", "--@", "(@ as any) = 5", "(@) = 5", "delete @", "delete (@ as any)", "[@] = [5]",
+        "[...@] = [5]", "[@ = 1] = [5]", "({ q: @ } = { q: 5 })", "({ ...@ } = { gold: 5 })", "[[@]] = [[5]]", "for (@ of [5]);", "for (@ in { q: 1 });", "for ([@] of [[5]]);",
+        "@.x = 5", "@[0] = 5", "@.gold = 5", "@.length = 0", "@.push(5)", "@.sort((a, b) => 1)", "@.reverse()", "@.shift()", "(@.shift as any)()", "@[\"pop\"]()", "@.pop?.()", "@?.pop()",
+        "@()", "@`q`", "(@)()", "@?.()", "(0, @)()", "new @()", "@.call(T)", "spoil(@)", "spoil(...[@])", "spoil({ q: @ }.q)", "spoil([@][0])", "spoil(true && @)", "spoil(true ? @ : 0)", "spoil((0, @))",
+        "const q = @; spoil(q)", "const { q = @ } = {}; spoil(q)", "const [q] = [@]; spoil(q)", "const { ...q } = @; Object.values(q).forEach(spoil)", "const { deep } = @; spoil(deep)", "const [q] = @; spoil(q)",
+        "Object.values(@).forEach(spoil)", "Object.entries(@).forEach(q => spoil(q[1]))", "Object.keys(@).forEach(spoil)", "for (const q of @) spoil(q)", "for (const q in @) spoil(q)",
+        "Object.assign(@, { gold: 5, x: 5, 0: 5 })", "Object.freeze(@); spoil(@)", "Object.defineProperty(@, \"gold\", { value: 5 })", "Reflect.set(@, \"gold\", 5)", "[...@].forEach(spoil)", "spoil({ ...@ }.deep)",
+        "(() => @)().x = 5", "(function (q = @) { spoil(q); })()", "class Q { static q = @; } spoil(Q.q)", "class Q { static { spoil(@); } }", "throw @", "@.indexOf(5)", "@.join()", "@.map(spoil)", "@.map((a, b, c) => spoil(c))",
+        "@.indexOf({ valueOf: spoil(T) })", "@.concat([])", "void @", "typeof @", "@ === 5", "`${@}`", "if (@) {}", "spoil(structuredClone(1))", "@ satisfies any", "({ [@ as any]: 1 })", "@.toString()", "@.valueOf().x = 5", "@.valueOf().gold = 5",
+        "const q: typeof T = { gold: 1 } as any; spoil(q)", "{ const T: any = { gold: 1 }; spoil(T); }", "((T: any) => spoil(T))({})", "async () => { await @; }", "const q = @.bind; q",
+    ];
+    let inside = "gold: 1, deep: { x: 2 }, list: [3], f() { spoil(this); }, unknown: other()";
+    let tables = [
+        format!("const T: any = {{ {inside} }};"),
+        format!("const T: any = Object.freeze({{ {inside} }});"),
+        "const T: any = Object.freeze({ gold: 1, deep: Object.freeze({ x: 2 }), list: Object.freeze([3]), f() { spoil(this); }, unknown: other() });".to_string(),
+        "const T: any = Object.freeze({ gold: 1, deep: Object.freeze({ x: 2 }), list: [3], f() { spoil(this); }, unknown: other() });".to_string(),
+        "const T: any = { gold: 1, deep: Object.freeze({ x: 2 }), list: Object.freeze([3]) };".to_string(),
+        "const T: any = { gold: 1 };".to_string(),
+        "const T: any = [1, 2];".to_string(),
+        "const T: any = [[7], { x: 2 }];".to_string(),
+    ];
+    let help = "const k = \"gold\" as string, d = \"deep\" as string, l = \"list\" as string; let x = \"x\" as string;
+const other = (): any => ({ x: 1 });
+const spoil = (q: any): any => { for (const n of [\"gold\", \"x\", 0]) { try { q[n] = 5; } catch {} } try { q.push(6); } catch {} for (const n of [\"deep\", \"list\"]) { try { spoil(q[n]); } catch {} } };\n";
+    let reads = [("T.gold", "1"), ("T.deep.x", "2"), ("T.list.length + T.list[0]", "4"), ("T.length + T[0]", "3"), ("T[1].x", "2")];
+    let (mut code, mut accepted, mut all) = (String::new(), vec![], 0);
+    for table in &tables {
+        for u in uses {
+            for e in places {
+                let u = u.replace('@', e);
+                all += 1;
+                for (read, value) in reads {
+                    let src = format!("{}{help}{table}\ntry {{ {u}; }} catch {{}}\nfunction f(): int {{ ensures(r => r === {value}); return {read}; }}\n", head("./proofonce.ts"));
+                    let Ok(p) = front::parse(&src) else { continue };
+                    assert_eq!(interp::run(&p, 0, &[], 10).unwrap()[0].to_string(), value, "{src}");
+                    let run = format!("{help}{table} try {{ {u}; }} catch {{}} return {read};");
+                    writeln!(code, "{},", serde_json::to_string(&run).unwrap()).unwrap();
+                    accepted.push((value, src));
+                }
+            }
+        }
+    }
+    // One at a time, because Node does not run all that parses here.
+    let script = format!("import {{ stripTypeScriptTypes }} from \"node:module\";
+        const run = (code: string) => {{ let f; try {{ f = new Function(\"'use strict';\" + stripTypeScriptTypes(`(() => {{${{code}}}})`).slice(0, -1).replace(\"(() => {{\", \"\").slice(0, -1)); }} catch {{ return \"invalid\"; }} return String(f()); }};
+        console.log([{code}].map(run).join(\"\\n\"));");
+    let got = node("changes", "", &script);
+    assert_eq!(got.len(), accepted.len());
+    let bad: Vec<_> = accepted.iter().zip(&got).filter(|((want, _), got)| want != got && *got != "invalid").collect();
+    assert!(bad.is_empty(), "{} tables change unnoticed, such as\n{}", bad.len(), bad[0].0.1);
+    let ran = got.iter().filter(|g| *g != "invalid").count();
+    println!("{all} uses, {} reads accepted, {ran} of them ran", accepted.len());
+    assert!(ran > 2_000);
 }
 
 #[test]

@@ -1,0 +1,323 @@
+//! Constant objects and lists such as `const RATES = { gold: 20, silver: 10 }`.
+//!
+//! `const` only keeps the name: what is inside can still be changed. So a table
+//! counts as constant only if it is frozen, or if every use of its name in the
+//! file is known to read a single value. Whatever is not recognised as such a
+//! use is taken for one that changes the table.
+
+use crate::ast::Kind;
+use oxc_ast::ast as js;
+use oxc_span::{GetSpan, Span};
+use oxc_syntax::operator::UnaryOperator;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+/// Entries that are looked at in one object or list.
+const MAX_ENTRIES: usize = 200;
+
+#[derive(Clone, Debug)]
+pub(crate) enum Node {
+    Int(i64),
+    Bool(bool),
+    Text(Rc<str>),
+    Object(Rc<[(String, Node)]>),
+    List(Rc<[Node]>),
+    /// Something else. Nothing is proved about it, so it may change.
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Table {
+    pub node: Node,
+    /// Neither the table nor an object or list in it can be changed.
+    frozen: bool,
+    /// Written with `as const`, so that TypeScript refuses changes in all files.
+    readonly: bool,
+}
+
+impl Node {
+    fn is_group(&self) -> bool {
+        matches!(self, Node::Object(_) | Node::List(_))
+    }
+
+    fn entries(&self) -> Vec<&Node> {
+        match self {
+            Node::Object(all) => all.iter().map(|e| &e.1).collect(),
+            Node::List(all) => all.iter().collect(),
+            _ => vec![],
+        }
+    }
+
+    pub fn entry(&self, name: &str) -> Option<Node> {
+        match self {
+            Node::Object(all) => all.iter().find(|e| e.0 == name).map(|e| e.1.clone()),
+            Node::List(all) if name == "length" => Some(Node::Int(all.len() as i64)),
+            Node::List(all) => {
+                all.iter().enumerate().find(|(i, _)| i.to_string() == name).map(|e| e.1.clone())
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Table {
+    /// The table that is written down here. `value` knows plain constants, and
+    /// `object` says whether `Object` is the one of JavaScript.
+    pub fn new(e: &js::Expression, object: bool, value: &dyn Fn(&js::Expression) -> Option<Kind>) -> Option<Table> {
+        let (node, frozen) = build(e, object, value);
+        node.is_group().then(|| Table { node, frozen, readonly: is_const(e) })
+    }
+
+    /// Why the table may be different later on, going by one whole file.
+    pub fn changes(&self, uses: &Uses, exported: bool, places: impl Iterator<Item = Span>) -> Option<String> {
+        const FREEZE: &str = "wrap it, and every object or list in it, in `Object.freeze(...)`";
+        if self.frozen {
+            return None;
+        }
+        if exported && !self.readonly {
+            return Some(format!("other files could change what is inside; write `as const` after it, or {FREEZE}"));
+        }
+        for at in places {
+            if !uses.harmless.contains(&at) && !uses.reads.get(&at).is_some_and(|steps| only_reads(&self.node, steps)) {
+                return Some(format!("this file uses it in a way that could change what is inside; {FREEZE}"));
+            }
+        }
+        None
+    }
+}
+
+/// The value, and whether it can never change.
+fn build(e: &js::Expression, object: bool, value: &dyn Fn(&js::Expression) -> Option<Kind>) -> (Node, bool) {
+    let mut e = e.get_inner_expression();
+    let mut frozen = false;
+    if let js::Expression::CallExpression(c) = e
+        && object
+        && !c.optional
+        && of_object(&c.callee) == Some("freeze")
+        && let [a] = c.arguments.as_slice()
+        && let Some(a) = a.as_expression()
+    {
+        (e, frozen) = (a.get_inner_expression(), true);
+    }
+    let node = match e {
+        js::Expression::ObjectExpression(o) if o.properties.len() <= MAX_ENTRIES => {
+            let mut all: Vec<(String, Node)> = vec![];
+            for p in &o.properties {
+                let js::ObjectPropertyKind::ObjectProperty(p) = p else { return (Node::Unknown, false) };
+                let broken = match &p.key {
+                    js::PropertyKey::StringLiteral(s) => s.lone_surrogates,
+                    // JavaScript writes large numbers and fractions in its own way.
+                    js::PropertyKey::NumericLiteral(n) => n.value.fract() != 0.0 || n.value >= 1e9,
+                    _ => false,
+                };
+                let name = p.key.static_name().filter(|n| {
+                    p.kind == js::PropertyKind::Init && !p.computed && !broken && n != "__proto__"
+                });
+                let Some(name) = name.filter(|n| all.iter().all(|e| e.0 != *n)) else {
+                    return (Node::Unknown, false);
+                };
+                let (node, fixed) = build(&p.value, object, value);
+                frozen &= fixed;
+                all.push((name.to_string(), node));
+            }
+            Node::Object(all.into())
+        }
+        js::Expression::ArrayExpression(a) if a.elements.len() <= MAX_ENTRIES => {
+            let mut all = vec![];
+            for item in &a.elements {
+                let Some(item) = item.as_expression() else { return (Node::Unknown, false) };
+                let (node, fixed) = build(item, object, value);
+                frozen &= fixed;
+                all.push(node);
+            }
+            Node::List(all.into())
+        }
+        js::Expression::StringLiteral(s) if !s.lone_surrogates => return (Node::Text(s.value.as_str().into()), true),
+        e => {
+            let node = match value(e) {
+                Some(Kind::Int(n)) => Node::Int(n),
+                Some(Kind::Bool(b)) => Node::Bool(b),
+                Some(Kind::Text(_, s)) => Node::Text(s),
+                _ => Node::Unknown,
+            };
+            return (node, true);
+        }
+    };
+    (node, frozen)
+}
+
+/// Whether it ends in `as const`.
+fn is_const(e: &js::Expression) -> bool {
+    match e {
+        js::Expression::ParenthesizedExpression(e) => is_const(&e.expression),
+        js::Expression::TSSatisfiesExpression(e) => is_const(&e.expression),
+        js::Expression::TSAsExpression(e) => e.type_annotation.is_const_type_reference(),
+        _ => false,
+    }
+}
+
+/// The `f` in `Object.f`.
+fn of_object<'b>(callee: &'b js::Expression) -> Option<&'b str> {
+    match callee {
+        js::Expression::StaticMemberExpression(m) if !m.optional => match &m.object {
+            js::Expression::Identifier(id) if id.name == "Object" => Some(m.property.name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// One step from a table to something in it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Step {
+    Entry(String),
+    /// Some entry, which one is only known when the code runs.
+    Any,
+    /// Only the names of the entries are used.
+    Names,
+    /// The entries are given out, in a new list or one by one.
+    Entries,
+    /// Like that, for a list only.
+    Items,
+}
+
+/// How a file uses names, as far as it matters for tables.
+#[derive(Default)]
+pub(crate) struct Uses {
+    /// Where a name is only used to read what these steps lead to.
+    reads: HashMap<Span, Vec<Step>>,
+    /// In types, and where a name is exported.
+    harmless: HashSet<Span>,
+    /// Members that are read, but not only for their value.
+    barred: HashSet<Span>,
+    pub exported: HashSet<String>,
+    /// Something in `Object` or `Array` is replaced.
+    pub patched: bool,
+}
+
+/// Whether nothing that can be changed is given out.
+fn only_reads(node: &Node, steps: &[Step]) -> bool {
+    let flat = |n: &Node| n.entries().iter().all(|e| !e.is_group());
+    let Some((step, rest)) = steps.split_first() else { return !node.is_group() };
+    match step {
+        // Plain values cannot change, and nothing is proved about unknown ones.
+        _ if !node.is_group() => true,
+        Step::Names => true,
+        Step::Entries => flat(node),
+        Step::Items => matches!(node, Node::List(_)) && flat(node),
+        Step::Any => node.entries().iter().all(|e| only_reads(e, rest)),
+        Step::Entry(name) => match node.entry(name) {
+            Some(e) => only_reads(&e, rest),
+            // `LIST[7]` beyond the end is nothing, but `LIST.push` is something.
+            None => matches!(node, Node::List(_)) && name.bytes().all(|b| b.is_ascii_digit()),
+        },
+    }
+}
+
+/// `T.a[k].b`: where `T` is, and the steps after it.
+pub(crate) fn chain(e: &js::Expression) -> Option<(Span, Vec<Step>)> {
+    let (inside, step) = match e.get_inner_expression() {
+        js::Expression::Identifier(id) => return Some((id.span, vec![])),
+        js::Expression::StaticMemberExpression(m) if !m.optional => {
+            (&m.object, Step::Entry(m.property.name.to_string()))
+        }
+        js::Expression::ComputedMemberExpression(m) if !m.optional => (&m.object, index(&m.expression)),
+        _ => return None,
+    };
+    let (at, mut steps) = chain(inside)?;
+    steps.push(step);
+    Some((at, steps))
+}
+
+/// What is between the brackets.
+pub(crate) fn index(e: &js::Expression) -> Step {
+    match e.get_inner_expression() {
+        js::Expression::StringLiteral(s) if !s.lone_surrogates => Step::Entry(s.value.to_string()),
+        js::Expression::NumericLiteral(n) if n.value.fract() == 0.0 && n.value < 1e9 => {
+            Step::Entry((n.value as i64).to_string())
+        }
+        _ => Step::Any,
+    }
+}
+
+/// These are called for every such node, before what is in it is visited. The
+/// first note about a place counts, so the longest chain wins.
+impl Uses {
+    fn read(&mut self, e: &js::Expression, last: Option<Step>) {
+        if let Some((at, mut steps)) = chain(e) {
+            steps.extend(last);
+            if !steps.is_empty() {
+                self.reads.entry(at).or_insert(steps);
+            }
+        }
+    }
+
+    fn bar(&mut self, e: &js::Expression) {
+        self.barred.insert(e.get_inner_expression().span());
+    }
+
+    /// Any expression that is not assigned to.
+    pub fn expression(&mut self, e: &js::Expression) {
+        if !self.barred.contains(&e.get_inner_expression().span()) {
+            self.read(e, None);
+        }
+    }
+
+    pub fn call(&mut self, c: &js::CallExpression) {
+        if let Some(name) = of_object(&c.callee)
+            && let [a] = c.arguments.as_slice()
+            && let Some(a) = a.as_expression()
+        {
+            match name {
+                "keys" => self.read(a, Some(Step::Names)),
+                "values" | "entries" => self.read(a, Some(Step::Entries)),
+                _ => {}
+            }
+        }
+        if let js::Expression::StaticMemberExpression(m) = &c.callee
+            && ["indexOf", "lastIndexOf", "includes", "join"].contains(&m.property.name.as_str())
+        {
+            self.read(&m.object, Some(Step::Items));
+        }
+        // A method gets the object that it is called on.
+        self.bar(&c.callee);
+    }
+
+    pub fn tag(&mut self, t: &js::TaggedTemplateExpression) {
+        self.bar(&t.tag);
+    }
+
+    pub fn unary(&mut self, u: &js::UnaryExpression) {
+        if u.operator == UnaryOperator::Delete {
+            self.bar(&u.argument);
+        }
+    }
+
+    pub fn for_of(&mut self, f: &js::ForOfStatement) {
+        self.read(&f.right, Some(Step::Items));
+    }
+
+    pub fn target(&mut self, t: &js::SimpleAssignmentTarget) {
+        if let Some(e) = t.get_expression() {
+            self.bar(e);
+        }
+        let member = t.as_member_expression().or_else(|| t.get_expression()?.get_inner_expression().as_member_expression());
+        let mut of = member.map(|m| m.object().get_inner_expression());
+        while let Some(m) = of.and_then(|e| e.as_member_expression()) {
+            of = Some(m.object().get_inner_expression());
+        }
+        self.patched |= matches!(of, Some(js::Expression::Identifier(id)) if id.name == "Object" || id.name == "Array");
+    }
+
+    pub fn export(&mut self, s: &js::ExportSpecifier) {
+        if let js::ModuleExportName::IdentifierReference(id) = &s.local {
+            self.exported.insert(id.name.to_string());
+            self.harmless.insert(id.span);
+        }
+    }
+
+    /// These uses are in a type.
+    pub fn types(&mut self, places: impl Iterator<Item = Span>) {
+        self.harmless.extend(places);
+    }
+}

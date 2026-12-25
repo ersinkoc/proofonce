@@ -3,6 +3,7 @@
 
 use crate::ast::*;
 use crate::fractions::{CONSTANTS, Facts, Traces};
+use crate::table::{self, Node, Step, Table, Uses};
 use crate::types::{self, Files, Module, Texts, Type, Types};
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
@@ -154,8 +155,9 @@ fn imported(program: &js::Program) -> Vec<Imported> {
 impl Link<'_> {
     /// The constants of a file. Those that it imports are known if they are used
     /// at one of the `places`, or for another constant.
-    fn constants(&mut self, program: &js::Program, types: &Types, uses: &[(String, Span)], places: &[Span]) -> Constants {
-        let mut known = Constants::new();
+    fn constants(&mut self, program: &js::Program, types: &Types, scan: &Scan, places: &[Span]) -> Constants {
+        let uses = &scan.uses;
+        let mut known = Constants::default();
         let mut places = places.to_vec();
         places.extend(program.body.iter().filter_map(|s| match s {
             js::Statement::VariableDeclaration(v) => Some(v.span),
@@ -173,10 +175,14 @@ impl Link<'_> {
                 && m.values.get(&name) == Some(&false)
             {
                 let all = self.constants_of(&m);
-                known.insert(i.local, all.get(&name).cloned().flatten());
+                known.plain.insert(i.local.clone(), all.plain.get(&name).cloned().flatten());
+                if let Some(t) = all.tables.get(&name) {
+                    let t = t.clone().and_then(|t| scan.check(&i.local, t, false));
+                    known.tables.insert(i.local, t);
+                }
             }
         }
-        constants(program, types, known)
+        constants(program, types, scan, known)
     }
 
     fn constants_of(&mut self, m: &Rc<Module>) -> Rc<Constants> {
@@ -192,7 +198,7 @@ impl Link<'_> {
         let mut scan = Scan::default();
         scan.visit_program(&ret.program);
         let types = Types::new(self.files, &self.root, m, false, &self.texts);
-        let out = Rc::new(self.constants(&ret.program, &types, &scan.uses, &[]));
+        let out = Rc::new(self.constants(&ret.program, &types, &scan, &[]));
         self.constants.insert(path, out.clone());
         out
     }
@@ -432,6 +438,7 @@ struct Scan {
     named: Vec<(Owner, String)>,
     /// What the type being visited belongs to.
     owner: Owner,
+    tables: Uses,
 }
 
 /// What a type is written for.
@@ -467,6 +474,16 @@ impl Scan {
             }
         }
         self.numbers.iter().filter(|n| !fractional(&n.1, &aliases)).cloned().collect()
+    }
+
+    /// Whether the file leaves the table `name` as it is, and if not, why.
+    fn check(&self, name: &str, t: Rc<Table>, exported: bool) -> Result<Rc<Table>, String> {
+        let exported = exported || self.tables.exported.contains(name);
+        let places = self.uses.iter().filter(|u| u.0 == name && !self.is_local(name, u.1)).map(|u| u.1);
+        match t.changes(&self.tables, exported, places) {
+            None => Ok(t),
+            Some(why) => Err(why),
+        }
     }
 
     fn within(&mut self, span: Span, function: bool, visit: impl FnOnce(&mut Self)) {
@@ -527,7 +544,23 @@ impl<'a> Visit<'a> for Scan {
         if let js::Expression::Identifier(id) = &it.callee {
             self.called.push(id.span);
         }
+        self.tables.call(it);
         walk::walk_call_expression(self, it);
+    }
+
+    fn visit_expression(&mut self, it: &js::Expression<'a>) {
+        self.tables.expression(it);
+        walk::walk_expression(self, it);
+    }
+
+    fn visit_tagged_template_expression(&mut self, it: &js::TaggedTemplateExpression<'a>) {
+        self.tables.tag(it);
+        walk::walk_tagged_template_expression(self, it);
+    }
+
+    fn visit_export_specifier(&mut self, it: &js::ExportSpecifier<'a>) {
+        self.tables.export(it);
+        walk::walk_export_specifier(self, it);
     }
 
     fn visit_static_member_expression(&mut self, it: &js::StaticMemberExpression<'a>) {
@@ -542,6 +575,7 @@ impl<'a> Visit<'a> for Scan {
         if it.operator == UnaryOperator::Delete && deletes_from_math(&it.argument) {
             self.math.push(it.span);
         }
+        self.tables.unary(it);
         walk::walk_unary_expression(self, it);
     }
 
@@ -601,6 +635,7 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_for_of_statement(&mut self, it: &js::ForOfStatement<'a>) {
+        self.tables.for_of(it);
         self.within(it.span, false, |s| walk::walk_for_of_statement(s, it));
     }
 
@@ -621,7 +656,9 @@ impl<'a> Visit<'a> for Scan {
 
     /// Names of parameters in types are for reading only.
     fn visit_ts_type(&mut self, it: &js::TSType<'a>) {
+        let before = self.uses.len();
         self.within(it.span(), true, |s| walk::walk_ts_type(s, it));
+        self.tables.types(self.uses[before..].iter().map(|u| u.1));
     }
 
     fn visit_ts_interface_body(&mut self, it: &js::TSInterfaceBody<'a>) {
@@ -647,6 +684,7 @@ impl<'a> Visit<'a> for Scan {
         if it.as_member_expression().or(inner).is_some_and(|m| is_math(m.object())) {
             self.math.push(it.span());
         }
+        self.tables.target(it);
         walk::walk_simple_assignment_target(self, it);
     }
 
@@ -763,7 +801,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
 
     let types = Types::new(link.files, &link.root, m, imports.contains("int"), &link.texts);
     let places: Vec<Span> = contracted.iter().map(|r| r.span).collect();
-    let constants = link.constants(program, &types, &scan.uses, &places);
+    let constants = link.constants(program, &types, &scan, &places);
     let mut sigs = vec![];
     for r in &contracted {
         match signature(r, &types, &constants) {
@@ -1071,15 +1109,29 @@ fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 
 }
 
 /// Variables of the file itself. `None` if the value is not known, or can change.
-type Constants = HashMap<String, Option<Kind>>;
+#[derive(Clone, Default)]
+struct Constants {
+    plain: HashMap<String, Option<Kind>>,
+    /// Those of them that are objects or lists, or why they cannot be used.
+    tables: HashMap<String, Result<Rc<Table>, String>>,
+}
+
+impl Constants {
+    fn remove(&mut self, name: &str) {
+        self.plain.remove(name);
+        self.tables.remove(name);
+    }
+}
 
 /// `out` has the constants that are imported.
-fn constants(program: &js::Program, types: &Types, mut out: Constants) -> Constants {
+fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constants) -> Constants {
+    // `Object` can be another one here, or have another `freeze`.
+    let object = !scan.bound.iter().any(|b| b.0 == "Object");
     for s in &program.body {
-        let v = match s {
-            js::Statement::VariableDeclaration(v) => v,
+        let (v, exported) = match s {
+            js::Statement::VariableDeclaration(v) => (v, false),
             js::Statement::ExportNamedDeclaration(d) => match &d.declaration {
-                Some(js::Declaration::VariableDeclaration(v)) => v,
+                Some(js::Declaration::VariableDeclaration(v)) => (v, true),
                 _ => continue,
             },
             _ => continue,
@@ -1091,9 +1143,20 @@ fn constants(program: &js::Program, types: &Types, mut out: Constants) -> Consta
                 (js::BindingPattern::BindingIdentifier(_), Some(e)) if fixed => constant(e, &out, types),
                 _ => None,
             };
+            let table = match (&d.id, &d.init) {
+                (js::BindingPattern::BindingIdentifier(id), Some(e)) if fixed && !scan.tables.patched => {
+                    Table::new(e, object, &|e| constant(e, &out, types)).map(|t| (id.name.to_string(), t))
+                }
+                _ => None,
+            };
             for id in d.id.get_binding_identifiers() {
-                let twice = out.contains_key(id.name.as_str());
-                out.insert(id.name.to_string(), value.clone().filter(|_| !twice));
+                let twice = out.plain.contains_key(id.name.as_str());
+                out.tables.remove(id.name.as_str());
+                out.plain.insert(id.name.to_string(), value.clone().filter(|_| !twice));
+                if let Some((name, t)) = table.clone().filter(|_| !twice) {
+                    let t = scan.check(&name, Rc::new(t), exported);
+                    out.tables.insert(name, t);
+                }
             }
         }
     }
@@ -1110,7 +1173,10 @@ fn constant(e: &js::Expression, known: &Constants, types: &Types) -> Option<Kind
     let n = match e.get_inner_expression() {
         js::Expression::BooleanLiteral(b) => return Some(Kind::Bool(b.value)),
         js::Expression::StringLiteral(s) => return text(s, types),
-        js::Expression::Identifier(id) => return known.get(id.name.as_str())?.clone(),
+        js::Expression::Identifier(id) => return known.plain.get(id.name.as_str())?.clone(),
+        e @ (js::Expression::StaticMemberExpression(_) | js::Expression::ComputedMemberExpression(_)) => {
+            return entry(e, known, types);
+        }
         js::Expression::NumericLiteral(n) if n.value.fract() == 0.0 && n.value <= MAX_SAFE as f64 => {
             n.value as i64
         }
@@ -1127,6 +1193,33 @@ fn constant(e: &js::Expression, known: &Constants, types: &Types) -> Option<Kind
         _ => return None,
     };
     (-MAX_SAFE..=MAX_SAFE).contains(&n).then_some(Kind::Int(n))
+}
+
+/// The value of `T.a` or `T["a"].b` for a table.
+fn entry(e: &js::Expression, known: &Constants, types: &Types) -> Option<Kind> {
+    let mut at = e;
+    while let Some(m) = at.get_inner_expression().as_member_expression() {
+        at = m.object();
+    }
+    let name = at.get_inner_expression().get_identifier_reference()?.name.as_str();
+    let mut node = known.tables.get(name)?.as_ref().ok()?.node.clone();
+    for step in table::chain(e)?.1 {
+        let Step::Entry(name) = step else { return None };
+        node = node.entry(&name)?;
+    }
+    literal_of(&node, types).ok()
+}
+
+/// The literal for a value in a table.
+fn literal_of(node: &Node, types: &Types) -> Result<Kind, &'static str> {
+    Ok(match node {
+        Node::Int(n) => Kind::Int(*n),
+        Node::Bool(b) => Kind::Bool(*b),
+        Node::Text(s) => Kind::Text(types.text(s).ok_or(types::TOO_MANY_TEXTS)?, s.clone()),
+        Node::Object(_) => return Err("this gives an object; use one of its fields"),
+        Node::List(_) => return Err("this gives a list; only `indexOf`, `includes`, `length` and single items such as `LIST[0]` are supported"),
+        Node::Unknown => return Err("only values that are written there as a whole number, a boolean or a text can be used"),
+    })
 }
 
 fn text(s: &js::StringLiteral, types: &Types) -> Option<Kind> {
@@ -1149,6 +1242,7 @@ fn widens(e: &Expr) -> bool {
     match &e.kind {
         Kind::Text(..) => true,
         Kind::Ite(_, a, b) => widens(a) || widens(b),
+        Kind::Pick(_, rows, last) => widens(last) || rows.iter().any(|r| widens(&r.1)),
         _ => false,
     }
 }
@@ -1282,6 +1376,8 @@ type Scope = HashMap<String, Option<Bound>>;
 enum Bound {
     Var(VarId),
     Object(Vec<(String, Bound)>),
+    /// A list of constants.
+    Table(Rc<Table>),
     Unsupported(String),
 }
 
@@ -1313,6 +1409,12 @@ impl Tree {
             Tree::Unsupported(why) => Type::Unsupported(why.clone()),
         }
     }
+}
+
+/// Something that a step such as `.a` or `[k]` leads to.
+enum Row {
+    Node(Node),
+    Bound(Bound),
 }
 
 struct Lower<'c> {
@@ -1513,6 +1615,9 @@ impl Lower<'_> {
     /// computed each time.
     fn tree(&mut self, e: &js::Expression, mut out: Option<&mut Vec<Stmt>>) -> Res<Tree> {
         let e = e.without_parentheses();
+        if self.table(e)?.is_some() {
+            return self.expr(e).map(Tree::One);
+        }
         match e {
             js::Expression::ObjectExpression(o) => {
                 let mut fields: Vec<(String, Tree)> = vec![];
@@ -1582,6 +1687,7 @@ impl Lower<'_> {
             Bound::Object(all) => {
                 Tree::Fields(all.iter().map(|(n, b)| (n.clone(), self.copy(b, at))).collect(), vec![])
             }
+            Bound::Table(_) => Tree::Unsupported(TABLE.into()),
             Bound::Unsupported(why) => Tree::Unsupported(why.clone()),
         }
     }
@@ -1702,7 +1808,7 @@ impl Lower<'_> {
                     self.rename(b, &format!("{name}.{f}"));
                 }
             }
-            Bound::Unsupported(_) => {}
+            Bound::Table(_) | Bound::Unsupported(_) => {}
         }
     }
 
@@ -1713,6 +1819,7 @@ impl Lower<'_> {
                 None => err(span, format!("the type of this object has no field `{name}`")),
             },
             Bound::Var(_) => err(span, "only objects have fields"),
+            Bound::Table(_) => err(span, TABLE),
             Bound::Unsupported(why) => err(span, why.clone()),
         }
     }
@@ -2116,6 +2223,7 @@ impl Lower<'_> {
                             out.extend(vars.into_iter().zip(values).map(|(v, e)| Stmt::Set(v, e)));
                             continue;
                         }
+                        Bound::Table(_) => return err(id.span, TABLE),
                         Bound::Unsupported(why) => return err(id.span, why),
                     };
                     let ty = self.vars[v].ty;
@@ -2129,6 +2237,21 @@ impl Lower<'_> {
             let js::BindingPattern::BindingIdentifier(id) = &d.id else {
                 return err(d.span, "taking arrays apart is not supported");
             };
+            if let js::Expression::ArrayExpression(_) = init.get_inner_expression()
+                && !mutable
+            {
+                // Verified code cannot change it, and cannot give it away.
+                let mut known = self.constants.clone();
+                self.scopes.iter().flat_map(|s| s.keys()).for_each(|name| known.remove(name));
+                let types = self.types;
+                let Some(table) = Table::new(init, false, &|e| constant(e, &known, types)) else {
+                    return err(init.span(), "only a list of constants is supported here");
+                };
+                self.can_bind(id.name.as_str(), id.span)?;
+                let scope = self.scopes.last_mut().expect("at least one scope");
+                scope.insert(id.name.to_string(), Some(Bound::Table(Rc::new(table))));
+                continue;
+            }
             let e = match self.tree(init, Some(&mut *out))? {
                 Tree::One(e) => e,
                 Tree::Unsupported(why) => return err(init.span(), why),
@@ -2281,6 +2404,10 @@ impl Lower<'_> {
         let boolean = |kind| Ok(Expr { kind, ty: Ty::Bool, span });
         match e {
             js::Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
+            js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) if self.table(e)?.is_some() => {
+                self.entry(e)
+            }
+            js::Expression::ComputedMemberExpression(_) => self.entry(e),
             js::Expression::BooleanLiteral(b) => boolean(Kind::Bool(b.value)),
             js::Expression::StringLiteral(s) => match text(s, self.types) {
                 Some(kind) => Ok(Expr { ty: literal(&kind), kind, span }),
@@ -2311,7 +2438,7 @@ impl Lower<'_> {
                     err(span, "an object cannot be used here; use its fields")
                 }
                 (Some(Bound::Unsupported(why)), _) => err(span, why),
-                (None, js::Expression::Identifier(id)) => match self.constants.get(id.name.as_str()) {
+                (None, js::Expression::Identifier(id)) => match self.constants.plain.get(id.name.as_str()) {
                     Some(Some(kind)) => Ok(Expr { kind: kind.clone(), ty: literal(kind), span }),
                     Some(None) => err(
                         span,
@@ -2365,6 +2492,148 @@ impl Lower<'_> {
             js::Expression::CallExpression(c) => self.call(c),
             _ => err(span, "this expression is outside the verified subset"),
         }
+    }
+
+    /// The constant table that `e` is, or is a part of.
+    fn table(&self, e: &js::Expression) -> Res<Option<Rc<Table>>> {
+        let mut at = e.without_parentheses();
+        while let Some(m) = at.as_member_expression() {
+            at = m.object().without_parentheses();
+        }
+        let js::Expression::Identifier(id) = at else { return Ok(None) };
+        let name = id.name.as_str();
+        match self.lookup(name, id.span)? {
+            Some(Bound::Table(t)) => Ok(Some(t)),
+            Some(_) => Ok(None),
+            None => match self.constants.tables.get(name) {
+                Some(Ok(t)) => Ok(Some(t.clone())),
+                Some(Err(why)) => err(id.span, format!("`{name}` cannot be used: {why}")),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// `T.a`, `T[k]`, `T[k].a`: a value of a table, or of an object that has a name.
+    fn entry(&mut self, e: &js::Expression) -> Res<Expr> {
+        let span = e.span();
+        let end = Span::new(span.end, span.end);
+        let (key, mut rows) = self.rows(e)?;
+        let Some(key) = key else {
+            let only = rows.pop().expect("one row without a key").1;
+            return Ok(Expr { span, ..self.leaf(only, span)? });
+        };
+        let mut all = vec![];
+        for (text, row) in rows {
+            let kind = literal_of(&Node::Text(text), self.types).or_else(|why| err(span, why))?;
+            let value = self.leaf(row, span)?;
+            all.push((Expr { ty: literal(&kind), kind, span: end }, Expr { span: end, ..value }));
+        }
+        let Some(first) = all.first().map(|r| r.1.ty) else { return err(span, "there is no such entry") };
+        let Some(ty) = all.iter().try_fold(first, |ty, r| ty.or(r.1.ty)) else {
+            return err(span, "the entries that this can give have different types");
+        };
+        let last = Box::new(all.pop().expect("not empty").1);
+        Ok(Expr { kind: Kind::Pick(Box::new(key), all, last), ty, span })
+    }
+
+    fn leaf(&self, row: Row, span: Span) -> Res<Expr> {
+        match row {
+            Row::Node(node) => {
+                let kind = literal_of(&node, self.types).or_else(|why| err(span, why))?;
+                Ok(Expr { ty: literal(&kind), kind, span })
+            }
+            Row::Bound(Bound::Var(v)) => Ok(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span }),
+            Row::Bound(Bound::Unsupported(why)) => err(span, why),
+            Row::Bound(Bound::Table(t)) => self.leaf(Row::Node(t.node.clone()), span),
+            Row::Bound(Bound::Object(_)) => err(span, "this gives an object; use one of its fields"),
+        }
+    }
+
+    /// Everything that `e` can be: one row for each text that the key can have.
+    fn rows(&mut self, e: &js::Expression) -> Res<(Option<Expr>, Vec<(Rc<str>, Row)>)> {
+        let e = e.without_parentheses();
+        let span = e.span();
+        let (object, step) = match e {
+            js::Expression::StaticMemberExpression(m) if !m.optional => {
+                (&m.object, Step::Entry(m.property.name.to_string()))
+            }
+            js::Expression::ComputedMemberExpression(m) if !m.optional => {
+                (&m.object, table::index(m.expression.without_parentheses()))
+            }
+            js::Expression::Identifier(_) => {
+                let row = match (self.table(e)?, self.place(e)?) {
+                    (Some(t), _) => Row::Node(t.node.clone()),
+                    (None, Some(b)) => Row::Bound(b),
+                    (None, None) => return self.expr(e).and_then(|e| err(e.span, "only objects have fields")),
+                };
+                return Ok((None, vec![("".into(), row)]));
+            }
+            _ => return err(span, "this expression is outside the verified subset"),
+        };
+        let (key, rows) = self.rows(object)?;
+        if let Step::Entry(name) = step {
+            let rows = rows.into_iter().map(|(k, row)| Ok((k, self.step(&row, &name, span)?))).collect::<Res<_>>()?;
+            return Ok((key, rows));
+        }
+        let js::Expression::ComputedMemberExpression(m) = e else { unreachable!("the only step without a name") };
+        if key.is_some() {
+            return err(span, "only one key can be a variable here");
+        }
+        let of = rows.into_iter().next().expect("one row without a key").1;
+        let key = self.expr(&m.expression)?;
+        let Ty::Text(_) = key.ty else {
+            return err(key.span, "a place in a list, or a number as a key, has to be a literal here");
+        };
+        if key.ty == ANY_TEXT {
+            return err(key.span, "this can be any `string`; give it a type with the texts that are keys here, such as `\"a\" | \"b\"`");
+        }
+        let texts: Vec<Rc<str>> = key.ty.members().into_iter().map(|i| self.types.known(i)).collect();
+        let rows = texts
+            .into_iter()
+            .map(|t| {
+                let row = self.step(&of, &t, span)?;
+                Ok((t, row))
+            })
+            .collect::<Res<_>>()?;
+        Ok((Some(key), rows))
+    }
+
+    fn step(&self, of: &Row, name: &str, span: Span) -> Res<Row> {
+        match of {
+            Row::Bound(Bound::Table(t)) => self.step(&Row::Node(t.node.clone()), name, span),
+            Row::Bound(b) => self.field(b, name, span).map(Row::Bound),
+            Row::Node(node @ (Node::Object(_) | Node::List(_))) => match node.entry(name) {
+                Some(n) => Ok(Row::Node(n)),
+                None => err(span, format!("there is no `{name}` here")),
+            },
+            Row::Node(Node::Unknown) => err(span, literal_of(&Node::Unknown, self.types).expect_err("not a value")),
+            Row::Node(_) => err(span, "only objects have fields"),
+        }
+    }
+
+    /// `LIST.indexOf(x)` and `LIST.includes(x)`.
+    fn search(&mut self, list: &js::Expression, name: &str, c: &js::CallExpression) -> Res<Expr> {
+        let place = match name {
+            "indexOf" => true,
+            "includes" => false,
+            _ => return err(c.span, "of a constant list only `indexOf` and `includes` can be called"),
+        };
+        let (None, Some((_, Row::Node(Node::List(all))))) = self.rows(list).map(|(k, r)| (k, r.into_iter().next()))? else {
+            return err(list.span(), "only a constant list can be searched");
+        };
+        let [x] = c.arguments.as_slice() else { return err(c.span, format!("`{name}` takes one value here")) };
+        let x = Box::new(self.expr(argument(x)?)?);
+        let end = Span::new(c.span.end, c.span.end);
+        let (ty, last) = if place { (Ty::Int, Kind::Int(-1)) } else { (Ty::Bool, Kind::Bool(false)) };
+        let mut rows = vec![];
+        for (i, item) in all.iter().enumerate() {
+            let kind = literal_of(item, self.types).or_else(|why| err(list.span(), why))?;
+            let item = Expr { ty: literal(&kind), kind, span: end };
+            self.comparable(&item, &x)?;
+            let found = if place { Kind::Int(i as i64) } else { Kind::Bool(true) };
+            rows.push((item, Expr { kind: found, ty, span: end }));
+        }
+        Ok(Expr { kind: Kind::Pick(x, rows, Box::new(Expr { kind: last, ty, span: end })), ty, span: c.span })
     }
 
     fn binary(&mut self, b: &js::BinaryExpression) -> Res<Expr> {
@@ -2423,7 +2692,10 @@ impl Lower<'_> {
             {
                 return self.math(m.property.name.as_str(), c);
             }
-            return err(c.span, "only methods of `Math` can be called");
+            if self.table(&m.object)?.is_some() && !m.optional {
+                return self.search(&m.object, m.property.name.as_str(), c);
+            }
+            return err(c.span, "only methods of `Math`, and `indexOf` and `includes` of constant lists, can be called");
         }
         let Some(name) = callee(c) else { return err(c.span, "this form of call is not supported") };
         match name {
@@ -2561,6 +2833,7 @@ fn leaves(s: &js::Statement) -> bool {
     }
 }
 
+const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.includes(x)`, `LIST.length` or `LIST[0]`";
 const NAME_IT: &str = "this gives an object; put it into a `const` first, or use one of its fields";
 
 fn same(a: &Type, b: &Type) -> bool {

@@ -227,6 +227,15 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
                 ev(b)?
             }
         }
+        Kind::Pick(key, rows, last) => {
+            let key = ev(key)?;
+            for (k, v) in rows {
+                if ev(k)? == key {
+                    return ev(v);
+                }
+            }
+            ev(last)?
+        }
         Kind::Min(v) | Kind::Max(v) => {
             let vals = v.iter().map(ev).collect::<Res<Vec<_>>>()?;
             let it = vals.into_iter();

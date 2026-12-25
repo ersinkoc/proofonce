@@ -146,6 +146,9 @@ pub enum Kind {
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Ite(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// What is beside the first literal that equals the expression, and the last
+    /// value if there is none. Nothing beside them can fail.
+    Pick(Box<Expr>, Vec<(Expr, Expr)>, Box<Expr>),
     Min(Vec<Expr>),
     Max(Vec<Expr>),
     Abs(Box<Expr>),
@@ -305,6 +308,10 @@ impl Expr {
             | Kind::And(a, b)
             | Kind::Or(a, b) => vec![a, b],
             Kind::Ite(c, a, b) => vec![c, a, b],
+            Kind::Pick(key, rows, last) => {
+                let rows = rows.iter().flat_map(|(k, v)| [k, v]);
+                [&**key].into_iter().chain(rows).chain([&**last]).collect()
+            }
             Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v, _) => v.iter().collect(),
         }
     }

@@ -226,7 +226,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - `int` and `boolean` parameters, results and locals
 - [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
 - Parameters, results and locals that are [objects](#objects)
-- [Constants](#constants) of the same file
+- [Constants](#constants), also from other files, and [constant objects and lists](#constant-objects-and-lists)
 - `break` and `continue`, without labels
 - `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `while`, `for (...; ...; ...)`, `return`, `throw`
 - `+ - * %`, comparisons, `&& || !`, `?:`
@@ -266,7 +266,31 @@ export function fullDays(seconds: int): int {
 - The value is part of the proof: when it changes, the functions that use it are proved again.
 - `add` writes the value into the contracts it makes, not the name.
 - Constants of other files work too: `import { DAY } from "./time"`.
-- Not yet: `enum`, and fields of constant objects.
+- Not yet: `enum`.
+
+### Constant objects and lists
+
+```ts
+type Plan = "free" | "starter" | "pro";
+
+const PRICES = { free: 0, starter: 900, pro: 2900 };
+const ORDER = ["free", "starter", "pro"];
+
+export function upgradeCost(from: Plan, to: Plan): int {
+  requires(ORDER.indexOf(from) <= ORDER.indexOf(to));
+  ensures(r => from === to ? r === 0 : r > 0);
+
+  return PRICES[to] - PRICES[from];
+}
+```
+
+If somebody makes `starter` more expensive than `pro`, this proof fails.
+
+- Of an object: `PRICES.pro`, `PRICES[plan]`, and `PLANS[plan].price` for objects in objects. The type of `plan` has to say which keys there are; a plain `string` is refused. `plan` can also choose a field of an object that is a parameter.
+- Of a list: `ORDER.indexOf(x)`, `ORDER.includes(x)`, `ORDER.length` and `ORDER[0]`. Lists can also be written in the function itself.
+- `const` does not protect what is inside. So every use in the file has to be one that only reads a value. Is it something else, such as `show(PRICES)`? Then write `Object.freeze({ ... })`, also around the objects and lists in it.
+- With `export`, `as const` or `Object.freeze` is needed. TypeScript refuses changes after `as const`, but only `Object.freeze` stops them when the code runs. proofonce does not look for changes in files that it does not read.
+- Not yet: `ORDER[i]` with a variable, and entries that are missing in some of the objects.
 
 ### Texts and `switch`
 

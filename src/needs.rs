@@ -92,6 +92,10 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::And(a, b) => Kind::And(sub(a)?, sub(b)?),
         Kind::Or(a, b) => Kind::Or(sub(a)?, sub(b)?),
         Kind::Ite(c, a, b) => Kind::Ite(sub(c)?, sub(a)?, sub(b)?),
+        Kind::Pick(key, rows, last) => {
+            let rows = rows.iter().map(|(k, v)| Some((k.clone(), substitute(v, env)?))).collect::<Option<_>>()?;
+            Kind::Pick(sub(key)?, rows, sub(last)?)
+        }
         Kind::Min(v) => Kind::Min(all(v)?),
         Kind::Max(v) => Kind::Max(all(v)?),
         Kind::IsInt(v) => Kind::IsInt(all(v)?),
@@ -252,6 +256,12 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Var(v) => (9, f.vars[*v].name.clone()),
         Kind::Ite(c, a, b) => {
             (0, format!("{} ? {} : {}", text(f, c, 1), text(f, a, 1), text(f, b, 1)))
+        }
+        Kind::Pick(key, rows, last) => {
+            let key = text(f, key, 4);
+            let row = |(k, v): &(Expr, Expr)| format!("{key} === {} ? {} : ", text(f, k, 4), text(f, v, 1));
+            // Without rows it is not a choice.
+            (if rows.is_empty() { 1 } else { 0 }, rows.iter().map(row).collect::<String>() + &text(f, last, 1))
         }
         Kind::Or(a, b) => binary("||", 1, a, b),
         Kind::And(a, b) => binary("&&", 2, a, b),

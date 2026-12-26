@@ -38,6 +38,7 @@ fn what_a_key_finds_is_known() {
         r#"export function main(m: Record<Plan, Opt>, k: Plan): int { ensures(r => r === (k === "free" ? (m.free.a ?? 0) : (m.pro.a ?? 0))); return m[k].a ?? 0; }"#,
         r#"export function main(m: Partial<Record<Plan, Item>>, k: Plan): int { ensures(r => r === 0 || m[k] !== undefined); const i = m[k]; if (!i) return 0; return i.price; }"#,
         r#"export function main(xs: { plan: Plan }[]): int { requires(xs.length < 9); ensures(r => r >= 0); return xs.reduce((s, x) => s + PLANS[x.plan].price, 0); }"#,
+        r#"export function main(o: Required<{ a: int | undefined; b?: int }>): int { ensures(r => r === (o.a ?? 0) + 0 * o.b); requires(o.b === 1); return o.a ?? 0; }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");
@@ -54,6 +55,8 @@ fn keys_are_told_apart() {
         r#"export function main(m: Record<Plan, Item>, k: Plan): int { ensures(r => r === m.free.price); const { price } = m[k]; return price; }"#,
         r#"export function main(m: Partial<Record<Plan, int>>, k: Plan): int { ensures(r => true); return m[k]!; }"#,
         r#"export function main(m: Record<Plan, Opt>, k: Plan): int { ensures(r => r === (m.free.a ?? 0)); return m[k].a ?? 0; }"#,
+        r#"export function main(o: Required<{ a: int | undefined }>): int { ensures(r => true); return o.a!; }"#,
+        r#"export function main(o: Required<{ a: int | undefined }>): int { ensures(r => true); return o.a + 1 > 0 && o.a === undefined ? o.a : 1; }"#,
     ] {
         let r = report(code);
         assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
@@ -75,6 +78,8 @@ fn other_uses_are_refused() {
         r#"export function main(k: string): int { ensures(r => true); const p = PLANS[k]; return p.price; }"#,
         r#"export function main(k: Plan): int { ensures(r => true); const p = USED[k]; return p.price; }"#,
         r#"export function main(k: "free" | "none"): int { ensures(r => true); const p = PLANS[k]; return p.price; }"#,
+        r#"export function main(o: Required<{ a?: int | undefined }>): int { ensures(r => true); return o.a; }"#,
+        r#"export function main(o: Required<Partial<Item>>): int { ensures(r => true); return o.id; }"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}")).is_err(), "accepted: {code}");
     }

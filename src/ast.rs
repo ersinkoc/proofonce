@@ -495,6 +495,34 @@ impl Expr {
         }
     }
 
+    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match &mut self.kind {
+            Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => vec![],
+            Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) | Kind::First(_, n, _, p) => vec![n, p],
+            Kind::Sum(s) => {
+                let s = &mut **s;
+                let mut all = vec![&mut s.upto, &mut s.term];
+                if let Some(step) = &mut s.step {
+                    all.extend([&mut step.start, &mut step.value]);
+                }
+                all
+            }
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
+            Kind::Arith(_, a, b)
+            | Kind::Div(_, a, b)
+            | Kind::Cmp(_, a, b)
+            | Kind::And(a, b)
+            | Kind::Or(a, b)
+            | Kind::Needs(a, b) => vec![a, b],
+            Kind::Ite(c, a, b) => vec![c, a, b],
+            Kind::Pick(key, rows, last) => {
+                let rows = rows.iter_mut().flat_map(|(k, v)| [k, v]);
+                [&mut **key].into_iter().chain(rows).chain([&mut **last]).collect()
+            }
+            Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v, _) => v.iter_mut().collect(),
+        }
+    }
+
     pub fn walk<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
         f(self);
         for c in self.children() {

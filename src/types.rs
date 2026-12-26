@@ -62,6 +62,8 @@ enum Shape {
     Tuple(Vec<Shape>),
     /// The same, written with this name.
     ListOf(&'static str, Box<Shape>),
+    /// What a field with `?` has: `undefined`, or this.
+    Optional(Box<[Shape; 2]>),
     /// `Record<K, T>`, `Partial<T>` and others that make an object type.
     Made(&'static str, Vec<Shape>),
     Unsupported(String),
@@ -78,6 +80,7 @@ impl Shape {
     fn is_number(&self) -> bool {
         match self {
             Shape::Number => true,
+            Shape::Optional(s) => s[1].is_number(),
             Shape::Union(all) => {
                 let mut rest = all.iter().filter(|s| !matches!(s, Shape::Absent(_)));
                 matches!((rest.next(), rest.next()), (Some(s), None) if s.is_number())
@@ -156,7 +159,7 @@ fn fields(members: &[js::TSSignature]) -> Vec<(String, Shape)> {
             js::TSSignature::TSPropertySignature(p) => {
                 let shape = match &p.type_annotation {
                     Some(t) if p.optional => {
-                        Shape::Union(vec![Shape::Absent(Absent::Undefined), Shape::new(&t.type_annotation)])
+                        Shape::Optional(Box::new([Shape::Absent(Absent::Undefined), Shape::new(&t.type_annotation)]))
                     }
                     Some(t) => Shape::new(&t.type_annotation),
                     None => no("the field has no type"),
@@ -717,7 +720,12 @@ impl Types {
                 Some(i) => Type::Plain(Ty::Text(1 << i)),
                 None => unsupported(TOO_MANY_TEXTS),
             },
-            Shape::Union(all) => {
+            Shape::Union(_) | Shape::Optional(_) => {
+                let all: &[Shape] = match s {
+                    Shape::Union(all) => all,
+                    Shape::Optional(all) => &all[..],
+                    _ => unreachable!("just seen"),
+                };
                 let (mut absent, mut value) = (None, None);
                 for s in all {
                     if !spend(left) {
@@ -780,6 +788,22 @@ impl Types {
         }
     }
 
+    /// The fields of an object type as they are written, if that is in this file and
+    /// takes nothing from others.
+    fn written<'s>(&self, s: &'s Shape, m: &'s Module) -> Option<&'s [(String, Shape)]> {
+        let mut s = s;
+        // Names that lead back to themselves were refused before.
+        for _ in 0..MAX_STEPS {
+            let Shape::Name(name) = s else { break };
+            match m.declared.get(name)?.as_slice() {
+                [Declared::Alias(next)] => s = next,
+                [Declared::Interface { extends, own }] if extends.is_empty() => return Some(own),
+                _ => return None,
+            }
+        }
+        if let Shape::Object(own) = s { Some(own) } else { None }
+    }
+
     fn made(&self, name: &str, of: &[Shape], m: &Rc<Module>, open: &mut Open, left: &mut usize) -> Type {
         let keys = |s: &Shape, open: &mut Open, left: &mut usize| match self.within(s, m, open, left) {
             Type::Plain(ty @ Ty::Text(_)) if ty != ANY_TEXT => Ok(ty.members().into_iter().map(|i| self.known(i)).collect::<Vec<_>>()),
@@ -804,11 +828,19 @@ impl Types {
                 Ok(keys) => fields.retain(|f| keys.iter().any(|k| **k == *f.0) == (name == "Pick")),
                 Err(why) => return unsupported(why),
             },
-            "Required" => fields.iter_mut().for_each(|f| {
-                if let Type::Maybe(Absent::Undefined, ty) = &f.1 {
-                    f.1 = (**ty).clone();
+            // Only `?` is taken away: `a: int | undefined` stays as it is.
+            "Required" => {
+                let own = self.written(&of[0], m);
+                for (name, ty) in &mut fields {
+                    let Type::Maybe(Absent::Undefined, inner) = &ty else { continue };
+                    let shape = own.and_then(|own| own.iter().find(|f| f.0 == *name)).map(|f| &f.1);
+                    *ty = match shape {
+                        Some(Shape::Optional(s)) if !matches!(self.within(&s[1], m, open, left), Type::Maybe(..)) => (**inner).clone(),
+                        Some(Shape::Optional(_)) | None => unsupported("whether `Required` changes this field is not known here; write out the type"),
+                        Some(_) => continue,
+                    };
                 }
-            }),
+            }
             _ => fields.iter_mut().for_each(|f| {
                 f.1 = match std::mem::replace(&mut f.1, Type::Unsupported(String::new())) {
                     ty @ (Type::Maybe(Absent::Undefined, _) | Type::Unsupported(_)) => ty,

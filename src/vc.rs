@@ -1141,8 +1141,9 @@ impl Gen<'_> {
                 name
             }
             Kind::Needs(there, value) => {
+                let always = matches!(there.kind, Kind::Bool(true));
                 let there = self.eval(there, env, pc, mode);
-                if mode != Mode::Trusted {
+                if mode != Mode::Trusted && !always {
                     self.oblige(Fail::Missing, e.span, pc, &there);
                 }
                 self.eval(value, env, pc, mode)

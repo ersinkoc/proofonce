@@ -979,6 +979,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             unsure: vec![],
             given: vec![],
             computed: vec![],
+            marks: HashMap::new(),
             found: vec![],
             mutable: vec![],
             changing: vec![],
@@ -1638,7 +1639,7 @@ fn places(e: &Expr, out: &mut Vec<(VarId, String)>) {
         Kind::Item(list, _, place) => out.push((*list, format!("{place:?}"))),
         // Every part of a result is the same call.
         Kind::Call(i, args, _) => out.push((*i, format!("call {args:?}"))),
-        Kind::Needs(there, _) => out.push((0, format!("needs {there:?}"))),
+        Kind::Needs(there, _) if marked(there).is_none() => out.push((0, format!("needs {there:?}"))),
         _ => {}
     });
 }
@@ -1652,6 +1653,44 @@ enum Failing {
     Missing,
     /// With the function that is called.
     Call(usize),
+    /// Something in one call of a function in this one, see [`mark`].
+    Mark(u32),
+}
+
+/// Places from here on are in no file.
+const MARKS: u32 = 1 << 31;
+
+/// The number of a mark: `true` at a place that is in no file.
+fn marked(e: &Expr) -> Option<u32> {
+    matches!(e.kind, Kind::Bool(true)).then(|| e.span.start.checked_sub(MARKS)).flatten()
+}
+
+/// Marks everything that can fail, in place of older marks. A function in this one
+/// is translated once, so each call has the same places in the source: these tell
+/// which of them is still there in the end.
+fn mark(e: &mut Expr, new: &mut dyn FnMut() -> u32) {
+    while let Kind::Needs(there, value) = &mut e.kind
+        && marked(there).is_some()
+    {
+        *e = (**value).clone();
+    }
+    e.children_mut().into_iter().for_each(|c| mark(c, new));
+    if can_fail(&e.kind).is_none() {
+        return;
+    }
+    let at = MARKS + new();
+    let at = Span::new(at, at);
+    let put = |e: &mut Expr| {
+        let end = Span::new(e.span.end, e.span.end);
+        let there = Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: at };
+        *e = needs(there, e.clone(), end);
+    };
+    match &mut e.kind {
+        // Sums are recognised by their variable, and divisions by what they divide by.
+        Kind::Arith(_, a, b) => put(if matches!((&a.kind, &b.kind), (k, Kind::Var(_)) if !matches!(k, Kind::Var(_))) { a } else { b }),
+        Kind::Div(_, a, _) => put(a),
+        _ => put(e),
+    }
 }
 
 fn can_fail(k: &Kind) -> Option<Failing> {
@@ -1659,7 +1698,7 @@ fn can_fail(k: &Kind) -> Option<Failing> {
         Kind::Arith(..) => Failing::Arith,
         Kind::Div(..) => Failing::Div,
         Kind::Item(..) | Kind::Upto(..) => Failing::Place,
-        Kind::Needs(..) => Failing::Missing,
+        Kind::Needs(there, _) if marked(there).is_none() => Failing::Missing,
         Kind::Call(i, ..) => Failing::Call(*i),
         _ => return None,
     })
@@ -1798,7 +1837,7 @@ fn all_computed(computed: Vec<Expr>, value: Tree, at: Span) -> Res<Tree> {
         return Ok(value);
     }
     if value.has_absent() {
-        return err(at, "this computes something that is not used if the result is missing; put it into a `const` before");
+        return err(at, "something is computed here that can fail, also where the result is missing; make this a contracted function of its own");
     }
     let end = Span::new(at.end, at.end);
     let value = value.change(&mut |e| match also(None, &mut computed.clone(), &[&e], end) {
@@ -1819,9 +1858,18 @@ fn lost<'e>(computed: &[(Failing, Span)], all: impl Iterator<Item = &'e Expr>) -
             if let Some(what) = can_fail(&e.kind) {
                 kept.entry(what).or_default().push(e.span);
             }
+            if let Some(n) = marked(e) {
+                kept.entry(Failing::Mark(n)).or_default().push(e.span);
+            }
         });
     }
     for (what, at) in computed {
+        if let Failing::Mark(_) = what {
+            match kept.contains_key(what) {
+                true => continue,
+                false => return err(*at, "nothing uses a part of what this computes; put it into a `const` first"),
+            }
+        }
         // Parts of a result are at the end of the call, or are written as `f(x).a`.
         let part = |s: &Span| s.start == at.start && s.end > at.end && matches!(what, Failing::Call(_));
         let same = |s: &Span| s.end == at.end || part(s);
@@ -2226,6 +2274,9 @@ struct Lower<'c> {
     given: Vec<(usize, Span, String)>,
     /// Everything that was translated and can fail.
     computed: Vec<(Failing, Span)>,
+    /// The numbers of [`mark`], by the place of the call. The same call can be
+    /// translated more than once.
+    marks: HashMap<(Span, usize), u32>,
     found: Vec<Found>,
     mutable: Vec<bool>,
     /// Objects that can be assigned to: their name, variables and type.
@@ -2710,7 +2761,7 @@ impl Lower<'_> {
             let mut args = vec![];
             self.fit(ty, given, "item", id.span, &mut args)?;
             let outside = std::mem::replace(&mut self.for_item, true);
-            let value = self.put_in(&f, args, id.span);
+            let value = self.put_in(&f, args, id.span, false);
             self.for_item = outside;
             return value;
         }
@@ -2930,6 +2981,7 @@ impl Lower<'_> {
         self.for_item = outside;
         let value = value?;
         self.scopes.pop();
+        self.not_too_deep(&value, sum.is_none() && !outside, f.span)?;
         Ok((sum, value))
     }
 
@@ -2941,7 +2993,7 @@ impl Lower<'_> {
         if let js::Expression::CallExpression(c) = e
             && let Some(f) = self.local_callee(c)?
         {
-            return self.call_local(&f, c);
+            return self.call_local(&f, c, false);
         }
         if let js::Expression::ChainExpression(_) | js::Expression::TSNonNullExpression(_) = e
             && let Some(bound) = self.place(e)?
@@ -3522,7 +3574,25 @@ impl Lower<'_> {
         (self.gives, self.expected) = (None, None);
         let value = value?;
         self.scopes.pop();
+        let mut parts = vec![];
+        value.each(&mut |e| parts.push(e));
+        parts.into_iter().try_for_each(|e| self.not_too_deep(e, false, at_body))?;
         self.for_new_list(value, at_body)
+    }
+
+    /// A name can stand for a question about a list, which is asked where the name
+    /// is used.
+    fn not_too_deep(&self, e: &Expr, one: bool, at: Span) -> Res<()> {
+        let asks = |e: &Expr| matches!(e.kind, Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_));
+        let mut wrong = false;
+        e.walk(&mut |e| {
+            if asks(e) {
+                let mut inside = 0;
+                e.walk(&mut |e| inside += asks(e) as usize);
+                wrong |= !one || inside > 1 || !matches!(e.kind, Kind::Every(..));
+            }
+        });
+        if wrong { err(at, NESTED) } else { Ok(()) }
     }
 
     /// Whether this can be an item of a new list.
@@ -3771,7 +3841,7 @@ impl Lower<'_> {
     fn given_here(&mut self, c: &js::CallExpression) -> Res<Option<Bound>> {
         match self.local_callee(c)? {
             Some(f) if !matches!(f.value, Tree::One(_)) => {
-                let value = self.call_local(&f, c)?;
+                let value = self.call_local(&f, c, true)?;
                 bound_of(value, c.span).map(Some)
             }
             _ => Ok(None),
@@ -4997,7 +5067,13 @@ impl Lower<'_> {
                 self.local(id, &f.params, f.return_type.as_deref(), value_of(f), &f.body)?;
                 continue;
             }
+            // All of it gets a name, so no part has to stand for the rest.
+            let here = match init.without_parentheses() {
+                js::Expression::CallExpression(c) => self.local_callee(c)?.is_some(),
+                _ => false,
+            };
             if let js::BindingPattern::ArrayPattern(p) = &d.id
+                && !here
                 && (matches!(self.place(init)?, Some(Bound::List(..))) || !p.elements.iter().any(Option::is_some))
             {
                 self.items(p, init, mutable, out)?;
@@ -5007,7 +5083,8 @@ impl Lower<'_> {
                 if matches!(&d.id, js::BindingPattern::ObjectPattern(p) if p.properties.is_empty()) {
                     return err(d.id.span(), "take at least one field");
                 }
-                let from = match self.place(init)?.map(|b| self.present(b, init.span())) {
+                let place = if here { None } else { self.place(init)? };
+                let from = match place.map(|b| self.present(b, init.span())) {
                     Some(from) if !is_read(&from) => from,
                     from => {
                         let tree = match (self.tree(init, Some(&mut *out))?, from) {
@@ -5088,7 +5165,7 @@ impl Lower<'_> {
                 }
             }
             // Nobody can change a list here, so a second name is no copy.
-            if !mutable && let Some(list @ Bound::List(length, _)) = self.place(init)? {
+            if !mutable && !here && let Some(list @ Bound::List(length, _)) = self.place(init)? {
                 self.shared.borrow_mut().insert(length);
                 self.can_bind(id.name.as_str(), id.span)?;
                 self.scopes.last_mut().expect("at least one scope").insert(id.name.to_string(), Some(list));
@@ -5195,6 +5272,14 @@ impl Lower<'_> {
         (self.gives, self.expected) = (None, None);
         let computed = std::mem::replace(&mut self.computed, before);
         self.scopes.pop();
+        let value = match (value, ret.map(|t| self.types.resolve(&t.type_annotation))) {
+            // It is always there, but callers can ask.
+            (value @ (Tree::One(_) | Tree::Fields(..)), Some(Type::Maybe(a, _))) => {
+                let yes = Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: Span::new(id.span.end, id.span.end) };
+                Tree::Maybe(a, yes, Box::new(value))
+            }
+            (value, _) => value,
+        };
         let mut parts = vec![];
         value.each(&mut |e| parts.push(e));
         lost(&computed, parts.iter().copied())?;
@@ -5325,8 +5410,9 @@ impl Lower<'_> {
         }
     }
 
-    /// What a function in this one gives for these arguments.
-    fn call_local(&mut self, f: &Local, c: &js::CallExpression) -> Res<Tree> {
+    /// What a function in this one gives for these arguments. With `part`, somebody
+    /// may only read a part of it.
+    fn call_local(&mut self, f: &Local, c: &js::CallExpression, part: bool) -> Res<Tree> {
         if c.arguments.len() != f.params.len() {
             return err(c.span, format!("`{}` takes {} arguments", f.name, f.params.len()));
         }
@@ -5343,10 +5429,10 @@ impl Lower<'_> {
                 }
             }
         }
-        self.put_in(f, args, c.span)
+        self.put_in(f, args, c.span, part)
     }
 
-    fn put_in(&mut self, f: &Local, args: Vec<Expr>, span: Span) -> Res<Tree> {
+    fn put_in(&mut self, f: &Local, args: Vec<Expr>, span: Span, part: bool) -> Res<Tree> {
         let end = Span::new(span.end, span.end);
         let (mut asks, mut calls, mut size) = (false, false, 0);
         let sizes: HashMap<VarId, usize> = f.vars.iter().copied().zip(args.iter().map(|a| {
@@ -5374,12 +5460,20 @@ impl Lower<'_> {
             return err(span, format!("`{}` looks through a list, so it cannot be called for each item of one", f.name));
         }
         if f.asks && asks {
-            return err(span, "put what is given to this function into a `const` first");
+            return err(span, format!("`{}` looks through a list, and so does what it is given; put that into a `const` of the function around it", f.name));
         }
         let given: HashMap<VarId, Expr> = f.vars.iter().copied().zip(args.iter().cloned()).collect();
         // Every copy looks through lists with places of its own.
         let mut places = HashMap::new();
+        let mut count = 0;
         let value = f.value.clone().change(&mut |mut e| {
+            mark(&mut e, &mut || {
+                count += 1;
+                let new = self.marks.len() as u32;
+                let id = *self.marks.entry((span, count)).or_insert(new);
+                self.computed.push((Failing::Mark(id), span));
+                id
+            });
             found::put_in(&mut e, &given, &mut places, &mut |v| {
                 let (name, ty) = (self.vars[v].name.clone(), self.vars[v].ty);
                 self.variable(name, ty, false)
@@ -5397,12 +5491,11 @@ impl Lower<'_> {
         if wrong {
             return err(span, "a place that depends on the item is not supported in a condition about all items");
         }
-        value.each(&mut |e| e.walk(&mut |e| self.computed.extend(can_fail(&e.kind).map(|what| (what, e.span)))));
         // Arguments are computed even if nothing uses them, and all fields even if
         // only one is read.
         let mut computed = vec![];
         args.into_iter().for_each(|a| Tree::One(a).failing(&mut computed));
-        if !matches!(value, Tree::One(_)) {
+        if part && !matches!(value, Tree::One(_)) {
             value.failing(&mut computed);
         }
         all_computed(computed, value, end)
@@ -6084,7 +6177,7 @@ impl Lower<'_> {
 
     fn call(&mut self, c: &js::CallExpression) -> Res<Expr> {
         if let Some(f) = self.local_callee(c)? {
-            return match self.call_local(&f, c)? {
+            return match self.call_local(&f, c, true)? {
                 Tree::One(e) => Ok(e),
                 Tree::Maybe(_, there, value) if matches!(*value, Tree::One(_)) => {
                     let Tree::One(value) = *value else { unreachable!("just seen") };

@@ -3191,9 +3191,16 @@ impl Lower<'_> {
 
     /// `list.reduce((sum, item) => sum + item.price, 0)`
     fn reduce(&mut self, list: &Bound, upto: Expr, c: &js::CallExpression) -> Res<Expr> {
-        let [f, start] = c.arguments.as_slice() else { return err(c.span, SUMS) };
-        let start = self.typed(argument(start)?, Ty::Int)?;
+        let (f, start) = match c.arguments.as_slice() {
+            [f, start] => (f, Some(self.typed(argument(start)?, Ty::Int)?)),
+            [f] => (f, None),
+            _ => return err(c.span, SUMS),
+        };
         let (length, sum, place, value) = self.callback(list, c, argument(f)?, true)?;
+        let start = match start {
+            Some(start) => start,
+            None => self.first_item(length, &upto, sum.expect("asked for"), place, &value, c)?,
+        };
         let sum = sum.expect("asked for");
         let end = Span::new(c.span.end, c.span.end);
         if matches!(upto.kind, Kind::Var(_))
@@ -3206,6 +3213,36 @@ impl Lower<'_> {
         let term = found::placed(&term, end);
         let kind = Kind::Sum(Box::new(Sum { list: length, upto, place, term, step }));
         Ok(Expr { kind, ty: Ty::Int, span: c.span })
+    }
+
+    /// What `reduce` starts with if nothing is given: it throws for an empty list, and
+    /// goes on with the first item. A sum can start with 0 and take that one as well.
+    fn first_item(&mut self, list: VarId, upto: &Expr, sum: VarId, place: VarId, value: &Expr, c: &js::CallExpression) -> Res<Expr> {
+        const FORM: &str = "without a start value, `reduce` is only supported for a list of whole numbers itself, as in `xs.reduce((a, b) => a + b)`; give it a start value";
+        let end = Span::new(c.span.end, c.span.end);
+        let part = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if matches!(m.object.bare(), js::Expression::CallExpression(_)));
+        if part || !matches!(upto.kind, Kind::Var(_)) {
+            return err(c.span, FORM);
+        }
+        let most = found::largest(value, sum);
+        let added = most.is_none();
+        let Some(Kind::At(column, at)) = most.map(|m| m.1).or_else(|| found::added(value, sum)).map(|e| e.kind) else {
+            return err(c.span, FORM);
+        };
+        if at != place {
+            return err(c.span, FORM);
+        }
+        let int = |n| Box::new(Expr { kind: Kind::Int(n), ty: Ty::Int, span: end });
+        let first = match added {
+            false => Expr { kind: Kind::Item(list, column, int(0)), ty: Ty::Int, span: c.span },
+            true => {
+                let length = Expr { kind: Kind::Var(list), ty: Ty::Int, span: end };
+                let there = Expr { kind: Kind::Cmp(Cmp::Gt, Box::new(length), int(0)), ty: Ty::Bool, span: end };
+                needs(there, *int(0), c.span)
+            }
+        };
+        self.computed.extend(can_fail(&first.kind).map(|what| (what, first.span)));
+        Ok(first)
     }
 
     /// `list.reduce((most, item) => Math.max(most, item.price), start)`: the value

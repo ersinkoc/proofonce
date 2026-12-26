@@ -73,21 +73,42 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
     Some(Expr { kind, ty: e.ty, span: e.span })
 }
 
-/// `Math.max(sum, item)` or `Math.min(...)`, with either one first: whether it is
-/// the largest, and what is compared.
+/// `Math.max(sum, item)` or `Math.min(...)`, with either one first, or the same as
+/// `sum > item ? sum : item`: whether it is the largest, and what is compared.
 pub fn largest(value: &Expr, sum: VarId) -> Option<(bool, Expr)> {
-    let (Kind::Max(all) | Kind::Min(all)) = &value.kind else { return None };
     let is = |e: &Expr| matches!(e.kind, Kind::Var(v) if v == sum);
-    let term = match all.as_slice() {
-        [a, b] if is(a) => b,
-        [a, b] if is(b) => a,
+    let (max, a, b) = match &value.kind {
+        Kind::Max(all) | Kind::Min(all) => {
+            let [a, b] = all.as_slice() else { return None };
+            (matches!(value.kind, Kind::Max(_)), a, b)
+        }
+        Kind::Ite(c, x, y) => {
+            let Kind::Cmp(op, a, b) = &c.kind else { return None };
+            let greater = match op {
+                Cmp::Gt | Cmp::Ge => true,
+                Cmp::Lt | Cmp::Le => false,
+                _ => return None,
+            };
+            let shown = |e: &Expr| format!("{:?}", placed(e, Span::default()));
+            let same = |a: &Expr, b: &Expr| shown(a) == shown(b);
+            match (same(x, a) && same(y, b), same(x, b) && same(y, a)) {
+                (true, false) => (greater, &**a, &**b),
+                (false, true) => (!greater, &**a, &**b),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let term = match (is(a), is(b)) {
+        (true, false) => b,
+        (false, true) => a,
         _ => return None,
     };
     let mut plain = true;
     term.walk(&mut |e| plain &= !matches!(e.kind, Kind::Var(v) if v == sum));
     // Parts with places of their own would have to be moved as well.
     let whole = replace(term, &|_| None).is_some();
-    (plain && whole).then(|| (matches!(value.kind, Kind::Max(_)), term.clone()))
+    (plain && whole).then(|| (max, term.clone()))
 }
 
 /// The same for the item at another place.

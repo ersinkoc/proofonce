@@ -1,0 +1,12 @@
+# proofonce.oxog.dev
+
+The website, with Next.js, Tailwind CSS, Radix UI and three.js. It is exported as static files, and every push to `main` that changes this folder deploys it to GitHub Pages.
+
+```sh
+npm install
+npm run dev
+```
+
+- `lib/percent.ts` has the function that the scene is about, and all of its inputs. The columns show what it really returns.
+- `lib/field.ts` draws them.
+- `lib/examples.ts` has functions with the output of the command. Run the command again before you change one of them.

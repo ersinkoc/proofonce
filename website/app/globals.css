@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@theme {
+  --color-air: #d3ddeb;
+  --color-paper: #f3f6fb;
+  --color-stone: #8798b5;
+  --color-ink: #14203a;
+  --color-quiet: #46557a;
+  --color-proof: #0b7258;
+  --color-mark: #f2b200;
+  --color-fail: #c81e44;
+  --font-text: var(--font-stix), "Times New Roman", serif;
+  --font-code: var(--font-martian), ui-monospace, monospace;
+  --text-hero: clamp(2.6rem, 5.6vw, 5.4rem);
+  --text-hero--line-height: 0.98;
+  --text-hero--letter-spacing: -0.035em;
+  --text-title: clamp(2rem, 3.6vw, 3.25rem);
+  --text-title--line-height: 1.06;
+  --text-title--letter-spacing: -0.025em;
+}
+
+@layer base {
+  html { scroll-behavior: smooth; background: var(--color-paper); }
+  body { font-family: var(--font-text); color: var(--color-ink); font-size: 1.1875rem; line-height: 1.55; }
+  h1, h2, h3 { font-weight: 500; text-wrap: balance; }
+  p { text-wrap: pretty; }
+  code, pre { font-family: var(--font-code); font-size: 0.78em; }
+  pre { scrollbar-width: thin; scrollbar-color: var(--color-stone) transparent; }
+  pre code { font-size: 1em; }
+  :focus-visible { outline: 3px solid var(--color-mark); outline-offset: 3px; }
+  ::selection { background: var(--color-mark); color: var(--color-ink); }
+}
+
+@layer components {
+  .button { @apply inline-flex cursor-pointer items-center justify-center rounded-md px-5 py-2.5 text-lg leading-tight font-medium transition-colors disabled:cursor-default disabled:opacity-50; }
+  .button-main { @apply bg-ink text-paper hover:bg-proof; }
+  .button-side { @apply bg-paper/70 text-ink hover:bg-paper; }
+  .link { @apply underline decoration-stone decoration-2 underline-offset-4 hover:decoration-proof; }
+}
+
+@keyframes open { from { height: 0; } to { height: var(--radix-accordion-content-height); } }
+@keyframes shut { from { height: var(--radix-accordion-content-height); } to { height: 0; } }
+@utility unfold {
+  overflow: hidden;
+  &[data-state="open"] { animation: open 200ms ease-out; }
+  &[data-state="closed"] { animation: shut 160ms ease-in; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, ::before, ::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+}

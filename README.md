@@ -2,6 +2,8 @@
 
 **Write the contract inside the function, prove it once, and stop re-running tests for it.**
 
+[proofonce.oxog.dev](https://proofonce.oxog.dev) shows the idea in one picture that you can click on.
+
 proofonce checks TypeScript functions against contracts written in the code. It does not try examples. It asks the [Z3](https://github.com/Z3Prover/z3) solver whether *any* input can break the function, and there are three possible answers:
 
 - **Proved:** no input within the contract breaks it.

@@ -291,3 +291,16 @@ fn the_example_in_the_skill_is_proved() {
     std::fs::write(dir.join("a.ts"), example.replace("\"proofonce\"", "\"./proofonce.ts\"")).unwrap();
     assert_eq!(run(&dir, &["--no-cache", "a.ts"]).0, 0);
 }
+
+/// `proofonce agents --help` once made a folder with that name.
+#[test]
+fn options_are_not_taken_for_folders() {
+    let dir = folder("no-folders");
+    for command in ["init", "agents"] {
+        for option in ["--help", "-h", "--strict"] {
+            let (exit, _) = run(&dir, &[command, option]);
+            assert_eq!(exit, 2, "{command} {option}");
+            assert!(!dir.join(option).exists(), "{command} {option}");
+        }
+    }
+}

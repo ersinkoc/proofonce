@@ -270,11 +270,16 @@ fn values_that_are_not_whole_numbers_are_noticed() {
     for call in [
         "f(2 ** -1);", "const n = 3; f(2 ** n);", "let x = 4; x **= -1; f(x);", "f(NaN);", "f(-Infinity);", "f(Number.EPSILON);", "f(Number.MAX_VALUE);",
         "f(1e20);", "f(10 ** 20);", "f(5 % 0);", "let x = 5; x %= 0; f(x);", "f(Number(\"1.5\"));", "f(Number(1.5));", "f(Number(\"abc\"));", "f(+\"1.5\");", "f(-\"1.5\");", "f(1 / 0);",
+        "f(Number.MAX_SAFE_INTEGER * 2);", "f(9007199254740991 + 1);", "f(Number(undefined));", "f(Number([1, 2]));", "f(+[1.5]);", "f(Math.max());", "f(Math.floor(NaN));",
+        "f(parseInt(\"px\"));", "f(parseInt(\"\"));", "f(Number.parseInt(\"-\"));", "f(Date.parse(\"2026\"));", "f(\"a\".charCodeAt(1));", "function g(s: string) { f(s.charCodeAt(0)); }",
+        "let x = 9007199254740991; x++; f(x);", "let x = 9007199254740991; x += 1; f(x);", "f(globalThis.NaN);",
     ] {
         assert_eq!(one(call), 0, "{call}");
     }
     for call in [
         "f(2 ** 3);", "const n = 3; f(n ** 2);", "let x = 4; x **= 2; f(x);", "f(10 % 3);", "let x = 5; x %= 2; f(x);", "f(Number.MAX_SAFE_INTEGER);", "f(Number(\"42\"));", "f(Number(\"\"));", "f(+\" 7 \");", "f(6 / 3);", "f(\"a\".charCodeAt(0));",
+        "f(parseInt(\"12px\"));", "f(parseInt(\" -12.5 \"));", "f(parseInt(\"7\", 10));", "f(Number([]));", "f(+[42]);", "f(Math.floor(5 / 2));", "f(Math.max(1, 2));", "f(3 * 4 - 1);",
+        "let x = 9007199254740990; x++; f(x);", "let x = 1; x++; x *= 3; f(x);",
     ] {
         assert_eq!(one(call), 1, "{call}");
     }

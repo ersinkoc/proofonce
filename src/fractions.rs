@@ -306,6 +306,8 @@ struct Find<'s> {
     exports: Vec<(String, String)>,
     passed_on: Vec<(String, String)>,
     declared: HashSet<(String, u32)>,
+    /// Numeric constants assigned to variables so compound updates can detect overflow.
+    const_vals: HashMap<(String, u32), f64>,
     /// The outermost function, and how deep functions are nested.
     owner: u32,
     depth: usize,
@@ -339,27 +341,63 @@ impl Find<'_> {
         // Not `any`: all sides have to be looked at.
         let mut all = |list: &[&E]| list.iter().fold(false, |yes, e| self.fraction(e, from) | yes);
         match e.get_inner_expression() {
-            E::NumericLiteral(n) => !is_whole(n.value),
+            E::NumericLiteral(n) => n.value.fract() != 0.0 || n.value.abs() > MAX_SAFE as f64,
             E::UnaryExpression(u) => {
                 matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus)
-                    && (!text_is_whole(&u.argument) || all(&[&u.argument]))
+                    && match u.argument.get_inner_expression() {
+                        E::StringLiteral(s) => non_int_text(&s.value),
+                        E::TemplateLiteral(t) if t.expressions.is_empty() => {
+                            t.quasis.first().and_then(|q| q.value.cooked.as_deref()).is_some_and(non_int_text)
+                        }
+                        E::ArrayExpression(a) => bad_array_number(a),
+                        E::ObjectExpression(_) => true,
+                        e if is_undef(e) => true,
+                        _ => all(&[&u.argument]),
+                    }
             }
             E::BinaryExpression(b) => match b.operator {
                 BinaryOperator::Division => match (number(&b.left), number(&b.right)) {
-                    (Some(a), Some(b)) => !is_whole(a / b),
+                    (Some(a), Some(b)) => {
+                        let v = a / b;
+                        !v.is_finite() || v.fract() != 0.0 || v.abs() > MAX_SAFE as f64
+                    }
                     _ => true,
                 },
-                // `2 ** -1` is a half.
                 BinaryOperator::Exponential => match (number(&b.left), number(&b.right)) {
-                    (Some(a), Some(b)) => !is_whole(a.powf(b)),
-                    (_, Some(n)) if n >= 0.0 && n.fract() == 0.0 => all(&[&b.left]),
+                    (Some(a), Some(b)) => {
+                        let v = a.powf(b);
+                        !v.is_finite() || v.fract() != 0.0 || v.abs() > MAX_SAFE as f64
+                    }
+                    (_, Some(n)) if n >= 0.0 && n.fract() == 0.0 => self.fraction(&b.left, from),
                     _ => true,
                 },
-                BinaryOperator::Remainder if number(&b.right) == Some(0.0) => true,
+                BinaryOperator::Remainder => match number(&b.right) {
+                    Some(0.0) => true,
+                    _ => all(&[&b.left, &b.right]),
+                },
                 BinaryOperator::Addition
                 | BinaryOperator::Subtraction
-                | BinaryOperator::Multiplication
-                | BinaryOperator::Remainder => all(&[&b.left, &b.right]),
+                | BinaryOperator::Multiplication => {
+                    let bad_operand = |e: &E| match e.get_inner_expression() {
+                        e if is_undef(e) => true,
+                        E::ObjectExpression(_) if b.operator != BinaryOperator::Addition => true,
+                        E::StringLiteral(s) if b.operator != BinaryOperator::Addition => non_int_text(&s.value),
+                        _ => false,
+                    };
+                    if bad_operand(&b.left) || bad_operand(&b.right) {
+                        true
+                    } else if let (Some(a), Some(r)) = (number(&b.left), number(&b.right)) {
+                        let v = match b.operator {
+                            BinaryOperator::Addition => a + r,
+                            BinaryOperator::Subtraction => a - r,
+                            BinaryOperator::Multiplication => a * r,
+                            _ => unreachable!(),
+                        };
+                        !v.is_finite() || v.fract() != 0.0 || v.abs() > MAX_SAFE as f64
+                    } else {
+                        all(&[&b.left, &b.right])
+                    }
+                }
                 _ => false,
             },
             E::ConditionalExpression(c) => all(&[&c.consequent, &c.alternate]),
@@ -376,8 +414,9 @@ impl Find<'_> {
                 CONSTANTS.contains(&m.property.name.as_str())
             }
             E::StaticMemberExpression(m) if is_named(&m.object, "Number") => {
-                !matches!(m.property.name.as_str(), "MAX_SAFE_INTEGER" | "MIN_SAFE_INTEGER")
+                NON_WHOLE_NUMBERS.contains(&m.property.name.as_str())
             }
+            E::StaticMemberExpression(m) if is_global(&m.object) && matches!(m.property.name.as_str(), "NaN" | "Infinity") => true,
             e @ (E::StaticMemberExpression(_) | E::ComputedMemberExpression(_)) => {
                 e.as_member_expression().is_some_and(|m| self.member(m, from))
             }
@@ -437,24 +476,75 @@ impl Find<'_> {
         }
         match &c.callee {
             E::StaticMemberExpression(m) if is_named(&m.object, "Math") => match m.property.name.as_str() {
-                "floor" | "ceil" | "trunc" | "round" | "sign" | "imul" | "clz32" => false,
-                "min" | "max" | "abs" => args(from),
+                "floor" | "ceil" | "trunc" | "round" | "sign" => {
+                    c.arguments.iter().filter_map(|a| a.as_expression()).any(is_non_safe)
+                }
+                "imul" | "clz32" => false,
+                "min" | "max" | "abs" => {
+                    let bad = c.arguments.iter().filter_map(|a| a.as_expression()).any(|e| match e.get_inner_expression() {
+                        E::ObjectExpression(_) => true,
+                        E::StringLiteral(s) => non_int_text(&s.value),
+                        e => is_undef(e),
+                    });
+                    (c.arguments.is_empty() && m.property.name != "abs") || bad || args(from)
+                }
                 _ => true,
             },
+            E::StaticMemberExpression(m) if is_global(&m.object) && m.property.name == "Number" => {
+                self.bad_number_call(c, from)
+            }
+            E::StaticMemberExpression(m)
+                if (is_named(&m.object, "Number") || is_global(&m.object)) && m.property.name == "parseInt" =>
+            {
+                bad_parse_int(c)
+            }
+            E::StaticMemberExpression(m) if is_named(&m.object, "Date") && m.property.name == "parse" => true,
+            E::StaticMemberExpression(m) if m.property.name == "charCodeAt" => {
+                match (
+                    m.object.get_inner_expression(),
+                    c.arguments.first().and_then(|a| a.as_expression()).and_then(number),
+                ) {
+                    (E::StringLiteral(s), Some(i)) => {
+                        i.fract() != 0.0 || i < 0.0 || i as usize >= s.value.encode_utf16().count()
+                    }
+                    (E::StringLiteral(s), None) => s.value.is_empty(),
+                    _ => true,
+                }
+            }
+            E::StaticMemberExpression(m)
+                if m.property.name == "getTime"
+                    && matches!(m.object.get_inner_expression(), E::NewExpression(n) if is_named(&n.callee, "Date")) =>
+            {
+                true
+            }
             E::StaticMemberExpression(m) => {
                 m.property.name == "parseFloat" || is_named(&m.object, "performance") && m.property.name == "now"
             }
             E::Identifier(id) if id.name == "parseFloat" => true,
-            E::Identifier(id) if id.name == "Number" => {
-                let texts = c.arguments.iter().filter_map(|a| a.as_expression()).all(text_is_whole);
-                args(from) || !texts
-            }
+            E::Identifier(id) if id.name == "parseInt" => bad_parse_int(c),
+            E::Identifier(id) if id.name == "Number" => self.bad_number_call(c, from),
             E::Identifier(id) => {
                 from.nodes.push(Node::Result(id.name.to_string()));
                 false
             }
             _ => false,
         }
+    }
+
+    fn bad_number_call(&self, c: &js::CallExpression, from: &mut Sources) -> bool {
+        use js::Expression as E;
+        let bad = c.arguments.iter().filter_map(|a| a.as_expression()).any(|e| match e.get_inner_expression() {
+            E::StringLiteral(s) => non_int_text(&s.value),
+            E::ArrayExpression(a) => bad_array_number(a),
+            E::ObjectExpression(_) => true,
+            e => is_undef(e),
+        });
+        let any_arg = c
+            .arguments
+            .iter()
+            .filter_map(|a| a.as_expression())
+            .fold(false, |yes, e| self.fraction(e, from) | yes);
+        any_arg || bad
     }
 
     fn flow(&mut self, to: Node, value: &js::Expression) {
@@ -593,18 +683,88 @@ impl Find<'_> {
 
 /// `Math` constants, none of which is whole.
 pub(crate) const CONSTANTS: [&str; 8] = ["E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2"];
+/// `Number` properties that are not safe integers.
+const NON_WHOLE_NUMBERS: [&str; 6] = [
+    "NaN",
+    "POSITIVE_INFINITY",
+    "NEGATIVE_INFINITY",
+    "EPSILON",
+    "MAX_VALUE",
+    "MIN_VALUE",
+];
 
-/// Whether `int` can hold it.
-fn is_whole(n: f64) -> bool {
-    n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE as f64
+/// Whether converting this text to a number yields a non-safe integer.
+fn non_int_text(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    !t.parse::<f64>().is_ok_and(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE as f64)
 }
 
-/// Whether a text that becomes a number gives a whole one. Anything else is no
-/// text, and looked at elsewhere.
-fn text_is_whole(e: &js::Expression) -> bool {
-    let js::Expression::StringLiteral(s) = e.get_inner_expression() else { return true };
-    let s = s.value.trim();
-    s.is_empty() || s.parse().is_ok_and(is_whole)
+fn is_global(e: &js::Expression) -> bool {
+    matches!(e, js::Expression::Identifier(id) if ["globalThis", "window", "self", "global"].contains(&id.name.as_str()))
+}
+
+fn is_undef(e: &js::Expression) -> bool {
+    match e.get_inner_expression() {
+        js::Expression::Identifier(id) => id.name == "undefined",
+        js::Expression::UnaryExpression(u) => u.operator == UnaryOperator::Void,
+        _ => false,
+    }
+}
+
+/// Explicitly non-safe-integer argument (not general `a / b`, which `Math.floor` makes whole).
+fn is_non_safe(e: &js::Expression) -> bool {
+    match e.get_inner_expression() {
+        js::Expression::NumericLiteral(n) => n.value.abs() > MAX_SAFE as f64,
+        js::Expression::Identifier(id) => matches!(id.name.as_str(), "NaN" | "Infinity" | "undefined"),
+        js::Expression::StringLiteral(s) => non_int_text(&s.value),
+        js::Expression::ObjectExpression(_) => true,
+        js::Expression::ArrayExpression(a) => bad_array_number(a),
+        js::Expression::StaticMemberExpression(m) => {
+            is_named(&m.object, "Number") && NON_WHOLE_NUMBERS.contains(&m.property.name.as_str())
+                || is_global(&m.object) && matches!(m.property.name.as_str(), "NaN" | "Infinity")
+        }
+        js::Expression::UnaryExpression(u) => {
+            u.operator == UnaryOperator::Void
+                || matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus)
+                    && is_non_safe(&u.argument)
+        }
+        js::Expression::BinaryExpression(b) if b.operator == BinaryOperator::Division => {
+            number(&b.right) == Some(0.0) || is_non_safe(&b.left) || is_non_safe(&b.right)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `Number([...])` / `+[...]` yields a non-safe integer (`[]` -> 0, `[42]` -> 42).
+fn bad_array_number(a: &js::ArrayExpression) -> bool {
+    match a.elements.as_slice() {
+        [] => false,
+        [single] => match single.as_expression() {
+            Some(e) => match e.get_inner_expression() {
+                js::Expression::NumericLiteral(n) => n.value.fract() != 0.0 || n.value.abs() > MAX_SAFE as f64,
+                js::Expression::StringLiteral(s) => non_int_text(&s.value),
+                _ => true,
+            },
+            None => false,
+        },
+        _ => true,
+    }
+}
+
+fn bad_parse_int(c: &js::CallExpression) -> bool {
+    matches!(
+        c.arguments.first().and_then(|a| a.as_expression()).map(js::Expression::get_inner_expression),
+        // It reads as far as there are digits: `parseInt("12px")` is 12.
+        Some(js::Expression::StringLiteral(s)) if {
+            let text = s.value.trim();
+            let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+            let digits = text.find(|c: char| !c.is_ascii_digit()).map_or(text, |end| &text[..end]);
+            non_int_text(digits) || digits.is_empty()
+        }
+    )
 }
 
 fn is_named(e: &js::Expression, name: &str) -> bool {
@@ -615,13 +775,18 @@ fn is_function(e: &js::Expression) -> bool {
     matches!(e, js::Expression::ArrowFunctionExpression(_) | js::Expression::FunctionExpression(_))
 }
 
-/// The value of a number literal, with or without a sign.
+/// The value of a number literal, with or without a sign, or of the largest `int`.
 fn number(e: &js::Expression) -> Option<f64> {
     match e.get_inner_expression() {
         js::Expression::NumericLiteral(n) => Some(n.value),
         js::Expression::UnaryExpression(u) => match u.operator {
             UnaryOperator::UnaryNegation => number(&u.argument).map(|n| -n),
             UnaryOperator::UnaryPlus => number(&u.argument),
+            _ => None,
+        },
+        js::Expression::StaticMemberExpression(m) if is_named(&m.object, "Number") => match m.property.name.as_str() {
+            "MAX_SAFE_INTEGER" => Some(MAX_SAFE as f64),
+            "MIN_SAFE_INTEGER" => Some(-(MAX_SAFE as f64)),
             _ => None,
         },
         _ => None,
@@ -745,6 +910,9 @@ impl<'a> Visit<'a> for Find<'_> {
         if let js::BindingPattern::BindingIdentifier(id) = &it.id {
             let to = self.declare(id.name.as_str());
             if let Some(value) = &it.init {
+                if let Some(v) = number(value) {
+                    self.const_vals.insert((id.name.to_string(), self.here()), v);
+                }
                 self.flow(to.clone(), value);
                 self.next = is_function(value).then(|| id.name.to_string());
             }
@@ -754,6 +922,29 @@ impl<'a> Visit<'a> for Find<'_> {
         }
         walk::walk_variable_declarator(self, it);
         self.next = None;
+    }
+
+    fn visit_update_expression(&mut self, it: &js::UpdateExpression<'a>) {
+        if let js::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &it.argument {
+            let key = (id.name.to_string(), self.here());
+            if let Some(a) = self.const_vals.get(&key).copied() {
+                let next = match it.operator {
+                    oxc_syntax::operator::UpdateOperator::Increment => a + 1.0,
+                    oxc_syntax::operator::UpdateOperator::Decrement => a - 1.0,
+                };
+                self.const_vals.insert(key.clone(), next);
+                if !next.is_finite() || next.fract() != 0.0 || next.abs() > MAX_SAFE as f64 {
+                    self.flows.push(Flow {
+                        to: Node::Var(key.0, key.1),
+                        from: vec![],
+                        otherwise: vec![],
+                        fraction: true,
+                        value: format!("`{}`", short(self.src, it.span)),
+                    });
+                }
+            }
+        }
+        walk::walk_update_expression(self, it);
     }
 
     fn visit_assignment_expression(&mut self, it: &js::AssignmentExpression<'a>) {
@@ -768,16 +959,51 @@ impl<'a> Visit<'a> for Find<'_> {
         };
         if let Some(to) = to {
             let mut from = Sources::default();
-            let fraction = match it.operator {
+            let mut overflow = false;
+            if let Node::Var(ref name, scope) = to {
+                let key = (name.clone(), scope);
+                match (it.operator, self.const_vals.get(&key).copied(), number(&it.right)) {
+                    (AssignmentOperator::Assign, _, Some(b)) => {
+                        self.const_vals.insert(key, b);
+                    }
+                    (AssignmentOperator::Assign, _, None) => {
+                        self.const_vals.remove(&key);
+                    }
+                    (op, Some(a), Some(b))
+                        if matches!(
+                            op,
+                            AssignmentOperator::Addition
+                                | AssignmentOperator::Subtraction
+                                | AssignmentOperator::Multiplication
+                                | AssignmentOperator::Exponential
+                        ) =>
+                    {
+                        let next = match op {
+                            AssignmentOperator::Addition => a + b,
+                            AssignmentOperator::Subtraction => a - b,
+                            AssignmentOperator::Multiplication => a * b,
+                            AssignmentOperator::Exponential => a.powf(b),
+                            _ => unreachable!(),
+                        };
+                        overflow = !next.is_finite() || next.fract() != 0.0 || next.abs() > MAX_SAFE as f64;
+                        self.const_vals.insert(key, next);
+                    }
+                    _ => {
+                        self.const_vals.remove(&key);
+                    }
+                }
+            }
+            let fraction = overflow || match it.operator {
                 AssignmentOperator::Division => true,
-                AssignmentOperator::Exponential if !number(&it.right).is_some_and(|n| n >= 0.0 && n.fract() == 0.0) => true,
-                AssignmentOperator::Remainder if number(&it.right) == Some(0.0) => true,
+                AssignmentOperator::Exponential => !number(&it.right).is_some_and(|n| n >= 0.0 && n.fract() == 0.0),
+                AssignmentOperator::Remainder => match number(&it.right) {
+                    Some(0.0) => true,
+                    _ => self.fraction(&it.right, &mut from),
+                },
                 AssignmentOperator::Assign
                 | AssignmentOperator::Addition
                 | AssignmentOperator::Subtraction
                 | AssignmentOperator::Multiplication
-                | AssignmentOperator::Remainder
-                | AssignmentOperator::Exponential
                 | AssignmentOperator::LogicalOr
                 | AssignmentOperator::LogicalAnd
                 | AssignmentOperator::LogicalNullish => self.fraction(&it.right, &mut from),

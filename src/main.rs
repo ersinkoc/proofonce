@@ -112,9 +112,9 @@ fn main() -> ExitCode {
     match &args[..] {
         _ if adding => {}
         [cmd] if cmd == "init" => return init("."),
-        [cmd, dir] if cmd == "init" => return init(dir),
+        [cmd, dir] if cmd == "init" && !dir.starts_with('-') => return init(dir),
         [cmd] if cmd == "agents" => return agents::install("."),
-        [cmd, dir] if cmd == "agents" => return agents::install(dir),
+        [cmd, dir] if cmd == "agents" && !dir.starts_with('-') => return agents::install(dir),
         _ => {}
     }
     let mut files = vec![];

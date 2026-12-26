@@ -218,6 +218,26 @@ called(-(9.5));
     assert_eq!(a.done[0].1[0], "requires(isInt(a));", "{:?}", a.done);
 }
 
+/// A guard would throw in a call that works today.
+#[test]
+fn values_that_are_not_whole_numbers_are_noticed() {
+    let one = |call: &str| {
+        let a = run_with(&format!("export function f(a: number): number {{ return a > 1 ? 1 : 0; }}\n{call}\n"), true);
+        a.done.len()
+    };
+    for call in [
+        "f(2 ** -1);", "const n = 3; f(2 ** n);", "let x = 4; x **= -1; f(x);", "f(NaN);", "f(-Infinity);", "f(Number.EPSILON);", "f(Number.MAX_VALUE);",
+        "f(1e20);", "f(10 ** 20);", "f(5 % 0);", "let x = 5; x %= 0; f(x);", "f(Number(\"1.5\"));", "f(Number(1.5));", "f(Number(\"abc\"));", "f(+\"1.5\");", "f(-\"1.5\");", "f(1 / 0);",
+    ] {
+        assert_eq!(one(call), 0, "{call}");
+    }
+    for call in [
+        "f(2 ** 3);", "const n = 3; f(n ** 2);", "let x = 4; x **= 2; f(x);", "f(10 % 3);", "let x = 5; x %= 2; f(x);", "f(Number.MAX_SAFE_INTEGER);", "f(Number(\"42\"));", "f(Number(\"\"));", "f(+\" 7 \");", "f(6 / 3);", "f(\"a\".charCodeAt(0));",
+    ] {
+        assert_eq!(one(call), 1, "{call}");
+    }
+}
+
 #[test]
 fn guards_do_not_get_in_the_way_of_verified_callers() {
     let a = run_with("export function least(a: number, b: number): number { return Math.min(a, b); }

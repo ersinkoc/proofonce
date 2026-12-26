@@ -6,6 +6,7 @@
 //! files that were named. It goes by names, so it can see a fraction where there
 //! is none. It does not follow elements of arrays and calls of methods.
 
+use crate::ast::MAX_SAFE;
 use crate::types;
 use oxc_allocator::Allocator;
 use oxc_ast::ast as js;
@@ -338,20 +339,27 @@ impl Find<'_> {
         // Not `any`: all sides have to be looked at.
         let mut all = |list: &[&E]| list.iter().fold(false, |yes, e| self.fraction(e, from) | yes);
         match e.get_inner_expression() {
-            E::NumericLiteral(n) => n.value.fract() != 0.0,
+            E::NumericLiteral(n) => !is_whole(n.value),
             E::UnaryExpression(u) => {
-                matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus) && all(&[&u.argument])
+                matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus)
+                    && (!text_is_whole(&u.argument) || all(&[&u.argument]))
             }
             E::BinaryExpression(b) => match b.operator {
                 BinaryOperator::Division => match (number(&b.left), number(&b.right)) {
-                    (Some(a), Some(b)) => (a / b).fract() != 0.0,
+                    (Some(a), Some(b)) => !is_whole(a / b),
                     _ => true,
                 },
+                // `2 ** -1` is a half.
+                BinaryOperator::Exponential => match (number(&b.left), number(&b.right)) {
+                    (Some(a), Some(b)) => !is_whole(a.powf(b)),
+                    (_, Some(n)) if n >= 0.0 && n.fract() == 0.0 => all(&[&b.left]),
+                    _ => true,
+                },
+                BinaryOperator::Remainder if number(&b.right) == Some(0.0) => true,
                 BinaryOperator::Addition
                 | BinaryOperator::Subtraction
                 | BinaryOperator::Multiplication
-                | BinaryOperator::Remainder
-                | BinaryOperator::Exponential => all(&[&b.left, &b.right]),
+                | BinaryOperator::Remainder => all(&[&b.left, &b.right]),
                 _ => false,
             },
             E::ConditionalExpression(c) => all(&[&c.consequent, &c.alternate]),
@@ -359,12 +367,16 @@ impl Find<'_> {
             E::SequenceExpression(s) => s.expressions.last().is_some_and(|e| all(&[e])),
             E::AssignmentExpression(a) => all(&[&a.right]),
             E::AwaitExpression(a) => all(&[&a.argument]),
+            E::Identifier(id) if matches!(id.name.as_str(), "NaN" | "Infinity") => true,
             E::Identifier(id) => {
                 from.nodes.push(Node::Var(id.name.to_string(), self.here()));
                 false
             }
             E::StaticMemberExpression(m) if is_named(&m.object, "Math") => {
                 CONSTANTS.contains(&m.property.name.as_str())
+            }
+            E::StaticMemberExpression(m) if is_named(&m.object, "Number") => {
+                !matches!(m.property.name.as_str(), "MAX_SAFE_INTEGER" | "MIN_SAFE_INTEGER")
             }
             e @ (E::StaticMemberExpression(_) | E::ComputedMemberExpression(_)) => {
                 e.as_member_expression().is_some_and(|m| self.member(m, from))
@@ -433,6 +445,10 @@ impl Find<'_> {
                 m.property.name == "parseFloat" || is_named(&m.object, "performance") && m.property.name == "now"
             }
             E::Identifier(id) if id.name == "parseFloat" => true,
+            E::Identifier(id) if id.name == "Number" => {
+                let texts = c.arguments.iter().filter_map(|a| a.as_expression()).all(text_is_whole);
+                args(from) || !texts
+            }
             E::Identifier(id) => {
                 from.nodes.push(Node::Result(id.name.to_string()));
                 false
@@ -577,6 +593,19 @@ impl Find<'_> {
 
 /// `Math` constants, none of which is whole.
 pub(crate) const CONSTANTS: [&str; 8] = ["E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2"];
+
+/// Whether `int` can hold it.
+fn is_whole(n: f64) -> bool {
+    n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE as f64
+}
+
+/// Whether a text that becomes a number gives a whole one. Anything else is no
+/// text, and looked at elsewhere.
+fn text_is_whole(e: &js::Expression) -> bool {
+    let js::Expression::StringLiteral(s) = e.get_inner_expression() else { return true };
+    let s = s.value.trim();
+    s.is_empty() || s.parse().is_ok_and(is_whole)
+}
 
 fn is_named(e: &js::Expression, name: &str) -> bool {
     matches!(e, js::Expression::Identifier(id) if id.name == name)
@@ -741,6 +770,8 @@ impl<'a> Visit<'a> for Find<'_> {
             let mut from = Sources::default();
             let fraction = match it.operator {
                 AssignmentOperator::Division => true,
+                AssignmentOperator::Exponential if !number(&it.right).is_some_and(|n| n >= 0.0 && n.fract() == 0.0) => true,
+                AssignmentOperator::Remainder if number(&it.right) == Some(0.0) => true,
                 AssignmentOperator::Assign
                 | AssignmentOperator::Addition
                 | AssignmentOperator::Subtraction

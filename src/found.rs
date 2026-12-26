@@ -47,6 +47,8 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
         Kind::Not(a) => Kind::Not(one(a)?),
         Kind::Abs(a) => Kind::Abs(one(a)?),
         Kind::Length(a) => Kind::Length(one(a)?),
+        Kind::Digits(a) => Kind::Digits(one(a)?),
+        Kind::Concat(a, b) => Kind::Concat(one(a)?, one(b)?),
         Kind::Arith(op, a, b) => Kind::Arith(*op, one(a)?, one(b)?),
         Kind::Div(op, a, b) => Kind::Div(*op, one(a)?, one(b)?),
         Kind::Cmp(op, a, b) => Kind::Cmp(*op, one(a)?, one(b)?),
@@ -103,8 +105,8 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
         e.span = at;
         match &mut e.kind {
             Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => {}
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => go(a, at),
-            Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => go(a, at),
+            Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
                 go(a, at);
                 go(b, at);
             }
@@ -157,8 +159,8 @@ pub fn put_in(e: &mut Expr, given: &HashMap<VarId, Expr>, places: &mut HashMap<V
         }
         Kind::At(_, p) => *p = places.get(p).copied().unwrap_or(*p),
         Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) => {}
-        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => go(a),
-        Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
+        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => go(a),
+        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
             go(a);
             go(b);
         }

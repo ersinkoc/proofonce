@@ -1937,8 +1937,8 @@ fn always(e: &Expr, part: &str) -> bool {
     }
     let one = |e: &Expr| always(e, part);
     match &e.kind {
-        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) => one(a),
-        Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
+        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) => one(a),
+        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
     }
@@ -3515,6 +3515,7 @@ impl Lower<'_> {
                 self.unnamed_lists(&b.left, out)?;
                 self.unnamed_lists(&b.right, out)
             }
+            js::Expression::TemplateLiteral(t) => t.expressions.iter().try_for_each(|e| self.unnamed_lists(e, out)),
             js::Expression::LogicalExpression(l) => self.unnamed_lists(&l.left, out),
             js::Expression::ConditionalExpression(c) => self.unnamed_lists(&c.test, out),
             _ => Ok(()),
@@ -6003,6 +6004,12 @@ impl Lower<'_> {
                     }
                 }
                 let (var, lhs) = self.changes(id)?;
+                if a.operator == AssignmentOperator::Addition && lhs.ty == ANY_TEXT {
+                    let rhs = self.expr(&a.right)?;
+                    let e = self.concat(lhs, rhs, a.span)?;
+                    out.push(Stmt::Set(var, e));
+                    return Ok(());
+                }
                 let rhs = self.typed(&a.right, self.vars[var].ty)?;
                 let op = match a.operator {
                     AssignmentOperator::Assign => {
@@ -6294,7 +6301,7 @@ impl Lower<'_> {
                 None => self.entry(e),
             },
             js::Expression::BooleanLiteral(b) => boolean(Kind::Bool(b.value)),
-            js::Expression::StringLiteral(s) if s.lone_surrogates => err(span, "a text with half of a character, such as `\"\\ud83d\"`, is not supported"),
+            js::Expression::StringLiteral(s) if s.lone_surrogates => err(span, HALF),
             js::Expression::StringLiteral(s) => match text(s, self.types) {
                 Some(kind) => Ok(Expr { ty: literal(&kind), kind, span }),
                 None => err(span, types::TOO_MANY_TEXTS),
@@ -6416,6 +6423,7 @@ impl Lower<'_> {
                 Ok(Expr { ty, kind: Kind::Ite(test, Box::new(a), Box::new(b)), span })
             }
             js::Expression::BinaryExpression(b) => self.binary(b),
+            js::Expression::TemplateLiteral(t) => self.template(t),
             js::Expression::CallExpression(c) => self.call(c),
             _ => err(span, "this expression is outside the verified subset"),
         }
@@ -6576,6 +6584,61 @@ impl Lower<'_> {
         Ok(Expr { kind: Kind::Pick(x, rows, Box::new(Expr { kind: last, ty, span: end })), ty, span: c.span })
     }
 
+    /// `a + b` where at least one is a text, which makes a text of the other.
+    fn concat(&self, a: Expr, b: Expr, span: Span) -> Res<Expr> {
+        let text = |e: Expr| {
+            let end = Span::new(e.span.end, e.span.end);
+            match (&e.kind, e.ty) {
+                (_, Ty::Text(_)) => Ok(e),
+                (Kind::Int(n), _) => {
+                    let Some(i) = self.types.text(&n.to_string()) else { return err(e.span, types::TOO_MANY_TEXTS) };
+                    Ok(Expr { kind: Kind::Text(i, self.types.known(i)), ty: Ty::Text(1 << i), span: end })
+                }
+                (_, Ty::Int) => Ok(Expr { span: e.span, ty: ANY_TEXT, kind: Kind::Digits(Box::new(e)) }),
+                _ => err(e.span, "only texts and whole numbers can be put into a text; write `on ? \"yes\" : \"no\"` for a boolean"),
+            }
+        };
+        let (a, b) = (text(a)?, text(b)?);
+        // Others are never empty.
+        if self.types.text("").is_none() {
+            return err(span, types::TOO_MANY_TEXTS);
+        }
+        if let (Kind::Text(i, _), Kind::Text(j, _)) = (&a.kind, &b.kind) {
+            let both = format!("{}{}", self.types.known(*i), self.types.known(*j));
+            let Some(i) = self.types.text(&both) else { return err(span, types::TOO_MANY_TEXTS) };
+            return Ok(Expr { kind: Kind::Text(i, both.into()), ty: Ty::Text(1 << i), span: Span::new(span.end, span.end) });
+        }
+        Ok(Expr { kind: Kind::Concat(Box::new(a), Box::new(b)), ty: ANY_TEXT, span })
+    }
+
+    /// `item-${n}`
+    fn template(&mut self, t: &js::TemplateLiteral) -> Res<Expr> {
+        let mut all: Option<Expr> = None;
+        for (n, part) in t.quasis.iter().enumerate() {
+            let cooked = part.value.cooked.as_ref().filter(|_| !part.lone_surrogates);
+            let Some(cooked) = cooked else { return err(part.span, HALF) };
+            let mut next = vec![];
+            if !cooked.is_empty() || n == 0 {
+                let Some(i) = self.types.text(cooked) else { return err(part.span, types::TOO_MANY_TEXTS) };
+                next.push(Expr { kind: Kind::Text(i, self.types.known(i)), ty: Ty::Text(1 << i), span: Span::new(part.span.end, part.span.end) });
+            }
+            if let Some(e) = t.expressions.get(n) {
+                next.push(self.expr(e)?);
+            }
+            for e in next {
+                all = Some(match all {
+                    // Nothing is before it.
+                    Some(Expr { kind: Kind::Text(i, _), .. }) if matches!(e.ty, Ty::Text(_)) && self.types.known(i).is_empty() => e,
+                    Some(before) => self.concat(before, e, t.span)?,
+                    None => e,
+                });
+            }
+        }
+        let all = all.expect("at least one part");
+        // What else has no other part keeps its place, which says where it fails.
+        Ok(if let Kind::Text(..) = all.kind { Expr { span: t.span, ..all } } else { all })
+    }
+
     fn binary(&mut self, b: &js::BinaryExpression) -> Res<Expr> {
         use BinaryOperator as Op;
         let arith = match b.operator {
@@ -6594,7 +6657,13 @@ impl Lower<'_> {
             _ => None,
         };
         if let Some(op) = arith {
-            let kind = Kind::Arith(op, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?);
+            let (x, y) = (self.expr(&b.left)?, self.expr(&b.right)?);
+            if op == Arith::Add && [x.ty, y.ty].iter().any(|t| matches!(t, Ty::Text(_))) {
+                return self.concat(x, y, b.span);
+            }
+            self.want(&x, Ty::Int)?;
+            self.want(&y, Ty::Int)?;
+            let kind = Kind::Arith(op, Box::new(x), Box::new(y));
             return Ok(Expr { kind, ty: Ty::Int, span: b.span });
         }
         if b.operator == Op::Remainder {
@@ -6877,6 +6946,7 @@ const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they
 /// Longer expressions are not copied into each part of a value that may be missing.
 const MOST_COPIED: usize = 2000;
 const CHANGES: &str = "this changes the list itself; use `toSorted(...)` or `toReversed()`, or make a copy first: `[...list].sort(...)`";
+const HALF: &str = "a text with half of a character, such as `\"\\ud83d\"`, is not supported";
 const NAME_LIST: &str = "give the new list a name first: `const rows = list.map(...)`";
 const NAME_IT: &str = "this gives an object; put it into a `const` first, or use one of its fields";
 

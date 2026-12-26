@@ -196,8 +196,8 @@ pub fn shown(prog: &Program, ty: Ty, v: interp::Value) -> Shown {
         Ty::Column(_) => unreachable!("columns are shown as lists"),
         Ty::Text(_) => Shown::Text(match usize::try_from(v).ok().and_then(|i| prog.texts.get(i)) {
             Some(s) => s.to_string(),
-            None if prog.measures() => match prog.other_text(v) {
-                Some(s) => s,
+            None if prog.measures() => match interp::content(prog, v) {
+                Some(s) => s.to_string(),
                 None => return Shown::Source(format!("a text with {} characters", prog.text_length(v))),
             },
             // Any string that the program does not mention will do.

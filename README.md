@@ -395,7 +395,8 @@ export function discount(tier: Tier, total: int): int {
 ```
 
 - The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
-- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. Nothing else is supported, such as joining texts or looking at a part of one.
+- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. Nothing else is supported, such as looking at a part of a text.
+- Texts are put together with `first + " " + last`, `` `item-${n}` `` or `out += line`, from texts and whole numbers. How long the result is follows from its parts, two results are equal if their parts are, and `` `k${a}` === `k${b}` `` is known to mean `a === b`. Whether two different ways to put a text together give the same one is not always found out. A boolean has to be written as a text first, `on ? "yes" : "no"`.
 - A text can only go where all its possible values are allowed. Checking `if (tier !== "none")` first does not change that.
 - Every `case` with statements has to end with `break`, `return`, `throw` or `continue`, and `break` cannot be anywhere else in it. Going on with the next one is not supported. `default` comes last, and variables need braces: `case 1: { const x = ...; break; }`.
 - One file can mention 128 different texts.

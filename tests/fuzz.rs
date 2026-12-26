@@ -1023,11 +1023,11 @@ fn measured(r: &mut Rng, name: &str) -> String {
     format!("{}export function {name}(s: string, t: string, a: int, xs: string[], k: \"b\" | \"cde\"): int {{\n  requires(a > -9 && a < 9 && xs.length < 5 && s.length < 9 && t.length < 9 && xs.every(x => x.length < 9));\n  ensures(r => {claim});\n  if ({}) return {};\n  return {};\n}}\n", if name == "f" || name == "f0" { "const K = \"é😀\";\n" } else { "" }, test(r, 1), number(r, 1), number(r, 2))
 }
 
-#[test]
-fn lengths_of_texts_agree_with_node() {
-    let mut r = Rng(83);
+/// For functions with the parameters of [`measured`].
+fn texts_agree_with_node(file: &str, seed: u64, make: fn(&mut Rng, &str) -> String) {
+    let mut r = Rng(seed);
     let mut src = head("./proofonce.ts");
-    (0..300).for_each(|n| src += &measured(&mut r, &format!("f{n}")));
+    (0..300).for_each(|n| src += &make(&mut r, &format!("f{n}")));
     let mut p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
     p.funcs.iter_mut().for_each(|f| f.ensures.clear());
     let (mut calls, mut want) = (String::new(), vec![]);
@@ -1036,19 +1036,66 @@ fn lengths_of_texts_agree_with_node() {
         for args in interp::samples(&p, i, 40) {
             let Ok(v) = interp::run(&p, i, &args, 10) else { continue };
             let of = |name: &str| args[f.params.iter().position(|&v| f.vars[v].name == name).unwrap_or_else(|| panic!("{name}"))];
-            let text = |v: i128| format!("{:?}", p.texts.get(v as usize).map_or_else(|| p.other_text(v).expect("short"), |t| t.to_string()));
+            let text = |v: i128| format!("{:?}", interp::content(&p, v).expect("short"));
             let xs = items(of("xs.length"), |n| text(interp::item(of("xs[]"), n)));
             writeln!(calls, "[{}, {}, {}, {}, {xs}, {}],", f.name, text(of("s")), text(of("t")), of("a"), text(of("k"))).unwrap();
-            want.push(v[0].to_string());
+            want.push(match f.results[0].1 {
+                Ty::Text(_) => text(v[0]),
+                _ => v[0].to_string(),
+            });
         }
     }
-    let got = node("measured", &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => String(f(...x) + 0)).join(\"\\n\"));"));
+    let got = node(file, &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => {{ const v = f(...x); return typeof v === \"string\" ? JSON.stringify(v) : String(v + 0); }}).join(\"\\n\"));"));
     let lines: Vec<_> = calls.lines().collect();
     assert_eq!(got.len(), want.len());
     for (k, (want, got)) in want.iter().zip(&got).enumerate() {
         assert_eq!(want, got, "{}\n{src}", lines[k]);
     }
     assert!(want.len() > 3_000, "{}", want.len());
+}
+
+#[test]
+fn lengths_of_texts_agree_with_node() {
+    texts_agree_with_node("measured", 83, measured);
+}
+
+#[test]
+fn joined_texts_agree_with_node() {
+    texts_agree_with_node("joined", 89, put_together);
+}
+
+#[test]
+fn proofs_about_joined_texts_survive_execution() {
+    soundness(1933, 60, put_together);
+}
+
+/// Texts put together, often to one that is written in the program too.
+fn put_together(r: &mut Rng, name: &str) -> String {
+    fn text(r: &mut Rng, depth: usize) -> String {
+        if depth == 0 || r.below(4) == 0 {
+            return r.pick(&["s", "t", "k", "\"a\"", "\"b\"", "\"\"", "`${a}`", "(xs.at(0) ?? \"b\")", "K", "\"5\""]).to_string();
+        }
+        let d = depth - 1;
+        match r.below(7) {
+            0 => format!("({} + {})", text(r, d), text(r, d)),
+            1 => format!("`{}${{{}}}{}`", r.pick(&["", "a", "-"]), text(r, d), r.pick(&["", "b", "5"])),
+            2 => format!("`${{{}}}${{{}}}`", r.pick(&["a", "a + 1", "s.length", "-a"]), text(r, d)),
+            3 => format!("({} ? {} : {})", test(r, d), text(r, d), text(r, d)),
+            4 => format!("({} + {})", text(r, d), r.pick(&["a", "5", "xs.length"])),
+            5 => format!("({} + (a + 1))", text(r, d)),
+            _ => format!("(xs.map(x => x + {}).length + {})", r.pick(&["\"b\"", "a", "x"]), text(r, d)).replace("xs.map(x => x + \"b\").length", "xs.length").replace("xs.map(x => x + a).length", "a").replace("xs.map(x => x + x).length", "s.length"),
+        }
+    }
+    fn test(r: &mut Rng, depth: usize) -> String {
+        match r.below(4) {
+            0 => format!("{}.length {} {}", text(r, depth), r.pick(&["<", ">=", "==="]), r.pick(&["a", "2", "s.length"])),
+            1 => format!("xs.{}(x => x + {} === {})", r.pick(&["every", "some"]), r.pick(&["\"b\"", "s", "a"]), r.pick(&["\"ab\"", "t", "x", "\"b\""])),
+            _ => format!("{} {} {}", text(r, depth), r.pick(&["===", "!=="]), text(r, depth)),
+        }
+    }
+    let claim = r.pick(&["r !== \"ab\"", "r === s", "r.length >= s.length", "r !== \"\"", "r === s + t", "r === \"5\" || r.length < 40", "r !== \"-5\"", "r.length > 0", "r.length < 60", "r !== `${a}`", "r === t + \"b\" || r !== \"b\""]);
+    let loops = r.pick(&["", "", "  for (const x of xs) { out += x; }\n", "  for (const x of xs) { if (x === \"a\") out = out + \"b\"; }\n"]);
+    format!("{}export function {name}(s: string, t: string, a: int, xs: string[], k: \"b\" | \"cde\"): string {{\n  requires(a > -9 && a < 9 && xs.length < 5 && s.length < 9 && t.length < 9 && xs.every(x => x.length < 9));\n  ensures(r => {claim});\n  if ({}) return {};\n  let out: string = {};\n{loops}  return out;\n}}\n", if name == "f" || name == "f0" { "const K = \"é😀\";\n" } else { "" }, test(r, 1), text(r, 1), text(r, 2))
 }
 
 #[test]

@@ -194,6 +194,10 @@ pub enum Kind {
     Abs(Box<Expr>),
     /// `text.length`. The empty text is always in [`Program::texts`] then.
     Length(Box<Expr>),
+    /// Two texts, one after the other. The empty text is in [`Program::texts`] too.
+    Concat(Box<Expr>, Box<Expr>),
+    /// A whole number as a text.
+    Digits(Box<Expr>),
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
     IsInt(Vec<Expr>),
@@ -521,8 +525,9 @@ impl Expr {
                 Some(step) => vec![&s.upto, &step.start, &step.value],
                 None => vec![&s.upto, &s.term],
             },
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
             Kind::Arith(_, a, b)
+            | Kind::Concat(a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
@@ -549,8 +554,9 @@ impl Expr {
                 }
                 all
             }
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
             Kind::Arith(_, a, b)
+            | Kind::Concat(a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
@@ -658,9 +664,17 @@ pub(crate) fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     }
 }
 
+/// Numbers of texts from here on, divided by [`MAX_TEXT`], are for those that the
+/// interpreter makes.
+pub const MADE_TEXTS: u128 = 1 << 90;
+
 /// As JavaScript counts it.
 pub fn length_of(text: &str) -> i64 {
     text.encode_utf16().count() as i64
+}
+
+fn letters(text: &str) -> Option<u128> {
+    text.bytes().try_fold(0u128, |n, b| n.checked_mul(26)?.checked_add(b.is_ascii_lowercase().then(|| b - b'a')?.into()))
 }
 
 impl Program {
@@ -678,16 +692,10 @@ impl Program {
     pub fn other_text(&self, text: i128) -> Option<String> {
         let length = self.text_length(text);
         let mut which = u128::try_from((text - MAX_TEXTS as i128).div_euclid(MAX_TEXT as i128)).ok()?;
-        if length > 60 {
+        if length > 60 || which >= MADE_TEXTS {
             return None;
         }
-        // Texts of small letters are numbers with 26 digits.
-        let mut known: Vec<u128> = self
-            .texts
-            .iter()
-            .filter(|t| t.len() == length as usize && t.bytes().all(|b| b.is_ascii_lowercase()))
-            .filter_map(|t| t.bytes().try_fold(0u128, |n, b| n.checked_mul(26)?.checked_add((b - b'a').into())))
-            .collect();
+        let mut known = self.known_letters(length as usize);
         known.sort_unstable();
         for k in known {
             which += (k <= which) as u128;
@@ -700,10 +708,23 @@ impl Program {
         (which == 0).then(|| String::from_utf8(out).expect("only letters"))
     }
 
-    /// Whether the length of a text is asked for anywhere.
+    /// Texts of small letters as numbers with 26 digits.
+    fn known_letters(&self, length: usize) -> Vec<u128> {
+        self.texts.iter().filter(|t| t.len() == length).filter_map(|t| letters(t)).collect()
+    }
+
+    /// The number for a text that [`Self::other_text`] gives this text for.
+    pub fn number_of_other(&self, text: &str) -> Option<i128> {
+        let n = letters(text).filter(|_| (1..=60).contains(&text.len()))?;
+        let known = self.known_letters(text.len());
+        let which = n - known.iter().filter(|k| **k < n).count() as u128;
+        (!known.contains(&n) && which < MADE_TEXTS).then(|| MAX_TEXTS as i128 + text.len() as i128 - 1 + which as i128 * MAX_TEXT as i128)
+    }
+
+    /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
         let mut found = false;
-        let mut look = |e: &Expr| e.walk(&mut |e| found |= matches!(e.kind, Kind::Length(_)));
+        let mut look = |e: &Expr| e.walk(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_)));
         for f in &self.funcs {
             f.requires.iter().for_each(&mut look);
             f.ensures.iter().for_each(|e| look(&e.pred));
@@ -846,6 +867,7 @@ mod tests {
                     continue;
                 };
                 assert_eq!(length_of(&s), length as i64);
+                assert_eq!(p.number_of_other(&s), Some(v));
                 assert!(p.texts.iter().all(|t| **t != *s) && seen.insert(s));
             }
         }

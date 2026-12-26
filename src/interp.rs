@@ -3,6 +3,7 @@
 
 use crate::ast::*;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Integers are `i128`; booleans are 0 and 1; texts are places in
@@ -31,6 +32,42 @@ pub fn item(column: Value, place: usize) -> Value {
     COLUMNS.with_borrow(|all| {
         let c = usize::try_from(column).ok().and_then(|i| all.get(i));
         c.and_then(|c| c.get(place).or(c.last()).copied()).unwrap_or(0)
+    })
+}
+
+thread_local! {
+    /// Texts that were put together in this thread, and their places.
+    static MADE: RefCell<(Vec<Rc<str>>, HashMap<Rc<str>, usize>)> = RefCell::default();
+}
+
+/// Longer texts are not put together here.
+const LONGEST: usize = 10_000;
+
+/// What a text says, if that is known.
+pub fn content(prog: &Program, text: Value) -> Option<Rc<str>> {
+    if let Some(known) = usize::try_from(text).ok().and_then(|i| prog.texts.get(i)) {
+        return Some(known.clone());
+    }
+    let which = (text - MAX_TEXTS as Value).div_euclid(MAX_TEXT as Value) - MADE_TEXTS as Value;
+    match usize::try_from(which) {
+        Ok(i) => MADE.with_borrow(|made| made.0.get(i).cloned()),
+        Err(_) => prog.other_text(text).map(Rc::from),
+    }
+}
+
+/// The number that stands for this text. There is only one.
+fn number_of(prog: &Program, text: &str) -> Value {
+    if let Some(i) = prog.texts.iter().position(|t| **t == *text) {
+        return i as Value;
+    }
+    prog.number_of_other(text).unwrap_or_else(|| {
+        let i = MADE.with_borrow_mut(|(all, places)| {
+            *places.entry(text.into()).or_insert_with_key(|text| {
+                all.push(text.clone());
+                all.len() - 1
+            })
+        });
+        MAX_TEXTS as Value + length_of(text) as Value - 1 + (MADE_TEXTS as Value + i as Value) * MAX_TEXT as Value
     })
 }
 
@@ -415,6 +452,18 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             let it = vals.into_iter();
             if matches!(e.kind, Kind::Min(_)) { it.min() } else { it.max() }
                 .expect("front end rejects empty Math.min/max")
+        }
+        Kind::Digits(a) => match ev(a)? {
+            // Others would be written with an exponent.
+            n if n.abs() > MAX_SAFE as Value => return Err(Stop::TooBig),
+            n => number_of(m.prog, &n.to_string()),
+        },
+        Kind::Concat(a, b) => {
+            let (a, b) = (content(m.prog, ev(a)?), content(m.prog, ev(b)?));
+            match (a, b) {
+                (Some(a), Some(b)) if a.len() + b.len() <= LONGEST => number_of(m.prog, &format!("{a}{b}")),
+                _ => return Err(Stop::TooBig),
+            }
         }
         Kind::Length(a) => m.prog.text_length(ev(a)?) as Value,
         Kind::Abs(a) => ev(a)?.checked_abs().ok_or(Stop::TooBig)?,

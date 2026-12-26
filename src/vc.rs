@@ -359,6 +359,10 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         columns: HashMap::new(),
         measures: prog.measures(),
     };
+    if g.measures {
+        g.text += "(declare-fun concat (Int Int) Int)\n(declare-fun after (Int Int) Int)\n(declare-fun before (Int Int) Int)\n";
+        g.text += "(declare-fun digits (Int) Int)\n(declare-fun number (Int) Int)\n";
+    }
     let mut env = vec!["unbound".to_string(); func.vars.len()];
     let mut params = vec![];
     for &p in &func.params {
@@ -985,6 +989,36 @@ impl Gen<'_> {
         name
     }
 
+    fn length(&mut self, text: &str, ty: Ty) -> String {
+        let known: Vec<_> = match ty {
+            ANY_TEXT => (0..self.prog.texts.len()).collect(),
+            ty => ty.members(),
+        };
+        let other = format!("(+ 1 (mod (- {text} {MAX_TEXTS}) {MAX_TEXT}))");
+        let length = known.iter().rev().fold(other, |rest, &i| format!("(ite (= {text} {i}) {} {rest})", length_of(&self.prog.texts[i])));
+        self.define(Ty::Int, length)
+    }
+
+    /// Whether two texts together are one of the program, where one of the two is
+    /// written there.
+    fn told_by_ends(&mut self, r: &str, (a, x): (&Expr, &str), (b, y): (&Expr, &str)) {
+        let prog = self.prog;
+        let written = |e: &Expr| if let Kind::Text(i, _) = e.kind { Some(prog.texts[i].clone()) } else { None };
+        let (rest, of): (Vec<_>, _) = match (written(a), written(b)) {
+            (Some(a), _) => (prog.texts.iter().map(|t| t.strip_prefix(&*a)).collect(), y),
+            (_, Some(b)) => (prog.texts.iter().map(|t| t.strip_suffix(&*b)).collect(), x),
+            _ => return,
+        };
+        for (i, rest) in rest.into_iter().enumerate() {
+            match rest.map(|rest| prog.texts.iter().position(|t| **t == *rest)) {
+                None => writeln!(self.text, "(assert (not (= {r} {i})))").unwrap(),
+                Some(Some(n)) => writeln!(self.text, "(assert (= (= {r} {i}) (= {of} {n})))").unwrap(),
+                // That text is not in the program.
+                Some(None) => {}
+            }
+        }
+    }
+
     fn define(&mut self, ty: Ty, term: String) -> String {
         if !term.starts_with('(') {
             return term;
@@ -1209,16 +1243,54 @@ impl Gen<'_> {
                     .reduce(|x, y| self.define(Ty::Int, format!("(ite ({op} {x} {y}) {x} {y})")))
                     .expect("front end rejects empty Math.min/max")
             }
+            Kind::Digits(a) => {
+                self.abstracted = true;
+                let n = self.eval(a, env, pc, mode);
+                let new = !self.lists.terms.contains_key(&format!("(digits {n})"));
+                let r = self.define(ANY_TEXT, format!("(digits {n})"));
+                if new {
+                    self.typed(&r, ANY_TEXT);
+                    let length = self.length(&r, ANY_TEXT);
+                    // Further away from zero there are exponents.
+                    writeln!(self.text, "(assert (=> {} (and (= (number {r}) {n}) (<= 1 {length} 17))))", safe(&n)).unwrap();
+                    for i in 0..self.prog.texts.len() {
+                        let is = match self.prog.texts[i].parse::<i64>().ok().filter(|k| *self.prog.texts[i] == *k.to_string()) {
+                            Some(k) => format!("(= {n} {})", if k < 0 { format!("(- {})", k.unsigned_abs()) } else { k.to_string() }),
+                            None => "false".into(),
+                        };
+                        writeln!(self.text, "(assert (=> {} (= (= {r} {i}) {is})))", safe(&n)).unwrap();
+                    }
+                }
+                r
+            }
+            Kind::Concat(a, b) => {
+                self.abstracted = true;
+                let (x, y) = (self.eval(a, env, pc, mode), self.eval(b, env, pc, mode));
+                let term = format!("(concat {x} {y})");
+                let new = !self.lists.terms.contains_key(&term);
+                let r = self.define(ANY_TEXT, term);
+                let lengths = [(&r, ANY_TEXT), (&x, a.ty), (&y, b.ty)].map(|(t, ty)| self.length(t, ty));
+                let [whole, first, second] = lengths;
+                let all = format!("(+ {first} {second})");
+                if new {
+                    self.typed(&r, ANY_TEXT);
+                    let empty = self.prog.texts.iter().position(|t| t.is_empty()).expect("the front end asks for it");
+                    writeln!(self.text, "(assert (=> (<= {all} {MAX_TEXT}) (= {whole} {all})))").unwrap();
+                    writeln!(self.text, "(assert (and (=> (= {x} {empty}) (= {r} {y})) (=> (= {y} {empty}) (= {r} {x}))))").unwrap();
+                    // Either part and the whole say what the other part is.
+                    writeln!(self.text, "(assert (and (= (after {x} {r}) {y}) (= (before {y} {r}) {x})))").unwrap();
+                    self.told_by_ends(&r, (a, &x), (b, &y));
+                }
+                // Longer texts than there can be make the code stop.
+                if mode == Mode::Code {
+                    self.assume(pc, &format!("(<= {all} {MAX_TEXT})"));
+                }
+                r
+            }
             Kind::Length(a) => {
                 let ty = a.ty;
                 let a = self.eval(a, env, pc, mode);
-                let known: Vec<_> = match ty {
-                    ANY_TEXT => (0..self.prog.texts.len()).collect(),
-                    ty => ty.members(),
-                };
-                let other = format!("(+ 1 (mod (- {a} {MAX_TEXTS}) {MAX_TEXT}))");
-                let length = known.iter().rev().fold(other, |rest, &i| format!("(ite (= {a} {i}) {} {rest})", length_of(&self.prog.texts[i])));
-                self.define(Ty::Int, length)
+                self.length(&a, ty)
             }
             Kind::Abs(a) => {
                 let a = self.eval(a, env, pc, mode);
@@ -1658,6 +1730,8 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Max(_) => "max".into(),
         Kind::Abs(_) => "abs".into(),
         Kind::Length(_) => "length".into(),
+        Kind::Concat(..) => "concat".into(),
+        Kind::Digits(_) => "digits".into(),
         Kind::IsInt(_) => "isint".into(),
         Kind::Call(i, _, n) => format!("call {i} {n}"),
         Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) => unreachable!("refused for items"),

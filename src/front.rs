@@ -1348,6 +1348,24 @@ fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constan
     out.given = scan.tables.given;
     out.globals = scan.tables.converts || scan.bound.iter().any(|b| global(&b.0)) || scan.assigned.iter().any(|b| global(&b.0));
     for s in &program.body {
+        let (e, exported) = match s {
+            js::Statement::TSEnumDeclaration(e) => (Some(e), false),
+            js::Statement::ExportNamedDeclaration(d) => match &d.declaration {
+                Some(js::Declaration::TSEnumDeclaration(e)) => (Some(e), true),
+                _ => (None, false),
+            },
+            _ => (None, false),
+        };
+        if let Some(e) = e {
+            let name = e.id.name.to_string();
+            let twice = out.plain.insert(name.clone(), None).is_some();
+            out.tables.remove(&name);
+            if !twice && !e.declare {
+                let t = scan.check(&name, Rc::new(Table::of_enum(types::enum_table(e))), exported);
+                out.tables.insert(name, t);
+            }
+            continue;
+        }
         let (v, exported) = match s {
             js::Statement::VariableDeclaration(v) => (v, false),
             js::Statement::ExportNamedDeclaration(d) => match &d.declaration {
@@ -1522,7 +1540,7 @@ fn values(ty: &Type, path: &str, out: &mut Vec<(String, Ty)>) {
             out[first..].iter_mut().for_each(|v| v.1 = column(v.1));
         }
         Type::Only(_, ty) => values(ty, path, out),
-        Type::Flag(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
         // Refused as results, see [`incomplete`].
         Type::Unsupported(_) => {}
     }
@@ -1544,7 +1562,7 @@ fn made(ty: &Type, next: &mut usize, out: &mut Vec<List>) {
             out.push(List { length, columns: (length + 1..*next).collect() });
         }
         Type::Only(_, ty) => made(ty, next, out),
-        Type::Flag(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(_) => {}
     }
 }
@@ -1579,7 +1597,7 @@ fn absent_values(ty: &Type, next: &mut usize, out: &mut Vec<Maybe>, types: &Type
             absent_values(item, next, out, types);
         }
         Type::Only(_, ty) => absent_values(ty, next, out, types),
-        Type::Flag(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(_) => {}
     }
 }
@@ -1612,9 +1630,14 @@ fn incomplete(ty: &Type) -> Option<String> {
         }
         Type::List(item) => incomplete(item),
         Type::Maybe(_, ty) | Type::Only(_, ty) => incomplete(ty),
-        Type::Flag(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(why) => Some(why.clone()),
     }
+}
+
+/// Whether a value for a type that only has these numbers is one of them.
+fn one_of_them(kind: &Kind, numbers: &[(Vec<String>, Vec<i64>)]) -> bool {
+    numbers.iter().all(|(_, all)| matches!(kind, Kind::Int(n) if all.contains(n)))
 }
 
 fn signature(r: &Raw, types: &Types, constants: &Constants) -> Res<Sig> {
@@ -1655,7 +1678,7 @@ fn signature(r: &Raw, types: &Types, constants: &Constants) -> Res<Sig> {
         let default = match &p.initializer {
             None => None,
             Some(e) => match (constant(e, &constants, types), &ty) {
-                (Some(kind), Type::Plain(ty)) if literal(&kind).fits(*ty) => Some(kind),
+                (Some(kind), Type::Plain(ty)) if literal(&kind).fits(*ty) && one_of_them(&kind, &types.numbers(&t.type_annotation)) => Some(kind),
                 _ => return err(e.span(), "a default value must be a constant of the type of the parameter"),
             },
         };
@@ -1681,7 +1704,7 @@ fn ty(t: &js::TSType, types: &Types) -> Res<Ty> {
         Type::Plain(ty) => Ok(ty),
         Type::Object(_) => err(t.span(), "an object cannot be used here"),
         Type::List(_) => err(t.span(), LIST),
-        Type::Only(..) | Type::Flag(_) => unreachable!("never on its own"),
+        Type::Only(..) | Type::Flag(_) | Type::Digits(_) => unreachable!("never on its own"),
         Type::Maybe(a, _) => err(t.span(), format!("a type with `{}` is not supported here yet", a.text())),
         Type::Unsupported(why) if why == types::SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`, `string`, and texts such as `\"a\" | \"b\"`"),
         Type::Unsupported(why) => err(t.span(), why),
@@ -2613,6 +2636,20 @@ impl Lower<'_> {
         // further down must not be taken for a constant of the file.
         self.open(&r.body.statements)?;
         let (mut requires, mut throws, mut ensures) = (vec![], vec![], vec![]);
+        // `level: 1 | 2 | 3` is an `int` that callers prove to be one of them.
+        for p in &r.params.items {
+            let (js::BindingPattern::BindingIdentifier(id), Some(t)) = (&p.pattern, &p.type_annotation) else { continue };
+            if !p.optional && let Some(Some(bound)) = self.scopes[0].get(id.name.as_str()).cloned() {
+                requires.extend(self.numbered(&bound, &t.type_annotation, p.span)?);
+            }
+        }
+        if let Some(t) = r.ret.filter(|t| !self.types.numbers(&t.type_annotation).is_empty()) {
+            let mut result = vec![];
+            let bound = self.parameter("result", &sig.ret, &mut result);
+            for pred in self.numbered(&bound, &t.type_annotation, t.type_annotation.span())? {
+                ensures.push(Ensures { draft: false, result: result.clone(), pred });
+            }
+        }
         let mut contract_end = r.body.span.start + 1;
         let mut statements = r.body.statements.iter().peekable();
         while let Some(call) = statements.peek().and_then(|s| annotation(s, &["requires", "throws", "ensures", "draft"])) {
@@ -2687,6 +2724,23 @@ impl Lower<'_> {
             contract_end,
             body_end: r.body.span.end - 1,
         })
+    }
+
+    /// That a value is one of the numbers that its type names, for each place where
+    /// the type does.
+    fn numbered(&self, value: &Bound, t: &js::TSType, span: Span) -> Res<Vec<Expr>> {
+        let mut out = vec![];
+        for (path, numbers) in self.types.numbers(t) {
+            let value = path.iter().try_fold(value.clone(), |b, name| self.field(&b, name, span))?;
+            let value = self.leaf(Row::Bound(value), span)?;
+            let boolean = |kind| Expr { kind, ty: Ty::Bool, span };
+            let is = |n: &i64| {
+                let n = Expr { kind: Kind::Int(*n), ty: Ty::Int, span };
+                boolean(Kind::Cmp(Cmp::Eq, Box::new(value.clone()), Box::new(n)))
+            };
+            out.extend(numbers.iter().map(is).reduce(|a, b| boolean(Kind::Or(Box::new(a), Box::new(b)))));
+        }
+        Ok(out)
     }
 
     /// Contracts are about what the function got, so the body works on copies of the
@@ -2823,7 +2877,7 @@ impl Lower<'_> {
                 self.object(fields, all)
             }
             Type::Only(_, ty) => self.parameter(name, ty, params),
-            Type::Flag(_) => unreachable!("never in a type that is resolved"),
+            Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
             Type::List(item) => {
                 let length = self.variable(format!("{name}.length"), Ty::Int, false);
                 params.push(length);
@@ -2878,7 +2932,7 @@ impl Lower<'_> {
                 self.object(fields, all)
             }
             Type::Only(_, ty) => self.columns(name, ty, params),
-            Type::Flag(_) => unreachable!("never in a type that is resolved"),
+            Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
             Type::Maybe(a, ty) => {
                 let there = self.variable(format!("({name} !== {})", a.text()), column(Ty::Bool), false);
                 params.push(there);
@@ -4199,7 +4253,7 @@ impl Lower<'_> {
                 absent(ty, span, out);
                 Ok(())
             }
-            (Type::Only(..) | Type::Flag(_), _) => unreachable!("seen with the object"),
+            (Type::Only(..) | Type::Flag(_) | Type::Digits(_), _) => unreachable!("seen with the object"),
             // The type does not say what is in there, or says something else.
             (Type::Maybe(_, ty), Tree::Unsupported(why)) => {
                 self.given.push((out.len(), span, format!("`{path}`: {why}")));
@@ -4414,7 +4468,7 @@ impl Lower<'_> {
                 Type::Plain(ty) => one(*ty),
                 Type::Object(all) => only(all, all.iter().map(|(n, t)| (n.clone(), build(t, next, part))).collect()),
                 Type::Only(_, ty) => build(ty, next, part),
-                Type::Flag(_) => unreachable!("never in a type that is resolved"),
+                Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
                 Type::Maybe(a, ty) => {
                     let there = Box::new(one(Ty::Bool));
                     Bound::Maybe(*a, there, Box::new(build(ty, next, part)))
@@ -7496,7 +7550,7 @@ fn anything(ty: &Type, end: Span, out: &mut Vec<Expr>) {
         Type::Object(all) => return all.iter().for_each(|f| anything(&f.1, end, out)),
         Type::Maybe(_, ty) => return absent(ty, end, out),
         Type::Only(_, ty) => return anything(ty, end, out),
-        Type::Flag(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
         Type::List(_) => unreachable!("refused with the type"),
         Type::Unsupported(_) => return,
     };

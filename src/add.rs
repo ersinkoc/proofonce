@@ -563,7 +563,8 @@ fn contract_for(work: &str, prog: &Program, index: usize, smt: &mut Smt) -> Resu
     let deadline = Instant::now() + BUDGET;
     let requires = requires(prog, index, deadline, smt)?;
     let mut trial = prog.clone();
-    trial.funcs[index].requires = requires.clone();
+    // What the types of the parameters say stays true.
+    trial.funcs[index].requires.extend(requires.iter().cloned());
 
     let f = &prog.funcs[index];
     let mut lines: Vec<String> =
@@ -614,7 +615,7 @@ fn requires(
 ) -> Result<Vec<Expr>, Failure> {
     let with = |requires: &[Expr]| {
         let mut p = prog.clone();
-        p.funcs[index].requires = requires.to_vec();
+        p.funcs[index].requires.extend(requires.iter().cloned());
         p
     };
     let samples = interp::samples(prog, index, 300);

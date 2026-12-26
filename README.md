@@ -257,7 +257,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Values**
 
-- `int` and `boolean`
+- `int` and `boolean`, [numbers such as `7 | 19`, and `enum`](#numbers-as-types-and-enum)
 - [Texts](#texts-and-switch) such as `"gold" | "silver"`, and `string`: compared, measured and put together
 - [Objects](#objects) as parameters, results and locals, [tuples](#tuples), [unions with a `kind`](#unions-with-a-kind), and [`Record`, `Partial` and the like](#record-partial-pick)
 - [Lists](#lists): `items[i]`, `length`, `find`, `includes`, `every`, `some`, `forEach`, `at`, sums with `reduce`, and new ones with `map`, `filter`, `push`, `slice`, `[...a, b]`, `toSorted` and `toReversed`
@@ -300,7 +300,36 @@ export function fullDays(seconds: int): int {
 - The value is part of the proof: when it changes, the functions that use it are proved again.
 - `add` writes the value into the contracts it makes, not the name.
 - Constants of other files work too: `import { DAY } from "./time"`.
-- Not yet: `enum`.
+
+### Numbers as types, and `enum`
+
+```ts
+enum Unit { Piece, Box, Pallet = 10 }
+
+export function tax(net: int, rate: 7 | 19): int {
+  requires(net >= 0 && net <= 1_000_000);
+  ensures(r => r <= net);
+
+  return Math.floor((net * rate) / 100);
+}
+
+export function pieces(unit: Unit): int {
+  ensures(r => r >= 1);
+
+  switch (unit) {
+    case Unit.Pallet: return 480;
+    case Unit.Box: return 12;
+    default: return 1;
+  }
+}
+```
+
+- `rate: 7 | 19` is an `int` with a contract: the body can rely on it, and every verified call has to prove it. As a return type, it is proved like an `ensures`. This holds for parameters, results and the fields of objects in them. In lists, unions, values that may be missing and parameters that are taken apart, it is only an `int`.
+- An `enum` with numbers is an `int` as well, and nothing more is known about it, because TypeScript lets every `number` be one. Write `default` in a `switch`, or `requires` if other numbers must not come in.
+- An `enum` with texts, such as `enum Mode { On = "on", Off = "off" }`, is like `"on" | "off"`.
+- The values have to be written there, as whole numbers or texts, or left out. `Unit.Box`, `Unit[10]`, the type `Unit.Box`, `const enum` and an `enum` from another file work too.
+- Not yet: `Unit[unit]`, values such as `1 << 2`, an `enum` with numbers and texts, and `declare enum`.
+- Node does not run files with an `enum` by itself; they have to be compiled first, for example with `tsc`.
 
 ### Constant objects and lists
 

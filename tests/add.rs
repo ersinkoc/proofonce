@@ -357,3 +357,13 @@ fn missing_values_are_guarded() {
     let a = run_with("export function f({ a, size = 20 }: { a: number; size?: number }): number { return a * size; }", true);
     assert!(a.done.is_empty() && a.skipped[0].1.contains("default values"), "{:?}", a.skipped);
 }
+
+#[test]
+fn what_types_say_is_not_written_again() {
+    let head = "import { type int } from \"proofonce\";\nenum Color { Red, Green }\n";
+    let level = run(&format!("{head}function f(level: 1 | 2 | 3, n: int): int {{ return Math.floor(n / level); }}"));
+    assert!(!level.source.contains("requires("), "{}", level.source);
+    // TypeScript lets every number be a `Color`.
+    let color = run(&format!("{head}function f(c: Color, n: int): int {{ return Math.floor(n / c); }}"));
+    assert!(color.source.contains("requires(c !== 0);"), "{}", color.source);
+}

@@ -37,6 +37,11 @@ pub(crate) struct Table {
 }
 
 impl Table {
+    /// TypeScript refuses to change an `enum`, in all files.
+    pub fn of_enum(node: Node) -> Table {
+        Table { node, frozen: false, readonly: true }
+    }
+
     /// An item of a list, for code that only reads it.
     pub fn of(node: Node) -> Table {
         Table { node, frozen: true, readonly: true }

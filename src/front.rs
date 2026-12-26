@@ -1937,7 +1937,7 @@ fn always(e: &Expr, part: &str) -> bool {
     }
     let one = |e: &Expr| always(e, part);
     match &e.kind {
-        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) => one(a),
+        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) => one(a),
         Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
@@ -4427,6 +4427,21 @@ impl Lower<'_> {
         }
     }
 
+    /// How long a text is.
+    fn length(&self, text: Expr, span: Span) -> Res<Expr> {
+        // Others are never empty.
+        if self.types.text("").is_none() {
+            return err(span, types::TOO_MANY_TEXTS);
+        }
+        // Zero-width span: there is no number here to edit.
+        let end = Span::new(span.end, span.end);
+        let kind = match &text.kind {
+            Kind::Text(_, s) if !s.is_empty() => Kind::Int(length_of(s)),
+            _ => Kind::Length(Box::new(text)),
+        };
+        Ok(Expr { kind, ty: Ty::Int, span: end })
+    }
+
     fn field(&self, of: &Bound, name: &str, span: Span) -> Res<Bound> {
         match of {
             Bound::Object(fields) => match fields.iter().find(|f| f.0 == name) {
@@ -4444,7 +4459,6 @@ impl Lower<'_> {
                 }
                 None => err(span, format!("the type of this object has no field `{name}`")),
             },
-            Bound::Var(_) => err(span, "only objects have fields"),
             Bound::Table(_) => err(span, TABLE),
             Bound::Local(_) => err(span, FUNCTION),
             Bound::List(length, _) if name == "length" => Ok(Bound::Var(*length)),
@@ -4452,8 +4466,20 @@ impl Lower<'_> {
             Bound::Maybe(..) if matches!(self.present(of.clone(), span), Bound::Object(_)) => {
                 self.field(&self.present(of.clone(), span), name, span)
             }
-            Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Is(..) | Bound::Maybe(..) => {
-                err(span, "only objects have fields")
+            Bound::Var(_) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Is(..) | Bound::Maybe(..) => {
+                let e = match self.copy(of, span) {
+                    Tree::One(e) => e,
+                    Tree::Maybe(_, there, value) => match *value {
+                        Tree::One(e) => needs(there, e, span),
+                        _ => return err(span, "only objects have fields"),
+                    },
+                    _ => return err(span, "only objects have fields"),
+                };
+                match e.ty {
+                    Ty::Text(_) if name == "length" => Ok(Bound::Value(Rc::new(self.length(e, span)?))),
+                    Ty::Text(_) => err(span, "of a text, only `length` is supported here"),
+                    _ => err(span, "only objects have fields"),
+                }
             }
             Bound::Unsupported(why) => err(span, why.clone()),
         }
@@ -6344,6 +6370,12 @@ impl Lower<'_> {
                         format!("`{}` is not a parameter or local of this function, or a constant of this file", id.name),
                     ),
                 },
+                (None, js::Expression::StaticMemberExpression(m))
+                    if m.property.name == "length" && !m.optional && self.expr(&m.object).is_ok_and(|e| matches!(e.ty, Ty::Text(_))) =>
+                {
+                    let text = self.expr(&m.object)?;
+                    self.length(text, span)
+                }
                 _ => {
                     // `f(x).a`, where the reason is about `f`.
                     if let Some(c) = first_call(e)

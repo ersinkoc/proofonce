@@ -416,6 +416,7 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             if matches!(e.kind, Kind::Min(_)) { it.min() } else { it.max() }
                 .expect("front end rejects empty Math.min/max")
         }
+        Kind::Length(a) => m.prog.text_length(ev(a)?) as Value,
         Kind::Abs(a) => ev(a)?.checked_abs().ok_or(Stop::TooBig)?,
         Kind::IsInt(v) => {
             let vals = v.iter().map(ev).collect::<Res<Vec<_>>>()?;
@@ -454,7 +455,7 @@ fn values(prog: &Program, ty: Ty, pool: &[Value]) -> Vec<Value> {
     match ty {
         Ty::Bool => vec![0, 1],
         Ty::Int => pool.to_vec(),
-        ANY_TEXT => (0..prog.texts.len()).chain([MAX_TEXTS, MAX_TEXTS + 1]).map(|i| i as Value).collect(),
+        ANY_TEXT => (0..prog.texts.len()).chain([MAX_TEXTS, MAX_TEXTS + 1, MAX_TEXTS + 11]).map(|i| i as Value).collect(),
         Ty::Text(_) => ty.members().into_iter().map(|i| i as Value).collect(),
         Ty::Column(_) => unreachable!("lists have no lists in them"),
     }

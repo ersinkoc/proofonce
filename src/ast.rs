@@ -40,6 +40,8 @@ impl Item {
 pub const ANY_TEXT: Ty = Ty::Text(u128::MAX);
 /// How many different texts a program can mention.
 pub const MAX_TEXTS: usize = 128;
+/// No engine has longer texts. See [`Program::text_length`].
+pub const MAX_TEXT: i64 = 1 << 31;
 
 impl Ty {
     /// Whether every value of this type can be used as an `other`.
@@ -190,6 +192,8 @@ pub enum Kind {
     First(VarId, Box<Expr>, VarId, Box<Expr>),
     Sum(Box<Sum>),
     Abs(Box<Expr>),
+    /// `text.length`. The empty text is always in [`Program::texts`] then.
+    Length(Box<Expr>),
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
     IsInt(Vec<Expr>),
@@ -517,7 +521,7 @@ impl Expr {
                 Some(step) => vec![&s.upto, &step.start, &step.value],
                 None => vec![&s.upto, &s.term],
             },
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
@@ -545,7 +549,7 @@ impl Expr {
                 }
                 all
             }
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
@@ -654,7 +658,53 @@ pub(crate) fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     }
 }
 
+/// As JavaScript counts it.
+pub fn length_of(text: &str) -> i64 {
+    text.encode_utf16().count() as i64
+}
+
 impl Program {
+    /// A text that is not in [`Program::texts`] is known by a number that says how
+    /// long it is, and there is no end of numbers for each length.
+    pub fn text_length(&self, text: i128) -> i64 {
+        match usize::try_from(text).ok().and_then(|i| self.texts.get(i)) {
+            Some(s) => length_of(s),
+            None => (text - MAX_TEXTS as i128).rem_euclid(MAX_TEXT as i128) as i64 + 1,
+        }
+    }
+
+    /// One that the program does not mention, with that length. `None` if it is long.
+    pub fn other_text(&self, text: i128) -> Option<String> {
+        let length = self.text_length(text);
+        if length > 60 {
+            return None;
+        }
+        // Different numbers are different texts, as far as there are that many.
+        let which = (text - MAX_TEXTS as i128).div_euclid(MAX_TEXT as i128);
+        let letters = |mut n: i128| {
+            let mut out = vec![b'a'; length as usize];
+            for c in out.iter_mut().rev() {
+                *c += (n % 26) as u8;
+                n /= 26;
+            }
+            String::from_utf8(out).expect("only letters")
+        };
+        let mut all = (0..1000).map(letters).filter(|s| self.texts.iter().all(|t| **t != **s));
+        Some(all.nth(which.clamp(0, 500) as usize).unwrap_or_else(|| letters(which.max(0))))
+    }
+
+    /// Whether the length of a text is asked for anywhere.
+    pub fn measures(&self) -> bool {
+        let mut found = false;
+        let mut look = |e: &Expr| e.walk(&mut |e| found |= matches!(e.kind, Kind::Length(_)));
+        for f in &self.funcs {
+            f.requires.iter().for_each(&mut look);
+            f.ensures.iter().for_each(|e| look(&e.pred));
+            each_expr(&f.body, &mut look);
+        }
+        found
+    }
+
     /// The parameters that matter for a function: all plain ones, and the
     /// fields it reads, also when a function it calls does that.
     pub fn relevant_params(&self, index: usize) -> Vec<bool> {

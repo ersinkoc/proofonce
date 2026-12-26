@@ -86,6 +86,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Neg(a) => Kind::Neg(sub(a)?),
         Kind::Not(a) => Kind::Not(sub(a)?),
         Kind::Abs(a) => Kind::Abs(sub(a)?),
+        Kind::Length(a) => Kind::Length(sub(a)?),
         Kind::Arith(op, a, b) => Kind::Arith(*op, sub(a)?, sub(b)?),
         Kind::Div(op, a, b) => Kind::Div(*op, sub(a)?, sub(b)?),
         Kind::Cmp(op, a, b) => Kind::Cmp(*op, sub(a)?, sub(b)?),
@@ -356,6 +357,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         }
         Kind::Min(v) => (9, format!("Math.min({})", list(v))),
         Kind::Max(v) => (9, format!("Math.max({})", list(v))),
+        Kind::Length(a) => (9, format!("{}.length", text(f, a, 9))),
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),
         Kind::IsInt(v) => (9, format!("isInt({})", list(v))),
         Kind::Needs(_, a) => return text(f, a, min),

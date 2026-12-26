@@ -82,6 +82,8 @@ struct Gen<'a> {
     ranges: Ranges<'a>,
     /// The list that a column is of, by their SMT names.
     columns: HashMap<String, String>,
+    /// See [`Program::measures`].
+    measures: bool,
 }
 
 /// How far to follow places that lead to other places.
@@ -280,6 +282,7 @@ impl<'a> Ranges<'a> {
             Kind::Var(v) | Kind::At(v, _) | Kind::Item(_, v, _) => self.1.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
             Kind::Needs(_, value) => of(value),
             Kind::First(..) => (-1, MAX_LENGTH as i128 - 1),
+            Kind::Length(_) => (0, MAX_TEXT as i128),
             Kind::Neg(a) => (-of(a).1, -of(a).0),
             Kind::Abs(a) => {
                 let (l, h) = of(a);
@@ -354,6 +357,7 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         about_item: false,
         ranges: Ranges(prog, HashMap::new()),
         columns: HashMap::new(),
+        measures: prog.measures(),
     };
     let mut env = vec!["unbound".to_string(); func.vars.len()];
     let mut params = vec![];
@@ -443,6 +447,10 @@ impl Gen<'_> {
             Ty::Column(_) => {}
             Ty::Int => writeln!(self.text, "(assert {})", safe(name)).unwrap(),
             Ty::Bool => {}
+            // Numbers between the two would stand for very long texts.
+            ANY_TEXT if self.measures => {
+                writeln!(self.text, "(assert (or (and (<= 0 {name}) (< {name} {})) (<= {MAX_TEXTS} {name})))", self.prog.texts.len()).unwrap();
+            }
             ANY_TEXT => writeln!(self.text, "(assert (>= {name} 0))").unwrap(),
             Ty::Text(_) => {
                 let one: Vec<_> = ty.members().iter().map(|i| format!("(= {name} {i})")).collect();
@@ -1201,6 +1209,17 @@ impl Gen<'_> {
                     .reduce(|x, y| self.define(Ty::Int, format!("(ite ({op} {x} {y}) {x} {y})")))
                     .expect("front end rejects empty Math.min/max")
             }
+            Kind::Length(a) => {
+                let ty = a.ty;
+                let a = self.eval(a, env, pc, mode);
+                let known: Vec<_> = match ty {
+                    ANY_TEXT => (0..self.prog.texts.len()).collect(),
+                    ty => ty.members(),
+                };
+                let other = format!("(+ 1 (mod (- {a} {MAX_TEXTS}) {MAX_TEXT}))");
+                let length = known.iter().rev().fold(other, |rest, &i| format!("(ite (= {a} {i}) {} {rest})", length_of(&self.prog.texts[i])));
+                self.define(Ty::Int, length)
+            }
             Kind::Abs(a) => {
                 let a = self.eval(a, env, pc, mode);
                 self.define(Ty::Int, format!("(ite (>= {a} 0) {a} (- {a}))"))
@@ -1638,6 +1657,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Min(_) => "min".into(),
         Kind::Max(_) => "max".into(),
         Kind::Abs(_) => "abs".into(),
+        Kind::Length(_) => "length".into(),
         Kind::IsInt(_) => "isint".into(),
         Kind::Call(i, _, n) => format!("call {i} {n}"),
         Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) => unreachable!("refused for items"),

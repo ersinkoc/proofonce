@@ -995,6 +995,67 @@ fn proofs_about_unions_survive_execution() {
     soundness(1532, 25, told_apart);
 }
 
+/// How long texts are.
+fn measured(r: &mut Rng, name: &str) -> String {
+    fn number(r: &mut Rng, depth: usize) -> String {
+        if depth == 0 || r.below(3) == 0 {
+            return r.pick(&["s.length", "t.length", "a", "xs.length", "\"ab\".length", "k.length", "(s === t ? s : \"b\").length", "(xs.at(0) ?? \"\").length", "(xs.at(1)?.length ?? 7)", "K.length"]).to_string();
+        }
+        let d = depth - 1;
+        match r.below(6) {
+            0 => format!("({} + {})", number(r, d), number(r, d)),
+            1 => format!("({} - {})", number(r, d), number(r, d)),
+            2 => format!("({} ? {} : {})", test(r, d), number(r, d), number(r, d)),
+            3 => format!("Math.max({}, {})", number(r, d), number(r, d)),
+            4 => format!("xs.filter(x => x.length {} a).length", r.pick(&[">", "<=", "==="])),
+            _ => format!("xs.reduce((m, x) => {}, 0)", r.pick(&["m + x.length", "Math.max(m, x.length)", "m + (x === s ? x.length : 1)"])),
+        }
+    }
+    fn test(r: &mut Rng, depth: usize) -> String {
+        match r.below(6) {
+            0 => r.pick(&["s === t", "s === \"\"", "t !== \"ab\"", "k === \"b\"", "!s", "s === k"]).to_string(),
+            1 => "xs.every(x => x.length > 0)".to_string(),
+            2 => "xs.some(x => x.length === s.length && x !== s)".to_string(),
+            _ => format!("{} {} {}", number(r, depth), r.pick(&["<", "<=", "===", "!=="]), number(r, depth)),
+        }
+    }
+    let claim = r.pick(&["r >= 0", "r > 0", "r !== 1", "r >= s.length", "r <= 20", "s.length > 0 || r === 0", "s === \"\" || r > 0", "r === t.length || r < 9", "s !== t || r >= 0"]);
+    format!("{}export function {name}(s: string, t: string, a: int, xs: string[], k: \"b\" | \"cde\"): int {{\n  requires(a > -9 && a < 9 && xs.length < 5 && s.length < 9 && t.length < 9 && xs.every(x => x.length < 9));\n  ensures(r => {claim});\n  if ({}) return {};\n  return {};\n}}\n", if name == "f" || name == "f0" { "const K = \"é😀\";\n" } else { "" }, test(r, 1), number(r, 1), number(r, 2))
+}
+
+#[test]
+fn lengths_of_texts_agree_with_node() {
+    let mut r = Rng(83);
+    let mut src = head("./proofonce.ts");
+    (0..300).for_each(|n| src += &measured(&mut r, &format!("f{n}")));
+    let mut p = front::parse(&src).unwrap_or_else(|d| panic!("{d:?}\n{src}"));
+    p.funcs.iter_mut().for_each(|f| f.ensures.clear());
+    let (mut calls, mut want) = (String::new(), vec![]);
+    for i in 0..p.funcs.len() {
+        let f = &p.funcs[i];
+        for args in interp::samples(&p, i, 40) {
+            let Ok(v) = interp::run(&p, i, &args, 10) else { continue };
+            let of = |name: &str| args[f.params.iter().position(|&v| f.vars[v].name == name).unwrap_or_else(|| panic!("{name}"))];
+            let text = |v: i128| format!("{:?}", p.texts.get(v as usize).map_or_else(|| p.other_text(v).expect("short"), |t| t.to_string()));
+            let xs = items(of("xs.length"), |n| text(interp::item(of("xs[]"), n)));
+            writeln!(calls, "[{}, {}, {}, {}, {xs}, {}],", f.name, text(of("s")), text(of("t")), of("a"), text(of("k"))).unwrap();
+            want.push(v[0].to_string());
+        }
+    }
+    let got = node("measured", &src, &format!("console.log(([{calls}] as any[]).map(([f, ...x]) => String(f(...x) + 0)).join(\"\\n\"));"));
+    let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(got.len(), want.len());
+    for (k, (want, got)) in want.iter().zip(&got).enumerate() {
+        assert_eq!(want, got, "{}\n{src}", lines[k]);
+    }
+    assert!(want.len() > 3_000, "{}", want.len());
+}
+
+#[test]
+fn proofs_about_lengths_of_texts_survive_execution() {
+    soundness(1833, 60, measured);
+}
+
 /// Lists that are sorted and reversed. Items with the same number keep their order.
 fn in_order(r: &mut Rng, name: &str) -> String {
     let by = |r: &mut Rng| r.pick(&["(x, y) => x.k - y.k", "(x, y) => y.k - x.k", "(x, y) => x.q.v - y.q.v", "(x, y) => y.n - x.n"]);

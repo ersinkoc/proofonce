@@ -1,5 +1,5 @@
 const WORDS =
-  /(\/\/.*$)|("[^"]*"|`[^`]*`)|\b(requires|ensures|throws|draft|isInt|idiv)\b|\b(export|function|return|if|for|const|let|of|throw|new|interface|import|type)\b|\b(\d[\d_]*)\b/gm;
+  /(\/\/.*$)|("[^"]*"|`[^`]*`)|\b(requires|ensures|throws|draft|assert|invariant|decreases|isInt|idiv)\b|\b(export|function|return|if|else|for|while|switch|case|default|break|continue|const|let|of|in|throw|new|interface|import|from|type|as|satisfies)\b|\b(\d[\d_]*)\b/gm;
 
 /** TypeScript with the contracts set apart from the code. */
 export function Code({ text, className = "" }: { text: string; className?: string }) {

@@ -82,7 +82,13 @@ export default function Page() {
         </section>
 
         <section className="grid gap-10 pt-28 pb-28 lg:grid-cols-[1fr_1.35fr] lg:gap-12 lg:pt-36 lg:pb-36">
-          <h2 className="text-title">What it can and cannot do</h2>
+          <div>
+            <h2 className="text-title">What it can and cannot do</h2>
+            <p className="mt-4 max-w-[26rem]">
+              The <a className="link" href="/docs/what-it-can-verify/">documentation</a> lists every kind of code that
+              works, with examples.
+            </p>
+          </div>
           <Limits />
         </section>
       </main>
@@ -94,7 +100,7 @@ export default function Page() {
           </p>
           <ul className="flex flex-wrap gap-x-8 gap-y-2 text-xl">
             <li><a className="link" href="https://github.com/ersinkoc/proofonce">GitHub</a></li>
-            <li><a className="link" href="https://github.com/ersinkoc/proofonce#readme">Documentation</a></li>
+            <li><a className="link" href="/docs/">Documentation</a></li>
             <li><a className="link" href="https://www.npmjs.com/package/@proofonce/cli">npm</a></li>
             <li><a className="link" href="https://github.com/ersinkoc/proofonce/issues">Report a problem</a></li>
           </ul>

@@ -9,4 +9,5 @@ npm run dev
 
 - `lib/percent.ts` has the function that the scene is about, and all of its inputs. The columns show what it really returns.
 - `lib/field.ts` draws them.
+- `lib/docs.ts` makes the documentation from the README of the repository: every heading of the second and third level is a page. Change the README, not the website.
 - `lib/examples.ts` has functions with the output of the command. Run the command again before you change one of them.

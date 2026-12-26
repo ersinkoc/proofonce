@@ -99,7 +99,8 @@ export function Hero() {
             proofonce
           </a>
           <a href="#examples" className="link hidden sm:inline">Examples</a>
-          <a href="#start" className="link">Install</a>
+          <a href="/docs/" className="link">Docs</a>
+          <a href="#start" className="link hidden sm:inline">Install</a>
           <a href="https://github.com/ersinkoc/proofonce" className="link">GitHub</a>
         </nav>
 

@@ -49,6 +49,9 @@ fn lengths_are_only_known_where_the_list_is_made() {
         r#"function f(xs: int[], c: boolean): int { ensures(r => r === 1 || xs.length <= 2147483647); if (c) { const a = xs.concat(xs); const b = a.filter(x => true); return 1; } return 0; }"#,
         r#"function f(xs: int[], n: int): int { requires(n >= 0); ensures(r => r === 0); let t = 0; for (let i = 0; i < 3; i++) { invariant(() => t >= 0); const z = xs.slice(i); t = z.length; if (t > n) break; } return idiv(0, t + 1) + t * 0 + (t > n ? 0 : 1); }"#,
         r#"function f(xs: int[]): int { ensures(r => r <= 10); let t = 0; for (let i = 0; i < 3; i++) { const z = xs.map(x => 1); if (z.length > 5) break; t++; } return t; }"#,
+        r#"function dbl(xs: int[]): int[] { ensures(r => r.length === 2 * xs.length); return xs.concat(xs); } function f(xs: int[], c: boolean): int { ensures(r => r === 1 || xs.length <= 2147483647); if (c) { const a = dbl(xs); return 1; } return 0; }"#,
+        r#"function dbl(xs: int[]): int[] { ensures(r => r.length === 2 * xs.length); return xs.concat(xs); } function f(xs: int[], c: boolean): int { ensures(r => r === 1 || xs.length <= 2147483647); if (c && dbl(xs).length > 3) { return 1; } return 0; }"#,
+        r#"function f(xs: int[], c: boolean): int { ensures(r => r === 1 || xs.length <= 2147483647); for (let i = 0; i < 1; i++) { if (c) { const a = xs.concat(xs); return 1; } } return 0; }"#,
     ] {
         assert!(!report(code).ok(), "proved: {code}");
     }

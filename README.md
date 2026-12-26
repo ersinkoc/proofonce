@@ -460,6 +460,8 @@ export function priceOf(products: Product[], id: int): int {
 }
 ```
 
+For each item, another list can be asked with `every`, `some` or `includes`: `wanted.every(id => known.includes(id))`. That does not work inside `reduce`, while a new list is made, or a third time inside of it.
+
 `indexOf` and `includes` are for lists of numbers, booleans and texts. With objects they compare whether it is the same object, so use `findIndex` or `some` there.
 
 `list[i]` is proved to exist. In JavaScript, a place outside the list gives `undefined`, which the type does not mention:
@@ -523,7 +525,7 @@ export function total(items: Item[]): int {
 - `for (const item of list)` needs no `decreases`, and often no `invariant`. proofonce finds sums and counts, the largest or smallest value, flags such as `ok = ok && ...`, searches that leave the loop, and the item that was kept, as in `if (best === undefined || item.price > best.price) best = item;`. It proves what it finds like an invariant that you write, and says so in the output.
 - Other variables that change in the loop need an `invariant` for what you want to know about them afterwards.
 - A sum has to stay in the safe range, so it needs limits for the items: 1000 items of at most 10,000,000 are fine. Without any limit for the length, a list can have 4,294,967,295 items.
-- `reduce` is for sums: `(sum, item) => sum + ...`, with a start value. Everything else is refused.
+- `reduce` is for sums, `(sum, item) => sum + ...`, and for the largest or smallest value, `(most, item) => Math.max(most, item.price)`, with a start value. Everything else is refused. `Math.max(...list)` is refused as well, because it throws for long lists.
 
 ## What "proved" rests on
 

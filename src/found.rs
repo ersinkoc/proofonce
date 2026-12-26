@@ -65,6 +65,36 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
     Some(Expr { kind, ty: e.ty, span: e.span })
 }
 
+/// `Math.max(sum, item)` or `Math.min(...)`, with either one first: whether it is
+/// the largest, and what is compared.
+pub fn largest(value: &Expr, sum: VarId) -> Option<(bool, Expr)> {
+    let (Kind::Max(all) | Kind::Min(all)) = &value.kind else { return None };
+    let is = |e: &Expr| matches!(e.kind, Kind::Var(v) if v == sum);
+    let term = match all.as_slice() {
+        [a, b] if is(a) => b,
+        [a, b] if is(b) => a,
+        _ => return None,
+    };
+    let mut plain = true;
+    term.walk(&mut |e| plain &= !matches!(e.kind, Kind::Var(v) if v == sum));
+    // Parts with places of their own would have to be moved as well.
+    let whole = replace(term, &|_| None).is_some();
+    (plain && whole).then(|| (matches!(value.kind, Kind::Max(_)), term.clone()))
+}
+
+/// The same for the item at another place.
+pub fn moved(e: &Expr, place: VarId, at: &dyn Fn(VarId) -> Kind, itself: Kind) -> Expr {
+    replace(e, &|e| {
+        let kind = match &e.kind {
+            Kind::At(column, p) if *p == place => at(*column),
+            Kind::Var(v) if *v == place => itself.clone(),
+            _ => return None,
+        };
+        Some(Some(Expr { kind, ty: e.ty, span: e.span }))
+    })
+    .expect("seen in `largest`")
+}
+
 /// The same with this place in the source everywhere.
 pub fn placed(e: &Expr, at: Span) -> Expr {
     let mut e = e.clone();

@@ -474,16 +474,26 @@ impl Gen<'_> {
             self.eval(holds, &env, &pc, mode);
             self.about_item = outside;
         }
-        match e.kind {
+        // A question for an item asks about the places that show the answer, and that
+        // can lead back to the first list. Nothing is known about the answer then. They
+        // are told about every such place, so they count for more than one.
+        let deeper = if self.about_item { 2 } else { 0 };
+        if self.lists.depth + deeper > DEPTH {
+            return self.declare(e.ty);
+        }
+        self.lists.depth += deeper;
+        let answer = match e.kind {
             Kind::First(..) => self.first(&list, &upto, *place, holds, env),
             _ => self.ask(matches!(e.kind, Kind::Every(..)), &list, &upto, *place, holds, env),
-        }
+        };
+        self.lists.depth -= deeper;
+        answer
     }
 
     /// The first item for which something holds: there is one unless it holds for
     /// none, and it does not hold for those before it.
     fn first(&mut self, list: &str, upto: &str, place: VarId, holds: &Expr, env: &Env) -> String {
-        let key = format!("first {list} {upto} {}", asked(holds, env, place));
+        let key = format!("first {list} {upto} {}", asked(holds, env, &[place]));
         if let Some(name) = self.lists.known.get(&key) {
             return name.clone();
         }
@@ -499,11 +509,14 @@ impl Gen<'_> {
             "(assert (=> {none} (= {name} (- 1))))\n(assert (=> (not {none}) (and {inside} {there} {before})))"
         )
         .unwrap();
+        if is_extreme(list, upto, place, holds, env) {
+            writeln!(self.text, "(assert (=> (< 0 {upto}) (not {none})))").unwrap();
+        }
         name
     }
 
     fn ask(&mut self, every: bool, list: &str, upto: &str, place: VarId, holds: &Expr, env: &Env) -> String {
-        let key = format!("{every} {list} {upto} {}", asked(holds, env, place));
+        let key = format!("{every} {list} {upto} {}", asked(holds, env, &[place]));
         if let Some(name) = self.lists.known.get(&key) {
             return name.clone();
         }
@@ -821,7 +834,7 @@ impl Gen<'_> {
         self.abstracted = true;
         // The next item comes from here, even if nothing about it is read.
         self.add_place(list, upto);
-        let key = format!("{list} {}", asked(term, env, place));
+        let key = format!("{list} {}", asked(term, env, &[place]));
         let known = self.lists.sums.iter().find(|s| s.key == key).map(|s| s.name.clone());
         let name = known.unwrap_or_else(|| self.new_sum(list, key, place, term, env));
         self.define(Ty::Int, format!("({name} {upto})"))
@@ -1502,16 +1515,43 @@ fn below(place: &str, length: &str) -> String {
     format!("(and (<= 0 {place}) (< {place} {length}))")
 }
 
+/// Whether it asks for an item whose value no other one of the same list is above,
+/// or below: there is one, unless the list is empty.
+fn is_extreme(list: &str, upto: &str, place: VarId, holds: &Expr, env: &Env) -> bool {
+    let Kind::Every(l, u, other, e) = &holds.kind else { return false };
+    let (Kind::Cmp(Cmp::Le | Cmp::Ge, a, b), Kind::Var(u)) = (&e.kind, &u.kind) else { return false };
+    let mentions = |e: &Expr, v: VarId| {
+        let mut found = false;
+        e.walk(&mut |e| found |= matches!(e.kind, Kind::Var(x) | Kind::At(_, x) if x == v));
+        found
+    };
+    env[*l] == list
+        && env[*u] == upto
+        && a.ty == Ty::Int
+        && !mentions(a, place)
+        && !mentions(b, *other)
+        && asked(a, env, &[*other]) == asked(b, env, &[place])
+}
+
 /// Text that is the same for the same question about the items of a list.
-fn asked(e: &Expr, env: &Env, place: VarId) -> String {
+/// The places are those that the questions around it go through. They have no
+/// value, so they are told apart by which question they belong to.
+fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
     // Whether it is there is asked elsewhere.
     if let Kind::Needs(_, value) = &e.kind {
-        return asked(value, env, place);
+        return asked(value, env, places);
+    }
+    let of = |v: &VarId| match places.iter().position(|p| p == v) {
+        Some(n) => format!("#{n}"),
+        None => env[*v].clone(),
+    };
+    if let Kind::Every(list, upto, place, holds) = &e.kind {
+        let inner = [places, &[*place]].concat();
+        return format!("(every {} {} {})", env[*list], asked(upto, env, places), asked(holds, env, &inner));
     }
     let what = match &e.kind {
-        Kind::Var(v) => env[*v].clone(),
-        Kind::At(c, p) if *p == place => format!("{}#", env[*c]),
-        Kind::At(c, p) => format!("{}#{}", env[*c], env[*p]),
+        Kind::Var(v) => of(v),
+        Kind::At(c, p) => format!("{} at {}", env[*c], of(p)),
         Kind::Item(_, c, _) => format!("{}[]", env[*c]),
         Kind::Upto(..) => "upto".into(),
         Kind::Needs(..) => unreachable!("seen before"),
@@ -1534,7 +1574,7 @@ fn asked(e: &Expr, env: &Env, place: VarId) -> String {
         Kind::Call(i, _, n) => format!("call {i} {n}"),
         Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) => unreachable!("refused for items"),
     };
-    let inside: Vec<_> = e.children().into_iter().map(|c| asked(c, env, place)).collect();
+    let inside: Vec<_> = e.children().into_iter().map(|c| asked(c, env, places)).collect();
     format!("({what} {})", inside.join(" "))
 }
 

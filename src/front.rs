@@ -985,6 +985,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             scopes: vec![Scope::new()],
             in_contract: false,
             for_item: false,
+            nest: false,
             around: vec![],
         };
         match lower.func(r, &link.sigs[base + n]) {
@@ -1658,6 +1659,8 @@ fn jumps(all: &[Stmt]) -> bool {
     })
 }
 
+const NESTED: &str = "for each item of a list, only `every`, `some` and `includes` can look through a list, and only one of them in the other";
+
 /// `continue;`, or `return;` in a `forEach`.
 fn goes_on(s: &js::Statement, each: bool) -> bool {
     match s {
@@ -2142,6 +2145,8 @@ struct Lower<'c> {
     in_contract: bool,
     /// Whether this is about an item of a list.
     for_item: bool,
+    /// Whether the condition about an item can ask about all items of a list again.
+    nest: bool,
     /// What `break` would leave here: loops, and `switch` as `false`.
     around: Vec<bool>,
 }
@@ -2500,8 +2505,8 @@ impl Lower<'_> {
         if matches!(name, "find" | "findIndex") {
             return self.about_items(list, upto, c).map(first);
         }
-        if self.for_item {
-            return err(c.span, "looking through a list for each item of a list is not supported yet");
+        if self.for_item && (!self.nest || name != "includes") {
+            return err(c.span, NESTED);
         }
         let Bound::List(length, item) = list else { unreachable!("asked before") };
         let [x] = c.arguments.as_slice() else { return err(c.span, format!("`{name}` takes one value here")) };
@@ -2512,9 +2517,9 @@ impl Lower<'_> {
             return err(c.span, format!("`{name}` compares objects themselves and not what is in them; use `findIndex` or `some`"));
         };
         // It is compared with every item, so the same has to be possible in it.
-        self.for_item = true;
+        let outside = std::mem::replace(&mut self.for_item, true);
         let x = self.expr(argument(x)?);
-        self.for_item = false;
+        self.for_item = outside;
         let x = x?;
         let end = Span::new(c.span.end, c.span.end);
         let place = self.variable(" place".into(), Ty::Int, false);
@@ -2525,7 +2530,15 @@ impl Lower<'_> {
             ty: Ty::Bool,
             span: end,
         };
-        let e = first((*length, Box::new(upto), place, Box::new(same(&one, &x))));
+        let e = match self.for_item {
+            // Which one it is does not matter: see where `includes` is translated.
+            true => {
+                let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
+                let differs = boolean(Kind::Not(Box::new(same(&one, &x))));
+                boolean(Kind::Not(Box::new(boolean(Kind::Every(*length, Box::new(upto), place, Box::new(differs))))))
+            }
+            false => first((*length, Box::new(upto), place, Box::new(same(&one, &x)))),
+        };
         Ok(match x.kind {
             Kind::Var(_) | Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) => e,
             // It is computed even if the list is empty.
@@ -2635,12 +2648,33 @@ impl Lower<'_> {
         let start = self.typed(argument(start)?, Ty::Int)?;
         let (length, sum, place, value) = self.callback(list, c, argument(f)?, true)?;
         let sum = sum.expect("asked for");
-        let Some(term) = found::added(&value, sum) else { return err(value.span, SUMS) };
         let end = Span::new(c.span.end, c.span.end);
+        if matches!(upto.kind, Kind::Var(_))
+            && let Some((max, term)) = found::largest(&value, sum)
+        {
+            return Ok(self.extreme(length, upto, start, max, &term, place, c.span));
+        }
+        let Some(term) = found::added(&value, sum) else { return err(value.span, SUMS) };
         let step = Some(ast::Step { sum, start, value });
         let term = found::placed(&term, end);
         let kind = Kind::Sum(Box::new(Sum { list: length, upto, place, term, step }));
         Ok(Expr { kind, ty: Ty::Int, span: c.span })
+    }
+
+    /// `list.reduce((most, item) => Math.max(most, item.price), start)`: the value
+    /// for the first item that no other one is above, or `start` if that is more.
+    fn extreme(&mut self, list: VarId, upto: Expr, start: Expr, max: bool, term: &Expr, place: VarId, span: Span) -> Expr {
+        let end = Span::new(span.end, span.end);
+        let of = |kind, ty| Expr { kind, ty, span: end };
+        let other = self.variable(" place".into(), Ty::Int, false);
+        let there = found::moved(term, place, &|column| Kind::At(column, other), Kind::Var(other));
+        let least = of(Kind::Cmp(if max { Cmp::Le } else { Cmp::Ge }, Box::new(there), Box::new(term.clone())), Ty::Bool);
+        let all = of(Kind::Every(list, Box::new(upto.clone()), other, Box::new(least)), Ty::Bool);
+        let first = of(Kind::First(list, Box::new(upto), place, Box::new(all)), Ty::Int);
+        let value = found::moved(term, place, &|column| Kind::Item(list, column, Box::new(first.clone())), first.kind.clone());
+        let both = vec![start.clone(), value];
+        let more = of(if max { Kind::Max(both) } else { Kind::Min(both) }, Ty::Int);
+        Expr { kind: Kind::Ite(Box::new(found_at(&first, end)), Box::new(more), Box::new(start)), ty: Ty::Int, span }
     }
 
     /// The function that is given to a method of a list: the length of the list,
@@ -2653,16 +2687,34 @@ impl Lower<'_> {
         sum: bool,
     ) -> Res<(VarId, Option<VarId>, VarId, Expr)> {
         let Bound::List(length, _) = list else { unreachable!("asked before") };
-        if self.for_item {
-            return err(c.span, "looking through a list for each item of a list is not supported yet");
+        let method = match &c.callee {
+            js::Expression::StaticMemberExpression(m) => m.property.name.as_str(),
+            _ => "",
+        };
+        if self.for_item && (!self.nest || !matches!(method, "every" | "some")) {
+            return err(c.span, NESTED);
         }
+        let outside = std::mem::replace(&mut self.nest, !self.for_item && !sum);
+        let done = self.about_all(*length, list, c, f, sum);
+        self.nest = outside;
+        done
+    }
+
+    fn about_all(
+        &mut self,
+        length: VarId,
+        list: &Bound,
+        c: &js::CallExpression,
+        f: &js::Expression,
+        sum: bool,
+    ) -> Res<(VarId, Option<VarId>, VarId, Expr)> {
         let place = self.variable(" place".into(), Ty::Int, false);
         let (item, only, mut computed) = self.layers(list, place, c)?;
         let end = Span::new(c.span.end, c.span.end);
         let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
         let (sum, value) = self.about_item(&item, c, f, sum, place)?;
         let only = also(only, &mut computed, &[&value], end);
-        let Some(only) = only.map(Box::new) else { return Ok((*length, sum, place, value)) };
+        let Some(only) = only.map(Box::new) else { return Ok((length, sum, place, value)) };
         let every = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.property.name == "every");
         let value = match sum {
             // Other items leave the sum as it is.
@@ -2673,7 +2725,7 @@ impl Lower<'_> {
             None if every => boolean(Kind::Or(Box::new(boolean(Kind::Not(only))), Box::new(value))),
             None => boolean(Kind::And(only, Box::new(value))),
         };
-        Ok((*length, sum, place, value))
+        Ok((length, sum, place, value))
     }
 
     /// What the `filter(...)` and `map(...)` before a call make of the item at a
@@ -2776,12 +2828,13 @@ impl Lower<'_> {
             }
             None => None,
         };
-        self.for_item = true;
+        let outside = std::mem::replace(&mut self.for_item, true);
         let value = match sum {
-            Some(_) => self.typed(body, Ty::Int)?,
-            None => self.test(body)?,
+            Some(_) => self.typed(body, Ty::Int),
+            None => self.test(body),
         };
-        self.for_item = false;
+        self.for_item = outside;
+        let value = value?;
         self.scopes.pop();
         Ok((sum, value))
     }
@@ -3286,9 +3339,10 @@ impl Lower<'_> {
             self.can_bind(id.name.as_str(), id.span)?;
             self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
         }
-        self.for_item = true;
-        let value = self.tree(body, None)?;
-        self.for_item = false;
+        let outside = std::mem::replace(&mut self.for_item, true);
+        let value = self.tree(body, None);
+        self.for_item = outside;
+        let value = value?;
         self.scopes.pop();
         let at_body = body.span();
         match &value {
@@ -5395,6 +5449,9 @@ impl Lower<'_> {
                     "includes" => {
                         let end = Span::new(c.span.end, c.span.end);
                         let first = self.first(name, &list, upto, c)?;
+                        if self.for_item {
+                            return Ok(Expr { span: c.span, ..first });
+                        }
                         return Ok(Expr { span: c.span, ..found_at(&first, end) });
                     }
                     "find" | "at" => match self.optional_call(c)? {
@@ -5532,6 +5589,9 @@ impl Lower<'_> {
                     all.push(self.typed(e, Ty::Int)?);
                 }
                 continue;
+            }
+            if matches!(a, js::Argument::SpreadElement(_)) {
+                return err(a.span(), "a long list has too many values for one call; use `list.reduce((most, x) => Math.max(most, x), start)`");
             }
             all.push(self.typed(argument(a)?, Ty::Int)?);
         }

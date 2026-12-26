@@ -816,6 +816,53 @@ fn proofs_about_loops_that_run_once_survive_execution() {
     soundness(1528, 40, once_more);
 }
 
+/// Questions about one list for each item of another, or of the same one, and the
+/// largest item.
+fn nested(r: &mut Rng, name: &str) -> String {
+    let lists = "const xs = os.filter(o => o.v > 0); const ys = os.map(o => o.v); const zs = [a, p.v];";
+    fn inner(r: &mut Rng) -> String {
+        let list = r.pick(&["xs", "os"]);
+        let some = r.pick(&["some", "every"]);
+        match r.below(3) {
+            0 => format!("{}.includes({})", r.pick(&["ys", "zs"]), r.pick(&["x.v", "a", "x.v + 1", "i"])),
+            1 => format!("{}.{some}(y => y {} x.v)", r.pick(&["ys", "zs"]), r.pick(&["<", "===", "!==", ">="])),
+            _ => format!("{list}.{some}((y, j) => {})", r.pick(&["y.v === x.v", "j <= i", "y.v > a || y.v < x.v", "i === j || y.v !== x.v", "y.d === x.d"])),
+        }
+    }
+    let outer = |r: &mut Rng| {
+        let list = r.pick(&["xs", "os"]);
+        let test = match r.below(3) {
+            0 => format!("!{}", inner(r)),
+            1 => format!("x.v > 0 && {}", inner(r)),
+            _ => inner(r),
+        };
+        match r.below(4) {
+            0 => format!("{list}.filter((x, i) => {test}).length"),
+            1 => format!("{list}.findIndex((x, i) => {test})"),
+            _ => format!("({list}.{}((x, i) => {test}) ? 1 : 0)", r.pick(&["every", "some"])),
+        }
+    };
+    let most = |r: &mut Rng| {
+        let f = r.pick(&["max", "min"]);
+        let (list, item) = r.pick(&["ys x", "os x.v", "xs x.v*2", "os (x.d??3)", "os idiv(8,x.v)"]).split_once(' ').expect("both");
+        let both = if r.below(2) == 0 { format!("m, {item}") } else { format!("{item}, m") };
+        format!("{list}.reduce((m, x) => Math.{f}({both}), {})", r.pick(&["0", "a", "-5", "p.v"]))
+    };
+    let value = if r.below(2) == 0 { outer(r) } else { most(r) };
+    let claim = r.pick(&["r > -999", "r >= -1", "r >= 0", "r !== 0", "r <= os.length", "os.every(o => o.v <= r)", "os.every(o => o.v >= r)", "os.some(o => o.v === r)", "r === a || os.length > 0", "r === (os.every(x => os.some(y => y.v === x.v)) ? 1 : 0)"]);
+    with_missing(name, "int", claim, &format!("  {lists}\n  return {value};\n"))
+}
+
+#[test]
+fn questions_in_questions_agree_with_node() {
+    values_agree_with_node("nested", 70, nested);
+}
+
+#[test]
+fn proofs_about_questions_in_questions_survive_execution() {
+    soundness(1529, 15, nested);
+}
+
 /// `0`, `""` and what is missing count as false.
 fn truthy(r: &mut Rng, name: &str) -> String {
     fn number(r: &mut Rng, depth: usize) -> String {

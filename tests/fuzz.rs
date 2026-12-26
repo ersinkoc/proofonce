@@ -927,6 +927,41 @@ fn proofs_about_functions_in_functions_survive_execution() {
     soundness(1530, 60, within);
 }
 
+/// Tuples: made, taken apart, changed, in lists and from small functions.
+fn paired(r: &mut Rng, name: &str) -> String {
+    fn number(r: &mut Rng) -> String {
+        r.pick(&["a", "2", "p.v", "t[0]", "t[1]", "q[0]", "(q[1] ?? 3)", "t.length", "(p.d ?? 1)", "x", "y"]).to_string()
+    }
+    fn pair(r: &mut Rng) -> String {
+        match r.below(6) {
+            0 => "mk(a)".into(),
+            1 => format!("mk({})", number(r)),
+            2 => "t".into(),
+            3 => format!("({} > {} ? [{}, {}] : t)", number(r), number(r), number(r), number(r)),
+            _ => format!("[{}, {}]", number(r), number(r)),
+        }
+    }
+    let list = r.pick(&["os.map(o => [o.v, a])", "os.map((o, i) => { if (o.v > 0) return [i, o.v]; return [o.v, i]; })", "os.filter(o => o.v > 0).map((o): [int, int] => [1, o.v])", "[t, [1, 2], t]"]);
+    let ask = |r: &mut Rng| r.pick(&["all.filter(([v, w]) => v > w).length", "(all.some(e => e[0] === t[1]) ? 1 : 0)", "all.reduce((m, [v]) => m + v, 0)", "(all.every(([, w], i) => w >= i) ? 5 : 6)", "all.findIndex(e => e[1] > e[0])", "more", "more"]).to_string();
+    let step = r.pick(&["for (const [v, w] of all) { if (v > w) more += 1; }", "all.forEach(([v]) => { more = v; });", "if (all.length > 1) { const [[v], last] = [all[0], all[1]]; more = v; }", "if (all.length > 0) { const [v, w] = all[0]; more = v - w; }", "if (all.length > 0) { more = all[0][1]; }"]);
+    // Lists cannot be taken apart where they are written.
+    let step = if step.contains("[[v]") { "if (all.length > 1) { const [v] = all[1]; more = v; }" } else { step };
+    let claim = r.pick(&["r > -999", "r > -99", "r >= 0", "r !== 0", "r === a", "r < 60", "r >= a", "r === p.v + a", "r <= os.length"]);
+    let (first, second, third) = (pair(r).replace("t[", "s["), pair(r), pair(r));
+    let (one, two) = (number(r), ask(r));
+    with_missing(name, "int", claim, &format!("  const mk = (z: int): [int, int] => z > 1 ? [z, 1] : [2, z];\n  const s: [int, int] = [a, p.v]; const q: [int, int | undefined] = [p.v, b]; let more = 0; const x = 1, y = p.v;\n  let t: [int, int] = s; t = {}; t = {second};\n  const all: [int, int][] = {list};\n  {step}\n  t = {third};\n  return {one} + {two};\n", first.replace("t.length", "2").replace(": t)", ": s)")))
+}
+
+#[test]
+fn tuples_agree_with_node() {
+    values_agree_with_node("paired", 72, paired);
+}
+
+#[test]
+fn proofs_about_tuples_survive_execution() {
+    soundness(1531, 40, paired);
+}
+
 /// `0`, `""` and what is missing count as false.
 fn truthy(r: &mut Rng, name: &str) -> String {
     fn number(r: &mut Rng, depth: usize) -> String {

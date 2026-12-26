@@ -180,7 +180,7 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
                 for (i, w) in f.vars.iter().enumerate() {
                     // The samples have no values for fields that are not read.
                     if i != *v && w.ty == e.ty && !unread.contains(&i) && !w.name.contains(' ') {
-                        put(1, e.span, w.name.clone());
+                        put(1, e.span, crate::ast::in_source(&w.name));
                     }
                 }
             }
@@ -208,7 +208,7 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
     });
 
     let ints = prog.int_params(index);
-    let limits: Vec<&str> = std::iter::once("0").chain(ints.iter().copied()).collect();
+    let limits: Vec<&str> = std::iter::once("0").chain(ints.iter().map(String::as_str)).collect();
     conditions_and_returns(&f.body, &mut |e, is_return| {
         let text = slice(src, e.span);
         // Not in the source, such as the fields of an object that has a name.

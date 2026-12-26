@@ -321,6 +321,22 @@ export function latest(a: int, b: int, c: int): int {
 - Lists take it by its name: `items.filter(isOpen)`, `items.map(line)`.
 - Write it above the first call. It cannot call itself, take or return a list, or have default values. If it looks through a list, it cannot be called for each item of one.
 
+### Tuples
+
+```ts
+export function minMax(a: int, b: int): [int, int] {
+  requires(Math.abs(a) <= 1_000_000 && Math.abs(b) <= 1_000_000);
+  ensures(r => r[0] <= r[1]);
+  ensures(([low, high]) => low + high === a + b);
+
+  return a < b ? [a, b] : [b, a];
+}
+```
+
+- `[int, string]` has a fixed number of items, each with its own type. Read them with `pair[0]`, or take them apart: `const [low, high] = minMax(a, b)`, and in lists of them `pairs.filter(([key, count]) => count > 0)`.
+- What is written as `[a, b]` is a tuple only where a type says so, as in TypeScript: `const p: [int, int] = [a, b]`.
+- Not yet: `[int, int?]`, `[int, ...int[]]`, and methods of lists such as `pair.map(...)`.
+
 ### Texts and `switch`
 
 ```ts

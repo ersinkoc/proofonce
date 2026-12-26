@@ -245,25 +245,25 @@ fn candidates(func: &Func) -> Vec<Candidate> {
             let span = Span::new(at, at);
             let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span });
             let kind = Kind::Cmp(op, int(Kind::Var(v)), int(kind));
-            let text = format!("{} {} {text}", func.vars[v].name, op.text());
+            let text = format!("{} {} {text}", crate::ast::in_source(&func.vars[v].name), op.text());
             out.push(Candidate { place, expr: Expr { kind, ty: Ty::Bool, span }, text });
         };
         // Roughly from the most to the least telling.
         for (i, &v) in moving.iter().enumerate() {
             for &u in &moving[i + 1..] {
-                add(Cmp::Eq, v, Kind::Var(u), func.vars[u].name.clone());
+                add(Cmp::Eq, v, Kind::Var(u), crate::ast::in_source(&func.vars[u].name));
             }
         }
         for &v in &moving {
             add(Cmp::Ge, v, Kind::Int(0), "0".into());
             for &u in moving.iter().filter(|u| **u != v) {
-                add(Cmp::Le, v, Kind::Var(u), func.vars[u].name.clone());
+                add(Cmp::Le, v, Kind::Var(u), crate::ast::in_source(&func.vars[u].name));
             }
         }
         for &v in &moving {
             for &u in &still {
                 for op in [Cmp::Eq, Cmp::Le, Cmp::Ge, Cmp::Lt, Cmp::Gt] {
-                    add(op, v, Kind::Var(u), func.vars[u].name.clone());
+                    add(op, v, Kind::Var(u), crate::ast::in_source(&func.vars[u].name));
                 }
             }
         }

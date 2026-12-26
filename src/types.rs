@@ -58,6 +58,8 @@ enum Shape {
     Readonly(Box<Shape>),
     Object(Vec<(String, Shape)>),
     List(Box<Shape>),
+    /// `[int, string]`
+    Tuple(Vec<Shape>),
     /// The same, written with this name.
     ListOf(&'static str, Box<Shape>),
     Unsupported(String),
@@ -97,6 +99,16 @@ impl Shape {
             js::TSType::TSUnionType(u) => Shape::Union(u.types.iter().map(Shape::new).collect()),
             js::TSType::TSParenthesizedType(p) => Shape::new(&p.type_annotation),
             js::TSType::TSArrayType(a) => Shape::List(Box::new(Shape::new(&a.element_type))),
+            js::TSType::TSTupleType(t) if !t.element_types.is_empty() => {
+                let one = |e: &js::TSTupleElement| match e {
+                    js::TSTupleElement::TSNamedTupleMember(m) if !m.optional => m.element_type.as_ts_type().map(Shape::new),
+                    e => e.as_ts_type().map(Shape::new),
+                };
+                match t.element_types.iter().map(one).collect::<Option<_>>() {
+                    Some(all) => Shape::Tuple(all),
+                    None => no("a tuple can only have a fixed number of items here, without `?` and `...`"),
+                }
+            }
             // Items are never written to anyway.
             js::TSType::TSTypeOperatorType(o) if o.operator == js::TSTypeOperatorOperator::Readonly => {
                 Shape::new(&o.type_annotation)
@@ -723,6 +735,11 @@ impl Types {
             Shape::Readonly(s) if !m.declared.contains_key("Readonly") => self.within(s, m, open, left),
             Shape::Readonly(_) => unsupported(GENERIC),
             Shape::Object(own) => self.object(vec![], own, m, open, left),
+            // Like an object with the fields `0`, `1` and so on, which no other type has.
+            Shape::Tuple(all) => {
+                let own: Vec<_> = all.iter().enumerate().map(|(i, s)| (i.to_string(), s.clone())).collect();
+                self.object(vec![], &own, m, open, left)
+            }
             Shape::ListOf(name, _) if m.declared.contains_key(*name) => unsupported(GENERIC),
             Shape::List(s) | Shape::ListOf(_, s) => {
                 if !spend(left) {
@@ -896,6 +913,11 @@ impl Types {
         }
         Type::Object(out)
     }
+}
+
+/// Whether an object with these fields is a tuple.
+pub(crate) fn is_tuple<T>(fields: &[(String, T)]) -> bool {
+    fields.first().is_some_and(|f| f.0.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 pub(crate) fn has_list(t: &Type) -> bool {

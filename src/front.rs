@@ -975,6 +975,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             twice: false,
             shared: Default::default(),
             expected: None,
+            gives: None,
             unsure: vec![],
             given: vec![],
             computed: vec![],
@@ -2218,6 +2219,8 @@ struct Lower<'c> {
     twice: bool,
     /// The type that the next value is for, if that is written.
     expected: Option<Type>,
+    /// The type of what the small function around this gives.
+    gives: Option<Type>,
     unsure: Vec<(usize, usize, Span, String)>,
     /// The same for values that [`Self::fit`] gave last, by their place.
     given: Vec<(usize, Span, String)>,
@@ -2403,9 +2406,14 @@ impl Lower<'_> {
                 let bound = self.parameter(id.name.as_str(), ret, &mut result);
                 scope.insert(id.name.to_string(), Some(bound));
             }
-            (js::BindingPattern::ObjectPattern(p), Type::Object(_)) => {
+            (js::BindingPattern::ObjectPattern(_) | js::BindingPattern::ArrayPattern(_), Type::Object(_)) => {
                 let bound = self.parameter(" ", ret, &mut result);
-                for (id, bound) in self.take_apart(p, &bound)? {
+                let names = match &p.pattern {
+                    js::BindingPattern::ArrayPattern(p) => self.tuple_items(p, &bound)?,
+                    js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &bound)?,
+                    _ => unreachable!("just seen"),
+                };
+                for (id, bound) in names {
                     self.rename(&bound, id.name.as_str());
                     scope.insert(id.name.to_string(), Some(bound));
                 }
@@ -2888,6 +2896,7 @@ impl Lower<'_> {
         let mut names = match &p.pattern {
             js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item.clone())],
             js::BindingPattern::ObjectPattern(p) => self.take_apart(p, item)?,
+            js::BindingPattern::ArrayPattern(p) => self.tuple_items(p, item)?,
             _ => return err(p.span, form),
         };
         if let Some(i) = i {
@@ -2947,6 +2956,24 @@ impl Lower<'_> {
         if self.table(e)?.is_some() {
             return self.expr(e).map(Tree::One);
         }
+        // What is written in there is for a part of that type.
+        let fields = match (e, self.expected.take()) {
+            (js::Expression::ObjectExpression(_), Some(Type::Object(all))) => all,
+            (js::Expression::ObjectExpression(_), Some(Type::Maybe(_, ty))) => match *ty {
+                Type::Object(all) => all,
+                _ => vec![],
+            },
+            (js::Expression::ArrayExpression(a), Some(Type::Object(all))) if types::is_tuple(&all) => return self.tuple(a, all, out),
+            (js::Expression::ArrayExpression(a), Some(Type::Maybe(_, ty))) if matches!(&*ty, Type::Object(all) if types::is_tuple(all)) => {
+                let Type::Object(all) = *ty else { unreachable!("just seen") };
+                return self.tuple(a, all, out);
+            }
+            (_, other) => {
+                self.expected = other;
+                vec![]
+            }
+        };
+        let part = |name: &str| fields.iter().find(|f| f.0 == name).map(|f| f.1.clone());
         match e {
             js::Expression::ObjectExpression(o) => {
                 let mut fields: Vec<(String, Tree)> = vec![];
@@ -2964,7 +2991,9 @@ impl Lower<'_> {
                             if written.iter().any(|w| **w == *name) {
                                 return err(p.span, format!("`{name}` is given twice"));
                             }
+                            self.expected = part(&name);
                             let value = self.tree(&p.value, out.as_deref_mut())?;
+                            self.expected = None;
                             fields.retain(|f| f.0 != *name);
                             fields.push((name.to_string(), value));
                             written.push(name.to_string());
@@ -3044,8 +3073,13 @@ impl Lower<'_> {
             },
             js::Expression::NullLiteral(_) => Ok(Tree::Absent(Absent::Null, e.span())),
             js::Expression::ConditionalExpression(c) if self.gives_fields(e)? => {
+                let expected = self.expected.take();
                 let test = self.test(&c.test)?;
-                let (a, b) = (self.tree(&c.consequent, None)?, self.tree(&c.alternate, None)?);
+                self.expected = expected.clone();
+                let a = self.tree(&c.consequent, None)?;
+                self.expected = expected;
+                let b = self.tree(&c.alternate, None)?;
+                self.expected = None;
                 self.relies.set(true);
                 either(&test, a, b, c.span, !self.constants.patched)
             }
@@ -3065,6 +3099,7 @@ impl Lower<'_> {
     fn gives_fields(&mut self, e: &js::Expression) -> Res<bool> {
         Ok(match e.without_parentheses() {
             js::Expression::ObjectExpression(_) => true,
+            js::Expression::ArrayExpression(_) => matches!(&self.expected, Some(Type::Object(all)) if types::is_tuple(all)),
             js::Expression::ConditionalExpression(c) => self.gives_fields(&c.consequent)? || self.gives_fields(&c.alternate)?,
             e @ (js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) | js::Expression::ComputedMemberExpression(_)) => {
                 match self.place(e)? {
@@ -3075,6 +3110,24 @@ impl Lower<'_> {
             }
             _ => false,
         })
+    }
+
+    /// `[a, b]` where the type says that it is a tuple.
+    fn tuple(&mut self, a: &js::ArrayExpression, types: Vec<(String, Type)>, mut out: Option<&mut Vec<Stmt>>) -> Res<Tree> {
+        self.unpatched(a.span)?;
+        if a.elements.len() != types.len() {
+            return err(a.span, format!("this needs {} items", types.len()));
+        }
+        let (mut fields, mut written) = (vec![], vec![]);
+        for (e, (name, ty)) in a.elements.iter().zip(types) {
+            let Some(e) = e.as_expression() else { return err(e.span(), "write each item of a tuple on its own") };
+            self.expected = Some(ty);
+            let value = self.tree(e, out.as_deref_mut())?;
+            self.expected = None;
+            fields.push((name.clone(), value));
+            written.push(name);
+        }
+        Ok(Tree::Fields(fields, written, true))
     }
 
     /// `[a, ...xs]`
@@ -3091,10 +3144,15 @@ impl Lower<'_> {
                 js::ArrayExpressionElement::Elision(e) => return err(e.span, "a value is missing here"),
                 e => {
                     let e = e.to_expression();
+                    self.expected = match &expected {
+                        Some(Type::List(ty)) => Some((**ty).clone()),
+                        _ => None,
+                    };
                     match self.tree(e, Some(&mut *out))? {
                         Tree::List(..) => return err(e.span(), "lists in lists are not supported yet"),
                         value => parts.push((value, e.span())),
                     }
+                    self.expected = None;
                 }
             }
         }
@@ -3234,7 +3292,10 @@ impl Lower<'_> {
         let mut parts = vec![(Tree::List(*length, item.clone()), None, c.span)];
         for a in &c.arguments {
             let a = argument(a)?;
-            match self.tree(a, Some(&mut *out))? {
+            self.expected = Some(ty.clone());
+            let value = self.tree(a, Some(&mut *out))?;
+            self.expected = None;
+            match value {
                 Tree::List(..) => return err(a.span(), "lists in lists are not supported yet"),
                 t => parts.push((t, None, a.span())),
             }
@@ -3270,6 +3331,7 @@ impl Lower<'_> {
         let mut names = match pattern {
             js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
             js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
+            js::BindingPattern::ArrayPattern(p) => self.tuple_items(p, &item)?,
             _ => return err(pattern.span(), "taking arrays apart is not supported"),
         };
         if let Some(i) = i {
@@ -3316,7 +3378,11 @@ impl Lower<'_> {
             let (_, c) = pushed(s).expect("seen before");
             let [a] = c.arguments.as_slice() else { return err(c.span, "`push` takes one value here") };
             let a = argument(a)?;
-            Ok((lower.tree(a, None)?, a.span()))
+            let Bound::List(_, item) = &old else { unreachable!("just seen") };
+            lower.expected = Some(item_type(item, &lower.vars));
+            let value = lower.tree(a, None)?;
+            lower.expected = None;
+            Ok((value, a.span()))
         };
         // The item, or something in the loop, could have the same name.
         if self.scopes.iter().rposition(|s| s.contains_key(name)) != Some(scope) {
@@ -3373,7 +3439,9 @@ impl Lower<'_> {
             return err(c.span, "a new list is not supported after `slice`, or for each item of a list");
         }
         let place = self.variable(" place".into(), Ty::Int, false);
+        let expected = self.expected.take();
         let (item, mut only, mut computed) = self.layers(list, place, c)?;
+        self.expected = expected;
         let (value, at_body) = match map {
             true => self.mapped(&item, place, c)?,
             false => {
@@ -3419,6 +3487,7 @@ impl Lower<'_> {
         let mut names = match &p.pattern {
             js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item.clone())],
             js::BindingPattern::ObjectPattern(p) => self.take_apart(p, item)?,
+            js::BindingPattern::ArrayPattern(p) => self.tuple_items(p, item)?,
             _ => return err(p.span, FORM),
         };
         if let Some(i) = i {
@@ -3430,11 +3499,21 @@ impl Lower<'_> {
             self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
         }
         let outside = std::mem::replace(&mut self.for_item, true);
+        let list = self.expected.take();
+        self.gives = match (&f.return_type, list) {
+            (Some(t), _) => Some(self.types.resolve(&t.type_annotation)),
+            (None, Some(Type::List(ty))) => Some(*ty),
+            _ => None,
+        };
         let (value, at_body) = match value_of(f) {
-            Some(body) => (self.tree(body, None), body.span()),
+            Some(body) => {
+                self.expected = self.gives.clone();
+                (self.tree(body, None), body.span())
+            }
             None => (self.steps(&f.body.statements, None, f.body.span), f.body.span),
         };
         self.for_item = outside;
+        (self.gives, self.expected) = (None, None);
         let value = value?;
         self.scopes.pop();
         self.for_new_list(value, at_body)
@@ -3759,13 +3838,38 @@ impl Lower<'_> {
                     return err(p.span, "this may be missing, so it cannot be taken apart here; check it first");
                 }
                 js::BindingPattern::ObjectPattern(p) => out.extend(self.take_apart(p, &bound)?),
+                js::BindingPattern::ArrayPattern(p) => out.extend(self.tuple_items(p, &bound)?),
                 js::BindingPattern::AssignmentPattern(d) => {
                     let js::BindingPattern::BindingIdentifier(id) = &d.left else {
                         return err(f.span, "only a plain name can have a default value here");
                     };
                     out.push((&**id, self.or_default(bound, &d.right)?));
                 }
-                _ => return err(f.span, "arrays are not supported here"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The names in `[a, , b]` and the items of a tuple they stand for.
+    fn tuple_items<'p, 's>(&self, p: &'p js::ArrayPattern<'s>, from: &Bound) -> Res<Vec<(&'p js::BindingIdentifier<'s>, Bound)>> {
+        match from {
+            Bound::Object(all) if types::is_tuple(all) => {}
+            _ => return err(p.span, "only a tuple, such as `[int, string]`, can be taken apart like this here"),
+        }
+        // Anybody could change how that is done.
+        self.unpatched(p.span)?;
+        if let Some(rest) = &p.rest {
+            return err(rest.span, "`...` is not supported here");
+        }
+        let mut out = vec![];
+        for (i, e) in p.elements.iter().enumerate() {
+            let Some(e) = e else { continue };
+            let bound = self.field(from, &i.to_string(), e.span())?;
+            match e {
+                js::BindingPattern::BindingIdentifier(id) => out.push((&**id, bound)),
+                js::BindingPattern::ObjectPattern(p) => out.extend(self.take_apart(p, &bound)?),
+                js::BindingPattern::ArrayPattern(p) => out.extend(self.tuple_items(p, &bound)?),
+                _ => return err(e.span(), "a default value is not supported here"),
             }
         }
         Ok(out)
@@ -3882,6 +3986,10 @@ impl Lower<'_> {
         match of {
             Bound::Object(fields) => match fields.iter().find(|f| f.0 == name) {
                 Some((_, b)) => Ok(b.clone()),
+                None if types::is_tuple(fields) && name == "length" => {
+                    let kind = Kind::Int(fields.len() as i64);
+                    Ok(Bound::Value(Rc::new(Expr { ty: Ty::Int, kind, span: Span::new(span.end, span.end) })))
+                }
                 None => err(span, format!("the type of this object has no field `{name}`")),
             },
             Bound::Var(_) => err(span, "only objects have fields"),
@@ -3918,7 +4026,17 @@ impl Lower<'_> {
                     }
                     Ok(Some(item))
                 }
-                _ => Ok(None),
+                Some(of) => {
+                    let of = self.present(of, m.object.span());
+                    match (&of, m.expression.without_parentheses()) {
+                        (Bound::Object(all), js::Expression::NumericLiteral(n)) if types::is_tuple(all) => {
+                            self.field(&of, &n.value.to_string(), m.span).map(Some)
+                        }
+                        (Bound::Object(all), i) if types::is_tuple(all) => err(i.span(), "the place in a tuple has to be written as a number"),
+                        _ => Ok(None),
+                    }
+                }
+                None => Ok(None),
             },
             js::Expression::Identifier(id) => self.lookup(id.name.as_str(), id.span),
             js::Expression::CallExpression(c) => match self.find(c, None)? {
@@ -4081,6 +4199,7 @@ impl Lower<'_> {
                 return Ok(Some(Optional::Maybe(a, there, Some(value))));
             }
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) if self.table(e)?.is_none() => {}
+            js::Expression::ComputedMemberExpression(_) if self.table(e)?.is_none() => {}
             _ => return Ok(None),
         }
         let b = self.place(e)?;
@@ -4555,6 +4674,7 @@ impl Lower<'_> {
         let names = match &d.id {
             js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
             js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
+            js::BindingPattern::ArrayPattern(p) => self.tuple_items(p, &item)?,
             _ => return err(d.span, "taking arrays apart is not supported"),
         };
         for (id, bound) in names {
@@ -4594,6 +4714,7 @@ impl Lower<'_> {
         let mut names = match &p.pattern {
             js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
             js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
+            js::BindingPattern::ArrayPattern(p) => self.tuple_items(p, &item)?,
             _ => return err(p.span, FORM),
         };
         match i.map(|i| &i.pattern) {
@@ -4769,9 +4890,15 @@ impl Lower<'_> {
                 self.local(id, &f.params, f.return_type.as_deref(), value_of(f), &f.body)?;
                 continue;
             }
-            if let js::BindingPattern::ObjectPattern(p) = &d.id {
-                if p.properties.is_empty() {
-                    return err(p.span, "take at least one field");
+            if let js::BindingPattern::ArrayPattern(p) = &d.id
+                && (matches!(self.place(init)?, Some(Bound::List(..))) || !p.elements.iter().any(Option::is_some))
+            {
+                self.items(p, init, mutable, out)?;
+                continue;
+            }
+            if let js::BindingPattern::ObjectPattern(_) | js::BindingPattern::ArrayPattern(_) = &d.id {
+                if matches!(&d.id, js::BindingPattern::ObjectPattern(p) if p.properties.is_empty()) {
+                    return err(d.id.span(), "take at least one field");
                 }
                 let from = match self.place(init)?.map(|b| self.present(b, init.span())) {
                     Some(from) if !is_read(&from) => from,
@@ -4788,10 +4915,12 @@ impl Lower<'_> {
                         bound
                     }
                 };
-                if !matches!(from, Bound::Object(_)) {
-                    return err(init.span(), "only an object can be taken apart");
-                }
-                for (id, bound) in self.take_apart(p, &from)? {
+                let names = match &d.id {
+                    js::BindingPattern::ArrayPattern(p) => self.tuple_items(p, &from)?,
+                    js::BindingPattern::ObjectPattern(p) if matches!(from, Bound::Object(_)) => self.take_apart(p, &from)?,
+                    _ => return err(init.span(), "only an object can be taken apart"),
+                };
+                for (id, bound) in names {
                     let v = match bound {
                         Bound::Var(v) => v,
                         Bound::Object(_) | Bound::Maybe(..) => {
@@ -4829,15 +4958,11 @@ impl Lower<'_> {
                 }
                 continue;
             }
-            if let js::BindingPattern::ArrayPattern(p) = &d.id {
-                self.items(p, init, mutable, out)?;
-                continue;
-            }
             let js::BindingPattern::BindingIdentifier(id) = &d.id else {
                 return err(d.span, "a default value is not supported here");
             };
             let written = |t: &js::Expression| matches!(t.get_inner_expression(), js::Expression::ArrayExpression(a) if !a.elements.is_empty());
-            let as_list = d.type_annotation.as_ref().is_some_and(|t| matches!(self.types.resolve(&t.type_annotation), Type::List(_)));
+            let as_list = d.type_annotation.as_ref().is_some_and(|t| matches!(self.types.resolve(&t.type_annotation), Type::List(_) | Type::Object(_)));
             if written(init) && !mutable && !as_list {
                 // Verified code cannot change it, and cannot give it away.
                 let mut known = self.constants.clone();
@@ -4939,6 +5064,7 @@ impl Lower<'_> {
             let names = match &p.pattern {
                 js::BindingPattern::BindingIdentifier(id) => vec![(&**id, bound)],
                 js::BindingPattern::ObjectPattern(p) if matches!(bound, Bound::Object(_)) => self.take_apart(p, &bound)?,
+                js::BindingPattern::ArrayPattern(p) => self.tuple_items(p, &bound)?,
                 _ => return err(p.span, "a parameter must be a plain name, or take apart an object"),
             };
             for (id, bound) in names {
@@ -4951,10 +5077,15 @@ impl Lower<'_> {
         self.scopes.push(scope);
         // It computes nothing before it is called.
         let before = std::mem::take(&mut self.computed);
+        self.gives = ret.map(|t| self.types.resolve(&t.type_annotation));
         let value = match value {
-            Some(e) => self.tree(e, None),
+            Some(e) => {
+                self.expected = self.gives.clone();
+                self.tree(e, None)
+            }
             None => self.steps(&body.statements, None, body.span),
         }?;
+        (self.gives, self.expected) = (None, None);
         let computed = std::mem::replace(&mut self.computed, before);
         self.scopes.pop();
         let mut parts = vec![];
@@ -5018,7 +5149,12 @@ impl Lower<'_> {
         };
         match first {
             js::Statement::ReturnStatement(r) if rest.is_empty() => match &r.argument {
-                Some(e) => self.tree(e, None),
+                Some(e) => {
+                    self.expected = self.gives.clone();
+                    let value = self.tree(e, None);
+                    self.expected = None;
+                    value
+                }
                 None => Ok(Tree::Absent(Absent::Undefined, r.span)),
             },
             js::Statement::IfStatement(i) if rest.is_empty() || !leaves(first) => {
@@ -5093,7 +5229,9 @@ impl Lower<'_> {
             match ty {
                 Type::Plain(ty) => args.push(self.typed(a, *ty)?),
                 ty => {
+                    self.expected = Some(ty.clone());
                     let given = self.tree(a, None)?;
+                    self.expected = None;
                     self.fit(ty, given, &path(a).unwrap_or_default(), a.span(), &mut args)?;
                 }
             }
@@ -5291,7 +5429,9 @@ impl Lower<'_> {
             out.push(Stmt::If(test, a, Some(b), c.span));
             return Ok(());
         }
+        self.expected = Some(ty.clone());
         let tree = self.tree(e, Some(&mut *out))?;
+        self.expected = None;
         if let Tree::Unsupported(why) = tree {
             return err(e.span(), why);
         }
@@ -5395,6 +5535,7 @@ impl Lower<'_> {
             }
             js::Expression::Identifier(_)
             | js::Expression::StaticMemberExpression(_)
+            | js::Expression::ComputedMemberExpression(_)
             | js::Expression::CallExpression(_)
             | js::Expression::ChainExpression(_) => {
                 match self.optional(e)? {
@@ -5495,11 +5636,15 @@ impl Lower<'_> {
                 self.entry(e)
             }
             js::Expression::ComputedMemberExpression(_) => match self.place(e)? {
-                Some(b @ Bound::Item(..)) => match self.copy(&b, span) {
+                Some(b @ (Bound::Item(..) | Bound::Var(_) | Bound::At(..) | Bound::Value(_))) => match self.copy(&b, span) {
                     Tree::One(e) => Ok(Expr { span, ..e }),
                     _ => unreachable!("a single value"),
                 },
                 Some(Bound::Unsupported(why)) => err(span, why),
+                Some(Bound::Maybe(..)) => match self.optional(e)? {
+                    Some(Optional::Maybe(_, there, Some(value))) => Ok(needs(there, value, span)),
+                    _ => err(span, "an object cannot be used here; use its fields"),
+                },
                 Some(_) => err(span, "an object cannot be used here; use its fields"),
                 None => self.entry(e),
             },
@@ -5964,7 +6109,9 @@ impl Lower<'_> {
                     match ty {
                         Type::Plain(ty) => args.push(self.typed(a, *ty)?),
                         ty => {
+                            self.expected = Some(ty.clone());
                             let given = self.tree(a, None)?;
+                            self.expected = None;
                             let text = path(a).unwrap_or_default();
                             self.pass(ty, given, &text, a.span(), &mut args)?;
                             let given = self.given.drain(..).map(|(n, span, why)| (i, n, span, why));

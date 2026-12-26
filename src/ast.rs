@@ -639,16 +639,30 @@ impl Program {
     }
 
     /// How the whole numbers among the relevant parameters are written.
-    pub fn int_params(&self, index: usize) -> Vec<&str> {
+    pub fn int_params(&self, index: usize) -> Vec<String> {
         let f = &self.funcs[index];
         let relevant = self.relevant_params(index);
         f.params
             .iter()
             .zip(relevant)
             .filter(|&(&p, relevant)| relevant && f.vars[p].ty == Ty::Int && f.maybe(p).is_none())
-            .map(|(&p, _)| f.vars[p].name.as_str())
+            .map(|(&p, _)| in_source(&f.vars[p].name))
             .collect()
     }
+}
+
+/// The name of a variable as the source says it: `pair.0` is `pair[0]` there.
+pub fn in_source(name: &str) -> String {
+    let mut parts = name.split('.');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let digits = part.chars().take_while(char::is_ascii_digit).count();
+        match digits {
+            0 => out.extend([".", part]),
+            n => out.extend(["[", &part[..n], "]", &part[n..]]),
+        }
+    }
+    out
 }
 
 impl Var {

@@ -349,7 +349,7 @@ fn restore(text: &str, works: &dyn Fn(&str) -> bool) -> (String, bool) {
 fn guard(prog: &Program, index: usize) -> Option<String> {
     let f = &prog.funcs[index];
     // The length of a list is whole anyway.
-    let length = |name: &str| f.lists.iter().any(|l| f.vars[l.length].name == name);
+    let length = |name: &str| f.lists.iter().any(|l| crate::ast::in_source(&f.vars[l.length].name) == name);
     let ints: Vec<_> = prog.int_params(index).into_iter().filter(|n| !length(n)).collect();
     let mut all: Vec<String> = vec![];
     if !ints.is_empty() {
@@ -361,7 +361,7 @@ fn guard(prog: &Program, index: usize) -> Option<String> {
         let around: Vec<_> = f.maybes.iter().rev().filter(|m| m.values.contains(&p)).collect();
         if !around.is_empty() {
             let missing: Vec<_> = around.iter().map(|m| presence(f, m, "===")).collect();
-            all.push(format!("{} || isInt({})", missing.join(" || "), f.vars[p].name.replace('!', "")));
+            all.push(format!("{} || isInt({})", missing.join(" || "), crate::ast::in_source(&f.vars[p].name).replace('!', "")));
         }
     }
     (!all.is_empty()).then(|| format!("requires({});", all.join(", ")))

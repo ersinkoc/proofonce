@@ -51,7 +51,7 @@ pub fn trivial(prog: &Program, f: &Func, r: &Report) -> Vec<String> {
         Trivial::Const(n) => n.to_string(),
         Trivial::Bool(b) => b.to_string(),
         Trivial::Text(i) => quoted(&prog.texts[*i]),
-        Trivial::Param(p) => f.vars[*p].name.clone(),
+        Trivial::Param(p) => proofonce::ast::in_source(&f.vars[*p].name),
     };
     let result = |all: &Vec<Trivial>| match f.plain_result() {
         Some(_) => one(&all[0]),
@@ -164,6 +164,11 @@ pub enum Shown {
     List(Vec<Shown>),
 }
 
+/// Whether these are the items of a tuple, with none left out in front.
+pub fn all_items(fields: &[(String, Shown)]) -> bool {
+    !fields.is_empty() && fields.iter().enumerate().all(|(i, f)| f.0 == i.to_string())
+}
+
 /// As it would be written in the source.
 pub fn written(x: &Shown) -> String {
     match x {
@@ -172,6 +177,7 @@ pub fn written(x: &Shown) -> String {
         Shown::Text(x) => quoted(x),
         Shown::Source(x) => x.clone(),
         Shown::Missing(x) => x.text().to_string(),
+        Shown::Object(fields) if all_items(fields) => format!("[{}]", fields.iter().map(|f| written(&f.1)).collect::<Vec<_>>().join(", ")),
         Shown::Object(fields) => {
             let fields: Vec<_> = fields.iter().map(|(name, x)| format!("{name}: {}", written(x))).collect();
             if fields.is_empty() {

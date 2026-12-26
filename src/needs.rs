@@ -283,7 +283,7 @@ fn is_choice(f: &Func, c: &Expr, a: &Expr) -> bool {
 
 /// `x === undefined`, or the opposite.
 pub fn presence(f: &Func, m: &Maybe, op: &str) -> String {
-    format!("{} {op} {}", Maybe::path(&f.vars[m.there].name).replace('!', ""), m.absent.text())
+    format!("{} {op} {}", crate::ast::in_source(Maybe::path(&f.vars[m.there].name)).replace('!', ""), m.absent.text())
 }
 
 /// Adds parentheses when the expression binds weaker than `min`.
@@ -298,7 +298,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Text(_, s) => (9, quoted(s)),
         Kind::Var(v) => match f.maybes.iter().find(|m| m.there == *v) {
             Some(m) => (3, presence(f, m, "!==")),
-            None => (9, f.vars[*v].name.clone()),
+            None => (9, crate::ast::in_source(&f.vars[*v].name)),
         },
         Kind::Not(a) if matches!(a.kind, Kind::Var(v) if f.maybes.iter().any(|m| m.there == v)) => {
             let m = f.maybes.iter().find(|m| matches!(a.kind, Kind::Var(v) if m.there == v)).expect("just seen");
@@ -307,7 +307,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         // `x?.y ?? other`, which cannot stand beside `||` without parentheses.
         Kind::Ite(c, a, b) if is_choice(f, c, a) => {
             let Kind::Var(a) = a.kind else { unreachable!("just seen") };
-            let path = f.vars[a].name.trim_end_matches('!').replace("!.", "?.");
+            let path = crate::ast::in_source(f.vars[a].name.trim_end_matches('!')).replace("!.", "?.").replace("![", "?.[");
             (0, format!("{path} ?? {}", text(f, b, 3)))
         }
         Kind::Ite(c, a, b) => {

@@ -62,6 +62,8 @@ enum Shape {
     Tuple(Vec<Shape>),
     /// The same, written with this name.
     ListOf(&'static str, Box<Shape>),
+    /// `Record<K, T>`, `Partial<T>` and others that make an object type.
+    Made(&'static str, Vec<Shape>),
     Unsupported(String),
 }
 
@@ -131,6 +133,13 @@ impl Shape {
                         _ => no(SUPPORTED),
                     }
                 }
+                (js::TSTypeName::IdentifierReference(id), Some(args)) if MAKERS.iter().any(|m| m.0 == id.name) => {
+                    let m = MAKERS.iter().find(|m| m.0 == id.name).expect("just seen");
+                    match args.params.len() == m.1 {
+                        true => Shape::Made(m.0, args.params.iter().map(Shape::new).collect()),
+                        false => no(SUPPORTED),
+                    }
+                }
                 (_, Some(_)) => no(GENERIC),
                 _ => no("names such as `a.b` are not supported for types"),
             },
@@ -163,12 +172,7 @@ fn fields(members: &[js::TSSignature]) -> Vec<(String, Shape)> {
         let Some(name) = key.static_name().filter(|_| !computed) else { continue };
         let earlier = out.iter().position(|f| f.0 == name);
         let shape = match &*name {
-            // `{ __proto__: 5 }` does not make a field with the value 5.
-            "__proto__" => no("a field called `__proto__` is not supported"),
-            // Every object has these, also if nobody gave them to it.
-            n if INHERITED.contains(&n) => no(&format!("a field called `{n}` is not supported, because every object has one")),
-            // Conditions are written as `object.field`.
-            n if !plain_name(n) => no(&format!("`{n}` is not a plain name, which is not supported")),
+            n if named_field(n).is_some() => named_field(n).expect("just seen"),
             // Two declarations of one name are overloads or a mistake.
             _ if earlier.is_some() => no("the field is declared twice"),
             _ => shape,
@@ -180,6 +184,23 @@ fn fields(members: &[js::TSSignature]) -> Vec<(String, Shape)> {
     }
     out
 }
+
+/// Why a field cannot have this name.
+fn named_field(name: &str) -> Option<Shape> {
+    let no = |why: String| Some(Shape::Unsupported(why));
+    match name {
+        // `{ __proto__: 5 }` does not make a field with the value 5.
+        "__proto__" => no("a field called `__proto__` is not supported".into()),
+        // Every object has these, also if nobody gave them to it.
+        n if INHERITED.contains(&n) => no(format!("a field called `{n}` is not supported, because every object has one")),
+        // Conditions are written as `object.field`.
+        n if !plain_name(n) => no(format!("`{n}` is not a plain name, which is not supported")),
+        _ => None,
+    }
+}
+
+/// Types of TypeScript that make an object type, and how much they take.
+const MAKERS: [(&str, usize); 5] = [("Record", 2), ("Partial", 1), ("Required", 1), ("Pick", 2), ("Omit", 2)];
 
 const INHERITED: [&str; 11] = [
     "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf",
@@ -735,6 +756,8 @@ impl Types {
             Shape::Readonly(s) if !m.declared.contains_key("Readonly") => self.within(s, m, open, left),
             Shape::Readonly(_) => unsupported(GENERIC),
             Shape::Object(own) => self.object(vec![], own, m, open, left),
+            Shape::Made(name, _) if m.declared.contains_key(*name) => unsupported(GENERIC),
+            Shape::Made(name, of) => self.made(name, of, m, open, left),
             // Like an object with the fields `0`, `1` and so on, which no other type has.
             Shape::Tuple(all) => {
                 let own: Vec<_> = all.iter().enumerate().map(|(i, s)| (i.to_string(), s.clone())).collect();
@@ -755,6 +778,47 @@ impl Types {
             Shape::Absent(_) => unsupported(SUPPORTED),
             Shape::Unsupported(why) => unsupported(why.clone()),
         }
+    }
+
+    fn made(&self, name: &str, of: &[Shape], m: &Rc<Module>, open: &mut Open, left: &mut usize) -> Type {
+        let keys = |s: &Shape, open: &mut Open, left: &mut usize| match self.within(s, m, open, left) {
+            Type::Plain(ty @ Ty::Text(_)) if ty != ANY_TEXT => Ok(ty.members().into_iter().map(|i| self.known(i)).collect::<Vec<_>>()),
+            Type::Unsupported(why) => Err(why),
+            _ => Err(format!("the keys of `{name}` have to be known texts here, such as `\"a\" | \"b\"`")),
+        };
+        if name == "Record" {
+            let keys = match keys(&of[0], open, left) {
+                Ok(keys) => keys,
+                Err(why) => return unsupported(why),
+            };
+            let own: Vec<_> = keys.iter().map(|k| (k.to_string(), named_field(k).unwrap_or_else(|| of[1].clone()))).collect();
+            return self.object(vec![], &own, m, open, left);
+        }
+        let mut fields = match self.within(&of[0], m, open, left) {
+            Type::Object(fields) if !is_tuple(&fields) => fields,
+            Type::Unsupported(why) => return unsupported(why),
+            _ => return unsupported(format!("`{name}` is only supported for object types")),
+        };
+        match name {
+            "Pick" | "Omit" => match keys(&of[1], open, left) {
+                Ok(keys) => fields.retain(|f| keys.iter().any(|k| **k == *f.0) == (name == "Pick")),
+                Err(why) => return unsupported(why),
+            },
+            "Required" => fields.iter_mut().for_each(|f| {
+                if let Type::Maybe(Absent::Undefined, ty) = &f.1 {
+                    f.1 = (**ty).clone();
+                }
+            }),
+            _ => fields.iter_mut().for_each(|f| {
+                f.1 = match std::mem::replace(&mut f.1, Type::Unsupported(String::new())) {
+                    ty @ (Type::Maybe(Absent::Undefined, _) | Type::Unsupported(_)) => ty,
+                    Type::Maybe(Absent::Null, _) => unsupported(BOTH),
+                    ty if has_list(&ty) => unsupported(maybe_list(Absent::Undefined)),
+                    ty => Type::Maybe(Absent::Undefined, Box::new(ty)),
+                }
+            }),
+        }
+        Type::Object(fields)
     }
 
     /// Says which file is meant, if it is not the verified one.

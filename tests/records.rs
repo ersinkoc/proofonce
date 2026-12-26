@@ -1,0 +1,81 @@
+//! `Record`, `Partial` and the like, and what a key finds.
+
+use proofonce::front;
+use proofonce::smt::Smt;
+use proofonce::verify::{Report, Verdict, verify};
+
+const HEAD: &str = r#"import { type int, requires, ensures } from "./proofonce.ts"; interface Item { id: int; price: int; qty: int }
+interface Opt { a?: int; b: int; c: string }
+type Plan = "free" | "pro";
+const PLANS = Object.freeze({ free: Object.freeze({ price: 0, name: "f", max: Object.freeze({ seats: 1 }) }), pro: Object.freeze({ price: 9, name: "p", max: Object.freeze({ seats: 5 }), extra: 1 }) });
+const USED = { free: { price: 0 }, pro: { price: 9 } }; export const show = () => console.log(USED);
+"#;
+
+fn report(code: &str) -> Report {
+    let p = front::parse(&format!("{HEAD}{code}")).unwrap_or_else(|d| panic!("{d:?}\n{code}"));
+    verify(&p, 0, &mut Smt::new(None))
+}
+
+#[test]
+fn what_a_key_finds_is_known() {
+    for code in [
+        r#"export function main(m: Record<"a" | "b", int>, k: "a" | "b"): int { requires(m.a >= 0 && m.b >= 0); ensures(r => r >= 0); return m[k]; }"#,
+        r#"export function main(m: Record<Plan, int>): int { ensures(r => r === m.free); return m["free"]; }"#,
+        r#"export function main(m: Record<Plan, { price: int }>, k: Plan): int { requires(m.free.price === 0 && m.pro.price > 0); ensures(r => (r > 0) === (k === "pro")); return m[k].price; }"#,
+        r#"export function main(a: int): Record<Plan, int> { ensures(r => r.pro === a && r.free === 0); return { free: 0, pro: a }; }"#,
+        r#"export function main(o: Partial<Item>): int { ensures(r => r === (o.price ?? 0)); return o.price ?? 0; }"#,
+        r#"export function main(o: Required<Opt>): int { ensures(r => r === o.a); return o.a; }"#,
+        r#"export function main(o: Pick<Item, "id" | "qty">): int { ensures(r => r === o.qty); return o.qty; }"#,
+        r#"export function main(o: Omit<Item, "id">): int { ensures(r => r === o.price); return o.price; }"#,
+        r#"export function main(o: Item, u: Partial<Item>): Item { ensures(r => r.id === (u.id ?? o.id)); return { id: u.id ?? o.id, price: u.price ?? o.price, qty: u.qty ?? o.qty }; }"#,
+        r#"export function main(m: Readonly<Record<Plan, boolean>>): boolean { ensures(r => r === (m.free && m.pro)); return m.free && m.pro; }"#,
+        r#"export function main(m: Partial<Record<Plan, int>>): int { ensures(r => r === (m.pro ?? 5)); return m.pro ?? 5; }"#,
+        r#"export function main(xs: Pick<Item, "price">[]): int { ensures(r => r <= xs.length); return xs.filter(x => x.price > 3).length; }"#,
+        r#"export function main(m: Partial<Record<Plan, int>>, k: Plan): int { ensures(r => r === (k === "free" ? (m.free ?? 1) : (m.pro ?? 1))); return m[k] ?? 1; }"#,
+        r#"export function main(k: Plan): int { ensures(r => r === (k === "pro" ? 14 : 1)); const p = PLANS[k]; return p.price + p.max.seats; }"#,
+        r#"export function main(k: Plan): int { ensures(r => (r === 9) === (k === "pro")); const { price } = PLANS[k]; return price; }"#,
+        r#"export function main(m: Record<Plan, Item>, k: Plan): Item { ensures(r => r.id === m.free.id || r.id === m.pro.id); return m[k]; }"#,
+        r#"export function main(m: Record<Plan, Opt>, k: Plan): int { ensures(r => r === (k === "free" ? (m.free.a ?? 0) : (m.pro.a ?? 0))); return m[k].a ?? 0; }"#,
+        r#"export function main(m: Partial<Record<Plan, Item>>, k: Plan): int { ensures(r => r === 0 || m[k] !== undefined); const i = m[k]; if (!i) return 0; return i.price; }"#,
+        r#"export function main(xs: { plan: Plan }[]): int { requires(xs.length < 9); ensures(r => r >= 0); return xs.reduce((s, x) => s + PLANS[x.plan].price, 0); }"#,
+    ] {
+        let r = report(code);
+        assert!(r.ok(), "{r:?}\n{code}");
+    }
+}
+
+#[test]
+fn keys_are_told_apart() {
+    for code in [
+        r#"export function main(m: Record<Plan, int>, k: Plan): int { ensures(r => r === m.free); return m[k]; }"#,
+        r#"export function main(o: Partial<Item>): int { ensures(r => r > 0); return o.price ?? 0; }"#,
+        r#"export function main(o: Partial<Item>): int { ensures(r => true); return o.price!; }"#,
+        r#"export function main(k: Plan): int { ensures(r => r === 9); const p = PLANS[k]; return p.price; }"#,
+        r#"export function main(m: Record<Plan, Item>, k: Plan): int { ensures(r => r === m.free.price); const { price } = m[k]; return price; }"#,
+        r#"export function main(m: Partial<Record<Plan, int>>, k: Plan): int { ensures(r => true); return m[k]!; }"#,
+        r#"export function main(m: Record<Plan, Opt>, k: Plan): int { ensures(r => r === (m.free.a ?? 0)); return m[k].a ?? 0; }"#,
+    ] {
+        let r = report(code);
+        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
+    }
+}
+
+#[test]
+fn other_uses_are_refused() {
+    for code in [
+        r#"export function main(m: Record<string, int>, k: string): int { ensures(r => true); return m[k] ?? 0; }"#,
+        r#"export function main(o: Omit<Item, "id">): int { ensures(r => true); return o.id; }"#,
+        r#"export function main(o: Pick<Item, "id">): int { ensures(r => true); return o.qty; }"#,
+        r#"export function main(m: Record<Plan, number>): int { ensures(r => true); return m.free; }"#,
+        r#"export function main(m: Record<"toString" | "b", int>): int { ensures(r => true); return m.toString; }"#,
+        r#"export function main(m: Record<"a-b" | "b", int>): int { ensures(r => true); return m["a-b"]; }"#,
+        r#"export function main(a: int): Record<Plan, int> { ensures(r => true); return { free: a }; }"#,
+        r#"export function main(o: Partial<{ xs: int[] }>): int { ensures(r => true); return o.xs!.length; }"#,
+        r#"export function main(k: Plan): int { ensures(r => true); const p = PLANS[k]; return p.extra; }"#,
+        r#"export function main(k: string): int { ensures(r => true); const p = PLANS[k]; return p.price; }"#,
+        r#"export function main(k: Plan): int { ensures(r => true); const p = USED[k]; return p.price; }"#,
+        r#"export function main(k: "free" | "none"): int { ensures(r => true); const p = PLANS[k]; return p.price; }"#,
+    ] {
+        assert!(front::parse(&format!("{HEAD}{code}")).is_err(), "accepted: {code}");
+    }
+}

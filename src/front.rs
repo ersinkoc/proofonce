@@ -2954,6 +2954,12 @@ impl Lower<'_> {
             return Ok(self.copy(&bound, e.span()));
         }
         if self.table(e)?.is_some() {
+            // `PRICES[plan]` can be an object.
+            if let js::Expression::ComputedMemberExpression(_) = e
+                && let Some(bound) = self.place(e)?
+            {
+                return Ok(self.copy(&bound, e.span()));
+            }
             return self.expr(e).map(Tree::One);
         }
         // What is written in there is for a part of that type.
@@ -4033,9 +4039,11 @@ impl Lower<'_> {
                             self.field(&of, &n.value.to_string(), m.span).map(Some)
                         }
                         (Bound::Object(all), i) if types::is_tuple(all) => err(i.span(), "the place in a tuple has to be written as a number"),
+                        (Bound::Object(_), _) => self.chosen(e, m),
                         _ => Ok(None),
                     }
                 }
+                None if self.table(&m.object)?.is_some() => self.chosen(e, m),
                 None => Ok(None),
             },
             js::Expression::Identifier(id) => self.lookup(id.name.as_str(), id.span),
@@ -4094,6 +4102,105 @@ impl Lower<'_> {
             },
             _ => Ok(None),
         }
+    }
+
+    /// `o[key]` where that is an object or may be missing. [`Self::entry`] is for
+    /// plain values.
+    fn chosen(&mut self, e: &js::Expression, m: &js::ComputedMemberExpression) -> Res<Option<Bound>> {
+        if m.expression.is_literal() {
+            return Ok(None);
+        }
+        let (Some(key), rows) = self.rows(e)? else { return Ok(None) };
+        fn bound(node: &Node, types: &Types, end: Span) -> Bound {
+            match node {
+                Node::Object(all) => Bound::Object(all.iter().map(|(n, x)| (n.to_string(), bound(x, types, end))).collect()),
+                node => match literal_of(node, types) {
+                    Ok(kind) => Bound::Value(Rc::new(Expr { ty: literal(&kind), kind, span: end })),
+                    Err(why) => Bound::Unsupported(why.into()),
+                },
+            }
+        }
+        let end = Span::new(m.span.end, m.span.end);
+        let rows: Vec<_> = rows.into_iter().map(|(text, row)| (text, match row {
+            Row::Bound(b) => b,
+            Row::Node(node) => bound(&node, self.types, end),
+        })).collect();
+        if !rows.iter().any(|r| matches!(r.1, Bound::Object(_) | Bound::Maybe(..))) {
+            return Ok(None);
+        }
+        let all = self.pick(&key, rows, end)?;
+        match all {
+            Bound::Unsupported(why) => err(m.span, why),
+            // The key would be forgotten together with the values.
+            all if !is_computed(&all) => err(m.span, "none of the fields of these objects can be used"),
+            all => Ok(Some(all)),
+        }
+    }
+
+    /// The one of these that has the key.
+    fn pick(&self, key: &Expr, rows: Vec<(Rc<str>, Bound)>, end: Span) -> Res<Bound> {
+        const DIFFERENT: &str = "the entries that this can give have different types";
+        let no = |why: &str| Ok(Bound::Unsupported(why.into()));
+        if let Some(Bound::Unsupported(why)) = rows.iter().map(|r| &r.1).find(|b| matches!(b, Bound::Unsupported(_))) {
+            return no(why);
+        }
+        if rows.iter().any(|r| matches!(r.1, Bound::List(..) | Bound::Table(_) | Bound::Local(_))) {
+            return no("a list cannot be looked up with a key yet");
+        }
+        if let Some(absent) = rows.iter().find_map(|r| if let Bound::Maybe(a, ..) = r.1 { Some(a) } else { None }) {
+            let (mut there, mut values) = (vec![], vec![]);
+            for (text, b) in rows {
+                match b {
+                    Bound::Maybe(a, ..) if a != absent => return no(types::BOTH),
+                    Bound::Maybe(_, x, value) => {
+                        there.push((text.clone(), *x));
+                        values.push((text, *value));
+                    }
+                    b => {
+                        let yes = Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: end };
+                        there.push((text.clone(), Bound::Value(Rc::new(yes))));
+                        values.push((text, b));
+                    }
+                }
+            }
+            return Ok(match self.pick(key, values, end)? {
+                b @ Bound::Unsupported(_) => b,
+                value => Bound::Maybe(absent, Box::new(self.pick(key, there, end)?), Box::new(value)),
+            });
+        }
+        if rows.iter().any(|r| matches!(r.1, Bound::Object(_))) {
+            let mut objects = vec![];
+            for (text, b) in rows {
+                let Bound::Object(fields) = b else { return no(DIFFERENT) };
+                objects.push((text, fields));
+            }
+            let mut names: Vec<String> = vec![];
+            for (name, _) in objects.iter().flat_map(|o| &o.1) {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+            let mut out = vec![];
+            for name in names {
+                let of = |(text, fields): &(Rc<str>, Vec<(String, Bound)>)| Some((text.clone(), fields.iter().find(|f| f.0 == name)?.1.clone()));
+                let value = match objects.iter().map(of).collect::<Option<Vec<_>>>() {
+                    Some(rows) => self.pick(key, rows, end)?,
+                    None => Bound::Unsupported(format!("not all of these objects have `{name}`")),
+                };
+                out.push((name, value));
+            }
+            return Ok(Bound::Object(out));
+        }
+        let mut all = vec![];
+        for (text, b) in rows {
+            let Tree::One(value) = self.copy(&b, end) else { unreachable!("a single value") };
+            let kind = literal_of(&Node::Text(text), self.types).or_else(|why| err(end, why))?;
+            all.push((Expr { ty: literal(&kind), kind, span: end }, Expr { span: end, ..value }));
+        }
+        let Some(first) = all.first().map(|r| r.1.ty) else { return no("there is no such entry") };
+        let Some(ty) = all.iter().try_fold(first, |ty, r| ty.or(r.1.ty)) else { return no(DIFFERENT) };
+        let last = Box::new(all.pop().expect("not empty").1);
+        Ok(Bound::Value(Rc::new(Expr { kind: Kind::Pick(Box::new(key.clone()), all, last), ty, span: end })))
     }
 
     /// `a?.b.c`: whether everything before a `?.` is there, and what the rest is.

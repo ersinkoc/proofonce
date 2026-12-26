@@ -301,6 +301,7 @@ If somebody makes `starter` more expensive than `pro`, this proof fails.
 - Of a list: `ORDER.indexOf(x)`, `ORDER.includes(x)`, `ORDER.length` and `ORDER[0]`. Lists can also be written in the function itself.
 - `const` does not protect what is inside. So every use in the file has to be one that only reads a value. Is it something else, such as `show(PRICES)`? Then write `Object.freeze({ ... })`, also around the objects and lists in it. A file that could replace a part of `Object` or `Array` themselves cannot use tables.
 - With `export`, `as const` or `Object.freeze` is needed. `as const` only counts if the variable has no written type, because `const PRICES: Record<Plan, number> = ...` allows changes again; use `satisfies` instead.
+- `const p = PLANS[plan]` gives the object with that key, for a table with `Object.freeze`, also inside.
 - A list in the function itself can only have constants in it.
 - Not yet: `ORDER[i]` with a variable, and entries that are missing in some of the objects.
 
@@ -320,6 +321,20 @@ export function latest(a: int, b: int, c: int): int {
 - It can use the names around it, and sees the values that they have when it is called. It cannot change them.
 - Lists take it by its name: `items.filter(isOpen)`, `items.map(line)`.
 - Write it above the first call. It cannot call itself, take or return a list, or have default values. If it looks through a list, it cannot be called for each item of one.
+
+### `Record`, `Partial`, `Pick`
+
+```ts
+type Plan = "free" | "pro";
+
+export function seats(limits: Partial<Record<Plan, int>>, plan: Plan): int {
+  ensures(r => r === (plan === "free" ? limits.free ?? 1 : limits.pro ?? 1));
+  return limits[plan] ?? 1;
+}
+```
+
+- `Record<K, T>` with known keys, `Partial<T>`, `Required<T>`, `Pick<T, K>`, `Omit<T, K>` and `Readonly<T>` are object types like others. `Record<string, T>` is not supported yet.
+- `limits[plan]` finds the entry for a key, if the type of `plan` says which keys there are. That can be a plain value, an object, or something that may be missing.
 
 ### Tuples
 

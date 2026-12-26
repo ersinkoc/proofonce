@@ -441,10 +441,10 @@ export function remaining(ships: Ship[]): int {
 - `items.at(-1)` is the last item, or `undefined`.
 - `items.forEach(item => { ... })` and `items.forEach((item, i) => { ... })` are like `for (const item of items)`. `return;` goes on with the next item.
 - `items.map(item => ...)` makes a new list, with plain values or objects: `const rows = items.map(i => ({ id: i.id, cost: i.price }))`. `items.filter(...)` makes one with some of the items, in the same order. `[a, ...items, b]`, `items.concat(more)` and `items.slice(1, 3)` work as well. Give the new list a name with `const`, or return it.
-- Functions can take and return lists. Say what the caller needs to know, first the length: `ensures(rows => rows.length === items.length)`, and then `ensures(rows => rows.every(r => r.cost >= 0))`. Each `ensures` can rely on those before it.
-- Lists cannot be changed, as with `push` or `sort`.
+- Functions can take and return lists. Say what the caller needs to know, first the length: `ensures(rows => rows.length === items.length)`, and then `ensures((rows: Row[]) => rows.every(r => r.cost >= 0))`. The type is only needed for `tsc`, if there is another function inside. Each `ensures` can rely on those before it.
+- `push` works for a list that the function makes itself, as long as it has no other name: `const out: int[] = []; for (const x of xs) { if (x > 0) out.push(x); }`. The loop can only have `const`, `if (...) continue;` and one `push` at the end. Other changes, such as `sort` or `xs[0] = 1`, are not supported.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
-- Not yet: `push`, lists in lists, and looking through one list for each item of another.
+- Not yet: lists in lists, and looking through one list for each item of another.
 
 `find`, `findIndex`, `indexOf` and `includes` work too. What `find` gives [may be missing](#missing-values), and is the first item that fits:
 

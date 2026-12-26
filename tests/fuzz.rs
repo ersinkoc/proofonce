@@ -760,6 +760,55 @@ fn joined(r: &mut Rng, name: &str) -> String {
     with_missing(name, "int", claim, &format!("  {change}\n  const xs: Q[] = {one};\n  const ys: Q[] = {two};\n  {after}\n  return {};\n", r.pick(&[&x, &format!("{x} + {y}")])))
 }
 
+/// Lists that get their items one after the other.
+fn filled(r: &mut Rng, name: &str) -> String {
+    let value = |r: &mut Rng| r.pick(&["o", "{ v: o.v }", "{ v: o.v + 1, d: o.d }", "{ ...o, v: a }", "{ v: a, d: b }", "{ v: idiv(6, o.v) }", "(o.on ? o : { v: 0 })", "p"]).to_string();
+    let when = |r: &mut Rng| r.pick(&["o.v > 0", "o.on", "o.d !== undefined", "a > 0 && o.v !== a", "o.v !== 0", "o.i", "o.v > 0 || idiv(4, o.v) > a"]).to_string();
+    let fill = |r: &mut Rng, xs: &str| {
+        let each = r.below(3) == 0;
+        let next = if each { "return" } else { "continue" };
+        let mut body = String::new();
+        if r.below(2) == 0 {
+            body += &format!("if ({}) {next}; ", when(r));
+        }
+        if r.below(3) == 0 {
+            body += r.pick(&["const k = o.v + 1; ", "const k = idiv(9, o.v); ", "const k = o.d ?? 0; "]);
+            if r.below(2) == 0 {
+                body += &format!("if (k > a) {{ {next}; }} ");
+            }
+        }
+        body += &match r.below(3) {
+            0 => format!("out.push({});", value(r)),
+            1 => format!("if ({}) out.push({});", when(r), value(r)),
+            _ => format!("if ({}) {{ out.push({}); }} else {{ out.push({}); }}", when(r), value(r), value(r)),
+        };
+        match each {
+            true => format!("  {xs}.forEach(o => {{ {body} }});\n"),
+            false => format!("  for (const o of {xs}) {{ {body} }}\n"),
+        }
+    };
+    let mut body = format!("  const out: Q[] = {};\n", r.pick(&["[]", "[]", "[p]", "os.filter(o => o.v > 0)"]));
+    for _ in 0..1 + r.below(3) {
+        body += &match r.below(4) {
+            0 => format!("  out.push({});\n", r.pick(&["p", "{ v: a }", "{ v: out.length }", "p, { v: 1 }"])),
+            _ => fill(r, "os"),
+        };
+    }
+    let value = r.pick(&["out.length", "(out.at(-1)?.v ?? 8)", "(out.at(0)?.d ?? 9)", "(out.every(x => x.v > 0) ? 1 : 2)", "out.reduce((s, x) => s + x.v, 0)", "(out.length > 1 ? out[1].v : 7)", "(out.some((x, i) => x.v === i) ? 1 : 2)"]);
+    let claim = r.pick(&["r > -999", "r >= 0", "r !== 2", "r <= os.length", "r < 9", "r === os.length + 1", "r === os.filter(o => o.v > 0).length", "r !== 7"]);
+    with_missing(name, "int", claim, &format!("{body}  return {value};\n"))
+}
+
+#[test]
+fn filled_lists_agree_with_node() {
+    values_agree_with_node("filled", 66, filled);
+}
+
+#[test]
+fn proofs_about_filled_lists_survive_execution() {
+    soundness(1525, 15, filled);
+}
+
 #[test]
 fn joined_lists_agree_with_node() {
     values_agree_with_node("joined", 55, joined);

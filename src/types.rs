@@ -392,6 +392,8 @@ struct Place {
 #[derive(Clone, Default)]
 struct Seen {
     modules: HashMap<PathBuf, Result<Rc<Module>, String>>,
+    /// Canonical path of each loaded module, so different spellings share one `Rc<Module>`.
+    by_real: HashMap<PathBuf, PathBuf>,
     found: HashMap<(PathBuf, String), Result<PathBuf, String>>,
     libraries: HashMap<(PathBuf, String), Result<(), String>>,
 }
@@ -419,6 +421,9 @@ impl Files {
         let mut all = place.texts.clone();
         let mut seen = place.seen.borrow().clone();
         for (path, text) in texts {
+            if let Some(old) = seen.by_real.remove(&path) {
+                seen.modules.remove(&old);
+            }
             seen.modules.retain(|p, _| real(p) != path);
             all.insert(path, text);
         }
@@ -440,13 +445,20 @@ impl Files {
 
     fn load(&self, path: &Path, root: &Rc<Module>) -> Result<Rc<Module>, String> {
         let place = self.0.as_ref().expect("a file was found");
-        if real(path) == real(&place.main) {
+        let canonical = real(path);
+        if canonical == real(&place.main) {
             return Ok(root.clone());
         }
         if let Some(m) = place.seen.borrow().modules.get(path) {
             return m.clone();
         }
-        let text = match place.texts.get(&real(path)) {
+        if let Some(m) = {
+            let seen = place.seen.borrow();
+            seen.by_real.get(&canonical).and_then(|first| seen.modules.get(first).cloned())
+        } {
+            return m;
+        }
+        let text = match place.texts.get(&canonical) {
             Some(t) => Ok(t.clone()),
             None => std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", shown(path))),
         };
@@ -458,7 +470,9 @@ impl Files {
             }
             Ok(Rc::new(Module::new(&ret.program, path.to_path_buf(), &text)))
         });
-        place.seen.borrow_mut().modules.insert(path.to_path_buf(), module.clone());
+        let mut seen = place.seen.borrow_mut();
+        seen.by_real.insert(canonical, path.to_path_buf());
+        seen.modules.insert(path.to_path_buf(), module.clone());
         module
     }
 

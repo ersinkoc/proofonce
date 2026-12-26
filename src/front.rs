@@ -971,6 +971,8 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             maybes: vec![],
             relies: Cell::new(false),
             copied: vec![],
+            fresh: HashMap::new(),
+            shared: Default::default(),
             expected: None,
             unsure: vec![],
             given: vec![],
@@ -1645,6 +1647,63 @@ fn can_fail(k: &Kind) -> Option<Failing> {
     })
 }
 
+/// `continue;`, or `return;` in a `forEach`.
+fn goes_on(s: &js::Statement, each: bool) -> bool {
+    match s {
+        js::Statement::ContinueStatement(c) => c.label.is_none() && !each,
+        js::Statement::ReturnStatement(r) => each && r.argument.is_none(),
+        js::Statement::BlockStatement(b) => matches!(b.body.as_slice(), [s] if goes_on(s, each)),
+        _ => false,
+    }
+}
+
+/// Whether this always gives a list that nothing else knows, and if so, whether
+/// there is nothing in it.
+fn makes_list(e: &js::Expression) -> Option<bool> {
+    match e.without_parentheses() {
+        js::Expression::ArrayExpression(a) => Some(a.elements.is_empty()),
+        js::Expression::CallExpression(c) => match &c.callee {
+            js::Expression::StaticMemberExpression(m) => {
+                ["map", "filter", "concat", "slice"].contains(&m.property.name.as_str()).then_some(false)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `out.push(...)`: the name of the list, and the call.
+fn pushed<'e, 'a>(s: &'e js::Statement<'a>) -> Option<(&'e str, &'e js::CallExpression<'a>)> {
+    match s {
+        js::Statement::ExpressionStatement(e) => push_call(&e.expression),
+        js::Statement::BlockStatement(b) => match b.body.as_slice() {
+            [s] => pushed(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn push_call<'e, 'a>(e: &'e js::Expression<'a>) -> Option<(&'e str, &'e js::CallExpression<'a>)> {
+    let js::Expression::CallExpression(c) = e.without_parentheses() else { return None };
+    let js::Expression::StaticMemberExpression(m) = &c.callee else { return None };
+    let js::Expression::Identifier(id) = &m.object else { return None };
+    (m.property.name == "push" && !m.optional && !c.optional && c.type_arguments.is_none()).then(|| (id.name.as_str(), &**c))
+}
+
+/// The list that the last statement of a loop adds to.
+fn filled<'e>(body: &'e [js::Statement]) -> Option<&'e str> {
+    let last = body.last()?;
+    match last {
+        js::Statement::IfStatement(i) => match &i.alternate {
+            Some(other) => pushed(&i.consequent).filter(|p| pushed(other).is_some_and(|q| q.0 == p.0)),
+            None => pushed(&i.consequent),
+        },
+        s => pushed(s),
+    }
+    .map(|p| p.0)
+}
+
 /// Names that something is assigned to.
 #[derive(Default)]
 struct Assigned(HashSet<String>);
@@ -2048,6 +2107,11 @@ struct Lower<'c> {
     relies: Cell<bool>,
     /// See [`Func::copied`].
     copied: Vec<(String, Span)>,
+    /// Lists that the function made and gave one name, by their length: only these
+    /// can get more items. Whether there is nothing in them.
+    fresh: HashMap<VarId, bool>,
+    /// Lists that something else may know as well.
+    shared: std::cell::RefCell<HashSet<VarId>>,
     /// The type that the next value is for, if that is written.
     expected: Option<Type>,
     unsure: Vec<(usize, usize, Span, String)>,
@@ -2985,6 +3049,163 @@ impl Lower<'_> {
         Ok(self.copy(&bound, span))
     }
 
+    /// A list that can get more items here: it was made by the function, has no
+    /// other name, and is declared in the block that this is directly in, so that
+    /// it always gets them.
+    fn growing(&self, name: &str, scope: usize, at: Span) -> Res<(Bound, bool)> {
+        const HERE: &str = "`push` is only supported for a list that is made in the same block, as in `const out: int[] = []`, and has no other name";
+        let Some(Some(b @ Bound::List(length, _))) = self.scopes[scope].get(name) else { return err(at, HERE) };
+        match self.fresh.get(length) {
+            Some(empty) if !self.shared.borrow().contains(length) => Ok((b.clone(), *empty)),
+            _ => err(at, HERE),
+        }
+    }
+
+    /// Whatever has the name from here on is the list with the new items.
+    fn grown(&mut self, name: &str, scope: usize, list: Bound) {
+        let Bound::List(length, _) = &list else { unreachable!("made as a list") };
+        self.fresh.insert(*length, false);
+        self.scopes[scope].insert(name.to_string(), Some(list));
+    }
+
+    /// `out.push(a, b)`
+    fn push(&mut self, name: &str, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<()> {
+        self.unpatched(c.span)?;
+        let scope = self.scopes.len() - 1;
+        let (old, _) = self.growing(name, scope, c.span)?;
+        let Bound::List(length, item) = &old else { unreachable!("just seen") };
+        let ty = item_type(item, &self.vars);
+        let mut parts = vec![(Tree::List(*length, item.clone()), None, c.span)];
+        for a in &c.arguments {
+            let a = argument(a)?;
+            match self.tree(a, Some(&mut *out))? {
+                Tree::List(..) => return err(a.span(), "lists in lists are not supported yet"),
+                t => parts.push((t, None, a.span())),
+            }
+        }
+        // What is added could have looked at the list, but not kept it.
+        self.growing(name, scope, c.span)?;
+        let new = self.join(Some(Type::List(Box::new(ty))), parts, c.span, out)?;
+        let Tree::List(length, item) = new else { unreachable!("made as a list") };
+        self.shared.borrow_mut().remove(&length);
+        self.grown(name, scope, Bound::List(length, item));
+        Ok(())
+    }
+
+    /// `for (const x of xs) { if (...) out.push(...); }`, which is the same as a new
+    /// list from `filter(...)` and `map(...)`. The innermost scope is for the item.
+    fn fill(&mut self, name: &str, list: &Bound, pattern: &js::BindingPattern, i: Option<&js::FormalParameter>, body: &[js::Statement], each: bool, span: Span) -> Res<Vec<Stmt>> {
+        const FORM: &str = "a loop with `push` can only have `const`, `if (...) continue;` and one `push` at the end, which can be in an `if`";
+        let Bound::List(length, item) = list else { unreachable!("asked before") };
+        let scope = self.scopes.len() - 2;
+        let (old, empty) = self.growing(name, scope, span)?;
+        if self.for_item {
+            return err(span, FORM);
+        }
+        // Nothing can look at the list while it is made.
+        let busy = Bound::Unsupported(format!("`{name}` cannot be looked at while a loop adds to it"));
+        self.scopes[scope].insert(name.to_string(), Some(busy));
+        let place = self.variable(" place".into(), Ty::Int, false);
+        let item = at(item, place);
+        let mut names = match pattern {
+            js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item)],
+            js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &item)?,
+            _ => return err(pattern.span(), "taking arrays apart is not supported"),
+        };
+        if let Some(i) = i {
+            names.push(place_name(i, place, true)?);
+        }
+        for (id, bound) in names {
+            self.can_bind(id.name.as_str(), id.span)?;
+            self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
+        }
+        self.open(body)?;
+        self.for_item = true;
+        let (mut only, mut computed): (Option<Expr>, Vec<Expr>) = (None, vec![]);
+        let end = Span::new(span.end, span.end);
+        let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
+        let (last, before) = body.split_last().expect("there is a `push`");
+        let and = |only: &mut Option<Expr>, computed: &mut Vec<Expr>, c: Expr| {
+            let first = also(only.take(), computed, &[&c], end);
+            *only = Some(match first {
+                Some(first) => boolean(Kind::And(Box::new(first), Box::new(c))),
+                None => c,
+            });
+        };
+        for s in before {
+            match s {
+                js::Statement::VariableDeclaration(v) if v.kind == js::VariableDeclarationKind::Const => {
+                    for d in &v.declarations {
+                        let (js::BindingPattern::BindingIdentifier(id), Some(init), None) = (&d.id, &d.init, &d.type_annotation) else { return err(d.span, FORM) };
+                        let value = self.tree(init, None)?;
+                        value.failing(&mut computed);
+                        let bound = bound_of(value, init.span())?;
+                        self.can_bind(id.name.as_str(), id.span)?;
+                        self.scopes.last_mut().expect("just opened").insert(id.name.to_string(), Some(bound));
+                    }
+                }
+                js::Statement::IfStatement(i) if i.alternate.is_none() && goes_on(&i.consequent, each) => {
+                    let c = self.test(&i.test)?;
+                    let not = Expr { kind: Kind::Not(Box::new(c)), ty: Ty::Bool, span: end };
+                    and(&mut only, &mut computed, not);
+                }
+                s => return err(s.span(), FORM),
+            }
+        }
+        let one = |lower: &mut Self, s: &js::Statement| {
+            let (_, c) = pushed(s).expect("seen before");
+            let [a] = c.arguments.as_slice() else { return err(c.span, "`push` takes one value here") };
+            let a = argument(a)?;
+            Ok((lower.tree(a, None)?, a.span()))
+        };
+        // The item, or something in the loop, could have the same name.
+        if !matches!(self.lookup(name, span)?, Some(Bound::Unsupported(_))) {
+            return err(span, FORM);
+        }
+        let (value, at_value) = match last {
+            js::Statement::IfStatement(i) => {
+                let c = self.test(&i.test)?;
+                match &i.alternate {
+                    None => {
+                        and(&mut only, &mut computed, c);
+                        one(self, &i.consequent)?
+                    }
+                    Some(other) => {
+                        let ((a, at), (b, _)) = (one(self, &i.consequent)?, one(self, other)?);
+                        self.relies.set(true);
+                        (either(&c, a, b, at, !self.constants.patched)?, at)
+                    }
+                }
+            }
+            s => one(self, s)?,
+        };
+        self.for_item = false;
+        self.scopes.pop();
+        self.unpatched(span)?;
+        let Bound::List(old_length, old_item) = &old else { unreachable!("just seen") };
+        let ty = item_type(old_item, &self.vars);
+        let mut values = vec![];
+        match value {
+            Tree::List(..) => return err(at_value, "lists in lists are not supported yet"),
+            Tree::Unsupported(why) => return err(at_value, why),
+            value => self.fit(&ty, value, "", at_value, &mut values)?,
+        }
+        let only = also(only, &mut computed, &values.iter().collect::<Vec<_>>(), end);
+        let mut out = vec![];
+        let mut new = vec![];
+        let mut bound = self.parameter("the list", &Type::List(Box::new(ty.clone())), &mut new);
+        out.push(Stmt::Map(Box::new(Mapped { new, list: *length, place, only, values, span })));
+        if !empty {
+            let Bound::List(more, item) = &bound else { unreachable!("made as a list") };
+            let parts = vec![(Tree::List(*old_length, old_item.clone()), None, span), (Tree::List(*more, item.clone()), None, span)];
+            let Tree::List(all, item) = self.join(Some(Type::List(Box::new(ty))), parts, span, &mut out)? else { unreachable!("made as a list") };
+            self.shared.borrow_mut().remove(&all);
+            bound = Bound::List(all, item);
+        }
+        self.grown(name, scope, bound);
+        Ok(out)
+    }
+
     /// `list.map(item => ...)` and `list.filter(item => ...)`
     fn new_list(&mut self, map: bool, list: &Bound, upto: Expr, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
         let Bound::List(length, _) = list else { unreachable!("asked before") };
@@ -3077,7 +3298,10 @@ impl Lower<'_> {
                 _ => unreachable!("a single value"),
             },
             Bound::Table(_) => Tree::Unsupported(TABLE.into()),
-            Bound::List(length, item) => Tree::List(*length, item.clone()),
+            Bound::List(length, item) => {
+                self.shared.borrow_mut().insert(*length);
+                Tree::List(*length, item.clone())
+            }
             Bound::Item(list, column, place) => {
                 let Ty::Column(item) = self.vars[*column].ty else { unreachable!("a column") };
                 let span = Span::new(at.end, at.end);
@@ -4039,6 +4263,17 @@ impl Lower<'_> {
             return err(f.right.span(), "only a list that is a parameter, or a field of one, can be used here");
         };
         self.unpatched(f.right.span())?;
+        let statements = match &f.body {
+            js::Statement::BlockStatement(b) => &b.body[..],
+            s => std::slice::from_ref(s),
+        };
+        if let Some(name) = filled(statements) {
+            // The scope for the item is there already.
+            let of = Bound::List(list, item);
+            let stmt = self.fill(name, &of, &d.id, None, statements, false, f.span);
+            self.scopes.pop();
+            return stmt.map(Stmt::Block);
+        }
         let outside = self.vars.len();
         let index = self.variable(" place in the list".into(), Ty::Int, false);
         let item = at(&item, index);
@@ -4071,6 +4306,12 @@ impl Lower<'_> {
         let plain = !f.r#async && f.type_parameters.is_none() && f.params.rest.is_none();
         if !plain || p.initializer.is_some() || i.is_some_and(|i| i.initializer.is_some()) {
             return err(f.span, FORM);
+        }
+        if let Some(name) = filled(&f.body.statements) {
+            self.scopes.push(Scope::new());
+            let stmt = self.fill(name, list, &p.pattern, i, &f.body.statements, true, c.span);
+            self.scopes.pop();
+            return stmt.map(Stmt::Block);
         }
         let outside = self.vars.len();
         let index = self.variable(" place in the list".into(), Ty::Int, false);
@@ -4280,7 +4521,8 @@ impl Lower<'_> {
                             continue;
                         }
                         Bound::Table(_) => return err(id.span, TABLE),
-                        list @ Bound::List(..) if !mutable => {
+                        list @ Bound::List(length, _) if !mutable => {
+                            self.shared.borrow_mut().insert(length);
                             self.can_bind(id.name.as_str(), id.span)?;
                             let scope = self.scopes.last_mut().expect("at least one scope");
                             scope.insert(id.name.to_string(), Some(list));
@@ -4326,7 +4568,8 @@ impl Lower<'_> {
                 }
             }
             // Nobody can change a list here, so a second name is no copy.
-            if !mutable && let Some(list @ Bound::List(..)) = self.place(init)? {
+            if !mutable && let Some(list @ Bound::List(length, _)) = self.place(init)? {
+                self.shared.borrow_mut().insert(length);
                 self.can_bind(id.name.as_str(), id.span)?;
                 self.scopes.last_mut().expect("at least one scope").insert(id.name.to_string(), Some(list));
                 continue;
@@ -4351,6 +4594,11 @@ impl Lower<'_> {
                     let mut values = vec![];
                     self.fit(&ty, tree, "", init.span(), &mut values)?;
                     let vars = self.bind_object(id.name.as_str(), &ty, id.span)?;
+                    if let Type::List(_) = ty
+                        && let Some(empty) = makes_list(init)
+                    {
+                        self.fresh.insert(vars[0], empty);
+                    }
                     // Lists are never copied, so other names for them would change as well.
                     if mutable && !vars.is_empty() && !has_list(&ty) {
                         self.changing.push((id.name.to_string(), vars.clone(), ty));
@@ -4407,6 +4655,10 @@ impl Lower<'_> {
                 let a = self.test(argument(a)?)?;
                 self.in_contract = false;
                 out.push(Stmt::Assert(a));
+            }
+            js::Expression::CallExpression(_) if push_call(e).is_some() => {
+                let (name, c) = push_call(e).expect("just seen");
+                self.push(name, c, out)?;
             }
             js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("forEach", ..))) => {
                 let (_, list, _) = self.on_list(c)?.expect("just seen");
@@ -5272,6 +5524,8 @@ fn same(a: &Type, b: &Type) -> bool {
             a.len() == b.len()
                 && a.iter().all(|(f, t)| b.iter().any(|(g, u)| f == g && same(t, u)))
         }
+        (Type::List(a), Type::List(b)) => same(a, b),
+        (Type::Unsupported(a), Type::Unsupported(b)) => a == b,
         _ => false,
     }
 }

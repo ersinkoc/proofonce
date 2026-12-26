@@ -144,3 +144,12 @@ fn contracts_rely_on_those_before_them() {
     assert!(ok(length, first));
     assert!(!ok(first, length));
 }
+
+/// `tsc` wants to know the type if there is another function in the contract.
+#[test]
+fn the_result_can_have_its_type() {
+    for (ty, ok) in [("int[]", true), ("boolean[]", false), ("int", false)] {
+        let code = format!("{HEAD}function f(xs: int[]): int[] {{ ensures((r: {ty}) => r.every(x => x === 1)); return xs.map(x => 1); }}");
+        assert_eq!(front::parse(&code).is_ok(), ok, "{ty}");
+    }
+}

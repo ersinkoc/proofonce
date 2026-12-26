@@ -171,7 +171,7 @@ fn what_is_not_a_constant_is_refused() {
         ("const L = [1, 2.5]; function f(i: int): int { requires(i === 0); return L.indexOf(i); }".into(), "whole number"),
         ("const L = [1, 2]; function f(t: Tier): int { requires(true); return L.indexOf(t); }".into(), "expected"),
         ("function f(i: int): int { requires(i > 0); const l = [1, [i]]; return l.indexOf(i); }".into(), ""),
-        ("function f(i: int): int { requires(i > 0); let l = [1, 2]; l.push(i); return l.indexOf(i); }".into(), ""),
+        ("function f(i: int): int { requires(i > 0); let l = [1, 2]; l.sort(); return l.indexOf(i); }".into(), ""),
         ("const N = 5; function f(N: int): int { requires(N > 0); const l = [1, [N]]; return l.indexOf(5); }".into(), "lists in lists"),
         ("function f(i: int): int { requires(i > 0); const l = [1, 2]; l.push(3); return l.indexOf(i); }".into(), ""),
         ("function f(i: int): int { requires(i > 0); const l = [1, 2]; const m = l; return m.indexOf(i); }".into(), "this gives a list"),

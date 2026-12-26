@@ -4,11 +4,11 @@ use proofonce::front;
 use proofonce::smt::Smt;
 use proofonce::verify::{Report, Verdict, verify};
 
-const HEAD: &str = "import { type int, requires, ensures, invariant, idiv, assert } from \"./proofonce.ts\"; interface Item { id: int; price: int; qty: int }\n";
-const INC: &str = "\nfunction inc(x: int): int { requires(x < 5); ensures(r => true); return x; }";
+const HEAD: &str = "import { type int, requires, ensures, invariant, decreases, idiv, assert } from \"./proofonce.ts\"; interface Item { id: int; price: int; qty: int }\n";
+const MORE: &str = "\nfunction inc(x: int): int { requires(x < 5); ensures(r => true); return x; }";
 
 fn report(code: &str) -> Report {
-    let p = front::parse(&format!("{HEAD}{code}{INC}")).unwrap_or_else(|d| panic!("{d:?}\n{code}"));
+    let p = front::parse(&format!("{HEAD}{code}{MORE}")).unwrap_or_else(|d| panic!("{d:?}\n{code}"));
     verify(&p, 0, &mut Smt::new(None))
 }
 
@@ -103,7 +103,16 @@ fn other_functions_are_refused() {
         r#"export function main(xs: int[]): int { ensures(r => r === 0); const o: int[] = []; const l = () => o.length; for (const x of xs) { o.push(x); } return l(); }"#,
         r#"export function main(xs: int[]): int { ensures(r => r === 0); const o: int[] = []; const l = () => o.length; for (const x of xs) { if (x > 0) o.push(x); } return o.length; }"#,
         r#"export function main(a: int): int { ensures(r => r >= 0); const f = (x: int) => { if (x > 0) { if (x < 0) return 0; } if (x > 1) { if (x < 2) return 1; } if (x > 2) { if (x < 4) return 2; } if (x > 3) { if (x < 6) return 3; } if (x > 4) { if (x < 8) return 4; } if (x > 5) { if (x < 10) return 5; } if (x > 6) { if (x < 12) return 6; } if (x > 7) { if (x < 14) return 7; } if (x > 8) { if (x < 16) return 8; } if (x > 9) { if (x < 18) return 9; } if (x > 10) { if (x < 20) return 10; } if (x > 11) { if (x < 22) return 11; } if (x > 12) { if (x < 24) return 12; } if (x > 13) { if (x < 26) return 13; } if (x > 14) { if (x < 28) return 14; } if (x > 15) { if (x < 30) return 15; } if (x > 16) { if (x < 32) return 16; } if (x > 17) { if (x < 34) return 17; } if (x > 18) { if (x < 36) return 18; } if (x > 19) { if (x < 38) return 19; } if (x > 20) { if (x < 40) return 20; } if (x > 21) { if (x < 42) return 21; } if (x > 22) { if (x < 44) return 22; } if (x > 23) { if (x < 46) return 23; } if (x > 24) { if (x < 48) return 24; } return 0; }; return f(a); }"#,
+        r#"export function main(a: int): int { ensures(r => true); const one = (x: int) => 1; return one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(one(a + 1)))))))))))))))))))))))))))); }"#,
+        r#"export function main(a: int): int { ensures(r => r === 1); const f = (x: int) => 1; switch (a) { case 1: return f(a); default: function f(x: int) { return 2; } return f(a); } }"#,
+        r#"export function main(a: int): int { ensures(r => r === 1); function f(x: int) { return 1; } switch (a) { case 1: return f(a); case 2: function f(x: int) { return 2; } return 1; default: return 1; } }"#,
+        r#"export function main(a: int): int { ensures(r => true); const f = (x: int) => 1; let t = 0; for (let i = 0; i < 3; i++) { t = f(a); function f(x: int) { return 2; } } return t; }"#,
+        r#"export function main(xs: int[]): int { ensures(r => true); const f = (x: int) => 1; let t = 0; xs.forEach(x => { t = f(x); function f(x: int) { return 2; } }); return t; }"#,
+        r#"export function main(xs: int[]): int { ensures(r => true); const f = (x: int) => 1; let t = 0; for (const x of xs) { t = f(x); function f(x: int) { return 2; } } return t; }"#,
+        r#"export function main(a: int): int { requires(a < 5); ensures(r => true); return inc(a); function inc(x: int) { return 7; } }"#,
+        r#"export function main(a: int): int { ensures(r => true); const f = (x: int) => 1; let t = 0; do { decreases(() => 1); t = f(a); function f(x: int) { return 2; } } while (t < 0); return t; }"#,
+        r#"export function main(xs: int[]): int[] { ensures(r => true); const f = (x: int) => 1; const o: int[] = []; for (const x of xs) { o.push(f(x)); function f(x: int) { return 2; } } return o; }"#,
     ] {
-        assert!(front::parse(&format!("{HEAD}{code}{INC}")).is_err(), "accepted: {code}");
+        assert!(front::parse(&format!("{HEAD}{code}{MORE}")).is_err(), "accepted: {code}");
     }
 }

@@ -1800,10 +1800,14 @@ fn all_computed(computed: Vec<Expr>, value: Tree, at: Span) -> Res<Tree> {
         return err(at, "this computes something that is not used if the result is missing; put it into a `const` before");
     }
     let end = Span::new(at.end, at.end);
-    Ok(value.change(&mut |e| match also(None, &mut computed.clone(), &[&e], end) {
+    let value = value.change(&mut |e| match also(None, &mut computed.clone(), &[&e], end) {
         Some(done) => needs(done, e, end),
         None => e,
-    }))
+    });
+    // Calls in calls would double it each time.
+    let mut size = 0;
+    value.each(&mut |e| e.walk(&mut |_| size += 1));
+    if size > MOST_COPIED { err(at, TOO_LONG) } else { Ok(value) }
 }
 
 /// Refuses what was translated and can fail, but is not in any of these.
@@ -4361,7 +4365,7 @@ impl Lower<'_> {
         let own = match c.consequent.as_slice() {
             [js::Statement::BlockStatement(b)] => b.body.as_slice(),
             // All cases share one scope, and may see each other's variables.
-            all => match all.iter().find(|s| matches!(s, js::Statement::VariableDeclaration(_))) {
+            all => match all.iter().find(|s| matches!(s, js::Statement::VariableDeclaration(_) | js::Statement::FunctionDeclaration(_))) {
                 Some(d) => return err(d.span(), "put braces around the statements of this `case`"),
                 None => all,
             },

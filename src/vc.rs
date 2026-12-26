@@ -98,6 +98,7 @@ struct Lists {
     all: Vec<Rc<Quantified>>,
     /// Lists that were made from others.
     made: Vec<Rc<Made>>,
+    joined: Vec<Rc<Parts>>,
     /// Places in lists with only some of the items: by the name of the function
     /// that says where they are from. Nothing new comes from a place that was
     /// itself found through one of these functions.
@@ -135,6 +136,20 @@ struct Made {
     env: Env,
     pc: String,
     only: Option<Only>,
+}
+
+/// A [`Joined`] list, by its length.
+struct Parts {
+    to: String,
+    columns: Vec<String>,
+    /// Each with the place where it starts.
+    pieces: Vec<(String, Part)>,
+    pc: String,
+}
+
+enum Part {
+    One(Vec<String>),
+    Of { list: String, columns: Vec<String>, from: String, upto: String },
 }
 
 /// Which items are taken, and functions for where an item goes and where it is from.
@@ -558,6 +573,90 @@ impl Gen<'_> {
                 self.tell_made(&m, list, place);
             }
         }
+        for j in self.lists.joined.clone() {
+            if j.to == list || j.pieces.iter().any(|p| matches!(&p.1, Part::Of { list: of, .. } if of == list)) {
+                self.tell_joined(&j, list, place);
+            }
+        }
+    }
+
+    fn tell_joined(&mut self, j: &Parts, list: &str, place: &str) {
+        if self.lists.derived.contains(&(j.to.clone(), place.to_string())) {
+            return;
+        }
+        for (start, part) in &j.pieces {
+            match part {
+                Part::One(values) => {
+                    if list == j.to {
+                        for (c, v) in j.columns.iter().zip(values) {
+                            writeln!(self.text, "(assert (=> (and {} (= {place} {start})) (= ({c} {place}) {v})))", j.pc).unwrap();
+                        }
+                    }
+                }
+                Part::Of { list: of, columns, from, upto } => {
+                    // The same item in either list.
+                    let same = |g: &mut Self, new: &str, old: &str| {
+                        for (c, d) in j.columns.iter().zip(columns) {
+                            writeln!(g.text, "(assert (=> (and {} (<= {from} {old}) (< {old} {upto})) (= ({c} {new}) ({d} {old}))))", j.pc).unwrap();
+                        }
+                    };
+                    if list == j.to {
+                        let old = self.define(Ty::Int, format!("(+ {from} (- {place} {start}))"));
+                        same(self, place, &old);
+                        self.lists.derived.push((j.to.clone(), old.clone()));
+                        self.add_example(of, &old);
+                    }
+                    if list == of {
+                        let new = self.define(Ty::Int, format!("(+ {start} (- {place} {from}))"));
+                        same(self, &new, place);
+                        self.lists.derived.push((j.to.clone(), new.clone()));
+                        self.add_example(&j.to, &new);
+                    }
+                }
+            }
+        }
+    }
+
+    fn lay_out(&mut self, j: &Joined, env: &mut Env, pc: &str) {
+        self.abstracted = true;
+        let mut length = "0".to_string();
+        let mut pieces = vec![];
+        for p in &j.pieces {
+            let start = length.clone();
+            let (size, part) = match p {
+                Piece::One(all) => ("1".to_string(), Part::One(all.iter().map(|e| self.eval(e, env, pc, Mode::Code)).collect())),
+                Piece::Part { list, columns, from, upto } => {
+                    let mut e = |e: &Expr| self.eval(e, env, pc, Mode::Code);
+                    let (list, from, upto) = (e(list), e(from), e(upto));
+                    let columns = columns.iter().map(e).collect();
+                    (format!("(- {upto} {from})"), Part::Of { list, columns, from, upto })
+                }
+            };
+            length = self.define(Ty::Int, format!("(+ {start} {size})"));
+            pieces.push((start, part));
+        }
+        let to = self.declare(Ty::Int);
+        writeln!(self.text, "(assert (= {to} {length}))").unwrap();
+        let columns: Vec<_> = j.new[1..].iter().map(|&v| self.declare(self.func.vars[v].ty)).collect();
+        let parts = Rc::new(Parts { to: to.clone(), columns: columns.clone(), pieces, pc: pc.to_string() });
+        self.lists.joined.push(parts.clone());
+        // Longer lists than there can be make the code stop before it gets further.
+        self.columns.extend(columns.iter().map(|c| (c.clone(), to.clone())));
+        self.assume(pc, &format!("(<= {to} {MAX_LENGTH})"));
+        self.add_example(&to, "0");
+        for (start, part) in &parts.pieces {
+            match part {
+                Part::One(_) => self.add_example(&to, start),
+                Part::Of { list, .. } => {
+                    for p in self.lists.places.clone() {
+                        if p.0 == *list {
+                            self.tell_joined(&parts, list, &p.1);
+                        }
+                    }
+                }
+            }
+        }
+        store(env, &j.new, &[vec![to], columns].concat());
     }
 
     /// What is at a place of a new list. Only where it is made: elsewhere its
@@ -1118,6 +1217,7 @@ impl Gen<'_> {
                     store(&mut env, all, &results);
                 }
                 Stmt::Map(m) => self.map(m, &mut env, &pc),
+                Stmt::Join(j) => self.lay_out(j, &mut env, &pc),
                 Stmt::Block(b) => (pc, env) = self.exec(b, pc, env)?,
                 Stmt::Assert(e) => {
                     let t = self.eval(e, &env, &pc, Mode::Spec);
@@ -1368,6 +1468,7 @@ fn first_span(body: &[Stmt]) -> Option<Span> {
     match body.first()? {
         Stmt::Set(_, e) | Stmt::Call(_, e) | Stmt::Assert(e) => Some(e.span),
         Stmt::Map(m) => Some(m.span),
+        Stmt::Join(j) => Some(j.span),
         Stmt::Return(_, s) => Some(*s),
         Stmt::If(_, _, _, s) => Some(*s),
         Stmt::Block(b) => first_span(b),

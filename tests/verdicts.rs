@@ -165,7 +165,7 @@ fn refuses_what_it_cannot_model() {
         ("function f(a: number): int { requires(true); return 1; }", "`number`"),
         ("function f(a: int): int { requires(true); return a / 2; }", "`/`"),
         ("function f(a: int): int { requires(true); return 0.5; }", "whole numbers"),
-        ("function f(a: int): int { requires(true); a = 1; return a; }", "cannot be reassigned"),
+        ("function f(a: int): int { requires(true); const b = a; b = 1; return a; }", "cannot be reassigned"),
         ("function f(a: int): int { requires(true); return Math.round(a); }", "Math.round"),
         ("function f(a: int): int { requires(true); return Math.sqrt(a); }", "Math.sqrt"),
         ("function f(a: int): int { const b = a; requires(b > 0); return b; }", "must come first"),

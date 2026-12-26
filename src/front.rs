@@ -971,6 +971,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             maybes: vec![],
             relies: Cell::new(false),
             copied: vec![],
+            expected: None,
             unsure: vec![],
             given: vec![],
             computed: vec![],
@@ -1644,6 +1645,43 @@ fn can_fail(k: &Kind) -> Option<Failing> {
     })
 }
 
+/// Names that something is assigned to.
+#[derive(Default)]
+struct Assigned(HashSet<String>);
+
+impl<'a> Visit<'a> for Assigned {
+    fn visit_simple_assignment_target(&mut self, it: &js::SimpleAssignmentTarget<'a>) {
+        if let js::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+            self.0.insert(id.name.to_string());
+        }
+        walk::walk_simple_assignment_target(self, it);
+    }
+}
+
+/// The name for the place of an item.
+fn place_name<'e, 'a>(i: &'e js::FormalParameter<'a>, place: VarId, known: bool) -> Res<(&'e js::BindingIdentifier<'a>, Bound)> {
+    let js::BindingPattern::BindingIdentifier(id) = &i.pattern else { return err(i.span, "only a name is supported here") };
+    if !known {
+        return err(id.span, "the place is only known for a list that has a name");
+    }
+    let i = Expr { kind: Kind::Var(place), ty: Ty::Int, span: Span::new(id.span.end, id.span.end) };
+    Ok((&**id, Bound::Value(Rc::new(i))))
+}
+
+/// The value of `x => value` or `x => { return value; }`.
+fn value_of<'e, 'a>(f: &'e js::ArrowFunctionExpression<'a>) -> Option<&'e js::Expression<'a>> {
+    match f.body.statements.as_slice() {
+        [js::Statement::ExpressionStatement(e)] if f.expression => Some(&e.expression),
+        [js::Statement::ReturnStatement(r)] => r.argument.as_ref(),
+        _ => None,
+    }
+}
+
+/// Whether a method is called on something with a name, and not on another call.
+fn on_name(c: &js::CallExpression) -> bool {
+    !matches!(&c.callee, js::Expression::StaticMemberExpression(m) if matches!(m.object.without_parentheses(), js::Expression::CallExpression(_)))
+}
+
 /// Whether a call has `map(...)` in the chain before it, or is one.
 fn has_map(c: &js::CallExpression) -> bool {
     let js::Expression::StaticMemberExpression(m) = &c.callee else { return false };
@@ -1676,6 +1714,83 @@ fn always(e: &Expr, part: &str) -> bool {
         Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
+    }
+}
+
+/// `test ? a : b` for objects and what is in them.
+///
+/// `plain` says that no object has fields that nobody gave it.
+fn either(test: &Expr, a: Tree, b: Tree, at: Span, plain: bool) -> Res<Tree> {
+    let end = Span::new(at.end, at.end);
+    let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
+    let choose = |a: Expr, b: Expr| match a.ty.or(b.ty) {
+        Some(ty) => Ok(Expr { kind: Kind::Ite(Box::new(test.clone()), Box::new(a), Box::new(b)), ty, span: end }),
+        None => err(end, "both sides need the same type"),
+    };
+    let known = |b| boolean(Kind::Bool(b));
+    Ok(match (a, b) {
+        (Tree::Unsupported(why), _) | (_, Tree::Unsupported(why)) => Tree::Unsupported(why),
+        (Tree::One(a), Tree::One(b)) => Tree::One(choose(a, b)?),
+        (Tree::Fields(a, written, x), Tree::Fields(mut b, more, y)) => {
+            let mut all = vec![];
+            // What only one of them has is missing if it is the other one.
+            let single = |name: &str, value: Tree, when: bool, other_is_exact: bool| {
+                let (yes, no) = (known(when), known(!when));
+                match value {
+                    _ if !(other_is_exact && plain) => Ok(Tree::Unsupported(format!("only one of the two objects has `{name}`"))),
+                    Tree::Maybe(Absent::Undefined, there, value) => {
+                        let there = if when { choose(there, no)? } else { choose(yes, there)? };
+                        Ok(Tree::Maybe(Absent::Undefined, there, Box::new(only_if(test, when, *value, end))))
+                    }
+                    value @ (Tree::One(_) | Tree::Fields(..)) => {
+                        let there = choose(yes, no)?;
+                        Ok(Tree::Maybe(Absent::Undefined, there, Box::new(only_if(test, when, value, end))))
+                    }
+                    _ => Ok(Tree::Unsupported(format!("only one of the two objects has `{name}`"))),
+                }
+            };
+            for (name, a) in a {
+                let value = match b.iter().position(|f| f.0 == name) {
+                    Some(i) => either(test, a, b.swap_remove(i).1, at, plain)?,
+                    None => single(&name, a, true, y)?,
+                };
+                all.push((name, value));
+            }
+            for (name, b) in b {
+                let value = single(&name, b, false, x)?;
+                all.push((name, value));
+            }
+            Tree::Fields(all, [written, more].concat(), x && y)
+        }
+        (Tree::Maybe(a, ..), Tree::Maybe(b, ..) | Tree::Absent(b, _)) | (Tree::Absent(a, _), Tree::Maybe(b, ..)) if a != b => {
+            return err(end, types::BOTH);
+        }
+        (Tree::Maybe(kind, x, a), Tree::Maybe(_, y, b)) => Tree::Maybe(kind, choose(x, y)?, Box::new(either(test, *a, *b, at, plain)?)),
+        (Tree::Maybe(kind, x, a), Tree::Absent(..)) => Tree::Maybe(kind, choose(x, known(false))?, Box::new(only_if(test, true, *a, end))),
+        (Tree::Absent(..), Tree::Maybe(kind, y, b)) => Tree::Maybe(kind, choose(known(false), y)?, Box::new(only_if(test, false, *b, end))),
+        (a @ (Tree::One(_) | Tree::Fields(..)), Tree::Absent(kind, _)) => Tree::Maybe(kind, choose(known(true), known(false))?, Box::new(only_if(test, true, a, end))),
+        (Tree::Absent(kind, _), b @ (Tree::One(_) | Tree::Fields(..))) => Tree::Maybe(kind, choose(known(false), known(true))?, Box::new(only_if(test, false, b, end))),
+        (Tree::Maybe(kind, x, a), b) => Tree::Maybe(kind, choose(x, known(true))?, Box::new(either(test, *a, b, at, plain)?)),
+        (a, Tree::Maybe(kind, y, b)) => Tree::Maybe(kind, choose(known(true), y)?, Box::new(either(test, a, *b, at, plain)?)),
+        _ => return err(end, "both sides need the same type"),
+    })
+}
+
+/// A value that is only computed if the test gives `when`, and otherwise some value
+/// that nobody uses.
+fn only_if(test: &Expr, when: bool, t: Tree, end: Span) -> Tree {
+    let one = |e: Expr| {
+        let mut other = vec![];
+        anything(&Type::Plain(e.ty), end, &mut other);
+        let (ty, other) = (e.ty, Box::new(other.pop().expect("one value")));
+        let (a, b) = if when { (Box::new(e), other) } else { (other, Box::new(e)) };
+        Expr { kind: Kind::Ite(Box::new(test.clone()), a, b), ty, span: end }
+    };
+    match t {
+        Tree::One(e) => Tree::One(one(e)),
+        Tree::Fields(all, written, exact) => Tree::Fields(all.into_iter().map(|(n, t)| (n, only_if(test, when, t, end))).collect(), written, exact),
+        Tree::Maybe(a, there, value) => Tree::Maybe(a, one(there), Box::new(only_if(test, when, *value, end))),
+        other => other,
     }
 }
 
@@ -1933,6 +2048,8 @@ struct Lower<'c> {
     relies: Cell<bool>,
     /// See [`Func::copied`].
     copied: Vec<(String, Span)>,
+    /// The type that the next value is for, if that is written.
+    expected: Option<Type>,
     unsure: Vec<(usize, usize, Span, String)>,
     /// The same for values that [`Self::fit`] gave last, by their place.
     given: Vec<(usize, Span, String)>,
@@ -2000,6 +2117,7 @@ impl Lower<'_> {
             contract_end = statements.next().expect("peeked").span().end;
         }
         let mut body = vec![];
+        self.changing_parameters(r, sig, &mut body)?;
         for s in statements {
             self.stmt(s, &mut body)?;
         }
@@ -2043,6 +2161,35 @@ impl Lower<'_> {
             contract_end,
             body_end: r.body.span.end - 1,
         })
+    }
+
+    /// Contracts are about what the function got, so the body works on copies of the
+    /// parameters that it assigns to.
+    fn changing_parameters(&mut self, r: &Raw, sig: &Sig, out: &mut Vec<Stmt>) -> Res<()> {
+        let mut names = Assigned::default();
+        names.visit_function_body(r.body);
+        for (item, (ty, _)) in r.params.items.iter().zip(&sig.params) {
+            let js::BindingPattern::BindingIdentifier(id) = &item.pattern else { continue };
+            let name = id.name.as_str();
+            if !names.0.contains(name) || has_list(ty) {
+                continue;
+            }
+            let Some(Some(old)) = self.scopes[0].get(name).cloned() else { continue };
+            let end = Span::new(id.span.end, id.span.end);
+            let mut values = vec![];
+            let old = self.copy(&old, end);
+            self.fit(ty, old, "", end, &mut values)?;
+            let mut vars = vec![];
+            let new = self.parameter(name, ty, &mut vars);
+            self.scopes[0].insert(name.to_string(), Some(new));
+            match ty {
+                Type::Plain(_) => vars.iter().for_each(|&v| self.mutable[v] = true),
+                _ if vars.is_empty() => {}
+                _ => self.changing.push((name.to_string(), vars.clone(), ty.clone())),
+            }
+            out.extend(vars.into_iter().zip(values).map(|(v, e)| Stmt::Set(v, e)));
+        }
+        Ok(())
     }
 
     /// What the source computes has to be in the translation, whether or not its
@@ -2378,13 +2525,22 @@ impl Lower<'_> {
         item: &Bound,
         id: &js::IdentifierReference,
     ) -> Res<Expr> {
+        let e = self.called_for(item, id)?;
+        match e.ty {
+            Ty::Bool => Ok(e),
+            _ => err(id.span, format!("`{}` has to take one item and return a `boolean` here", id.name)),
+        }
+    }
+
+    /// A function that is called with the item.
+    fn called_for(&mut self, item: &Bound, id: &js::IdentifierReference) -> Res<Expr> {
         let name = id.name.as_str();
         let index = self.index.get(name).copied().filter(|_| !self.in_contract);
-        let (None, Some(i)) = (self.lookup(name, id.span)?, index) else { return err(id.span, ITEMS) };
+        let (None, Some(i)) = (self.lookup(name, id.span)?, index) else { return err(id.span, "only a contracted function can be used by its name here") };
         let sigs = self.sigs;
         // It also gets the place and the list, which another parameter would take.
-        let ([(ty, _)], Type::Plain(Ty::Bool)) = (sigs[i].params.as_slice(), &sigs[i].ret) else {
-            return err(id.span, format!("`{name}` has to take one item and return a `boolean` here"));
+        let ([(ty, _)], Type::Plain(ret)) = (sigs[i].params.as_slice(), &sigs[i].ret) else {
+            return err(id.span, format!("`{name}` has to take one item and return a `boolean` here, or a plain value for `map`"));
         };
         if has_list(ty) {
             return err(id.span, "a function that takes a list cannot be called for each item of a list yet");
@@ -2393,7 +2549,7 @@ impl Lower<'_> {
         let mut args = vec![];
         self.pass(ty, given, "item", id.span, &mut args)?;
         self.unsure.extend(self.given.drain(..).map(|(n, span, why)| (i, n, span, why)));
-        Ok(Expr { kind: Kind::Call(i, args, 0), ty: Ty::Bool, span: id.span })
+        Ok(Expr { kind: Kind::Call(i, args, 0), ty: *ret, span: id.span })
     }
 
     /// `list.reduce((sum, item) => sum + item.price, 0)`
@@ -2427,7 +2583,7 @@ impl Lower<'_> {
         let (item, only, mut computed) = self.layers(list, place, c)?;
         let end = Span::new(c.span.end, c.span.end);
         let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
-        let (sum, value) = self.about_item(&item, c, f, sum)?;
+        let (sum, value) = self.about_item(&item, c, f, sum, place)?;
         let only = also(only, &mut computed, &[&value], end);
         let Some(only) = only.map(Box::new) else { return Ok((*length, sum, place, value)) };
         let every = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.property.name == "every");
@@ -2467,16 +2623,16 @@ impl Lower<'_> {
                 value.failing(&mut computed);
                 item = bound_of(value, part.span)?;
             } else {
-                only = Some(self.kept(&item, only, &mut computed, part)?);
+                only = Some(self.kept(&item, only, &mut computed, place, part)?);
             }
         }
         Ok((item, only, computed))
     }
 
     /// The condition of `filter(...)`, after those before it.
-    fn kept(&mut self, item: &Bound, before: Option<Expr>, computed: &mut Vec<Expr>, c: &js::CallExpression) -> Res<Expr> {
+    fn kept(&mut self, item: &Bound, before: Option<Expr>, computed: &mut Vec<Expr>, place: VarId, c: &js::CallExpression) -> Res<Expr> {
         let [f] = c.arguments.as_slice() else { return err(c.span, ITEMS) };
-        let (_, holds) = self.about_item(item, c, argument(f)?, false)?;
+        let (_, holds) = self.about_item(item, c, argument(f)?, false, place)?;
         let before = also(before, computed, &[&holds], Span::new(c.span.end, c.span.end));
         Ok(match before {
             Some(first) => {
@@ -2495,6 +2651,7 @@ impl Lower<'_> {
         c: &js::CallExpression,
         f: &js::Expression,
         sum: bool,
+        place: VarId,
     ) -> Res<(Option<VarId>, Expr)> {
         let form = if sum { SUMS } else { ITEMS };
         let optional = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
@@ -2505,26 +2662,28 @@ impl Lower<'_> {
             js::Expression::ArrowFunctionExpression(f) => f,
             f => return err(f.span(), form),
         };
-        let (sum, p) = match (sum, f.params.items.as_slice()) {
-            (false, [p]) => (None, p),
-            (true, [s, p]) => match &s.pattern {
-                js::BindingPattern::BindingIdentifier(id) if s.initializer.is_none() => (Some(&**id), p),
+        let (sum, p, i) = match (sum, f.params.items.as_slice()) {
+            (false, [p]) => (None, p, None),
+            (false, [p, i]) => (None, p, Some(i)),
+            (true, [s, p, i @ ..]) if i.len() < 2 => match &s.pattern {
+                js::BindingPattern::BindingIdentifier(id) if s.initializer.is_none() => (Some(&**id), p, i.first()),
                 _ => return err(s.span, form),
             },
             _ => return err(f.span, form),
         };
-        let [js::Statement::ExpressionStatement(body)] = f.body.statements.as_slice() else {
-            return err(f.span, form);
-        };
+        let Some(body) = value_of(f) else { return err(f.span, form) };
         let plain = !c.optional && !optional && !f.r#async && f.type_parameters.is_none() && c.type_arguments.is_none();
-        if !plain || !f.expression || f.params.rest.is_some() || p.initializer.is_some() {
+        if !plain || f.params.rest.is_some() || p.initializer.is_some() || i.is_some_and(|i| i.initializer.is_some()) {
             return err(f.span, form);
         }
-        let names = match &p.pattern {
+        let mut names = match &p.pattern {
             js::BindingPattern::BindingIdentifier(id) => vec![(&**id, item.clone())],
             js::BindingPattern::ObjectPattern(p) => self.take_apart(p, item)?,
             _ => return err(p.span, form),
         };
+        if let Some(i) = i {
+            names.push(place_name(i, place, on_name(c))?);
+        }
         self.scopes.push(Scope::new());
         for (id, bound) in names {
             self.can_bind(id.name.as_str(), id.span)?;
@@ -2542,8 +2701,8 @@ impl Lower<'_> {
         };
         self.for_item = true;
         let value = match sum {
-            Some(_) => self.typed(&body.expression, Ty::Int)?,
-            None => self.test(&body.expression)?,
+            Some(_) => self.typed(body, Ty::Int)?,
+            None => self.test(body)?,
         };
         self.for_item = false;
         self.scopes.pop();
@@ -2622,6 +2781,13 @@ impl Lower<'_> {
                 }
                 Ok(Tree::Fields(fields, written, exact))
             }
+            js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("concat" | "slice", ..))) => {
+                let (name, list, _) = self.on_list(c)?.expect("just seen");
+                match out {
+                    Some(out) => self.part_or_more(name, &list, c, out),
+                    None => err(c.span, NAME_LIST),
+                }
+            }
             js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("map" | "filter", ..))) => {
                 let (name, list, upto) = self.on_list(c)?.expect("just seen");
                 match out {
@@ -2657,6 +2823,16 @@ impl Lower<'_> {
                 },
             },
             js::Expression::NullLiteral(_) => Ok(Tree::Absent(Absent::Null, e.span())),
+            js::Expression::ConditionalExpression(c) if self.gives_fields(e)? => {
+                let test = self.test(&c.test)?;
+                let (a, b) = (self.tree(&c.consequent, None)?, self.tree(&c.alternate, None)?);
+                self.relies.set(true);
+                either(&test, a, b, c.span, !self.constants.patched)
+            }
+            js::Expression::ArrayExpression(a) => match out {
+                Some(out) => self.written_list(a, out),
+                None => err(a.span, NAME_LIST),
+            },
             js::Expression::LogicalExpression(_) | js::Expression::ConditionalExpression(_) => match self.optional(e)? {
                 Some(Optional::Maybe(a, there, Some(value))) => Ok(Tree::Maybe(a, there, Box::new(Tree::One(value)))),
                 _ => self.expr(e).map(Tree::One),
@@ -2665,18 +2841,162 @@ impl Lower<'_> {
         }
     }
 
+    /// Whether this is an object, as far as can be seen.
+    fn gives_fields(&mut self, e: &js::Expression) -> Res<bool> {
+        Ok(match e.without_parentheses() {
+            js::Expression::ObjectExpression(_) => true,
+            js::Expression::ConditionalExpression(c) => self.gives_fields(&c.consequent)? || self.gives_fields(&c.alternate)?,
+            e @ (js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) | js::Expression::ComputedMemberExpression(_)) => {
+                match self.place(e)? {
+                    Some(Bound::Object(_)) => true,
+                    Some(Bound::Maybe(_, _, value)) => matches!(*value, Bound::Object(_)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// `[a, ...xs]`
+    fn written_list(&mut self, a: &js::ArrayExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
+        self.unpatched(a.span)?;
+        let expected = self.expected.take();
+        let mut parts = vec![];
+        for e in &a.elements {
+            match e {
+                js::ArrayExpressionElement::SpreadElement(s) => match self.tree(&s.argument, Some(&mut *out))? {
+                    list @ Tree::List(..) => parts.push((list, s.span)),
+                    _ => return err(s.span, "only a list can be copied with `...` here"),
+                },
+                js::ArrayExpressionElement::Elision(e) => return err(e.span, "a value is missing here"),
+                e => {
+                    let e = e.to_expression();
+                    match self.tree(e, Some(&mut *out))? {
+                        Tree::List(..) => return err(e.span(), "lists in lists are not supported yet"),
+                        value => parts.push((value, e.span())),
+                    }
+                }
+            }
+        }
+        let parts = parts.into_iter().map(|(t, at)| (t, None, at)).collect();
+        self.join(expected, parts, a.span, out)
+    }
+
+    /// `xs.concat(ys)` and `xs.slice(from, upto)`
+    fn part_or_more(&mut self, name: &str, list: &Bound, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
+        let expected = self.expected.take();
+        let Bound::List(length, _) = list else { unreachable!("asked before") };
+        if c.optional || c.type_arguments.is_some() || !on_name(c) || matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional) {
+            return err(c.span, "this form of call is not supported");
+        }
+        let whole = self.copy(list, c.span);
+        if name == "concat" {
+            let mut parts = vec![(whole, None, c.span)];
+            for a in &c.arguments {
+                let a = argument(a)?;
+                parts.push((self.tree(a, Some(&mut *out))?, None, a.span()));
+            }
+            return self.join(expected, parts, c.span, out);
+        }
+        let end = Span::new(c.span.end, c.span.end);
+        let int = |kind| Expr { kind, ty: Ty::Int, span: end };
+        let length = int(Kind::Var(*length));
+        // Places before the start count from the end, and none is outside.
+        let inside = |lower: &mut Self, a: &js::Argument| {
+            let a = lower.typed(argument(a)?, Ty::Int)?;
+            let first = |e: Expr| int(Kind::Min(vec![e, length.clone()]));
+            let last = |e: Expr| int(Kind::Max(vec![int(Kind::Arith(Arith::Add, Box::new(length.clone()), Box::new(e))), int(Kind::Int(0))]));
+            Ok(match a.kind {
+                Kind::Int(n) if n >= 0 => first(a),
+                Kind::Int(_) => last(a),
+                _ => {
+                    let negative = Expr { kind: Kind::Cmp(Cmp::Lt, Box::new(a.clone()), Box::new(int(Kind::Int(0)))), ty: Ty::Bool, span: end };
+                    int(Kind::Ite(Box::new(negative), Box::new(last(a.clone())), Box::new(first(a))))
+                }
+            })
+        };
+        let (from, upto) = match c.arguments.as_slice() {
+            [] => (int(Kind::Int(0)), length.clone()),
+            [a] => (inside(self, a)?, length.clone()),
+            [a, b] => (inside(self, a)?, inside(self, b)?),
+            _ => return err(c.span, "`slice` takes two places"),
+        };
+        let upto = int(Kind::Max(vec![upto, from.clone()]));
+        self.join(expected, vec![(whole, Some((from, upto)), c.span)], c.span, out)
+    }
+
+    /// A new list from these, one after the other: lists or a part of them, and
+    /// single items.
+    fn join(&mut self, expected: Option<Type>, parts: Vec<(Tree, Option<(Expr, Expr)>, Span)>, span: Span, out: &mut Vec<Stmt>) -> Res<Tree> {
+        if self.for_item || self.in_contract {
+            return err(span, "a new list is not supported here");
+        }
+        let item = |t: &Tree, vars: &[Var]| match t {
+            Tree::List(_, item) => item_type(item, vars),
+            t => t.exact(vars),
+        };
+        let ty = match (expected, parts.first()) {
+            (Some(Type::List(ty)), _) => *ty,
+            (_, None) => return err(span, "write the type of the list, as in `const xs: int[] = []`"),
+            (_, Some((first, ..))) => {
+                let mut ty = item(first, &self.vars);
+                for (p, ..) in &parts[1..] {
+                    if let (Type::Plain(a), Type::Plain(b)) = (&ty, item(p, &self.vars))
+                        && let Some(both) = a.or(b)
+                    {
+                        ty = Type::Plain(both);
+                    }
+                }
+                known(ty, first, "")
+            }
+        };
+        match &ty {
+            Type::Unsupported(why) => return err(span, why.clone()),
+            Type::Maybe(..) => return err(span, "lists with items that may be missing are not supported yet"),
+            _ => {}
+        }
+        let end = Span::new(span.end, span.end);
+        let mut pieces = vec![];
+        for (tree, part, at) in parts {
+            let mut all = vec![];
+            pieces.push(match tree {
+                Tree::List(length, given) => {
+                    self.fit_items(&ty, &given, "the list", at, &mut all)?;
+                    if let Some((_, span, why)) = self.given.drain(..).next() {
+                        return err(span, why);
+                    }
+                    let length = Expr { kind: Kind::Var(length), ty: Ty::Int, span: end };
+                    let (from, upto) = part.unwrap_or_else(|| (Expr { kind: Kind::Int(0), ty: Ty::Int, span: end }, length.clone()));
+                    Piece::Part { list: length, columns: all, from, upto }
+                }
+                Tree::Unsupported(why) => return err(at, why),
+                value => {
+                    self.fit(&ty, value, "", at, &mut all)?;
+                    Piece::One(all)
+                }
+            });
+        }
+        let mut new = vec![];
+        let bound = self.parameter("the list", &Type::List(Box::new(ty)), &mut new);
+        if new.len() < 2 {
+            return err(span, "none of the fields of these items can be used");
+        }
+        out.push(Stmt::Join(Box::new(Joined { new, pieces, span })));
+        Ok(self.copy(&bound, span))
+    }
+
     /// `list.map(item => ...)` and `list.filter(item => ...)`
     fn new_list(&mut self, map: bool, list: &Bound, upto: Expr, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
         let Bound::List(length, _) = list else { unreachable!("asked before") };
-        if !matches!(upto.kind, Kind::Var(_)) || self.for_item || self.around.contains(&true) {
-            return err(c.span, "a new list is not supported after `slice`, in loops, or for each item of a list");
+        if !matches!(upto.kind, Kind::Var(_)) || self.for_item {
+            return err(c.span, "a new list is not supported after `slice`, or for each item of a list");
         }
         let place = self.variable(" place".into(), Ty::Int, false);
         let (item, mut only, mut computed) = self.layers(list, place, c)?;
         let (value, at_body) = match map {
             true => self.mapped(&item, place, c)?,
             false => {
-                only = Some(self.kept(&item, only, &mut computed, c)?);
+                only = Some(self.kept(&item, only, &mut computed, place, c)?);
                 (self.copy(&item, Span::new(c.span.end, c.span.end)), c.span)
             }
         };
@@ -2701,14 +3021,17 @@ impl Lower<'_> {
         const FORM: &str = "only the form `list.map(item => value)` or `list.map((item, i) => value)` is supported";
         let optional = c.optional || matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
         let ([f], false, None) = (c.arguments.as_slice(), optional, &c.type_arguments) else { return err(c.span, FORM) };
+        if let js::Expression::Identifier(id) = argument(f)?.without_parentheses() {
+            return self.called_for(item, id).map(|e| (Tree::One(e), id.span));
+        }
         let js::Expression::ArrowFunctionExpression(f) = argument(f)?.without_parentheses() else { return err(c.span, FORM) };
         let (p, i) = match f.params.items.as_slice() {
             [p] => (p, None),
             [p, i] => (p, Some(i)),
             _ => return err(f.span, FORM),
         };
-        let [js::Statement::ExpressionStatement(body)] = f.body.statements.as_slice() else { return err(f.span, FORM) };
-        let plain = f.expression && !f.r#async && f.type_parameters.is_none() && f.params.rest.is_none();
+        let Some(body) = value_of(f) else { return err(f.span, FORM) };
+        let plain = !f.r#async && f.type_parameters.is_none() && f.params.rest.is_none();
         if !plain || p.initializer.is_some() || i.is_some_and(|i| i.initializer.is_some()) {
             return err(f.span, FORM);
         }
@@ -2717,17 +3040,8 @@ impl Lower<'_> {
             js::BindingPattern::ObjectPattern(p) => self.take_apart(p, item)?,
             _ => return err(p.span, FORM),
         };
-        match i.map(|i| &i.pattern) {
-            Some(js::BindingPattern::BindingIdentifier(id)) => {
-                // After `filter(...)` the places are others.
-                if !matches!(&c.callee, js::Expression::StaticMemberExpression(m) if !matches!(m.object.without_parentheses(), js::Expression::CallExpression(_))) {
-                    return err(id.span, "the place is only known for a list that has a name");
-                }
-                let i = Expr { kind: Kind::Var(place), ty: Ty::Int, span: Span::new(id.span.end, id.span.end) };
-                names.push((&**id, Bound::Value(Rc::new(i))));
-            }
-            Some(_) => return err(f.span, FORM),
-            None => {}
+        if let Some(i) = i {
+            names.push(place_name(i, place, on_name(c))?);
         }
         self.scopes.push(Scope::new());
         for (id, bound) in names {
@@ -2735,10 +3049,10 @@ impl Lower<'_> {
             self.scopes.last_mut().expect("just added").insert(id.name.to_string(), Some(bound));
         }
         self.for_item = true;
-        let value = self.tree(&body.expression, None)?;
+        let value = self.tree(body, None)?;
         self.for_item = false;
         self.scopes.pop();
-        let at_body = body.expression.span();
+        let at_body = body.span();
         match &value {
             Tree::Unsupported(why) => err(at_body, why.clone()),
             Tree::Maybe(..) | Tree::Absent(..) => err(at_body, "lists with items that may be missing are not supported yet"),
@@ -3002,7 +3316,9 @@ impl Lower<'_> {
             out.push(Stmt::If(test, a, Some(b), c.span));
             return Ok(());
         }
+        self.expected = Some(ty.clone());
         let tree = self.tree(e, Some(out))?;
+        self.expected = None;
         let mut values = vec![];
         self.fit(ty, tree, "", e.span(), &mut values)?;
         out.push(Stmt::Return(values, e.span()));
@@ -3990,9 +4306,9 @@ impl Lower<'_> {
             let js::BindingPattern::BindingIdentifier(id) = &d.id else {
                 return err(d.span, "taking arrays apart is not supported");
             };
-            if let js::Expression::ArrayExpression(_) = init.get_inner_expression()
-                && !mutable
-            {
+            let written = |t: &js::Expression| matches!(t.get_inner_expression(), js::Expression::ArrayExpression(a) if !a.elements.is_empty());
+            let as_list = d.type_annotation.as_ref().is_some_and(|t| matches!(self.types.resolve(&t.type_annotation), Type::List(_)));
+            if written(init) && !mutable && !as_list {
                 // Verified code cannot change it, and cannot give it away.
                 let mut known = self.constants.clone();
                 self.scopes.iter().flat_map(|s| s.keys()).for_each(|name| known.remove(name));
@@ -4002,13 +4318,12 @@ impl Lower<'_> {
                 }
                 // Whatever else is in there would run, and have to be translated.
                 let table = Table::new(init, false, false, &|e| constant(e, &known, types));
-                let Some(table) = table.filter(Table::is_known) else {
-                    return err(init.span(), "only a list of constants is supported here");
-                };
-                self.can_bind(id.name.as_str(), id.span)?;
-                let scope = self.scopes.last_mut().expect("at least one scope");
-                scope.insert(id.name.to_string(), Some(Bound::Table(Rc::new(table))));
-                continue;
+                if let Some(table) = table.filter(Table::is_known) {
+                    self.can_bind(id.name.as_str(), id.span)?;
+                    let scope = self.scopes.last_mut().expect("at least one scope");
+                    scope.insert(id.name.to_string(), Some(Bound::Table(Rc::new(table))));
+                    continue;
+                }
             }
             // Nobody can change a list here, so a second name is no copy.
             if !mutable && let Some(list @ Bound::List(..)) = self.place(init)? {
@@ -4018,7 +4333,10 @@ impl Lower<'_> {
             }
             // A value that is there now, in a variable where it could be missing.
             let annotated = d.type_annotation.as_ref().is_some_and(|t| matches!(self.types.resolve(&t.type_annotation), Type::Maybe(..)));
-            let e = match self.tree(init, Some(&mut *out))? {
+            self.expected = d.type_annotation.as_ref().map(|t| self.types.resolve(&t.type_annotation));
+            let tree = self.tree(init, Some(&mut *out))?;
+            self.expected = None;
+            let e = match tree {
                 Tree::One(e) if !annotated => e,
                 Tree::Unsupported(why) => return err(init.span(), why),
                 tree => {
@@ -4107,6 +4425,16 @@ impl Lower<'_> {
                     return err(a.span, if a.left.is_member_expression() { READ_ONLY } else { "only local variables can be assigned" });
                 };
                 if let Some((vars, ty)) = self.object_to_change(id)? {
+                    if a.operator == AssignmentOperator::LogicalNullish
+                        && let Some(Bound::Maybe(_, there, _)) = self.lookup(id.name.as_str(), id.span)?
+                    {
+                        let Tree::One(there) = self.copy(&there, id.span) else { unreachable!("a single value") };
+                        let missing = Expr { kind: Kind::Not(Box::new(there)), ty: Ty::Bool, span: id.span };
+                        let mut then = vec![];
+                        self.assign_object(&vars, &ty, &a.right, &mut then)?;
+                        out.push(Stmt::If(missing, then, None, a.span));
+                        return Ok(());
+                    }
                     if a.operator == AssignmentOperator::Assign {
                         return self.assign_object(&vars, &ty, &a.right, out);
                     }
@@ -4845,6 +5173,15 @@ impl Lower<'_> {
                     _ => Div::Ceil,
                 };
                 Kind::Div(op, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?)
+            }
+            "sign" => {
+                let [a] = c.arguments.as_slice() else { return err(c.span, "exactly one value is required") };
+                let a = self.typed(argument(a)?, Ty::Int)?;
+                let end = Span::new(c.span.end, c.span.end);
+                let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: end });
+                let is = |op| Box::new(Expr { kind: Kind::Cmp(op, Box::new(a.clone()), int(Kind::Int(0))), ty: Ty::Bool, span: end });
+                let or_zero = int(Kind::Ite(is(Cmp::Lt), int(Kind::Int(-1)), int(Kind::Int(0))));
+                Kind::Ite(is(Cmp::Gt), int(Kind::Int(1)), or_zero)
             }
             _ => return err(c.span, format!("`Math.{name}` is not supported")),
         };

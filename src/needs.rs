@@ -209,6 +209,11 @@ impl Walk<'_> {
                         m.new.iter().for_each(|&v| env[v] = None);
                         next.push((env, guard));
                     }
+                    Stmt::Join(j) => {
+                        j.exprs().for_each(|e| self.expr(e, &env, &guard));
+                        j.new.iter().for_each(|&v| env[v] = None);
+                        next.push((env, guard));
+                    }
                     Stmt::Return(all, _) => all.iter().for_each(|e| self.expr(e, &env, &guard)),
                     Stmt::Throw(span) => {
                         self.need(Fail::Throw, *span, &guard, Some(boolean(Kind::Bool(false))));

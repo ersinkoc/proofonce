@@ -88,7 +88,7 @@ fn other_forms_are_refused() {
         ("function f(ps: P[], p: P): boolean { ensures(r => true); return ps.includes(p); }", "compares objects themselves"),
         ("function f(ps: P[], p: P): int { ensures(r => true); return ps.indexOf(p); }", "compares objects themselves"),
         ("function f(xs: int[]): int { ensures(r => true); return xs.indexOf(1, 2); }", "one value"),
-        ("function f(xs: int[]): int { ensures(r => true); return xs.findIndex((x, i) => i > 2); }", ""),
+        ("function f(xs: int[]): int { ensures(r => true); return xs.findIndex((x, i, all) => i > 2); }", ""),
         ("function f(xs: int[]): int { ensures(r => true); return xs.findLast(x => x > 2) ?? 1; }", "a list can only be used"),
         ("function f(xs: int[]): int { ensures(r => true); return xs.lastIndexOf(2); }", "a list can only be used"),
         ("function f(xs: int[], ys: int[]): boolean { ensures(r => true); return xs.every(x => ys.includes(x)); }", "for each item"),

@@ -114,7 +114,7 @@ fn objects_are_never_written_to() {
         refused(&f(write), "fields cannot be changed");
     }
     for (body, why) in [
-        ("o = q;", "cannot be reassigned"),
+        ("for (const o2 of [o]) {}", "only a list"),
         ("const c = o.p; c.x = 1;", "fields cannot be changed"),
         ("const { p } = o; p.x++;", "fields cannot be changed"),
         ("const c = { ...o }; c.a = 1;", "fields cannot be changed"),
@@ -458,7 +458,7 @@ fn variables_with_objects_can_change() {
     }
     for (code, why) in [
         ("function f(a: L, b: L): int { ensures(r => true); let o = a; const xs = o.xs; o = b; return xs.length; }", "because it is or has a list"),
-        ("function f(a: Item, b: Item): int { ensures(r => true); a = b; return a.id; }", "(parameter or `const`)"),
+        ("function f(a: Item, b: Item): int { ensures(r => true); const { id } = a; id = 1; return a.id; }", "(parameter or `const`)"),
         ("function f(a: Item, b: Item): int { ensures(r => true); const o = a; o = b; return o.id; }", "(parameter or `const`)"),
         ("function f(a: Item): int { ensures(r => true); let o = a; o.id = 5; return o.id; }", "fields cannot be changed"),
         ("function f(a: Item): int { ensures(r => true); let o = a; o = null; return o.id; }", "cannot be `null` here"),

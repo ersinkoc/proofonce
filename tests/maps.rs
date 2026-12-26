@@ -104,7 +104,6 @@ fn lists_with_some_of_the_items() {
 fn what_is_not_supported_is_refused() {
     for (code, why) in [
         (r#"function f(xs: int[]): int[] { ensures(r => true); let ys = xs.map(x => 1); ys = xs; return ys; }"#, "is or has a list"),
-        (r#"function f(xs: int[]): int { ensures(r => true); for (const x of xs) { const ys = xs.map(y => 1); } return 1; }"#, "in loops"),
         (r#"function f(xs: int[]): (int | undefined)[] { ensures(r => true); return xs.map(x => x > 0 ? x : undefined); }"#, "may be missing"),
         (r#"function f(xs: int[]): int { ensures(r => true); return xs.map(x => 1).find(y => y > 0) ?? 1; }"#, "a name first"),
         (r#"function f(xs: int[]): int { requires(xs.length > 0 && xs.every(x => x === 1)); ensures(r => r === 1); return xs.map(x => x + 1).filter(y => y > 0).find(y => y > 0) ?? 1; }"#, "a name first"),
@@ -121,7 +120,7 @@ fn what_is_not_supported_is_refused() {
     }
 }
 
-/// `map` cannot be written in loops, but functions that use it can be called there.
+/// A new list in every iteration.
 #[test]
 fn lists_of_calls_can_be_made_in_loops() {
     for code in [

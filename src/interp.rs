@@ -166,6 +166,31 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                 }
                 Flow::Next
             }
+            Stmt::Join(j) => {
+                let mut columns = vec![vec![]; j.new.len() - 1];
+                for p in &j.pieces {
+                    match p {
+                        Piece::One(all) => {
+                            for (c, e) in columns.iter_mut().zip(all) {
+                                c.push(eval(m, e, env, Mode::Code)?);
+                            }
+                        }
+                        Piece::Part { columns: of, from, upto, .. } => {
+                            let (from, upto) = (eval(m, from, env, Mode::Code)?, eval(m, upto, env, Mode::Code)?);
+                            m.look(upto - from)?;
+                            for (c, e) in columns.iter_mut().zip(of) {
+                                let of = eval(m, e, env, Mode::Code)?;
+                                c.extend((from..upto).map(|i| item(of, i as usize)));
+                            }
+                        }
+                    }
+                }
+                env[j.new[0]] = columns[0].len() as Value;
+                for (&v, c) in j.new[1..].iter().zip(&columns) {
+                    env[v] = column(c);
+                }
+                Flow::Next
+            }
             Stmt::Return(all, span) => {
                 let values = all.iter().map(|e| eval(m, e, env, Mode::Code)).collect::<Res<_>>()?;
                 Flow::Return(values, *span)

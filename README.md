@@ -230,7 +230,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 ## What it can verify
 
-**Functions:** top-level `function` declarations and `const f = (...) => { ... }`, with default values such as `size: int = 20`, and [calls](#calls) to other contracted functions, also in other files.
+**Functions:** top-level `function` declarations and `const f = (...) => { ... }`, with default values such as `size: int = 20`, and [calls](#calls) to other contracted functions, also in other files. The body can assign to a parameter; the contract is always about the value that was passed.
 
 **Values**
 
@@ -435,16 +435,16 @@ export function remaining(ships: Ship[]): int {
 ```
 
 - `length`, `every`, `some` and `filter(...).length` of a parameter, or of a field of one, in code and in contracts. The items are `int`, `boolean`, texts, or objects with such fields.
-- The condition is written in place, as `item => condition` or `({ size }) => condition`. It can use parameters and local variables, but not look through a second list.
+- The condition is written in place, as `item => condition`, `({ size }) => condition`, `(item, i) => condition` or `item => { return condition; }`. It can use parameters and local variables, but not look through a second list.
 - In code, the condition can call contracted functions: `ships.some(s => sameShip(s, ship))`, or `ships.every(isValid)` if `isValid` takes one item. What such a function promises with `ensures` is all that is known about it.
 - `filter(...)` can come before `every`, `some`, `find`, `reduce` and another `filter`: `items.filter(i => i.on).reduce((sum, i) => sum + i.price, 0)`.
 - `items.at(-1)` is the last item, or `undefined`.
 - `items.forEach(item => { ... })` and `items.forEach((item, i) => { ... })` are like `for (const item of items)`. `return;` goes on with the next item.
-- `items.map(item => ...)` makes a new list, with plain values or objects: `const rows = items.map(i => ({ id: i.id, cost: i.price }))`. `items.filter(...)` makes one with some of the items, in the same order. Give it a name with `const`, or return it. This is not possible in loops yet.
+- `items.map(item => ...)` makes a new list, with plain values or objects: `const rows = items.map(i => ({ id: i.id, cost: i.price }))`. `items.filter(...)` makes one with some of the items, in the same order. `[a, ...items, b]`, `items.concat(more)` and `items.slice(1, 3)` work as well. Give the new list a name with `const`, or return it.
 - Functions can take and return lists. Say what the caller needs to know, first the length: `ensures(rows => rows.length === items.length)`, and then `ensures(rows => rows.every(r => r.cost >= 0))`. Each `ensures` can rely on those before it.
 - Lists cannot be changed, as with `push` or `sort`.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
-- Not yet: writing down a list as in `[a, b]`, lists in lists, and looking through one list for each item of another.
+- Not yet: `push`, lists in lists, and looking through one list for each item of another.
 
 `find`, `findIndex`, `indexOf` and `includes` work too. What `find` gives [may be missing](#missing-values), and is the first item that fits:
 

@@ -721,6 +721,60 @@ fn mapped(r: &mut Rng, name: &str) -> String {
     code + "function twice(xs: { v: int }[]): { v: int }[] { requires(xs.every(x => x.v > -99 && x.v < 99)); ensures(r => r.length === xs.length); ensures(r => !xs.every(x => x.v > 0) || r.every(x => x.v > 1)); return xs.map(x => ({ v: x.v + x.v })); }\n"
 }
 
+/// Lists that are written down or put together, parameters that change, and objects
+/// that depend on a condition.
+fn joined(r: &mut Rng, name: &str) -> String {
+    let number = |r: &mut Rng| r.pick(&["a", "0", "1", "-1", "2", "-2", "p.v", "a - 1", "os.length", "-a", "os.length - 1"]).to_string();
+    let item = |r: &mut Rng| r.pick(&["p", "{ v: a }", "{ v: 1, d: b }", "{ ...p, v: 2 }", "(a > 0 ? p : { v: 3 })", "(p.on ? { ...p, v: a } : p)", "(u && u.i ? { v: u.i.v, d: u.i.d } : { v: 0, d: p.d })"]).to_string();
+    let list = |r: &mut Rng, xs: &str| match r.below(9) {
+        0 => format!("{xs}.slice({})", number(r)),
+        1 | 2 => format!("{xs}.slice({}, {})", number(r), number(r)),
+        3 => format!("{xs}.concat(os)"),
+        4 => format!("[{}, ...{xs}]", item(r)),
+        5 => format!("[...{xs}, {}]", item(r)),
+        6 => format!("[{}, {}]", item(r), item(r)),
+        7 => format!("[...os, {}, ...{xs}]", item(r)),
+        _ => format!("{xs}.concat({}, {xs})", item(r)),
+    };
+    let (one, two) = (list(r, "os"), list(r, "xs"));
+    let change = r.pick(&["", "", "a = Math.max(a, 1);", "if (a < 0) a = -a;", "a += 1;", "p = { v: a, d: p.v };", "b ??= 4;", "if (b === undefined) b = a;", "u = null;", "if (!u) u = { c: a };", "a = Math.sign(a);", "p = a > 0 ? p : { v: 7 };"]);
+    let after = r.pick(&["", "", "for (const o of os) { const zs = [...ys, o]; if (zs.length > 3) a = zs[zs.length - 1].v; }", "for (const o of os) { const zs = xs.map(x => ({ v: x.v + o.v })); if (zs.length > 0) a = zs[0].v; }"]);
+    let value = |r: &mut Rng| {
+        let l = r.pick(&["xs", "ys", "ys"]);
+        match r.below(11) {
+            0 => format!("{l}.length"),
+            1 => format!("({l}.length > 0 ? {l}[0].v : 9)"),
+            2 => format!("({l}.at(-1)?.v ?? 8)"),
+            3 => format!("({l}.at({})?.d ?? 7)", number(r)),
+            4 => format!("({l}.every(x => x.v > {}) ? 1 : 2)", number(r)),
+            5 => format!("({l}.some((x, i) => x.v === i) ? 1 : 2)"),
+            6 => format!("{l}.reduce((s, x) => {{ return s + x.v; }}, 0)"),
+            7 => format!("{l}.findIndex(x => {{ return x.v === {}; }})", number(r)),
+            8 => format!("{l}.filter((x, i) => i > 0 && x.v > 0).length"),
+            9 => format!("({l}.find(x => x.v > 0)?.d ?? 6)"),
+            _ => "a + (b ?? 0) + p.v + (u ? u.c : 5)".into(),
+        }
+    };
+    let (x, y) = (value(r), value(r));
+    let claim = r.pick(&["r > -999", "r >= 0", "r !== 2", "r <= os.length", "r === a || r === os.length || r > -99", "r < 9", "r === os.length + 1", "r >= os.length", "r !== 9 || a !== 0"]);
+    with_missing(name, "int", claim, &format!("  {change}\n  const xs: Q[] = {one};\n  const ys: Q[] = {two};\n  {after}\n  return {};\n", r.pick(&[&x, &format!("{x} + {y}")])))
+}
+
+#[test]
+fn joined_lists_agree_with_node() {
+    values_agree_with_node("joined", 55, joined);
+}
+
+#[test]
+fn proofs_about_joined_lists_survive_execution_1() {
+    soundness(1323, 40, joined);
+}
+
+#[test]
+fn proofs_about_joined_lists_survive_execution_2() {
+    soundness(1424, 40, joined);
+}
+
 #[test]
 fn new_lists_agree_with_node() {
     values_agree_with_node("mapped", 77, mapped);

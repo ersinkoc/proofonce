@@ -227,6 +227,8 @@ pub enum Stmt {
     Call(Vec<VarId>, Expr),
     /// Makes a list from another one.
     Map(Box<Mapped>),
+    /// Makes a list from items and parts of other lists, one after the other.
+    Join(Box<Joined>),
     If(Expr, Vec<Stmt>, Option<Vec<Stmt>>, Span),
     Block(Vec<Stmt>),
     /// One value for each of [`Func::results`].
@@ -252,6 +254,34 @@ pub struct Mapped {
     /// What is in each column for the item at the place.
     pub values: Vec<Expr>,
     pub span: Span,
+}
+
+/// `[a, ...xs, b]`, `xs.concat(ys)` or `xs.slice(1)`: a new list, which is never
+/// changed.
+#[derive(Clone, Debug)]
+pub struct Joined {
+    /// The length of the new list and its columns.
+    pub new: Vec<VarId>,
+    pub pieces: Vec<Piece>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Piece {
+    /// What is in each column.
+    One(Vec<Expr>),
+    /// The items of a list from one place up to another one, by its length and the
+    /// columns that are taken.
+    Part { list: Expr, columns: Vec<Expr>, from: Expr, upto: Expr },
+}
+
+impl Joined {
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.pieces.iter().flat_map(|p| match p {
+            Piece::One(all) => all.iter().collect::<Vec<_>>(),
+            Piece::Part { list, columns, from, upto } => [list, from, upto].into_iter().chain(columns).collect(),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -480,6 +510,7 @@ pub fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
         match s {
             Stmt::Set(_, e) | Stmt::Call(_, e) => e.walk(f),
             Stmt::Map(m) => m.only.iter().chain(&m.values).for_each(|e| e.walk(f)),
+            Stmt::Join(j) => j.exprs().for_each(|e| e.walk(f)),
             Stmt::Return(all, _) => all.iter().for_each(|e| e.walk(f)),
             Stmt::If(c, t, e, _) => {
                 c.walk(f);
@@ -516,6 +547,7 @@ pub fn assigned(stmts: &[Stmt], out: &mut Vec<VarId>) {
                 }
             }
             Stmt::Map(m) => out.extend(&m.new),
+            Stmt::Join(j) => out.extend(&j.new),
             Stmt::If(_, t, e, _) => {
                 assigned(t, out);
                 assigned(e.as_deref().unwrap_or_default(), out);
@@ -536,6 +568,7 @@ pub(crate) fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
         match s {
             Stmt::Set(_, e) | Stmt::Call(_, e) | Stmt::Assert(e) => f(e),
             Stmt::Map(m) => m.only.iter().chain(&m.values).for_each(&mut *f),
+            Stmt::Join(j) => j.exprs().for_each(&mut *f),
             Stmt::Return(all, _) => all.iter().for_each(&mut *f),
             Stmt::If(c, t, e, _) => {
                 f(c);

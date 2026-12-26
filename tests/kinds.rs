@@ -10,10 +10,14 @@ type Shape = { kind: "circle"; r: int } | { kind: "box"; w: int; h: int } | { ki
 type Res = { ok: true; value: int } | { ok: false; error: string };
 interface Add { type: "add"; item: Item; at: int }
 interface Del { type: "del"; id: int; at: int }
-type Act = Add | Del
+type Act = Add | Del;
+type Two = { kind: "a"; x: int } | { kind: "b" }
 "#;
 const MORE: &str = r#"
 function mkr(a: int): Res { ensures(r => r.ok === (a > 0) && (!r.ok || r.value === a)); if (a > 0) return { ok: true, value: a }; return { ok: false, error: "n" }; }
+function optx(o: { x?: int }): int { ensures(r => r === (o.x ?? 0)); return o.x ?? 0; }
+function optxs(os: { x?: int }[]): int { ensures(r => r <= os.length); return os.filter(o => o.x !== undefined).length; }
+function kindof(o: { kind: "a" | "b"; x?: int }): int { ensures(r => r > 0); return o.kind === "a" ? 1 : 2; }
 function val(r: Res): int { ensures(x => x >= 0); return r.ok && r.value > 0 ? r.value : 0; }
 function fst(p: [int, int]): int { ensures(r => r === p[0]); return p[0]; }
 function inc(x: int): int { requires(x < 5); ensures(r => true); return x; }
@@ -54,6 +58,9 @@ fn unions_are_proved() {
         r#"export function main(x: Act): int { ensures(r => true); if (x.type === "del") return 0; const i = x.item; return i.qty; }"#,
         r#"export function main(s: Shape): { size: int } { ensures(r => true); if (s.kind === "circle") return { size: s.r }; return { size: 0 }; }"#,
         r#"export function main(s: Shape): int { ensures(r => r >= 0); if (s.kind === "circle" && s.r) return s.r > 0 ? s.r : 0; return 0; }"#,
+        r#"export function main(v: Two | { kind: "c" }): int { ensures(r => true); return v.kind === "a" ? v.x : 0; }"#,
+        r#"export function main(c: boolean, s: Two): int { ensures(r => true); const t = c ? s : s; return t.kind === "a" ? t.x : 0; }"#,
+        r#"export function main(s: Two): int { ensures(r => true); return kindof(s); }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");
@@ -75,6 +82,8 @@ fn fields_of_the_others_are_missing() {
         r#"export function main(xs: int[]): Res[] { ensures((r: Res[]) => r.every(x => x.ok)); return xs.map((x): Res => x > 0 ? { ok: true, value: x } : { ok: false, error: "no" }); }"#,
         r#"export function main(x: Act): int { ensures(r => true); const i = x.item; if (x.type === "del") return 0; return i.qty; }"#,
         r#"export function main(s: Shape): int { ensures(r => true); const r = s.r; return s.kind === "circle" ? r : 0; }"#,
+        r#"export function main(v: Two | { kind: "c" }): int { ensures(r => true); return v.kind === "b" ? v.x : 0; }"#,
+        r#"export function main(v: Two | { kind: "c"; x: int }): int { ensures(r => true); return v.kind !== "a" ? v.x : 0; }"#,
     ] {
         let r = report(code);
         assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
@@ -94,6 +103,14 @@ fn other_unions_are_refused() {
         r#"export function main(s: Partial<Res>): int { ensures(r => true); return 1; }"#,
         r#"export function main(s: Shape): int { ensures(r => true); return s.z; }"#,
         r#"export function main(s: { kind: string; x: int } | { kind: "b" }): int { ensures(r => true); return 1; }"#,
+        r#"export function main(s: Two): int { ensures(r => s.kind === "a" || r === 0); const o: { kind: "a" | "b"; x?: int } = s; return o.x ?? 0; }"#,
+        r#"export function main(s: Two): int { ensures(r => s.kind === "a" || r === 0); return optx(s); }"#,
+        r#"export function main(s: Two): int { ensures(r => s.kind === "a" || r === 0); const y = s; return optx(y); }"#,
+        r#"export function main(s: Two): int { ensures(r => s.kind === "a" || r === 0); const g = (o: { x?: int }) => o.x ?? 0; return g(s); }"#,
+        r#"export function main(xs: Two[]): int { ensures(r => r === 0); return optxs(xs); }"#,
+        r#"export function main(s: Two): int { ensures(r => true); return s.x ?? 0; }"#,
+        r#"export function main(s: Two): { x?: int } { ensures(r => true); return { ...s }; }"#,
+        r#"export function main(c: boolean, s: Two): int { ensures(r => true); const t: { kind: "a" | "b"; x?: int } = c ? s : { kind: "b" }; return t.x ?? 0; }"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}{MORE}")).is_err(), "accepted: {code}");
     }

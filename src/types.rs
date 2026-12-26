@@ -1099,7 +1099,14 @@ fn union(all: Vec<Vec<(String, Type)>>) -> Type {
                 everywhere = false;
                 continue;
             };
-            there |= of(fields, &tag).expect("just seen").1;
+            // A union in this one, which says already when the field is there.
+            let (set, t) = match t {
+                Type::Only(inner, ty) if inner.field == tag => (inner.set, &**ty),
+                Type::Only(..) => return unsupported(format!("`{name}` is only there for some values of another field, which is not supported in a union yet")),
+                t => (of(fields, &tag).expect("just seen").1, t),
+            };
+            everywhere &= set == of(fields, &tag).expect("just seen").1;
+            there |= set;
             ty = Some(match (ty, t) {
                 (None, t) => t.clone(),
                 (Some(ty @ Type::Unsupported(_)), _) => ty,

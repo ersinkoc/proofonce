@@ -374,12 +374,15 @@ impl Maybe {
 pub enum Absent {
     Undefined,
     Null,
+    /// Nothing that is known: a field that the type only mentions for other types of
+    /// a union. TypeScript allows an object to have it all the same.
+    Hidden,
 }
 
 impl Absent {
     pub fn text(self) -> &'static str {
         match self {
-            Absent::Undefined => "undefined",
+            Absent::Undefined | Absent::Hidden => "undefined",
             Absent::Null => "null",
         }
     }

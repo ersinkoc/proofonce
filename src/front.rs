@@ -1938,6 +1938,14 @@ fn either(test: &Expr, a: Tree, b: Tree, at: Span, plain: bool) -> Res<Tree> {
         None => err(end, "both sides need the same type"),
     };
     let known = |b| boolean(Kind::Bool(b));
+    // What one side does not know is not known.
+    let hidden = |t: &Tree| matches!(t, Tree::Maybe(Absent::Hidden, ..) | Tree::Absent(Absent::Hidden, _));
+    let hide = |t: Tree| match t {
+        Tree::Maybe(Absent::Undefined, there, value) => Tree::Maybe(Absent::Hidden, there, value),
+        Tree::Absent(Absent::Undefined, at) => Tree::Absent(Absent::Hidden, at),
+        t => t,
+    };
+    let (a, b) = if hidden(&a) || hidden(&b) { (hide(a), hide(b)) } else { (a, b) };
     Ok(match (a, b) {
         (Tree::Unsupported(why), _) | (_, Tree::Unsupported(why)) => Tree::Unsupported(why),
         (Tree::One(a), Tree::One(b)) => Tree::One(choose(a, b)?),
@@ -1948,9 +1956,9 @@ fn either(test: &Expr, a: Tree, b: Tree, at: Span, plain: bool) -> Res<Tree> {
                 let (yes, no) = (known(when), known(!when));
                 match value {
                     _ if !(other_is_exact && plain) => Ok(Tree::Unsupported(format!("only one of the two objects has `{name}`"))),
-                    Tree::Maybe(Absent::Undefined, there, value) => {
+                    Tree::Maybe(kind @ (Absent::Undefined | Absent::Hidden), there, value) => {
                         let there = if when { choose(there, no)? } else { choose(yes, there)? };
-                        Ok(Tree::Maybe(Absent::Undefined, there, Box::new(only_if(test, when, *value, end))))
+                        Ok(Tree::Maybe(kind, there, Box::new(only_if(test, when, *value, end))))
                     }
                     value @ (Tree::One(_) | Tree::Fields(..)) => {
                         let there = choose(yes, no)?;
@@ -2129,7 +2137,7 @@ fn only(fields: &[(String, Type)], all: Vec<(String, Bound)>) -> Bound {
     Bound::Object(all.into_iter().zip(fields).map(|((name, b), (_, ty))| match ty {
         Type::Only(tag, _) => {
             let is = Bound::Is(tag.field.clone(), Box::new(tags[&tag.field].clone()), tag.set);
-            (name, Bound::Maybe(Absent::Undefined, Box::new(is), Box::new(b)))
+            (name, Bound::Maybe(Absent::Hidden, Box::new(is), Box::new(b)))
         }
         _ => (name, b),
     }).collect())
@@ -2155,7 +2163,7 @@ fn is_one_of(tag: &Expr, set: u128, types: &Types) -> Expr {
 
 /// Whether this is a field that only some types of a union have.
 fn of_union(b: &Bound) -> bool {
-    matches!(b, Bound::Maybe(_, there, _) if matches!(**there, Bound::Is(..)))
+    matches!(b, Bound::Maybe(Absent::Hidden, ..))
 }
 
 /// Something that is computed, as if it had a name.
@@ -3795,7 +3803,14 @@ impl Lower<'_> {
 
     fn fit_fields(&mut self, ty: &Type, given: Tree, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
         match (ty, given) {
-            (Type::Maybe(a, _), Tree::Maybe(b, ..) | Tree::Absent(b, _)) if *a != b => {
+            // TypeScript takes an object with any `x` for one that has no `x` in its type.
+            (Type::Maybe(Absent::Undefined | Absent::Null, ty), Tree::Maybe(Absent::Hidden, ..)) => {
+                let why = format!("`{path}` can be there where the type of this object does not mention it, as only some of the types in its union have it; write out a new object");
+                self.given.push((out.len(), span, why));
+                absent(ty, span, out);
+                Ok(())
+            }
+            (Type::Maybe(a, _), Tree::Maybe(b, ..) | Tree::Absent(b, _)) if *a != b && !(*a == Absent::Hidden && b == Absent::Undefined) => {
                 err(span, format!("`{path}` can be `{}` here, but not `{}`", a.text(), b.text()))
             }
             (Type::Maybe(_, ty), Tree::Maybe(_, there, value)) => {
@@ -3852,10 +3867,10 @@ impl Lower<'_> {
                     match (given.iter().position(|g| g.0 == *f), t) {
                         (Some(i), _) => self.fit_fields(t, given.swap_remove(i).1, &path, span, out)?,
                         (None, Type::Unsupported(_)) => {}
-                        (None, Type::Maybe(Absent::Undefined, _)) if exact && self.constants.patched => {
+                        (None, Type::Maybe(Absent::Undefined | Absent::Hidden, _)) if exact && self.constants.patched => {
                             return err(span, format!("`{path}` is not given, and {PATCHED}"));
                         }
-                        (None, Type::Maybe(Absent::Undefined, ty)) if exact => {
+                        (None, Type::Maybe(Absent::Undefined | Absent::Hidden, ty)) if exact => {
                             self.relies.set(true);
                             absent(ty, span, out);
                         }
@@ -3956,6 +3971,10 @@ impl Lower<'_> {
             (Type::Maybe(a, ty), Bound::Maybe(b, there, value)) if a == b => {
                 self.fit_items(&Type::Plain(Ty::Bool), there, path, span, out)?;
                 self.fit_items(ty, value, path, span, out)
+            }
+            (Type::Maybe(_, ty), Bound::Maybe(Absent::Hidden, ..)) => {
+                self.unknown_items(ty, format!("the items of `{path}` can have fields that their type only mentions for others"), span, out);
+                Ok(())
             }
             (Type::Maybe(_, ty), Bound::Unsupported(why)) => {
                 self.unknown_items(ty, format!("the items of `{path}`: {why}"), span, out);
@@ -4571,7 +4590,7 @@ impl Lower<'_> {
     fn optional_bound(&self, b: Option<Bound>, span: Span) -> Option<Optional> {
         // A field that only some types of a union have is no optional one: where it is
         // read, it has to be there.
-        let b = b.filter(|b| matches!(b, Bound::Maybe(_, there, _) if !matches!(**there, Bound::Is(..))))?;
+        let b = b.filter(|b| matches!(b, Bound::Maybe(..)) && !of_union(b))?;
         match self.copy(&b, span) {
             Tree::Maybe(a, there, value) => Some(match *value {
                 Tree::One(value) => Optional::Maybe(a, there, Some(value)),

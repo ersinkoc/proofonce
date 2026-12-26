@@ -673,24 +673,31 @@ impl Program {
         }
     }
 
-    /// One that the program does not mention, with that length. `None` if it is long.
+    /// One that the program does not mention, with that length. Different numbers
+    /// give different texts; `None` if it is long or there are no more of them.
     pub fn other_text(&self, text: i128) -> Option<String> {
         let length = self.text_length(text);
+        let mut which = u128::try_from((text - MAX_TEXTS as i128).div_euclid(MAX_TEXT as i128)).ok()?;
         if length > 60 {
             return None;
         }
-        // Different numbers are different texts, as far as there are that many.
-        let which = (text - MAX_TEXTS as i128).div_euclid(MAX_TEXT as i128);
-        let letters = |mut n: i128| {
-            let mut out = vec![b'a'; length as usize];
-            for c in out.iter_mut().rev() {
-                *c += (n % 26) as u8;
-                n /= 26;
-            }
-            String::from_utf8(out).expect("only letters")
-        };
-        let mut all = (0..1000).map(letters).filter(|s| self.texts.iter().all(|t| **t != **s));
-        Some(all.nth(which.clamp(0, 500) as usize).unwrap_or_else(|| letters(which.max(0))))
+        // Texts of small letters are numbers with 26 digits.
+        let mut known: Vec<u128> = self
+            .texts
+            .iter()
+            .filter(|t| t.len() == length as usize && t.bytes().all(|b| b.is_ascii_lowercase()))
+            .filter_map(|t| t.bytes().try_fold(0u128, |n, b| n.checked_mul(26)?.checked_add((b - b'a').into())))
+            .collect();
+        known.sort_unstable();
+        for k in known {
+            which += (k <= which) as u128;
+        }
+        let mut out = vec![b'a'; length as usize];
+        for c in out.iter_mut().rev() {
+            *c += (which % 26) as u8;
+            which /= 26;
+        }
+        (which == 0).then(|| String::from_utf8(out).expect("only letters"))
     }
 
     /// Whether the length of a text is asked for anywhere.
@@ -818,5 +825,29 @@ impl Func {
             }
         });
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_texts_are_different() {
+        let texts = ["", "a", "c", "ab", "euro"].map(Rc::from).to_vec();
+        let p = Program { texts, ..Default::default() };
+        let mut seen = std::collections::HashSet::new();
+        for length in 1..4 {
+            for which in 0..700 {
+                let v = MAX_TEXTS as i128 + length - 1 + which * MAX_TEXT as i128;
+                assert_eq!(p.text_length(v), length as i64);
+                let Some(s) = p.other_text(v) else {
+                    assert!(which >= if length == 1 { 24 } else { 675 }, "{length} {which}");
+                    continue;
+                };
+                assert_eq!(length_of(&s), length as i64);
+                assert!(p.texts.iter().all(|t| **t != *s) && seen.insert(s));
+            }
+        }
     }
 }

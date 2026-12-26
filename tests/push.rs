@@ -41,7 +41,6 @@ fn only_own_lists_are_filled() {
     for code in [
         r#"function f(xs: int[]): int { ensures(r => true); xs.push(1); return 1; }"#,
         r#"function f(a: int): int { ensures(r => r === 0); const out: int[] = []; const b = out; out.push(1); return b.length; }"#,
-        r#"function f(a: int): int { ensures(r => r === 0); const out: int[] = []; if (a > 1) { out.push(1); } return out.length; }"#,
         r#"function id(xs: int[]): int[] { ensures(r => r.length === xs.length); return xs; } function f(xs: int[]): int { ensures(r => r === xs.length); const out = id(xs); out.push(1); return xs.length; }"#,
         r#"function f(xs: int[]): int[] { ensures(r => true); const out: int[] = []; for (const x of xs) { out.push(out.length); } return out; }"#,
         r#"function f(xs: int[]): int[] { ensures(r => true); const out: int[] = []; for (const x of xs) { if (x > 9) break; out.push(x); } return out; }"#,
@@ -50,8 +49,6 @@ fn only_own_lists_are_filled() {
         r#"function f(xs: int[]): int { ensures(r => true); const n = [1].push(2); return n; }"#,
         r#"function f(a: int): int { ensures(r => r === 2); const out = [a]; for (const x of out) { out.push(x); } return out.length; }"#,
         r#"function f(a: int): int { ensures(r => r === 1); let n = 0; for (let i = 0, out: int[] = []; i < 3; out.push(1)) { invariant(() => i === 0 || i === 1); decreases(() => 5 - n - i); n = out.length; i++; } return 1; }"#,
-        r#"function f(a: int): int { ensures(r => r === 0); const out: int[] = []; if (a > 1) out.push(1); return out.length; }"#,
-        r#"function f(a: int): int { ensures(r => r === 1); const out: int[] = []; if (a > 1) out.push(1); return out.length; }"#,
         r#"function f(a: int): int { ensures(r => r === 1); const out: int[] = []; switch (a) { case 1: out.push(1); break; default: break; } return out.length; }"#,
         r#"function f(a: int): int { requires(a > 0 && a < 5); ensures(r => r === 1); const out: int[] = []; let n = a; while (n > 0) { decreases(() => n); n -= 1; out.push(1); } return out.length; }"#,
         r#"function f(a: int): int { requires(a > 0 && a < 5); ensures(r => r === 1); const out: int[] = []; for (let i = 0; i < a; i++) out.push(1); return out.length; }"#,

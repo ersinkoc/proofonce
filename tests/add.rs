@@ -382,3 +382,8 @@ fn typescript_accepts_what_is_written_about_an_enum() {
         assert!(out.source.contains(want), "{}", out.source);
     }
 }
+
+#[test]
+fn a_fixed_place_asks_for_the_length() {
+    assert_eq!(lines("function f(xs: int[]): int { return xs[2]; }")[0], "requires(xs.length > 2);");
+}

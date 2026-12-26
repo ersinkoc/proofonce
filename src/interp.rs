@@ -237,7 +237,8 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                 let mut columns = vec![vec![]; j.new.len() - 1];
                 for p in &j.pieces {
                     match p {
-                        Piece::One(all) => {
+                        Piece::One(Some(only), _) if eval(m, only, env, Mode::Code)? == 0 => {}
+                        Piece::One(_, all) => {
                             for (c, e) in columns.iter_mut().zip(all) {
                                 c.push(eval(m, e, env, Mode::Code)?);
                             }

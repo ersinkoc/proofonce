@@ -179,7 +179,8 @@ struct Parts {
 }
 
 enum Part {
-    One(Vec<String>),
+    /// Whether it is there, and what is in each column.
+    One(String, Vec<String>),
     Of { list: String, columns: Vec<String>, from: String, upto: String },
 }
 
@@ -709,10 +710,10 @@ impl Gen<'_> {
         }
         for (start, part) in &j.pieces {
             match part {
-                Part::One(values) => {
+                Part::One(only, values) => {
                     if list == j.to {
                         for (c, v) in j.columns.iter().zip(values) {
-                            writeln!(self.text, "(assert (=> (and {} (= {place} {start})) (= ({c} {place}) {v})))", j.pc).unwrap();
+                            writeln!(self.text, "(assert (=> (and {} {only} (= {place} {start})) (= ({c} {place}) {v})))", j.pc).unwrap();
                         }
                     }
                 }
@@ -747,7 +748,18 @@ impl Gen<'_> {
         for p in &j.pieces {
             let start = length.clone();
             let (size, part) = match p {
-                Piece::One(all) => ("1".to_string(), Part::One(all.iter().map(|e| self.eval(e, env, pc, Mode::Code)).collect())),
+                Piece::One(only, all) => {
+                    let (only, pc) = match only {
+                        None => ("true".to_string(), pc.to_string()),
+                        Some(only) => {
+                            let only = self.eval(only, env, pc, Mode::Code);
+                            let pc = self.and(pc, &only);
+                            (only, pc)
+                        }
+                    };
+                    let size = if only == "true" { "1".to_string() } else { format!("(ite {only} 1 0)") };
+                    (size, Part::One(only, all.iter().map(|e| self.eval(e, env, &pc, Mode::Code)).collect()))
+                }
                 Piece::Part { list, columns, from, upto } => {
                     let mut e = |e: &Expr| self.eval(e, env, pc, Mode::Code);
                     let (list, from, upto) = (e(list), e(from), e(upto));
@@ -769,7 +781,7 @@ impl Gen<'_> {
         self.add_example(&to, "0");
         for (start, part) in &parts.pieces {
             match part {
-                Part::One(_) => self.add_example(&to, start),
+                Part::One(..) => self.add_example(&to, start),
                 Part::Of { list, .. } => {
                     for p in self.lists.places.clone() {
                         if p.0 == *list {

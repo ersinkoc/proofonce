@@ -379,8 +379,9 @@ pub struct Joined {
 
 #[derive(Clone, Debug)]
 pub enum Piece {
-    /// What is in each column.
-    One(Vec<Expr>),
+    /// What is in each column. With a condition, it is only there, and computed, if
+    /// that holds.
+    One(Option<Expr>, Vec<Expr>),
     /// The items of a list from one place up to another one, by its length and the
     /// columns that are taken.
     Part { list: Expr, columns: Vec<Expr>, from: Expr, upto: Expr },
@@ -404,10 +405,16 @@ impl Mapped {
 
 impl Joined {
     pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
-        self.pieces.iter().flat_map(|p| match p {
-            Piece::One(all) => all.iter().collect::<Vec<_>>(),
+        self.pieces.iter().flat_map(Piece::exprs)
+    }
+}
+
+impl Piece {
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            Piece::One(only, all) => only.iter().chain(all).collect(),
             Piece::Part { list, columns, from, upto } => [list, from, upto].into_iter().chain(columns).collect(),
-        })
+        }
     }
 }
 
@@ -632,6 +639,11 @@ impl Expects {
             Kind::Int(n) => !numbers.contains(n),
             Kind::Ite(_, a, b) => self.wrong(a) || self.wrong(b),
             Kind::Arith(..) | Kind::Div(..) | Kind::Neg(_) | Kind::Abs(_) | Kind::Min(_) | Kind::Max(_) => *sure,
+            // A plain `int` fits an `enum`, but not `1 | 2`.
+            Kind::Var(_) => match self.of(e) {
+                Some(given) => given.iter().any(|n| !numbers.contains(n)),
+                None => *sure,
+            },
             _ => false,
         }
     }

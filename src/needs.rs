@@ -200,6 +200,10 @@ impl Walk<'_> {
             Kind::Item(list, _, i) => {
                 let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: Span::default() });
                 let goal = substitute(i, env).zip(env[*list].clone()).map(|(i, length)| {
+                    // `list.length > 2` for `list[2]`.
+                    if matches!(i.kind, Kind::Int(0..)) {
+                        return boolean(Kind::Cmp(Cmp::Gt, Box::new(length), Box::new(i)));
+                    }
                     let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(i.clone()), int(Kind::Int(0))));
                     let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(i), Box::new(length)));
                     boolean(Kind::And(Box::new(first), Box::new(last)))
@@ -247,7 +251,13 @@ impl Walk<'_> {
                         next.push((env, guard));
                     }
                     Stmt::Join(j) => {
-                        j.exprs().for_each(|e| self.expr(e, &env, &guard));
+                        for p in &j.pieces {
+                            let mut inside = guard.clone();
+                            if let Piece::One(Some(only), _) = p {
+                                inside.extend(substitute(only, &env));
+                            }
+                            p.exprs().into_iter().for_each(|e| self.expr(e, &env, &inside));
+                        }
                         j.new.iter().for_each(|&v| env[v] = None);
                         next.push((env, guard));
                     }
@@ -369,13 +379,21 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
             (0, format!("{} ? {} : {}", text(f, c, 1), text(f, a, 1), text(f, b, 1)))
         }
         Kind::Pick(key, rows, last) => {
-            let key = text(f, key, 4);
-            let row = |(k, v): &(Expr, Expr)| format!("{key} === {} ? {} : ", text(f, k, 4), text(f, v, 1));
+            let asked = &**key;
+            let key = text(f, key, 5);
+            let row = |(k, v): &(Expr, Expr)| match f.expects.apart(asked, k) {
+                false => format!("{key} === {} ? {} : ", text(f, k, 4), text(f, v, 1)),
+                true => format!("{key} >= {0} && {key} <= {0} ? {1} : ", text(f, k, 5), text(f, v, 1)),
+            };
             // Without rows it is not a choice.
             (if rows.is_empty() { 1 } else { 0 }, rows.iter().map(row).collect::<String>() + &text(f, last, 1))
         }
         Kind::Or(a, b) => binary("||", 1, a, b),
         Kind::And(a, b) => binary("&&", 2, a, b),
+        Kind::Cmp(op, a, b) if matches!((&a.kind, &b.kind), (Kind::Int(_), Kind::Int(_))) => {
+            let (Kind::Int(a), Kind::Int(b)) = (&a.kind, &b.kind) else { unreachable!("just seen") };
+            (9, op.holds(*a, *b).to_string())
+        }
         // TypeScript refuses `color !== 0` if no color is 0.
         Kind::Cmp(op @ (Cmp::Eq | Cmp::Ne), a, b) if f.expects.apart(a, b) => {
             let (a, b) = (text(f, a, 5), text(f, b, 5));

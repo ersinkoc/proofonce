@@ -62,6 +62,13 @@ fn other_forms_are_refused() {
         r#"export function main(l: 1 | 2): int { ensures(r => true); return X2[l]; } const X2 = { 1: 5, 2: "a" };"#,
         r#"export function main(l: 1 | 2): int { ensures(r => true); return X3[l]; } const X3 = { 1: 5, 2: 6 }; (X3 as any)[l0] = 7; const l0 = 1;"#,
         r#"export function main(l: 1 | 2): string { ensures(r => true); return X4[l]; } const enum X4 { A = 1, B = 2 }"#,
+        r#"export function main(n: 1 | 2): boolean { ensures(r => r); const t = X5[n]; return t.length === 2; } type P5 = { 0: int, 1: int, length?: int }; const X5: Readonly<Record<number, P5>> = Object.freeze({ 1: Object.freeze({ 0: 3, 1: 9 }), 2: Object.freeze({ 0: 4, 1: 9 }) });"#,
+        r#"export function main(k: "a" | "b"): int { ensures(r => r === 2); const t = X6[k]; return t.length; } const X6: Readonly<Record<string, any>> = Object.freeze({ a: Object.freeze({ 0: 3, 1: 9 }), b: Object.freeze({ 0: 4, 1: 9 }) });"#,
+        r#"export function main(n: 1 | 2): int { ensures(r => r >= 3); const [a, b] = X7[n]; return a; } const X7: Readonly<Record<number, any>> = Object.freeze({ 1: Object.freeze({ 0: 3, 1: 9 }), 2: Object.freeze({ 0: 4, 1: 9 }) });"#,
+        r#"export function main(n: 0 | 1): int { ensures(r => r === 2); const t = X8[n]; return t.length; } const X8: readonly any[] = Object.freeze([Object.freeze({ 0: 3, 1: 9 }), Object.freeze({ 0: 4, 1: 9 })]);"#,
+        r#"export function main(r: Record<"0" | "1", int>): int { ensures(x => x === 2); return (r as any).length; }"#,
+        r#"export function main(r: Record<"0" | "1", int> & { length?: int }): boolean { ensures(x => x); return r.length === 2; }"#,
+        r#"export function main(r: R11): boolean { ensures(x => x); return r.length === 2; } interface R11 extends Record<"0" | "1", int> { length?: int }"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}{MORE}")).is_err(), "accepted: {code}");
     }

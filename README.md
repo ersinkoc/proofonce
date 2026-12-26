@@ -329,7 +329,7 @@ export function pieces(unit: Unit): int {
 - An `enum` with texts, such as `enum Mode { On = "on", Off = "off" }`, is like `"on" | "off"`.
 - The values have to be written there, as texts or whole numbers, also as `1 << 2` and `Read | Write`, or left out. `Unit.Box`, `Unit[10]`, the type `Unit.Box`, `const enum` and an `enum` from another file work too.
 - `Unit[unit]` gives the name, if the number is proved to be one of the `enum`: `requires(unit === Unit.Box || unit === Unit.Pallet)`.
-- `add` and `--fix` keep to what TypeScript accepts: where `unit !== 5` is refused because no unit is 5, they write `unit < 5 || unit > 5`.
+- Where TypeScript refuses `unit !== 5` because no unit is 5, `add` writes `unit < 5 || unit > 5`. It does not know everything that TypeScript finds out about such types, so run `tsc` after `add` and `--fix`.
 - Not yet: other computed values, an `enum` with numbers and texts, and `declare enum`.
 - Node does not run files with an `enum` by itself; they have to be compiled first, for example with `tsc`.
 
@@ -583,7 +583,7 @@ export function remaining(ships: Ship[]): int {
 - `items.forEach(item => { ... })` and `items.forEach((item, i) => { ... })` are like `for (const item of items)`. `return;` goes on with the next item.
 - `items.map(item => ...)` makes a new list, with plain values or objects: `const rows = items.map(i => ({ id: i.id, cost: i.price }))`. `items.filter(...)` makes one with some of the items, in the same order. `[a, ...items, b]`, `items.concat(more)` and `items.slice(1, 3)` work as well. Give the new list a name with `const`, or return it.
 - Functions can take and return lists. Say what the caller needs to know, first the length: `ensures(rows => rows.length === items.length)`, and then `ensures((rows: Row[]) => rows.every(r => r.cost >= 0))`. The type is only needed for `tsc`, if there is another function inside. Each `ensures` can rely on those before it.
-- `push` works for a list that the function makes itself, as long as it has no other name: `const out: int[] = []; for (const x of xs) { if (x > 0) out.push(x); }`. The loop can only have `const`, `if (...) continue;` and one `push` at the end. It can be [sorted and reversed](#lists-in-another-order) too. Changing one item, as in `out[0] = 1`, is not supported.
+- `push` works for a list that the function makes itself, as long as it has no other name: `const out: int[] = []; for (const x of xs) { if (x > 0) out.push(x); }`. So does `if (name === "") errors.push("name");`, also with `else` and `else if`, if the `if` does nothing but add to one list and stands in the same block as the list. In a loop with `push` there can only be `const`, `if (...) continue;` and one `push` at the end. The list can be [sorted and reversed](#lists-in-another-order) too. Changing one item, as in `out[0] = 1`, is not supported.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
 - Not yet: lists in lists.
 

@@ -1959,6 +1959,20 @@ fn push_call<'e, 'a>(e: &'e js::Expression<'a>) -> Option<(&'e str, &'e js::Call
     (m.property.name == "push" && !m.optional && !c.optional && c.type_arguments.is_none()).then(|| (id.name.as_str(), &**c))
 }
 
+/// The list that this adds to, if it does nothing else.
+fn only_pushes<'e>(s: &'e js::Statement) -> Option<&'e str> {
+    let same = |all: &mut dyn Iterator<Item = &'e js::Statement<'e>>| {
+        let mut names = all.map(only_pushes);
+        let first = names.next()??;
+        names.all(|n| n == Some(first)).then_some(first)
+    };
+    match s {
+        js::Statement::IfStatement(i) => same(&mut std::iter::once(&i.consequent).chain(&i.alternate)),
+        js::Statement::BlockStatement(b) => same(&mut b.body.iter()),
+        s => pushed(s).map(|p| p.0),
+    }
+}
+
 /// The list that the last statement of a loop adds to.
 fn filled<'e>(body: &'e [js::Statement]) -> Option<&'e str> {
     let last = body.last()?;
@@ -3777,7 +3791,7 @@ impl Lower<'_> {
                 Tree::Unsupported(why) => return err(at, why),
                 value => {
                     self.fit(&ty, value, "", at, &mut all)?;
-                    Piece::One(all)
+                    Piece::One(None, all)
                 }
             });
         }
@@ -3971,6 +3985,82 @@ impl Lower<'_> {
         let Tree::List(length, item) = new else { unreachable!("made as a list") };
         self.shared.borrow_mut().remove(&length);
         self.grown(name, scope, Bound::List(length, item));
+        Ok(())
+    }
+
+    /// `if (...) out.push(x);`, also with `else` and several of them: one new list
+    /// where some of the items are only there if a condition holds.
+    fn push_if(&mut self, i: &js::IfStatement, out: &mut Vec<Stmt>) -> Res<()> {
+        self.unpatched(i.span)?;
+        self.unnamed_lists(&i.test, out)?;
+        let scope = self.scopes.len() - 1;
+        let name = only_pushes(&i.consequent).expect("asked before");
+        let (old, _) = self.growing(name, scope, i.span)?;
+        let Bound::List(length, item) = &old else { unreachable!("just seen") };
+        let ty = item_type(item, &self.vars);
+        let first = self.test(&i.test)?;
+        // The condition comes first and could have looked at the list, but not kept it.
+        self.growing(name, scope, i.span)?;
+        let busy = Bound::Unsupported(format!("`{name}` cannot be looked at in an `if` that adds to it"));
+        self.scopes[scope].insert(name.to_string(), Some(busy));
+        let mut parts = vec![];
+        self.pushes_of(i, first, None, &ty, &mut parts, out)?;
+        let mut all = vec![(Tree::List(*length, item.clone()), None, i.span)];
+        let mut conditions = vec![];
+        for (tree, only, at) in parts {
+            all.push((tree, None, at));
+            conditions.push(only);
+        }
+        let new = self.join(Some(Type::List(Box::new(ty))), all, i.span, out)?;
+        let Some(Stmt::Join(j)) = out.last_mut() else { unreachable!("just made") };
+        for (p, condition) in j.pieces[1..].iter_mut().zip(conditions) {
+            let Piece::One(only, _) = p else { unreachable!("lists in lists were refused") };
+            *only = Some(condition);
+        }
+        let Tree::List(length, item) = new else { unreachable!("made as a list") };
+        self.shared.borrow_mut().remove(&length);
+        self.grown(name, scope, Bound::List(length, item));
+        Ok(())
+    }
+
+    /// What this adds, each with its condition. `within` is what holds around it.
+    fn pushes_of(&mut self, i: &js::IfStatement, test: Expr, within: Option<Expr>, ty: &Type, parts: &mut Vec<(Tree, Expr, Span)>, out: &mut Vec<Stmt>) -> Res<()> {
+        let end = Span::new(i.test.span().end, i.test.span().end);
+        let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
+        let both = |a: &Option<Expr>, b: Expr| match a {
+            Some(a) => boolean(Kind::And(Box::new(a.clone()), Box::new(b))),
+            None => b,
+        };
+        // Computed once, whatever it is asked for later.
+        let holds = self.variable(" if".into(), Ty::Bool, false);
+        out.push(Stmt::Set(holds, both(&within, test)));
+        let yes = boolean(Kind::Var(holds));
+        let no = both(&within, boolean(Kind::Not(Box::new(yes.clone()))));
+        for (s, only) in [(Some(&i.consequent), yes), (i.alternate.as_ref(), no)] {
+            let Some(s) = s else { continue };
+            let all = match s {
+                js::Statement::BlockStatement(b) => b.body.as_slice(),
+                s => std::slice::from_ref(s),
+            };
+            for s in all {
+                if let js::Statement::IfStatement(i) = s {
+                    let test = self.test(&i.test)?;
+                    self.pushes_of(i, test, Some(only.clone()), ty, parts, out)?;
+                    continue;
+                }
+                let (_, c) = pushed(s).expect("asked before");
+                for a in &c.arguments {
+                    let a = argument(a)?;
+                    self.expected = Some(ty.clone());
+                    let value = self.tree(a, None)?;
+                    self.expected = None;
+                    if let Tree::List(..) = value {
+                        return err(a.span(), "lists in lists are not supported yet");
+                    }
+                    parts.push((value, only.clone(), a.span()));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4931,6 +5021,10 @@ impl Lower<'_> {
         let (Some(key), rows) = self.rows(e)? else { return Ok(None) };
         fn bound(node: &Node, types: &Types, end: Span) -> Bound {
             match node {
+                // It would be taken for a tuple, which has a `length`.
+                Node::Object(all) if types::is_tuple(all) => {
+                    Bound::Unsupported("an object with numbers as names is only supported as a constant itself, as in `T[n]`, and not as an entry of another one".into())
+                }
                 Node::Object(all) => Bound::Object(all.iter().map(|(n, x)| (n.to_string(), bound(x, types, end))).collect()),
                 node => match literal_of(node, types) {
                     Ok(kind) => Bound::Value(Rc::new(Expr { ty: literal(&kind), kind, span: end })),
@@ -5324,6 +5418,9 @@ impl Lower<'_> {
                     return err(t.argument.span(), "only a new error with a plain message is supported here, such as `new Error(`no ${id}`)`");
                 }
                 out.push(Stmt::Throw(t.span));
+            }
+            js::Statement::IfStatement(i) if only_pushes(s).is_some_and(|name| self.growing(name, self.scopes.len() - 1, s.span()).is_ok()) => {
+                self.push_if(i, out)?;
             }
             js::Statement::IfStatement(i) => {
                 self.unnamed_lists(&i.test, out)?;

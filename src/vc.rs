@@ -118,6 +118,8 @@ struct Lists {
     asked: Vec<(Where, String, usize)>,
     /// Parts that were asked for, each with its text if that is written there.
     parts: Vec<(Where, (Option<usize>, String))>,
+    /// `text[i]`: its name, the text and the place.
+    letters: Vec<(String, String, String)>,
     /// Places in lists with only some of the items: by the name of the function
     /// that says where they are from. Nothing new comes from a place that was
     /// itself found through one of these functions.
@@ -1068,6 +1070,10 @@ impl Gen<'_> {
         for f in ["concat (Int Int)", "after (Int Int)", "before (Int Int)", "digits (Int)", "number (Int)", "length (Int)"] {
             writeln!(self.text, "(declare-fun {f} Int)").unwrap();
         }
+        for how in Change::ALL {
+            writeln!(self.text, "(declare-fun {} (Int) Int)", how.method()).unwrap();
+        }
+        writeln!(self.text, "(declare-fun letter (Int Int) Int)").unwrap();
         for f in ["starts (Int Int)", "ends (Int Int)", "inside (Int Int)", "is-number (Int)"] {
             writeln!(self.text, "(declare-fun {f} Bool)").unwrap();
         }
@@ -1173,6 +1179,9 @@ impl Gen<'_> {
         }
         if !self.lists.parts.iter().any(|q| q.0 == at && q.1.1 == part.1) {
             self.lists.parts.push((at, part.clone()));
+            for (letter, _, _) in self.lists.letters.clone() {
+                self.edge_letter(&letter, at, &part);
+            }
             for made in self.lists.pieces.clone() {
                 self.part_of(&made, at, &part);
             }
@@ -1198,6 +1207,99 @@ impl Gen<'_> {
             }
         }
         self.lists.asked.push((at, x.to_string(), p));
+    }
+
+    /// A text of the length 1 at the start or the end is the first or last letter.
+    fn edge_letter(&mut self, letter: &str, at: Where, part: &(Option<usize>, String)) {
+        let Some(p) = part.0.filter(|p| length_of(&self.prog.texts[*p]) == 1) else { return };
+        let Some((_, x, i)) = self.lists.letters.iter().find(|l| l.0 == letter).cloned() else { return };
+        let edge = match at {
+            Where::Start => format!("(= {i} 0)"),
+            Where::End => format!("(= {i} (- (length {x}) 1))"),
+            Where::Anywhere => return,
+        };
+        writeln!(self.text, "(assert (=> (and {edge} ({} {p} {x})) (= {letter} {p})))", relation(at)).unwrap();
+    }
+
+    /// `text[i]`, which is only used where the place is in the text.
+    fn letter(&mut self, whole: (Option<usize>, String), i: &str) -> String {
+        let prog = self.prog;
+        let x = &whole.1;
+        let term = format!("(letter {x} {i})");
+        if let Some(name) = self.lists.terms.get(&term) {
+            return name.clone();
+        }
+        let length = self.length(x, false);
+        let r = self.define(ANY_TEXT, term);
+        self.typed(&r, ANY_TEXT);
+        let one = self.length(&r, true);
+        let there = format!("(and (<= 0 {i}) (< {i} {length}))");
+        writeln!(self.text, "(assert (=> {there} (and (= {one} 1) (inside {r} {x}) (=> (= {length} 1) (= {r} {x})))))").unwrap();
+        writeln!(self.text, "(assert (=> (and {there} (= {i} 0)) (starts {r} {x})))").unwrap();
+        writeln!(self.text, "(assert (=> (and {there} (= {i} (- {length} 1))) (ends {r} {x})))").unwrap();
+        // What the texts of the program have there.
+        let place = i.parse::<i128>().ok();
+        let texts = match whole.0 {
+            Some(w) => vec![w],
+            None if place.is_some() => self.whole.clone(),
+            None => vec![],
+        };
+        for t in texts {
+            let count = length_of(&prog.texts[t]).min(64) as i128;
+            let places = match place {
+                Some(p) => p..(p + 1).min(count).max(p),
+                None => 0..count,
+            };
+            for p in places {
+                let is = match crate::ast::letter(&prog.texts[t], p).and_then(|l| prog.texts.iter().position(|t| **t == *l)) {
+                    Some(l) => format!("(= (letter {t} {p}) {l})"),
+                    None => format!("(<= {MAX_TEXTS} (letter {t} {p}))"),
+                };
+                writeln!(self.text, "(assert {is})").unwrap();
+            }
+        }
+        self.lists.letters.push((r.clone(), x.clone(), i.to_string()));
+        for (at, part) in self.lists.parts.clone() {
+            self.edge_letter(&r, at, &part);
+        }
+        r
+    }
+
+    /// `text.trim()` and the like.
+    fn changed(&mut self, how: Change, x: &str) -> String {
+        let prog = self.prog;
+        let f = how.method();
+        let term = format!("({f} {x})");
+        if let Some(name) = self.lists.terms.get(&term) {
+            return name.clone();
+        }
+        let r = self.define(ANY_TEXT, term);
+        self.typed(&r, ANY_TEXT);
+        let (before, after) = (self.length(x, false), self.length(&r, true));
+        let empty = self.empty();
+        writeln!(self.text, "(assert (= ({f} {r}) {r}))").unwrap();
+        if how.trims() {
+            writeln!(self.text, "(assert (and (<= {after} {before}) (=> (= {after} {before}) (= {r} {x})) (inside {r} {x})))").unwrap();
+            match how {
+                Change::TrimStart => writeln!(self.text, "(assert (ends {r} {x}))").unwrap(),
+                Change::TrimEnd => writeln!(self.text, "(assert (starts {r} {x}))").unwrap(),
+                _ => {}
+            }
+        } else {
+            // Some letters become up to three, and none gets lost.
+            writeln!(self.text, "(assert (and (<= {before} {after}) (<= {after} (* 3 {before})) (= (= {r} {empty}) (= {x} {empty}))))").unwrap();
+        }
+        if self.lists.terms.insert(format!("all {f}"), String::new()).is_none() {
+            for t in 0..prog.texts.len() {
+                let Some(new) = how.of(&prog.texts[t]) else { continue };
+                let is = match prog.texts.iter().position(|t| **t == *new) {
+                    Some(n) => format!("(= ({f} {t}) {n})"),
+                    None => format!("(and (<= {MAX_TEXTS} ({f} {t})) (= (length ({f} {t})) {}))", length_of(&new)),
+                };
+                writeln!(self.text, "(assert {is})").unwrap();
+            }
+        }
+        r
     }
 
     fn put_together(&mut self, made: Pieces) {
@@ -1509,6 +1611,20 @@ impl Gen<'_> {
                     self.assume(pc, &format!("(<= {all} {MAX_TEXT})"));
                 }
                 r
+            }
+            Kind::Changed(how, a) => {
+                self.abstracted = true;
+                let a = self.eval(a, env, pc, mode);
+                self.changed(*how, &a)
+            }
+            Kind::Letter(a, i) => {
+                self.abstracted = true;
+                let (x, i) = (self.eval(a, env, pc, mode), self.eval(i, env, pc, mode));
+                if mode != Mode::Trusted {
+                    let length = self.length(&x, false);
+                    self.oblige(Fail::Missing, e.span, pc, &format!("(and (<= 0 {i}) (< {i} {length}))"));
+                }
+                self.letter((known_text(a), x), &i)
             }
             Kind::Within(at, a, b) => {
                 self.abstracted = true;
@@ -1973,6 +2089,8 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Length(_) => "length".into(),
         Kind::Concat(..) => "concat".into(),
         Kind::Within(at, ..) => at.method().into(),
+        Kind::Changed(how, _) => how.method().into(),
+        Kind::Letter(..) => "letter".into(),
         Kind::Digits(_) => "digits".into(),
         Kind::IsInt(_) => "isint".into(),
         Kind::Call(i, _, n) => format!("call {i} {n}"),

@@ -90,6 +90,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Abs(a) => Kind::Abs(sub(a)?),
         Kind::Length(a) => Kind::Length(sub(a)?),
         Kind::Digits(a) => Kind::Digits(sub(a)?),
+        Kind::Changed(how, a) => Kind::Changed(*how, sub(a)?),
         Kind::Concat(a, b) => Kind::Concat(sub(a)?, sub(b)?),
         Kind::Within(at, a, b) => Kind::Within(*at, sub(a)?, sub(b)?),
         Kind::Arith(op, a, b) => Kind::Arith(*op, sub(a)?, sub(b)?),
@@ -108,7 +109,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::IsInt(v) => Kind::IsInt(all(v)?),
         // The names in there are only for the list.
         Kind::Call(..) | Kind::At(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => return None,
-        Kind::Item(..) | Kind::Upto(..) => return None,
+        Kind::Item(..) | Kind::Upto(..) | Kind::Letter(..) => return None,
     };
     let e = Expr { kind, ty: e.ty, span: Span::default() };
     (size(&e) <= SIZE).then_some(e)
@@ -174,6 +175,15 @@ impl Walk<'_> {
                 let goal = substitute(i, env).map(|i| {
                     let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(i.clone()), int(0)));
                     let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(i), int(*length)));
+                    boolean(Kind::And(Box::new(first), Box::new(last)))
+                });
+                self.need(Fail::Missing, e.span, guard, goal);
+            }
+            Kind::Letter(a, i) => {
+                let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: Span::default() });
+                let goal = substitute(a, env).zip(substitute(i, env)).map(|(a, i)| {
+                    let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(i.clone()), int(Kind::Int(0))));
+                    let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(i), int(Kind::Length(Box::new(a)))));
                     boolean(Kind::And(Box::new(first), Box::new(last)))
                 });
                 self.need(Fail::Missing, e.span, guard, goal);
@@ -379,12 +389,13 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Min(v) => (9, format!("Math.min({})", list(v))),
         Kind::Max(v) => (9, format!("Math.max({})", list(v))),
         Kind::Length(a) => (9, format!("{}.length", text(f, a, 9))),
+        Kind::Changed(how, a) => (9, format!("{}.{}()", text(f, a, 9), how.method())),
         Kind::Within(at, a, b) => (9, format!("{}.{}({})", text(f, a, 9), at.method(), text(f, b, 0))),
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),
         Kind::IsInt(v) => (9, format!("isInt({})", list(v))),
         Kind::Needs(_, a) | Kind::Place(a, _) => return text(f, a, min),
         Kind::Call(..) => unreachable!("contracts do not contain calls"),
-        Kind::At(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
+        Kind::At(..) | Kind::Letter(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
     };
     if level < min { format!("({s})") } else { s }
 }

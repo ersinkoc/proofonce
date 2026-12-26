@@ -102,7 +102,7 @@ export function sumTo(n: int): int {
 
 ## What can be verified
 
-- Top-level functions and `const f = (...) => { ... }`, with `int`, `boolean`, `string` and texts such as `"gold" | "silver"` for parameters, results and locals; texts can only be compared with `===` and `!==`, measured with `.length`, asked with `startsWith`, `endsWith` and `includes`, put together from texts, whole numbers and booleans (`` `item-${n}` ``, `a + b`, `String(n)`), assigned, passed on and returned
+- Top-level functions and `const f = (...) => { ... }`, with `int`, `boolean`, `string` and texts such as `"gold" | "silver"` for parameters, results and locals; texts can only be compared with `===` and `!==`, measured with `.length`, asked with `startsWith`, `endsWith` and `includes`, read with `s[i]` if the place is proved to be in the text, or `s.charAt(i)`, changed with `trim`, `toUpperCase` and `toLowerCase`, put together from texts, whole numbers and booleans (`` `item-${n}` ``, `a + b`, `String(n)`), assigned, passed on and returned
 - Small functions inside of such a function, without a contract: `const line = (i: Item) => i.price * i.count;`, also with `const`, `if` and `return` in braces, or as `function line(...) { ... }`. Every call is proved as if the body were written there. Define them above the first call; `list.map(line)` and `list.filter(isOpen)` work. They cannot call themselves, take or return a list, or assign to names around them
 - Unions of object types with a field that tells them apart: `{ kind: "card"; fee: int } | { kind: "cash"; paid: int }`, or `ok: true` and `ok: false`. Check that field first with `if`, `switch` or `?:`, also in contracts: `requires(p.kind !== "card" || p.fee >= 0)`
 - `Record<Plan, int>` with known keys (not `Record<string, ...>`), `Partial`, `Required`, `Pick`, `Omit`, `Readonly`; `limits[plan]` and `limits[plan].price` if the type of `plan` lists the keys
@@ -123,6 +123,6 @@ export function sumTo(n: int): int {
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`; default values of parameters that are constants
 - Calls to contracted functions, in the same file or imported by name from another file of the project; those are proved as well and listed under `called_in_other_files`
 
-Not supported: `number`, fractions, parts of texts such as `s[0]` or `s.slice(1)`, `Map` and `Set`, lists in lists, changing a field of an object or an item of a list, `try`, bit operators, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
+Not supported: `number`, fractions, `slice`, `split` and `replace` of texts, `Map` and `Set`, lists in lists, changing a field of an object or an item of a list, `try`, bit operators, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

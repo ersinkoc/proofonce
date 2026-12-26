@@ -266,7 +266,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`. `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
 
-Not yet: `Map` and `Set`, lists in lists, lists that may be missing, taking parts of texts, bit operators, `try`, fractions, and recursion.
+Not yet: `Map` and `Set`, lists in lists, lists that may be missing, `slice` and `split` of texts, bit operators, `try`, fractions, and recursion.
 
 ### Calls
 
@@ -416,7 +416,9 @@ export function discount(tier: Tier, total: int): int {
 ```
 
 - The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
-- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. Taking a part of a text, as in `name[0]` or `name.slice(1)`, is not supported yet.
+- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. `name.slice(1)`, `split` and `replace` are not supported yet.
+- `name[0]` or `name[i]` is one letter, and the place is proved to be in the text. `name.charAt(i)` gives `""` outside of it.
+- `trim`, `trimStart`, `trimEnd`, `toUpperCase` and `toLowerCase` work. It is known that doing it twice changes nothing more, that trimming never makes a text longer, and that `toUpperCase` can: `"ß".toUpperCase()` is `"SS"`. Which letters change is only known for texts in the source, without letters such as `ß`.
 - `url.startsWith("https://")`, `endsWith` and `includes` can be asked, in code and in contracts:
 
   ```ts

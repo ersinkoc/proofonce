@@ -1079,6 +1079,53 @@ fn proofs_about_parts_of_texts_survive_execution() {
     soundness(2133, 60, looked_into);
 }
 
+#[test]
+fn letters_of_texts_agree_with_node() {
+    texts_agree_with_node("letters_of_texts", 101, with_letters);
+}
+
+#[test]
+fn proofs_about_letters_of_texts_survive_execution() {
+    soundness(2233, 60, with_letters);
+}
+
+/// `s[i]`, `trim()` and the like.
+fn with_letters(r: &mut Rng, name: &str) -> String {
+    fn text(r: &mut Rng, depth: usize) -> String {
+        if depth == 0 || r.below(5) == 0 {
+            return r.pick(&["s", "t", "k", "\" a \"", "\"Ab\"", "\"\"", "\"b\"", "\"é😀 \"", "`${a}`", "(xs.at(0) ?? \" b\")"]).to_string();
+        }
+        let d = depth - 1;
+        match r.below(6) {
+            0 | 1 => format!("{}.{}()", text(r, d), r.pick(&["trim", "trimStart", "trimEnd", "toUpperCase", "toLowerCase"])),
+            2 => format!("{}.charAt({})", text(r, d), r.pick(&["0", "1", "a", "s.length - 1"])),
+            3 => format!("({} + {})", text(r, d), text(r, d)),
+            4 => { let i = r.pick(&["0", "1", "a"]); let w = r.pick(&["s", "t", "k", "\"xyz\""]); format!("({i} >= 0 && {i} < {w}.length ? {w}[{i}] : \"-\")") }
+            _ => format!("(a > 0 ? {} : {})", text(r, d), text(r, d)),
+        }
+    }
+    fn ask(r: &mut Rng) -> String {
+        match r.below(5) {
+            0 => format!("{} === {}", text(r, 1), text(r, 1)),
+            1 => format!("{}.length {} {}", text(r, 1), r.pick(&["<", ">=", "==="]), r.pick(&["1", "2", "s.length"])),
+            2 => format!("xs.{}(x => x.{}() {} {})", r.pick(&["every", "some"]), r.pick(&["trim", "toLowerCase"]), r.pick(&["===", "!=="]), r.pick(&["x", "s", "\"b\""])),
+            _ => format!("{}.{}({})", text(r, 1), r.pick(&["startsWith", "endsWith", "includes"]), r.pick(&["\"a\"", "\" \"", "s", "\"A\"", "\"b\"", "s.charAt(0)", "t.trim()"])),
+        }
+    }
+    let given = if r.below(2) == 0 { format!("  requires({});\n", ask(r)) } else { String::new() };
+    let claim = match r.below(3) {
+        0 => r.pick(&["r.length <= s.length + t.length + 9", "r.length < 2", "r !== \"\"", "r === r.trim()", "r === s", "r.length >= 1", "r === r.toLowerCase()", "s.includes(r)", "!r.startsWith(\" \")"]).to_string(),
+        1 => format!("r === {}", text(r, 2)),
+        _ => format!("r !== \"a\" || {}", ask(r)),
+    };
+    let body = match r.below(3) {
+        0 => format!("  if ({}) return {};\n  return {};\n", ask(r), text(r, 2), text(r, 1)),
+        1 => format!("  let out = \"\";\n  for (let i = 0; i < s.length; i++) {{ if (s[i] {} {}) out = s[i]; }}\n  return out;\n", r.pick(&["===", "!=="]), r.pick(&["\"a\"", "t", "\" \""])),
+        _ => format!("  const w = {};\n  return w.{}();\n", text(r, 2), r.pick(&["trim", "trimEnd", "toUpperCase"])),
+    };
+    format!("export function {name}(s: string, t: string, a: int, xs: string[], k: \"b\" | \" A\"): string {{\n  requires(a > -9 && a < 9 && xs.length < 5 && s.length < 9 && t.length < 9 && xs.every(x => x.length < 9));\n{given}  ensures(r => {claim});\n{body}}}\n")
+}
+
 /// Questions about what is in a text, with letters that JavaScript counts as two.
 fn looked_into(r: &mut Rng, name: &str) -> String {
     let part = |r: &mut Rng| r.pick(&["\"a\"", "\"ab\"", "\"b\"", "\"\"", "\"é😀\"", "\"😀\"", "\"5\"", "\"-\"", "s", "t", "k", "`${a}`", "\"aa\"", "\"ba\""]);

@@ -1791,6 +1791,7 @@ fn places(e: &Expr, out: &mut Vec<(VarId, String)>) {
         // Every part of a result is the same call.
         Kind::Call(i, args, _) => out.push((*i, format!("call {args:?}"))),
         Kind::Needs(there, _) if marked(there).is_none() => out.push((0, format!("needs {there:?}"))),
+        Kind::Letter(a, i) => out.push((0, format!("letter {a:?} {i:?}"))),
         Kind::Place(place, length) => out.push((0, format!("place {place:?} {length}"))),
         _ => {}
     });
@@ -1851,7 +1852,7 @@ fn can_fail(k: &Kind) -> Option<Failing> {
         Kind::Div(..) => Failing::Div,
         Kind::Item(..) | Kind::Upto(..) => Failing::Place,
         Kind::Needs(there, _) if marked(there).is_none() => Failing::Missing,
-        Kind::Place(..) => Failing::Missing,
+        Kind::Place(..) | Kind::Letter(..) => Failing::Missing,
         Kind::Call(i, ..) => Failing::Call(*i),
         _ => return None,
     })
@@ -2090,8 +2091,8 @@ fn always(e: &Expr, part: &str) -> bool {
     }
     let one = |e: &Expr| always(e, part);
     match &e.kind {
-        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
-        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
+        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
+        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::Letter(a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
     }
@@ -6514,6 +6515,11 @@ impl Lower<'_> {
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) if self.table(e)?.is_some() => {
                 self.entry(e)
             }
+            js::Expression::ComputedMemberExpression(m) if !m.optional && self.text(&m.object).is_some() => {
+                let whole = self.text(&m.object).expect("just seen");
+                let place = self.expr(&m.expression)?;
+                self.letter(whole, place, span)
+            }
             js::Expression::ComputedMemberExpression(_) => match self.place(e)? {
                 Some(b @ (Bound::Item(..) | Bound::Var(_) | Bound::At(..) | Bound::Value(_))) => match self.copy(&b, span) {
                     Tree::One(e) => Ok(Expr { span, ..e }),
@@ -6877,6 +6883,21 @@ impl Lower<'_> {
         }
     }
 
+    /// The value of this if it is a text.
+    fn text(&mut self, e: &js::Expression) -> Option<Expr> {
+        self.expr(e).ok().filter(|e| matches!(e.ty, Ty::Text(_)))
+    }
+
+    /// `text[i]`
+    fn letter(&mut self, whole: Expr, place: Expr, span: Span) -> Res<Expr> {
+        self.want(&place, Ty::Int)?;
+        // Others are never empty.
+        if self.types.text("").is_none() {
+            return err(span, types::TOO_MANY_TEXTS);
+        }
+        Ok(Expr { kind: Kind::Letter(Box::new(whole), Box::new(place)), ty: ANY_TEXT, span })
+    }
+
     /// Nobody may have replaced what makes texts and numbers of values.
     fn converting(&self, span: Span) -> Res<()> {
         self.converts.set(true);
@@ -7101,6 +7122,36 @@ impl Lower<'_> {
                 }
                 return Ok(Expr { kind: Kind::Within(at, Box::new(whole), Box::new(part)), ty: Ty::Bool, span: c.span });
             }
+            if let Some(how) = Change::ALL.into_iter().find(|w| w.method() == m.property.name)
+                && !m.optional
+                && c.arguments.is_empty()
+                && let Some(e) = self.text(&m.object)
+            {
+                self.by_method(how.method(), c.span)?;
+                // Others are never empty.
+                if self.types.text("").is_none() {
+                    return err(c.span, types::TOO_MANY_TEXTS);
+                }
+                return Ok(Expr { kind: Kind::Changed(how, Box::new(e)), ty: ANY_TEXT, span: c.span });
+            }
+            if m.property.name == "charAt"
+                && !m.optional
+                && let [place] = c.arguments.as_slice()
+                && let Some(whole) = self.text(&m.object)
+            {
+                self.by_method("charAt", c.span)?;
+                let place = self.expr(argument(place)?)?;
+                self.want(&place, Ty::Int)?;
+                let end = Span::new(c.span.end, c.span.end);
+                let Some(empty) = self.types.text("") else { return err(c.span, types::TOO_MANY_TEXTS) };
+                let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: end });
+                let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
+                let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(place.clone()), int(Kind::Int(0))));
+                let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(place.clone()), int(Kind::Length(Box::new(whole.clone())))));
+                let letter = self.letter(whole, place, end)?;
+                let none = Expr { kind: Kind::Text(empty, "".into()), ty: Ty::Text(1 << empty), span: end };
+                return Ok(Expr { kind: Kind::Ite(Box::new(both(first, last)), Box::new(letter), Box::new(none)), ty: ANY_TEXT, span: c.span });
+            }
             if m.property.name == "toString" && c.arguments.is_empty() && !m.optional && (self.table(&m.object)?.is_none() || self.expr(&m.object).is_ok()) {
                 self.by_method("toString", c.span)?;
                 let e = self.expr(&m.object)?;
@@ -7109,7 +7160,7 @@ impl Lower<'_> {
             if self.table(&m.object)?.is_some() && !m.optional {
                 return self.search(&m.object, m.property.name.as_str(), c);
             }
-            return err(c.span, "only methods of `Math`, and `indexOf` and `includes` of constant lists, can be called");
+            return err(c.span, "this method is not supported here");
         }
         let Some(name) = callee(c) else { return err(c.span, "this form of call is not supported") };
         if let ("String" | "Number", [a]) = (name, c.arguments.as_slice())

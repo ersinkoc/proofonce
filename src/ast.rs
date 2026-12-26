@@ -203,6 +203,10 @@ pub enum Kind {
     /// Whether the first text has the second one there. The empty text is in
     /// [`Program::texts`] too.
     Within(Where, Box<Expr>, Box<Expr>),
+    /// `text.trim()` and the like.
+    Changed(Change, Box<Expr>),
+    /// `text[i]`, where the place has to be in the text.
+    Letter(Box<Expr>, Box<Expr>),
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
     IsInt(Vec<Expr>),
@@ -238,6 +242,54 @@ impl Where {
             Where::Anywhere => whole.contains(part),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Change {
+    Trim,
+    TrimStart,
+    TrimEnd,
+    Upper,
+    Lower,
+}
+
+impl Change {
+    pub const ALL: [Change; 5] = [Change::Trim, Change::TrimStart, Change::TrimEnd, Change::Upper, Change::Lower];
+
+    pub fn method(self) -> &'static str {
+        match self {
+            Change::Trim => "trim",
+            Change::TrimStart => "trimStart",
+            Change::TrimEnd => "trimEnd",
+            Change::Upper => "toUpperCase",
+            Change::Lower => "toLowerCase",
+        }
+    }
+
+    pub fn trims(self) -> bool {
+        !matches!(self, Change::Upper | Change::Lower)
+    }
+
+    /// What JavaScript makes of a text. How letters outside of ASCII change can
+    /// depend on the version of Unicode.
+    pub fn of(self, text: &str) -> Option<String> {
+        // JavaScript takes U+FEFF for a space, and U+0085 not.
+        let space = |c: char| c == '\u{feff}' || c.is_whitespace() && c != '\u{85}';
+        Some(match self {
+            Change::Trim => text.trim_matches(space).into(),
+            Change::TrimStart => text.trim_start_matches(space).into(),
+            Change::TrimEnd => text.trim_end_matches(space).into(),
+            _ if !text.is_ascii() => return None,
+            Change::Upper => text.to_ascii_uppercase(),
+            Change::Lower => text.to_ascii_lowercase(),
+        })
+    }
+}
+
+/// `text[i]`, if that is a text by itself and not a half of a letter.
+pub fn letter(text: &str, place: i128) -> Option<String> {
+    let unit = text.encode_utf16().nth(usize::try_from(place).ok()?)?;
+    char::from_u32(unit.into()).map(String::from)
 }
 
 /// The sum of something over the items of a list before a place.
@@ -569,10 +621,11 @@ impl Expr {
                 Some(step) => vec![&s.upto, &step.start, &step.value],
                 None => vec![&s.upto, &s.term],
             },
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
+            | Kind::Letter(a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
@@ -599,10 +652,11 @@ impl Expr {
                 }
                 all
             }
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
+            | Kind::Letter(a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
@@ -770,14 +824,20 @@ impl Program {
     /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
         let mut found = false;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::Letter(..)));
         found
     }
 
     /// Whether it is asked what is in a text.
     pub fn looks_into_texts(&self) -> bool {
         let mut found = false;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::Letter(..)));
+        found
+    }
+
+    pub fn changes_texts(&self) -> bool {
+        let mut found = false;
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Changed(..)));
         found
     }
 

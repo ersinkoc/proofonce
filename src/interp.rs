@@ -485,6 +485,20 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
                 _ => return Err(Stop::TooBig),
             }
         }
+        Kind::Changed(how, a) => match content(m.prog, ev(a)?).and_then(|t| how.of(&t)) {
+            Some(t) => number_of(m.prog, &t),
+            None => return Err(Stop::TooBig),
+        },
+        Kind::Letter(a, place) => {
+            let (a, place) = (ev(a)?, ev(place)?);
+            if !(0..m.prog.text_length(a) as Value).contains(&place) {
+                return Err(Stop::Fail(Fail::Missing, e.span));
+            }
+            match content(m.prog, a).and_then(|t| crate::ast::letter(&t, place)) {
+                Some(t) => number_of(m.prog, &t),
+                None => return Err(Stop::TooBig),
+            }
+        }
         Kind::Within(at, a, b) => {
             let (a, b) = (content(m.prog, ev(a)?), content(m.prog, ev(b)?));
             match (a, b) {
@@ -558,7 +572,8 @@ fn values(prog: &Program, ty: Ty, pool: &[Value]) -> Vec<Value> {
         Ty::Int => pool.to_vec(),
         ANY_TEXT => {
             let mut all: Vec<Value> = (0..prog.texts.len()).chain([MAX_TEXTS, MAX_TEXTS + 1, MAX_TEXTS + 11]).map(|i| i as Value).collect();
-            for t in around(&prog.parts_asked_for()) {
+            let spaces = if prog.changes_texts() { &[" ", " a", "a ", "Ab", " aB c "][..] } else { &[] };
+            for t in around(&prog.parts_asked_for()).into_iter().chain(spaces.iter().map(|t| t.to_string())) {
                 let t = number_of(prog, &t);
                 if !all.contains(&t) {
                     all.push(t);

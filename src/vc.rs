@@ -147,6 +147,8 @@ struct Made {
     env: Env,
     pc: String,
     only: Option<Only>,
+    /// See [`Mapped::by`]. Then all items are taken.
+    by: Option<Order>,
 }
 
 /// A [`Joined`] list, by its length.
@@ -698,7 +700,7 @@ impl Gen<'_> {
     /// items could be numbers that there are none of.
     fn tell_made(&mut self, m: &Made, list: &str, place: &str) {
         if let Some(only) = &m.only {
-            return self.tell_taken(m, only, list, place);
+            return if let Some(Order::Reversed) = &m.by { self.tell_reversed(m, only, list, place) } else { self.tell_taken(m, only, list, place) };
         }
         for (column, value) in m.columns.iter().zip(&m.values) {
             let value = self.item(value, &m.env, m.place, place);
@@ -707,6 +709,18 @@ impl Gen<'_> {
         // They have the same places.
         self.add_example(&m.from, place);
         self.add_example(&m.to, place);
+    }
+
+    /// The item at the other end.
+    fn tell_reversed(&mut self, m: &Made, only: &Only, list: &str, place: &str) {
+        if self.lists.derived.contains(&(only.from.clone(), place.to_string())) {
+            return;
+        }
+        let there = self.define(Ty::Int, format!("(- {} 1 {place})", m.from));
+        self.lists.derived.push((only.from.clone(), there.clone()));
+        let (new, old) = if list == m.to { (place, &*there) } else { (&*there, place) };
+        self.same_item(m, &below(place, &m.from), new, old);
+        self.add_example(if list == m.to { &m.from } else { &m.to }, &there);
     }
 
     fn tell_taken(&mut self, m: &Made, only: &Only, list: &str, place: &str) {
@@ -719,11 +733,13 @@ impl Gen<'_> {
             g.lists.derived.push((from.clone(), there.clone()));
             there
         };
+        // Taking some of the items can only move one towards the start.
+        let before = |new: &str, old: &str| if m.by.is_some() { "true".to_string() } else { format!("(<= {new} {old})") };
         if list == m.from {
             let there = derive(self, goes);
             let holds = self.item(&only.holds, &m.env, m.place, place);
             let inside = below(place, &m.from);
-            writeln!(self.text, "(assert (=> (and {pc} {inside} {holds}) (and {} (<= {there} {place}) (= ({from} {there}) {place}))))", below(&there, &m.to)).unwrap();
+            writeln!(self.text, "(assert (=> (and {pc} {inside} {holds}) (and {} {} (= ({from} {there}) {place}))))", below(&there, &m.to), before(&there, place)).unwrap();
             self.same_item(m, &format!("(and {inside} {holds})"), &there, place);
             self.in_order(m, from, &there);
             self.add_example(&m.to, &there);
@@ -731,7 +747,7 @@ impl Gen<'_> {
             let there = derive(self, from);
             let holds = self.item(&only.holds, &m.env, m.place, &there);
             let inside = below(place, &m.to);
-            writeln!(self.text, "(assert (=> (and {pc} {inside}) (and {} {holds} (<= {place} {there}) (= ({goes} {there}) {place}))))", below(&there, &m.from)).unwrap();
+            writeln!(self.text, "(assert (=> (and {pc} {inside}) (and {} {holds} {} (= ({goes} {there}) {place}))))", below(&there, &m.from), before(place, &there)).unwrap();
             self.same_item(m, &inside, place, &there);
             self.in_order(m, from, place);
             self.add_example(&m.from, &there);
@@ -745,11 +761,21 @@ impl Gen<'_> {
         }
     }
 
-    /// The items keep their order.
+    /// The items keep their order, or are sorted.
     fn in_order(&mut self, m: &Made, from: &str, place: &str) {
+        let key = match &m.by {
+            Some(Order::By(key, down)) => Some((self.item(key, &m.env, m.place, &format!("({from} {place})")), key, *down)),
+            _ => None,
+        };
         let others: Vec<_> = self.lists.taken.iter().filter(|t| t.0 == from).map(|t| t.1.clone()).collect();
         for o in others {
             let both = format!("{} {} {}", m.pc, below(place, &m.to), below(&o, &m.to));
+            if let Some((here, key, down)) = &key {
+                let there = self.item(key, &m.env, m.place, &format!("({from} {o})"));
+                let (first, second) = if *down { (">=", "<=") } else { ("<=", ">=") };
+                writeln!(self.text, "(assert (=> (and {both}) (and (=> (<= {place} {o}) ({first} {here} {there})) (=> (<= {o} {place}) ({second} {here} {there})))))").unwrap();
+                continue;
+            }
             writeln!(self.text, "(assert (=> (and {both}) (= (< {place} {o}) (< ({from} {place}) ({from} {o})))))").unwrap();
         }
         self.lists.taken.push((from.to_string(), place.to_string()));
@@ -802,12 +828,13 @@ impl Gen<'_> {
             None => from.clone(),
         };
         writeln!(self.text, "(assert (= {to} {length}))").unwrap();
-        let only = m.only.as_ref().map(|holds| {
+        let all = Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: m.span };
+        let only = m.only.as_ref().or(m.by.as_ref().map(|_| &all)).map(|holds| {
             let (goes, from) = (self.declare(Ty::Column(Item::Int)), self.declare(Ty::Column(Item::Int)));
             Only { holds: holds.clone(), goes, from }
         });
         let columns: Vec<_> = m.values.iter().zip(&m.new[1..]).map(|(_, &v)| self.declare(self.func.vars[v].ty)).collect();
-        let made = Rc::new(Made { from: from.clone(), to: to.clone(), columns: columns.clone(), place: m.place, values: m.values.clone(), env: env.clone(), pc: pc.to_string(), only });
+        let made = Rc::new(Made { from: from.clone(), to: to.clone(), columns: columns.clone(), place: m.place, values: m.values.clone(), env: env.clone(), pc: pc.to_string(), only, by: m.by.clone() });
         self.lists.made.push(made.clone());
         self.list(&to, &columns, pc);
         for p in self.lists.places.clone() {

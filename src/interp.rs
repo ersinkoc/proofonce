@@ -148,6 +148,7 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                 let mut columns = vec![vec![]; map.values.len()];
                 let mut inside = env.clone();
                 let mut taken = 0;
+                let mut keys = vec![];
                 for i in 0..length {
                     inside[map.place] = i;
                     if let Some(only) = &map.only
@@ -159,6 +160,19 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                     for (c, e) in columns.iter_mut().zip(&map.values) {
                         c.push(eval(m, e, &inside, Mode::Code)?);
                     }
+                    if let Some(Order::By(key, down)) = &map.by {
+                        let key = eval(m, key, &inside, Mode::Code)?;
+                        keys.push(if *down { -key } else { key });
+                    }
+                }
+                if let Some(by) = &map.by {
+                    let mut order: Vec<usize> = (0..taken as usize).collect();
+                    match by {
+                        // Items with the same number keep their order, as in JavaScript.
+                        Order::By(..) => order.sort_by_key(|&i| keys[i]),
+                        Order::Reversed => order.reverse(),
+                    }
+                    columns.iter_mut().for_each(|c| *c = order.iter().map(|&i| c[i]).collect());
                 }
                 env[map.new[0]] = taken;
                 for (&v, c) in map.new[1..].iter().zip(&columns) {

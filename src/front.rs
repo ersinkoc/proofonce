@@ -972,6 +972,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             relies: Cell::new(false),
             copied: vec![],
             fresh: HashMap::new(),
+            unnamed: HashMap::new(),
             twice: false,
             shared: Default::default(),
             expected: None,
@@ -1766,10 +1767,25 @@ fn makes_list(e: &js::Expression) -> Option<bool> {
         js::Expression::ArrayExpression(a) => Some(a.elements.is_empty()),
         js::Expression::CallExpression(c) => match &c.callee {
             js::Expression::StaticMemberExpression(m) => {
-                ["map", "filter", "concat", "slice"].contains(&m.property.name.as_str()).then_some(false)
+                match reorders(c) {
+                    // The same list as before, which has to be a new one.
+                    Some((list, true)) => makes_list(list),
+                    Some(_) => Some(false),
+                    None => ["map", "filter", "concat", "slice"].contains(&m.property.name.as_str()).then_some(false),
+                }
             }
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// `list.toSorted(...)` and the like: the list, and whether the call changes it.
+fn reorders<'e, 'a>(c: &'e js::CallExpression<'a>) -> Option<(&'e js::Expression<'a>, bool)> {
+    let js::Expression::StaticMemberExpression(m) = &c.callee else { return None };
+    match m.property.name.as_str() {
+        "toSorted" | "toReversed" => Some((&m.object, false)),
+        "sort" | "reverse" => Some((&m.object, true)),
         _ => None,
     }
 }
@@ -1840,7 +1856,8 @@ fn value_of<'e, 'a>(f: &'e js::ArrowFunctionExpression<'a>) -> Option<&'e js::Ex
 
 /// Whether a method is called on something with a name, and not on another call.
 fn on_name(c: &js::CallExpression) -> bool {
-    !matches!(&c.callee, js::Expression::StaticMemberExpression(m) if matches!(m.object.without_parentheses(), js::Expression::CallExpression(_)))
+    // The list from `toSorted(...)` is made before, see [`Lower::unnamed_lists`].
+    !matches!(&c.callee, js::Expression::StaticMemberExpression(m) if matches!(m.object.without_parentheses(), js::Expression::CallExpression(c) if reorders(c).is_none()))
 }
 
 /// Whether a call has `map(...)` in the chain before it, or is one.
@@ -2351,6 +2368,8 @@ struct Lower<'c> {
     /// Lists that the function made and gave one name, by their length: only these
     /// can get more items. Whether there is nothing in them.
     fresh: HashMap<VarId, bool>,
+    /// Lists that were made without a name, by the call. See [`Self::unnamed_lists`].
+    unnamed: HashMap<Span, Bound>,
     /// Lists that something else may know as well.
     shared: std::cell::RefCell<HashSet<VarId>>,
     /// In a `do ... while`, whose body is there twice.
@@ -2688,6 +2707,9 @@ impl Lower<'_> {
     /// this is.
     fn on_list<'e, 'a>(&mut self, c: &'e js::CallExpression<'a>) -> Res<Option<(&'e str, Bound, Expr)>> {
         let js::Expression::StaticMemberExpression(m) = &c.callee else { return Ok(None) };
+        if reorders(c).is_some() {
+            return Ok(None);
+        }
         let name = m.property.name.as_str();
         // `list.filter(...).reduce(...)`: see [`Self::callback`] for the conditions.
         if let js::Expression::CallExpression(part) = m.object.without_parentheses()
@@ -3105,6 +3127,16 @@ impl Lower<'_> {
         {
             return self.call_local(&f, c, false);
         }
+        if let js::Expression::CallExpression(c) = e
+            && let Some((list, changes)) = reorders(c)
+        {
+            if changes && makes_list(list).is_none() {
+                return err(c.span, CHANGES);
+            }
+            let Some(out) = out else { return err(c.span, NAME_LIST) };
+            let Tree::List(length, item) = self.tree(list, Some(&mut *out))? else { return err(list.span(), "only a list can be sorted or reversed") };
+            return self.reordered(length, &item, c, out);
+        }
         if let js::Expression::ChainExpression(_) | js::Expression::TSNonNullExpression(_) = e
             && let Some(bound) = self.place(e)?
         {
@@ -3447,7 +3479,7 @@ impl Lower<'_> {
     /// other name, and is declared in the block that this is directly in, so that
     /// it always gets them.
     fn growing(&self, name: &str, scope: usize, at: Span) -> Res<(Bound, bool)> {
-        const HERE: &str = "`push` is only supported for a list that is made in the same block, as in `const out: int[] = []`, and has no other name";
+        const HERE: &str = "`push`, `sort` and `reverse` are only supported for a list that is made in the same block, as in `const out: int[] = []`, and has no other name";
         let Some(Some(b @ Bound::List(length, _))) = self.scopes[scope].get(name) else { return err(at, HERE) };
         match self.fresh.get(length) {
             Some(empty) if !self.shared.borrow().contains(length) => Ok((b.clone(), *empty)),
@@ -3460,6 +3492,123 @@ impl Lower<'_> {
         let Bound::List(length, _) = &list else { unreachable!("made as a list") };
         self.fresh.insert(*length, false);
         self.scopes[scope].insert(name.to_string(), Some(list));
+    }
+
+    /// The list in `list.toSorted(...).slice(0, 3)` is made before the rest is
+    /// computed, as if it had a name. Only where the code always gets to it.
+    fn unnamed_lists(&mut self, e: &js::Expression, out: &mut Vec<Stmt>) -> Res<()> {
+        let e = e.without_parentheses();
+        match e {
+            js::Expression::StaticMemberExpression(m) => self.unnamed_list(&m.object, out),
+            js::Expression::ComputedMemberExpression(m) => {
+                self.unnamed_list(&m.object, out)?;
+                self.unnamed_lists(&m.expression, out)
+            }
+            js::Expression::CallExpression(c) => {
+                if let js::Expression::StaticMemberExpression(m) = &c.callee {
+                    self.unnamed_list(&m.object, out)?;
+                }
+                c.arguments.iter().filter_map(|a| a.as_expression()).try_for_each(|a| self.unnamed_lists(a, out))
+            }
+            js::Expression::UnaryExpression(u) => self.unnamed_lists(&u.argument, out),
+            js::Expression::BinaryExpression(b) => {
+                self.unnamed_lists(&b.left, out)?;
+                self.unnamed_lists(&b.right, out)
+            }
+            js::Expression::LogicalExpression(l) => self.unnamed_lists(&l.left, out),
+            js::Expression::ConditionalExpression(c) => self.unnamed_lists(&c.test, out),
+            _ => Ok(()),
+        }
+    }
+
+    fn unnamed_list(&mut self, of: &js::Expression, out: &mut Vec<Stmt>) -> Res<()> {
+        let of = of.without_parentheses();
+        if let js::Expression::CallExpression(c) = of
+            && reorders(c).is_some()
+        {
+            self.unnamed_lists(of, out)?;
+            if let Tree::List(length, item) = self.tree(of, Some(out))? {
+                self.unnamed.insert(c.span, Bound::List(length, item));
+            }
+            return Ok(());
+        }
+        self.unnamed_lists(of, out)
+    }
+
+    /// The items of this list in another order: `toSorted(...)` and `toReversed()`.
+    fn reordered(&mut self, list: VarId, item: &Bound, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
+        const FORM: &str = "only `(a, b) => a - b` and `(a, b) => b - a` are supported here, also with fields: `(a, b) => a.price - b.price`";
+        self.unpatched(c.span)?;
+        if self.for_item || self.in_contract {
+            return err(c.span, "a new list is not supported here");
+        }
+        let js::Expression::StaticMemberExpression(m) = &c.callee else { unreachable!("asked before") };
+        if c.optional || m.optional || c.type_arguments.is_some() {
+            return err(c.span, "this form of call is not supported");
+        }
+        let end = Span::new(c.span.end, c.span.end);
+        let place = self.variable(" place".into(), Ty::Int, false);
+        let sorts = m.property.name.ends_with("ort") || m.property.name.ends_with("orted");
+        let (from, by) = match (sorts, c.arguments.as_slice()) {
+            (false, []) => {
+                (at(item, place), Order::Reversed)
+            }
+            (true, []) => return err(c.span, "without a function, the items are sorted as texts, so `10` comes before `9`; write `(a, b) => a - b`"),
+            (true, [f]) => {
+                let js::Expression::ArrowFunctionExpression(f) = argument(f)?.without_parentheses() else { return err(c.span, FORM) };
+                let ([a, b], None, false, None) = (f.params.items.as_slice(), &f.params.rest, f.r#async, &f.type_parameters) else { return err(f.span, FORM) };
+                let (js::BindingPattern::BindingIdentifier(a), js::BindingPattern::BindingIdentifier(b)) = (&a.pattern, &b.pattern) else { return err(f.span, FORM) };
+                let Some(js::Expression::BinaryExpression(e)) = value_of(f).map(|e| e.without_parentheses()) else { return err(f.span, FORM) };
+                if e.operator != BinaryOperator::Subtraction || a.name == b.name {
+                    return err(f.span, FORM);
+                }
+                // The same fields of both, and nothing else.
+                let (Some(left), Some(right)) = (path(&e.left), path(&e.right)) else { return err(e.span, FORM) };
+                let split = |p: &str| p.split_once('.').map_or((p.to_string(), String::new()), |(n, f)| (n.to_string(), f.to_string()));
+                let ((x, field), (y, other)) = (split(&left), split(&right));
+                let down = match (x == *a.name && y == *b.name, x == *b.name && y == *a.name) {
+                    (true, _) => false,
+                    (_, true) => true,
+                    _ => return err(e.span, FORM),
+                };
+                if field != other {
+                    return err(e.span, FORM);
+                }
+                let one = at(item, place);
+                let mut key = one.clone();
+                for f in field.split('.').filter(|f| !f.is_empty()) {
+                    key = self.field(&key, f, e.span)?;
+                }
+                match self.copy(&key, end) {
+                    Tree::One(key) if key.ty == Ty::Int => (one, Order::By(key, down)),
+                    Tree::Unsupported(why) => return err(e.span, why),
+                    _ => return err(e.span, "items can only be sorted by a whole number that is always there"),
+                }
+            }
+            _ => return err(c.span, "this takes no arguments here"),
+        };
+        let ty = item_type(item, &self.vars);
+        let mut values = vec![];
+        let given = self.copy(&from, end);
+        self.fit(&ty, given, "", c.span, &mut values)?;
+        if values.is_empty() {
+            return err(c.span, "none of the fields of these items can be used");
+        }
+        let mut new = vec![];
+        let bound = self.parameter("the list", &Type::List(Box::new(ty)), &mut new);
+        out.push(Stmt::Map(Box::new(Mapped { new, list, place, only: None, values, by: Some(by), span: c.span })));
+        Ok(self.copy(&bound, c.span))
+    }
+
+    /// `out.sort(...)` and `out.reverse()` for a list that only has this name.
+    fn reorder(&mut self, name: &str, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<()> {
+        let scope = self.scopes.len() - 1;
+        let (old, _) = self.growing(name, scope, c.span)?;
+        let Bound::List(length, item) = &old else { unreachable!("just seen") };
+        let Tree::List(length, item) = self.reordered(*length, item, c, out)? else { unreachable!("made as a list") };
+        self.shared.borrow_mut().remove(&length);
+        self.grown(name, scope, Bound::List(length, item));
+        Ok(())
     }
 
     /// `out.push(a, b)`
@@ -3600,7 +3749,7 @@ impl Lower<'_> {
         let mut out = vec![];
         let mut new = vec![];
         let mut bound = self.parameter("the list", &Type::List(Box::new(ty.clone())), &mut new);
-        out.push(Stmt::Map(Box::new(Mapped { new, list: *length, place, only, values, span })));
+        out.push(Stmt::Map(Box::new(Mapped { new, list: *length, place, only, values, by: None, span })));
         if !empty {
             let Bound::List(more, item) = &bound else { unreachable!("made as a list") };
             let parts = vec![(Tree::List(*old_length, old_item.clone()), None, span), (Tree::List(*more, item.clone()), None, span)];
@@ -3656,7 +3805,7 @@ impl Lower<'_> {
         let only = also(only, &mut computed, &values.iter().collect::<Vec<_>>(), Span::new(c.span.end, c.span.end));
         let mut new = vec![];
         let bound = self.parameter("the list", &Type::List(Box::new(ty)), &mut new);
-        out.push(Stmt::Map(Box::new(Mapped { new, list: *length, place, only, values, span: c.span })));
+        out.push(Stmt::Map(Box::new(Mapped { new, list: *length, place, only, values, by: None, span: c.span })));
         Ok(self.copy(&bound, c.span))
     }
 
@@ -4349,6 +4498,11 @@ impl Lower<'_> {
                 None => Ok(None),
             },
             js::Expression::Identifier(id) => self.lookup(id.name.as_str(), id.span),
+            js::Expression::CallExpression(c) if reorders(c).is_some() => match self.unnamed.get(&c.span) {
+                Some(b) => Ok(Some(b.clone())),
+                None if reorders(c).is_some_and(|(list, changes)| changes && makes_list(list).is_none()) => err(c.span, CHANGES),
+                None => err(c.span, NAME_LIST),
+            },
             js::Expression::CallExpression(c) => match self.find(c, None)? {
                 Some(b) => Ok(Some(b)),
                 None => match self.given_here(c)? {
@@ -4781,7 +4935,10 @@ impl Lower<'_> {
                 out.push(Stmt::Continue(r.span));
             }
             js::Statement::ReturnStatement(r) => match &r.argument {
-                Some(e) => self.give_back(e, out)?,
+                Some(e) => {
+                    self.unnamed_lists(e, out)?;
+                    self.give_back(e, out)?;
+                }
                 None if matches!(self.sigs[self.own].ret, Type::Maybe(Absent::Undefined, _)) => {
                     let sigs = self.sigs;
                     let mut values = vec![];
@@ -4792,6 +4949,7 @@ impl Lower<'_> {
             },
             js::Statement::ThrowStatement(t) => out.push(Stmt::Throw(t.span)),
             js::Statement::IfStatement(i) => {
+                self.unnamed_lists(&i.test, out)?;
                 let c = self.test(&i.test)?;
                 let then = self.block(&i.consequent)?;
                 let other = i.alternate.as_ref().map(|s| self.block(s)).transpose()?;
@@ -5303,6 +5461,11 @@ impl Lower<'_> {
                 self.local(id, &f.params, f.return_type.as_deref(), value_of(f), &f.body)?;
                 continue;
             }
+            let new = matches!(init.without_parentheses(), js::Expression::CallExpression(c) if reorders(c).is_some());
+            match &d.id {
+                js::BindingPattern::ArrayPattern(_) => self.unnamed_list(init, out)?,
+                _ => self.unnamed_lists(init, out)?,
+            }
             // All of it gets a name, so no part has to stand for the rest.
             let here = match init.without_parentheses() {
                 js::Expression::CallExpression(c) => self.local_callee(c)?.is_some(),
@@ -5401,7 +5564,7 @@ impl Lower<'_> {
                 }
             }
             // Nobody can change a list here, so a second name is no copy.
-            if !mutable && !here && let Some(list @ Bound::List(length, _)) = self.place(init)? {
+            if !mutable && !here && !new && let Some(list @ Bound::List(length, _)) = self.place(init)? {
                 self.shared.borrow_mut().insert(length);
                 self.can_bind(id.name.as_str(), id.span)?;
                 self.scopes.last_mut().expect("at least one scope").insert(id.name.to_string(), Some(list));
@@ -5775,6 +5938,10 @@ impl Lower<'_> {
                 let (name, c) = push_call(e).expect("just seen");
                 self.push(name, c, out)?;
             }
+            js::Expression::CallExpression(c) if matches!(reorders(c), Some((js::Expression::Identifier(_), true))) => {
+                let Some((js::Expression::Identifier(id), _)) = reorders(c) else { unreachable!("just seen") };
+                self.reorder(id.name.as_str(), c, out)?;
+            }
             js::Expression::CallExpression(c) if matches!(self.on_list(c)?, Some(("forEach", ..))) => {
                 let (_, list, _) = self.on_list(c)?.expect("just seen");
                 out.push(self.for_each(&list, c)?);
@@ -5788,6 +5955,9 @@ impl Lower<'_> {
                 return err(c.span, "`invariant` and `decreases` must come first in a loop body");
             }
             js::Expression::AssignmentExpression(a) => {
+                if !a.operator.is_logical() {
+                    self.unnamed_lists(&a.right, out)?;
+                }
                 let js::AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
                     return err(a.span, if a.left.is_member_expression() { READ_ONLY } else { "only local variables can be assigned" });
                 };
@@ -6673,6 +6843,7 @@ const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.incl
 const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods, and `eval` not at all";
 /// Longer expressions are not copied into each part of a value that may be missing.
 const MOST_COPIED: usize = 2000;
+const CHANGES: &str = "this changes the list itself; use `toSorted(...)` or `toReversed()`, or make a copy first: `[...list].sort(...)`";
 const NAME_LIST: &str = "give the new list a name first: `const rows = list.map(...)`";
 const NAME_IT: &str = "this gives an object; put it into a `const` first, or use one of its fields";
 

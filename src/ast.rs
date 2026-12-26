@@ -253,6 +253,8 @@ pub struct Mapped {
     pub only: Option<Expr>,
     /// What is in each column for the item at the place.
     pub values: Vec<Expr>,
+    /// All of the items, in another order.
+    pub by: Option<Order>,
     pub span: Span,
 }
 
@@ -273,6 +275,22 @@ pub enum Piece {
     /// The items of a list from one place up to another one, by its length and the
     /// columns that are taken.
     Part { list: Expr, columns: Vec<Expr>, from: Expr, upto: Expr },
+}
+
+#[derive(Clone, Debug)]
+pub enum Order {
+    /// Sorted by this number, and whether the largest comes first.
+    By(Expr, bool),
+    Reversed,
+}
+
+impl Mapped {
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.only.iter().chain(&self.values).chain(self.by.iter().filter_map(|b| match b {
+            Order::By(key, _) => Some(key),
+            Order::Reversed => None,
+        }))
+    }
 }
 
 impl Joined {
@@ -557,7 +575,7 @@ pub fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         match s {
             Stmt::Set(_, e) | Stmt::Call(_, e) => e.walk(f),
-            Stmt::Map(m) => m.only.iter().chain(&m.values).for_each(|e| e.walk(f)),
+            Stmt::Map(m) => m.exprs().for_each(|e| e.walk(f)),
             Stmt::Join(j) => j.exprs().for_each(|e| e.walk(f)),
             Stmt::Return(all, _) => all.iter().for_each(|e| e.walk(f)),
             Stmt::If(c, t, e, _) => {
@@ -615,7 +633,7 @@ pub(crate) fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         match s {
             Stmt::Set(_, e) | Stmt::Call(_, e) | Stmt::Assert(e) => f(e),
-            Stmt::Map(m) => m.only.iter().chain(&m.values).for_each(&mut *f),
+            Stmt::Map(m) => m.exprs().for_each(&mut *f),
             Stmt::Join(j) => j.exprs().for_each(&mut *f),
             Stmt::Return(all, _) => all.iter().for_each(&mut *f),
             Stmt::If(c, t, e, _) => {

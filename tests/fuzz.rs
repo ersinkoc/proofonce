@@ -995,6 +995,55 @@ fn proofs_about_unions_survive_execution() {
     soundness(1532, 25, told_apart);
 }
 
+/// Lists that are sorted and reversed. Items with the same number keep their order.
+fn in_order(r: &mut Rng, name: &str) -> String {
+    let by = |r: &mut Rng| r.pick(&["(x, y) => x.k - y.k", "(x, y) => y.k - x.k", "(x, y) => x.q.v - y.q.v", "(x, y) => y.n - x.n"]);
+    let numbers = |r: &mut Rng| r.pick(&["(x, y) => x - y", "(x, y) => y - x"]);
+    let list = r.pick(&["os.map((o, i) => ({ k: o.v, q: o, n: i }))", "os.map((o, i) => ({ k: i > 1 ? a : o.v, q: o, n: i }))", "os.filter(o => o.v !== a).map(o => ({ k: 0, q: o, n: o.v }))", "[{ k: a, q: p, n: 1 }, { k: p.v, q: p, n: 2 }, { k: 1, q: p, n: 0 }]"]);
+    let (first, second) = (by(r), by(r));
+    let sorted = match r.below(5) {
+        0 => format!("all.toSorted({first})"),
+        1 => format!("[...all].sort({first})"),
+        2 => format!("all.toReversed().toSorted({first})"),
+        3 => format!("all.toSorted({first}).toSorted({second})"),
+        _ => format!("[...all].sort({first}).reverse()"),
+    };
+    let change = match r.below(4) {
+        0 => format!("ns.sort({});", numbers(r)),
+        1 => format!("ns.push(a); ns.sort({}); ns.reverse();", numbers(r)),
+        2 => "ns.reverse(); ns.push(3);".to_string(),
+        _ => String::new(),
+    };
+    let ask = |r: &mut Rng| match r.below(8) {
+        0 => "(by.at(0)?.n ?? -1)".to_string(),
+        1 => "(by.at(-1)?.k ?? -2)".to_string(),
+        2 => "by.filter(x => x.k > 0).length".to_string(),
+        3 => "(by.every((x, i) => i === 0 || by[i - 1].k <= x.k) ? 5 : 6)".to_string(),
+        4 => "(ns.length > 1 && ns[0] <= ns[1] ? 7 : 8)".to_string(),
+        5 => format!("ns.toSorted({}).indexOf(a)", numbers(r)),
+        6 => format!("ns.toSorted({}).slice(0, 2).reduce((m, n) => m + n, 0)", numbers(r)),
+        _ => "(by.find(x => x.q.v === a)?.n ?? 9)".to_string(),
+    };
+    let claim = r.pick(&["r > -999", "r >= 0", "r !== 0", "r === a", "r >= a", "r <= 14", "r !== 13", "r < 9 + os.length"]);
+    let (x, y) = (ask(r), ask(r));
+    with_missing(name, "int", claim, &format!("  const all = {list};\n  const by = {sorted};\n  const ns = by.map(x => x.k);\n  {change}\n  return {x} + {y};\n"))
+}
+
+#[test]
+fn order_agrees_with_node() {
+    values_agree_with_node("in_order", 79, in_order);
+}
+
+#[test]
+fn proofs_about_order_survive_execution() {
+    soundness(1633, 13, in_order);
+}
+
+#[test]
+fn proofs_about_order_survive_execution_2() {
+    soundness(1733, 12, in_order);
+}
+
 /// `0`, `""` and what is missing count as false.
 fn truthy(r: &mut Rng, name: &str) -> String {
     fn number(r: &mut Rng, depth: usize) -> String {

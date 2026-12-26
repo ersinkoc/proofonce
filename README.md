@@ -62,6 +62,7 @@ Without the `proofonce` package, `proofonce init src` writes the same functions 
 | Command | Effect |
 |---|---|
 | `proofonce <file.ts>...` | Prove every function with a contract. |
+| `proofonce same <old.ts> <new.ts>` | [Whether two versions do the same](#is-it-still-the-same), without contracts. |
 | `proofonce add <file.ts>...` | [Write contracts](#letting-proofonce-write-them) for functions that have none. |
 | `proofonce agents [directory]` | Write [instructions for AI coding tools](#using-it-with-ai-coding-tools). |
 | `proofonce init [directory]` | Write the runtime file `proofonce.ts`, for projects without the package. |
@@ -165,6 +166,36 @@ export function lineTotal(price: int, count: int): int {
 - `requires(isInt(...))` stops other values at the border. It is written where unverified code can call the function at that moment: when it is exported, or used by code in the file that is not verified. If you export a function later, add the line yourself. **Calls with a fraction now throw**, also from files that `add` has not seen.
 - Functions that take a list with numbers are left alone, because fractions are not followed into lists. Write `int` there yourself.
 - Amounts kept as `9.99` do not fit. Keep cents instead.
+
+### Is it still the same?
+
+`proofonce same` compares two versions of a file. It needs no contracts and changes nothing, so it also works for code that knows nothing about proofonce:
+
+```sh
+git show HEAD:src/shipping.ts > before.ts
+npx proofonce same before.ts src/shipping.ts
+```
+
+```
+before.ts -> src/shipping.ts
+  ✓ shipping: the same for every input
+  ✗ discount: not the same
+      total = -1, percent = 0  ->  before: -1, now: 0
+  ? active: no difference in 864 runs, but not proved
+  - load: not compared; now: an `async` function cannot be verified
+```
+
+- **`✓`** is a proof, for every input. `unchanged` means that only names of variables, comments or the layout changed, if anything did.
+- **`✗`** comes with arguments for which both versions were run.
+- **`?`** is no proof. Loops that became `reduce`, `some` or `filter(...).length` are usually proved. A list that is made in another way, such as `push` in a loop instead of `filter`, is not yet, nor is arithmetic in the condition of `some`, `every` and `find`.
+- `number` is taken for whole numbers, and it says so. Nothing is known about fractions.
+- Inputs for which the old version divides by zero, reads something that is not there or leaves the range of exact whole numbers are left out. One of them is shown.
+- An error has to be thrown for the same inputs, but its message is not compared. A list counts as the same if it has the same items, even if it is another list, and `-0` counts as `0`.
+- `requires` counts, because it throws. What `ensures`, `invariant` and `assert` say does not.
+- Functions are matched by their names. Parameters can be renamed, but not added.
+- Not yet: changed functions that call other functions.
+
+The exit code is 0 if everything that was compared is the same, 1 if something is not or is not certain, and 2 if nothing could be compared. `--json` prints it for tools. If types are imported, put the old version into the same folder.
 
 ### Using it with AI coding tools
 

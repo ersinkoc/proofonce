@@ -68,6 +68,11 @@ impl Program {
         // Values of texts found with this version have to mean the same in the other.
         parse_with(src, &self.files, &self.texts)
     }
+
+    /// Parses another file in a way that texts are the same numbers in both.
+    pub(crate) fn parse_beside(&self, src: &str, files: &Files) -> Result<Program, Vec<Diag>> {
+        parse_with(src, files, &self.texts)
+    }
 }
 
 /// Parses a file that may take types from the ones around it.
@@ -369,6 +374,21 @@ pub struct Shape {
     pub exported: bool,
     /// Every `number` written as a type in this function, except for fields.
     pub numbers: Vec<Span>,
+}
+
+/// Every `number` that is written as a type.
+pub(crate) fn numbers(src: &str) -> Vec<Span> {
+    struct Numbers(Vec<Span>);
+    impl<'a> Visit<'a> for Numbers {
+        fn visit_ts_number_keyword(&mut self, it: &js::TSNumberKeyword) {
+            self.0.push(it.span);
+        }
+    }
+    let alloc = Allocator::default();
+    let ret = Parser::new(&alloc, src, SourceType::ts()).parse();
+    let mut all = Numbers(vec![]);
+    all.visit_program(&ret.program);
+    all.0
 }
 
 pub fn outline(src: &str) -> Result<Outline, Vec<Diag>> {
@@ -2741,6 +2761,12 @@ impl Lower<'_> {
             methods: self.methods.get(),
             copied: self.copied,
             expects,
+            takes: {
+                let mut all = vec![];
+                sig.params.iter().enumerate().for_each(|(i, p)| values(&p.0, &i.to_string(), &mut all));
+                all.into_iter().map(|v| v.0).collect()
+            },
+            defaults: sig.params.iter().map(|p| p.1.as_ref().map(|k| format!("{k:?}"))).collect(),
             unsure: self.unsure,
             lists: self.lists.into_iter().filter(|l| params.contains(&l.length)).collect(),
             vars: self.vars,

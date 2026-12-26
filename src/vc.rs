@@ -91,7 +91,39 @@ struct Gen<'a> {
     /// The conditions of [`Func::throws`], and that none of them holds.
     throws: Vec<String>,
     returns: String,
+    /// Set while another version is compared.
+    beside: Option<Beside<'a>>,
 }
+
+/// The older one of two versions of a function.
+struct Beside<'a> {
+    old: (&'a Program, &'a Func),
+    /// What is known about the older one, while the newer one is followed.
+    ranges: Option<Ranges<'a>>,
+    /// Whether the older one is being followed, and not yet the newer one.
+    first: bool,
+    /// Where it ends: the condition, and what it returns, or nothing if it throws.
+    ends: Vec<(String, Option<Vec<String>>)>,
+    /// See [`Gen::each`].
+    each: HashMap<String, String>,
+    /// What the older one computes for every item.
+    steps: Vec<Rc<Step>>,
+    /// The place for which that is being looked at once more.
+    at: Option<String>,
+    /// All places for which that was done.
+    done: Vec<String>,
+}
+
+/// Something that is computed for every item, with the state and the condition there.
+enum Step {
+    Ask(Expr, Env, String),
+    Map(Mapped, Env, String),
+    /// A loop that goes through all numbers up to a limit, and the counter.
+    Loop(While, VarId, Env, String),
+}
+
+/// So many places of the newer version are looked at in the older one.
+const MOST_PLACES: usize = 8;
 
 /// How far to follow places that lead to other places.
 const DEPTH: usize = 3;
@@ -425,6 +457,7 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         whole: if prog.measures() { prog.whole_texts() } else { vec![] },
         throws: vec![],
         returns: String::new(),
+        beside: None,
     };
     if g.measures {
         g.about_texts();
@@ -495,7 +528,156 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
     Vcs { params, obligations: g.out, feasible, branches: g.branches, trivial }
 }
 
+/// Asks whether `new` does the same as `old` for all inputs where `old` stays within
+/// what is known here: it does not divide by zero, read what is not there or leave
+/// the safe range. `from` gives the place among the parameters of `old` for each one
+/// of `new`; results have the same places in both. Nothing is known about calls.
+///
+/// The second part can be satisfied if there is such an input.
+pub fn compare(old: (&Program, usize), new: (&Program, usize), from: &[usize]) -> (Vcs, String) {
+    let ((old, i), (new, j)) = (old, new);
+    let (before, now) = (&old.funcs[i], &new.funcs[j]);
+    let mut whole = old.whole_texts();
+    new.whole_texts().into_iter().for_each(|t| if !whole.contains(&t) { whole.push(t) });
+    let measures = old.measures() || new.measures();
+    let mut g = Gen {
+        prog: old,
+        func: before,
+        text: String::new(),
+        next: 0,
+        out: vec![],
+        branches: vec![],
+        abstracted: false,
+        state: vec![],
+        loops: vec![],
+        lists: Lists::default(),
+        about_item: false,
+        ranges: Ranges(old, HashMap::new()),
+        columns: HashMap::new(),
+        measures,
+        looks: old.looks_into_texts() || new.looks_into_texts(),
+        whole: if measures { whole } else { vec![] },
+        throws: vec![],
+        returns: String::new(),
+        beside: Some(Beside {
+            old: (old, before),
+            ranges: None,
+            first: true,
+            ends: vec![],
+            each: HashMap::new(),
+            steps: vec![],
+            at: None,
+            done: vec![],
+        }),
+    };
+    if g.measures {
+        g.about_texts();
+    }
+    let mut env = vec!["unbound".to_string(); before.vars.len()];
+    for &p in &before.params {
+        env[p] = g.fresh(before.vars[p].ty);
+    }
+    let mut env_now = vec!["unbound".to_string(); now.vars.len()];
+    let mut params = vec![];
+    for (&p, &n) in now.params.iter().zip(from) {
+        env_now[p] = env[before.params[n]].clone();
+        params.push(env_now[p].clone());
+    }
+    g.ranges = Ranges::new(old, before, &env);
+    for l in &before.lists {
+        let length = env[l.length].clone();
+        g.columns.extend(l.columns.iter().map(|&c| (env[c].clone(), length.clone())));
+        writeln!(g.text, "(assert (and (<= 0 {length}) (<= {length} {MAX_LENGTH})))").unwrap();
+        g.add_example(&length, "0");
+    }
+    for r in &before.requires {
+        let t = g.eval(r, &env, "true", Mode::Spec);
+        g.assume("true", &t);
+    }
+    if let Some((pc, _)) = g.exec(&before.body, "true".into(), env) {
+        g.oblige(Fail::MissingReturn, Span::default(), &pc, "false");
+    }
+    // What limits the inputs is taken for granted, but not what somebody claimed.
+    g.out.retain(|o| !limits(o.fail));
+    let ends = &g.beside.as_ref().expect("just made").ends;
+    let feasible = format!("{}(assert (or false {}))\n", g.text, ends.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(" "));
+
+    let ranges = std::mem::replace(&mut g.ranges, Ranges::new(new, now, &env_now));
+    let beside = g.beside.as_mut().expect("just made");
+    (beside.first, beside.ranges) = (false, Some(ranges));
+    (g.prog, g.func) = (new, now);
+    g.state.clear();
+    for r in &now.requires {
+        let t = g.eval(r, &env_now, "true", Mode::Spec);
+        g.oblige(Fail::Same, r.span, "true", &t);
+    }
+    if let Some((pc, _)) = g.exec(&now.body, "true".into(), env_now) {
+        let end = Span::new(now.body_end, now.body_end + 1);
+        g.oblige(Fail::MissingReturn, end, &pc, "false");
+    }
+    (Vcs { params, obligations: g.out, feasible: feasible.clone(), branches: vec![], trivial: vec![] }, feasible)
+}
+
+/// Whether this is about inputs for which JavaScript computes something else than
+/// is known here.
+pub fn limits(fail: Fail) -> bool {
+    matches!(fail, Fail::DivByZero | Fail::Place | Fail::Missing | Fail::Overflow | Fail::Round)
+}
+
 impl Gen<'_> {
+    /// One version gets to its end here.
+    fn ends(&mut self, what: Option<Vec<String>>, pc: &str, span: Span) {
+        let beside = self.beside.as_mut().expect("asked before");
+        if beside.first {
+            beside.ends.push((pc.to_string(), what));
+            return;
+        }
+        for (there, before) in std::mem::take(&mut beside.ends) {
+            let same = match (&before, &what) {
+                (None, None) => "true".to_string(),
+                (Some(a), Some(b)) => self.equal(a, b),
+                _ => "false".to_string(),
+            };
+            let both = self.and(pc, &there);
+            self.oblige(Fail::Same, span, &both, &same);
+            self.beside.as_mut().expect("as before").ends.push((there, before));
+        }
+    }
+
+    /// Whether these results are the same: lists have the same items, and what is
+    /// missing is missing in both.
+    fn equal(&mut self, a: &[String], b: &[String]) -> String {
+        let func = self.func;
+        let mut parts = vec![];
+        let inside = |n: usize| func.made.iter().find(|l| l.columns.contains(&n));
+        let mut places = HashMap::new();
+        for l in &func.made {
+            let k = self.declare(Ty::Int);
+            self.add_example(&a[l.length], &k);
+            self.add_example(&b[l.length], &k);
+            places.insert(l.length, k);
+        }
+        for (n, (_, ty)) in func.results.iter().enumerate() {
+            let list = inside(n);
+            let of = |all: &[String], n: usize| match list {
+                Some(l) => format!("({} {})", all[n], places[&l.length]),
+                None => all[n].clone(),
+            };
+            let mut only: Vec<String> = list.iter().map(|l| below(&places[&l.length], &a[l.length])).collect();
+            for m in func.absent_results.iter().filter(|m| m.values.contains(&n)) {
+                let there = of(a, m.there);
+                only.push(match &m.kinds {
+                    None => there,
+                    Some(k) if k.texts.is_empty() => format!("(or (and {} {there}) (and {} (not {there})))", k.has(1), k.has(0)),
+                    Some(k) => format!("(or false {})", (0..128).filter(|&i| k.has(i)).map(|i| format!("(= {there} {i})")).collect::<Vec<_>>().join(" ")),
+                });
+            }
+            let _ = ty;
+            parts.push(format!("(=> (and true {}) (= {} {}))", only.join(" "), of(a, n), of(b, n)));
+        }
+        self.define(Ty::Bool, format!("(and true {})", parts.join(" ")))
+    }
+
     fn declare(&mut self, ty: Ty) -> String {
         let name = format!("v{}", self.next);
         self.next += 1;
@@ -545,6 +727,87 @@ impl Gen<'_> {
         w
     }
 
+    /// The same, to ask for something that every item needs. The newer version gets the
+    /// place that the older one had: what that one needs there is taken for granted, and
+    /// so it is for every place. Nothing else may be said about it.
+    fn each(&mut self, list: &str) -> String {
+        let known = self.beside.as_ref().and_then(|b| b.at.as_ref().or(b.each.get(list)).cloned());
+        let w = known.unwrap_or_else(|| self.anywhere(list));
+        self.add_example(list, &w);
+        if let Some(b) = &mut self.beside
+            && b.at.is_none()
+        {
+            b.each.insert(list.to_string(), w.clone());
+        }
+        self.look_back(&w);
+        w
+    }
+
+    /// Notes what the older version computes for every item.
+    fn note(&mut self, step: impl FnOnce() -> Step) {
+        if let Some(b) = &mut self.beside
+            && b.first
+            && b.at.is_none()
+            && !self.about_item
+        {
+            b.steps.push(Rc::new(step()));
+        }
+    }
+
+    /// The newer version computes something for this place. All steps of the older one
+    /// worked, so the one for this place did as well.
+    fn look_back(&mut self, place: &str) {
+        let Some(b) = &mut self.beside else { return };
+        if b.first || b.done.len() == MOST_PLACES || b.done.iter().any(|p| p == place) {
+            return;
+        }
+        b.done.push(place.to_string());
+        let steps = b.steps.clone();
+        (b.first, b.at) = (true, Some(place.to_string()));
+        let ranges = b.ranges.take().expect("set with the newer version");
+        let now = (self.prog, self.func);
+        (self.prog, self.func) = b.old;
+        let ranges = std::mem::replace(&mut self.ranges, ranges);
+        let state = (std::mem::take(&mut self.state), self.abstracted, std::mem::take(&mut self.about_item));
+        let loops = std::mem::take(&mut self.loops);
+        // What was claimed there was asked for any place before.
+        let out = std::mem::take(&mut self.out);
+        for step in steps {
+            match &*step {
+                Step::Ask(e, env, pc) => {
+                    self.eval(e, env, pc, Mode::Code);
+                }
+                Step::Map(m, env, pc) => self.map(m, &mut env.clone(), pc),
+                Step::Loop(w, counter, env, pc) => {
+                    let mut env = env.clone();
+                    for v in w.changed() {
+                        if env[v] != "unbound" {
+                            env[v] = if v == *counter { place.to_string() } else { self.fresh(self.func.vars[v].ty) };
+                        }
+                    }
+                    let from = self.define(Ty::Bool, format!("(<= 0 {place})"));
+                    let pc = self.and(pc, &from);
+                    let c = self.eval(&w.cond, &env, &pc, Mode::Trusted);
+                    let pc = self.and(&pc, &c);
+                    for i in &w.invariants {
+                        let t = self.eval(i, &env, &pc, Mode::Trusted);
+                        self.assume(&pc, &t);
+                    }
+                    self.loops.push(Exits::default());
+                    self.exec(&w.body, pc, env);
+                    self.loops.pop();
+                }
+            }
+        }
+        self.out = out;
+        self.loops = loops;
+        (self.state, self.abstracted, self.about_item) = state;
+        (self.prog, self.func) = now;
+        let ranges = std::mem::replace(&mut self.ranges, ranges);
+        let b = self.beside.as_mut().expect("as before");
+        (b.first, b.at, b.ranges) = (false, None, Some(ranges));
+    }
+
     /// The answer to a question about the items of a list before a place.
     fn quantified(&mut self, e: &Expr, env: &Env, pc: &str, mode: Mode) -> String {
         let (Kind::Every(list, upto, place, holds)
@@ -560,14 +823,20 @@ impl Gen<'_> {
         self.abstracted = true;
         if mode != Mode::Trusted {
             // It has to be computed without a failure for any item.
-            let w = self.anywhere(&list);
+            let w = self.each(&list);
             let inside = self.define(Ty::Bool, below(&w, &upto));
             let pc = self.and(pc, &inside);
             let mut env = env.clone();
             env[*place] = w;
             let outside = std::mem::replace(&mut self.about_item, true);
+            let asked = self.out.len();
             self.eval(holds, &env, &pc, mode);
             self.about_item = outside;
+            // JavaScript may never get to the item that fails. So this has to be proved
+            // for the older version too, where failures are left out otherwise.
+            if self.beside.as_ref().is_some_and(|b| b.first) && !matches!(e.kind, Kind::Count(..)) {
+                self.out[asked..].iter_mut().filter(|o| limits(o.fail)).for_each(|o| o.fail = Fail::Assert);
+            }
         }
         // A question for an item asks about the places that show the answer, and that
         // can lead back to the first list. Nothing is known about the answer then. They
@@ -902,8 +1171,9 @@ impl Gen<'_> {
     fn map(&mut self, m: &Mapped, env: &mut Env, pc: &str) {
         self.abstracted = true;
         let from = env[m.list].clone();
+        self.note(|| Step::Map(m.clone(), env.clone(), pc.to_string()));
         // Every item has to be computed without a failure.
-        let w = self.anywhere(&from);
+        let w = self.each(&from);
         let inside = self.define(Ty::Bool, below(&w, &from));
         let here = self.and(pc, &inside);
         let mut one = env.clone();
@@ -1500,15 +1770,23 @@ impl Gen<'_> {
                 });
                 self.define(e.ty, term)
             }
-            Kind::Every(..) | Kind::Count(..) | Kind::First(..) => self.quantified(e, env, pc, mode),
+            Kind::Every(..) | Kind::Count(..) | Kind::First(..) => {
+                if mode == Mode::Code {
+                    self.note(|| Step::Ask(e.clone(), env.clone(), pc.to_string()));
+                }
+                self.quantified(e, env, pc, mode)
+            }
             Kind::Sum(s) => {
+                if mode == Mode::Code {
+                    self.note(|| Step::Ask(e.clone(), env.clone(), pc.to_string()));
+                }
                 let list = env[s.list].clone();
                 let upto = self.eval(&s.upto, env, pc, mode);
                 let start = s.step.as_ref().map(|step| self.eval(&step.start, env, pc, mode));
                 if mode != Mode::Trusted {
                     // Every step has to work, whatever the item is.
                     self.abstracted = true;
-                    let w = self.anywhere(&list);
+                    let w = self.each(&list);
                     self.add_place(&list, &w);
                     let inside = self.define(Ty::Bool, below(&w, &upto));
                     let pc = self.and(pc, &inside);
@@ -1840,6 +2118,10 @@ impl Gen<'_> {
                     self.loops.last_mut().expect("in a loop").continues.push((pc, env));
                     return None;
                 }
+                Stmt::Throw(span) if self.beside.is_some() => {
+                    self.ends(None, &pc, *span);
+                    return None;
+                }
                 Stmt::Throw(span) => {
                     let any = self.define(Ty::Bool, format!("(or false {})", self.throws.join(" ")));
                     self.oblige(Fail::Throw, *span, &pc, if self.throws.is_empty() { "false" } else { &any });
@@ -1847,6 +2129,10 @@ impl Gen<'_> {
                 }
                 Stmt::Return(all, span) => {
                     let r: Vec<_> = all.iter().map(|e| self.eval(e, &env, &pc, Mode::Code)).collect();
+                    if self.beside.is_some() {
+                        self.ends(Some(r), &pc, *span);
+                        return None;
+                    }
                     let func = self.func;
                     for (n, t) in self.throws.clone().iter().enumerate() {
                         let not = self.define(Ty::Bool, format!("(not {t})"));
@@ -1921,6 +2207,10 @@ impl Gen<'_> {
     /// Proves one arbitrary iteration instead of all of them.
     fn while_loop(&mut self, w: &While, pc: String, mut env: Env) -> (String, Env) {
         self.invariants(w, &env, &pc, Fail::InvariantInit);
+        let counter = counter(w).filter(|&(v, whole)| env[v] == "0" && (whole || self.beside.as_ref().is_some_and(|b| !b.first))).map(|c| c.0);
+        if let Some(v) = counter {
+            self.note(|| Step::Loop(w.clone(), v, env.clone(), pc.clone()));
+        }
 
         // From here on the state is that of any iteration: whatever the body can
         // change is unknown except for the invariants. Everything else keeps its
@@ -1932,6 +2222,9 @@ impl Gen<'_> {
                 env[v] = self.fresh(self.func.vars[v].ty);
                 self.remember(v, env[v].clone());
             }
+        }
+        if let Some(v) = counter {
+            self.look_back(&env[v].clone());
         }
         self.abstracted = true;
         for i in &w.invariants {
@@ -2093,6 +2386,31 @@ fn first_span(body: &[Stmt]) -> Option<Span> {
         Stmt::Break(s) | Stmt::Continue(s) => Some(*s),
         Stmt::Throw(_) => None,
     }
+}
+
+/// The variable of a loop that counts one by one up to a limit that stays the same,
+/// and whether nothing leaves the loop before it gets there.
+fn counter(w: &While) -> Option<(VarId, bool)> {
+    let Kind::Cmp(Cmp::Lt, a, limit) = &w.cond.kind else { return None };
+    let Kind::Var(v) = a.kind else { return None };
+    let [Stmt::Set(x, Expr { kind: Kind::Arith(Arith::Add, b, one), .. })] = w.update.as_slice() else { return None };
+    let counts = *x == v && matches!(b.kind, Kind::Var(y) if y == v) && matches!(one.kind, Kind::Int(1));
+    let changed = w.changed();
+    let mut fixed = true;
+    limit.walk(&mut |e| fixed &= !matches!(e.kind, Kind::Var(x) if changed.contains(&x)) && !matches!(e.kind, Kind::Call(..)));
+    let mut inside = vec![];
+    assigned(&w.body, &mut inside);
+    fn leaves(all: &[Stmt], inner: bool) -> bool {
+        all.iter().any(|s| match s {
+            Stmt::Break(_) => !inner,
+            Stmt::Return(..) | Stmt::Throw(_) => true,
+            Stmt::If(_, a, b, _) => leaves(a, inner) || leaves(b.as_deref().unwrap_or_default(), inner),
+            Stmt::Block(b) => leaves(b, inner),
+            Stmt::While(w) => leaves(&w.body, true),
+            _ => false,
+        })
+    }
+    (counts && fixed && !inside.contains(&v)).then(|| (v, !leaves(&w.body, false)))
 }
 
 /// Whether a place is in a list of this length.

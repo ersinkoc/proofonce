@@ -580,6 +580,11 @@ pub struct Func {
     /// Fields that `...` copies.
     pub copied: Vec<(String, Span)>,
     pub expects: Expects,
+    /// What [`Self::params`] are: the place of the parameter in the source, and the
+    /// path in there.
+    pub takes: Vec<String>,
+    /// The default values of the parameters in the source, as text to compare them.
+    pub defaults: Vec<Option<String>>,
     /// Invariants that nobody wrote.
     pub found: Vec<crate::found::Found>,
     /// The value that is returned, without a name, or every field of the object
@@ -693,6 +698,8 @@ pub enum Fail {
     Assert,
     Throw,
     MissingReturn,
+    /// Another version of the function does something else, see [`crate::same`].
+    Same,
     /// An invariant is false when the loop is reached.
     InvariantInit,
     /// An iteration makes an invariant false.

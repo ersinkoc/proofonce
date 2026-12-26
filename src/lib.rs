@@ -6,6 +6,7 @@ pub mod front;
 pub mod interp;
 pub mod needs;
 pub mod repair;
+pub mod same;
 pub mod smt;
 pub mod suggest;
 mod table;

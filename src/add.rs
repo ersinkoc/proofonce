@@ -420,6 +420,48 @@ fn prepare(
     Ok((work, open, skipped))
 }
 
+/// A file where functions without a contract can be looked at as well.
+pub(crate) struct Opened {
+    pub source: String,
+    /// All functions with a name, in their order.
+    pub names: Vec<String>,
+    /// Those where `number` was taken for a whole number.
+    pub converted: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+}
+
+pub(crate) fn opened(src: &str, path: &Path) -> Result<Opened, Vec<Diag>> {
+    let outline = front::outline(src)?;
+    let files = Files::around(path);
+    let library = outline.runtime.as_ref().map_or(library_for(path), |r| &r.0).to_string();
+    let (mut open, mut skipped) = (vec![], vec![]);
+    let mut edits: Vec<(Span, String)> = vec![];
+    if let Some(text) = import_text(src, &outline, &library, &|_| true) {
+        let at = import_place(src, &outline).0;
+        edits.push((Span::new(at, at), text));
+    }
+    let numbers = front::numbers(src);
+    for f in &outline.functions {
+        if let Some(Trace { file, value }) = outline.traces.of_call(&f.name).filter(|_| !f.numbers.is_empty()) {
+            skipped.push((f.name.clone(), format!("{file} calls it with {value}, and fractions are not supported")));
+        } else if !f.contracted {
+            open.push(f.name.clone());
+            edits.push((Span::new(f.body_start, f.body_start), PLACEHOLDER.into()));
+        }
+    }
+    edits.extend(numbers.iter().map(|n| (*n, CONVERTED.into())));
+    let mut source = edited(src, edits);
+    settle(&mut source, &mut open, &mut skipped, &files)?;
+    // In the function itself, or in a type that it may use.
+    let whole = |f: &front::Shape| numbers.iter().any(|n| f.span.contains_inclusive(*n) || !outline.functions.iter().any(|g| g.span.contains_inclusive(*n)));
+    Ok(Opened {
+        source,
+        names: outline.functions.iter().map(|f| f.name.clone()).collect(),
+        converted: outline.functions.iter().filter(|f| whole(f)).map(|f| f.name.clone()).collect(),
+        skipped,
+    })
+}
+
 /// Where missing names are imported, and the text around them.
 fn import_place(src: &str, o: &front::Outline) -> (u32, &'static str, &'static str) {
     if let Some(start) = o.import

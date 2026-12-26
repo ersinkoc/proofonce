@@ -23,6 +23,7 @@ proofonce proves that a TypeScript function meets the contract written inside it
 | `proofonce --json <file.ts>...` | Check. Start here and end here. |
 | `proofonce --strict --json <file.ts>` | For CI: weak contracts and unconfirmed drafts are errors too. |
 | `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched, and where several fixes behave differently none is written, so it is safe on any file. |
+| `proofonce same --json <old.ts> <new.ts>` | Whether functions still do the same after a rewrite. Needs no contracts. |
 | `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, `throws` for errors that the function throws on purpose, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. `added.whole_numbers_unclear_in` lists other files with types that they need. |
 | `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in these files are whole.** Name the files from `whole_numbers_unclear_in` too, and ask about them; other files are never changed. `added.types_changed_in` lists the files whose types were changed; tell the user. |
 
@@ -50,6 +51,10 @@ If `fix_applied` is true, the file was changed and the entry describes it as it 
 - **`counterexample`:** these arguments make the function fail, and `returned` is what it gave back. Work out why before editing.
 - **`not_ruled_out`:** the solver only knows what the invariants and the contracts of called functions say, and those allow `loop_state`. The code may well be right. Add an `invariant`, or strengthen the `ensures` of the called function if its body supports it. That is allowed: it promises more, not less.
 - **`undecided`:** too hard for the solver. Try smaller steps: name an intermediate value, add an `assert`, or split the function.
+
+### After rewriting code
+
+When you change how a function is written, but not what it does, prove it: save the old version next to the file (`git show HEAD:src/a.ts > src/a.before.ts`), run `proofonce same --json src/a.before.ts src/a.ts`, and delete the copy. `status` is `same` or `unchanged` (proved), `different` (with `arguments`, `before` and `now` from real runs), `not_proved` (no difference was seen, which is not a proof) or `not_compared`. If it is `different` and the user did not ask for that, your rewrite is wrong. Say what `left_out` and `number_taken_for_whole` mean for the user's code.
 
 ### Suggestions in the output
 

@@ -10,6 +10,7 @@ macro_rules! println {
 mod agents;
 mod explain;
 mod json;
+mod same_command;
 mod text;
 
 use proofonce::ast::*;
@@ -28,6 +29,8 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: proofonce [options] <file.ts>...
        proofonce add <file.ts>...   write contracts for functions that have none
+       proofonce same <old.ts> <new.ts>
+                                    whether the functions in both files still do the same
        proofonce init [directory]   write the runtime file proofonce.ts
        proofonce agents [directory] write instructions for AI coding tools
 
@@ -42,6 +45,8 @@ usage: proofonce [options] <file.ts>...
 environment:
   PROOFONCE_CACHE_DIR  where proofs are remembered (default: the user cache directory)
 
+exit code of `same`: 0 no function that was compared changed, 1 one did or it is not
+           certain, 2 nothing could be compared
 exit code: 0 everything with a contract is proved, 1 something is not
            or is too weak for --strict, 2 a file could not be verified or no file had a contract";
 
@@ -115,6 +120,7 @@ fn main() -> ExitCode {
         [cmd, dir] if cmd == "init" && !dir.starts_with('-') => return init(dir),
         [cmd] if cmd == "agents" => return agents::install("."),
         [cmd, dir] if cmd == "agents" && !dir.starts_with('-') => return agents::install(dir),
+        [cmd, rest @ ..] if cmd == "same" => return same_command::main(rest),
         _ => {}
     }
     let mut files = vec![];

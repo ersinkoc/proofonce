@@ -42,6 +42,7 @@ pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
             let src = c.source.as_ref().map_or(src, |s| &s.text);
             format!("`{}` throws if `{}`, which may be so here", c.name, text(src, c.throws[n].span))
         }
+        Fail::Same => "another version does something else".to_string(),
         Fail::NotThrown(n) => format!("this can return although `throws({})` says that it throws", text(src, f.throws[n].span)),
         Fail::Ensures(n) => {
             let e = &f.ensures[n];
@@ -125,18 +126,23 @@ pub fn returned(prog: &Program, index: usize, args: &[interp::Value]) -> Option<
     p.funcs[index].ensures.clear();
     let f = &prog.funcs[index];
     let values = interp::run(&p, index, args, interp::PATIENT).ok()?;
-    Some(match f.plain_result() {
+    Some(result(prog, f, &values))
+}
+
+/// What a function returns, given a value for each of its results.
+pub fn result(prog: &Program, f: &Func, values: &[interp::Value]) -> Shown {
+    match f.plain_result() {
         Some(ty) => shown(prog, ty, values[0]),
         None => {
             // A list takes the place of its length.
             let all: Vec<_> = f.results.iter().enumerate().map(|(n, (_, ty))| match f.made.iter().find(|l| l.length == n || l.columns.contains(&n)) {
-                Some(l) if l.length == n => made(prog, f, l, &values),
+                Some(l) if l.length == n => made(prog, f, l, values),
                 Some(_) => Shown::Bool(false),
                 None => shown(prog, *ty, values[n]),
             }).collect();
             whole(f, all.into_iter(), &|n| Some(values[n]))
         }
-    })
+    }
 }
 
 /// A list in a result.

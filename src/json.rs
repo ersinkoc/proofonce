@@ -76,6 +76,7 @@ fn problem(c: &Checked, p: &Problem) -> Value {
         Fail::Round => "inexact_rounding",
         Fail::CallRequires(..) => "requires_of_callee",
         Fail::CallThrows(..) => "throws_of_callee",
+        Fail::Same => "not_the_same",
         Fail::NotThrown(_) => "returns_despite_throws",
         Fail::Ensures(n) if f.ensures[n].draft => "draft",
         Fail::Ensures(_) => "ensures",
@@ -139,13 +140,13 @@ fn insertion(src: &str, e: &Edit) -> Value {
     json!({ "line": line, "column": column, "insert": e.text.trim() })
 }
 
-fn values(vars: Vec<(String, Shown)>) -> Value {
+pub fn values(vars: Vec<(String, Shown)>) -> Value {
     // A call without it is the same, and JSON has no `undefined`.
     let vars = vars.into_iter().filter(|v| !matches!(v.1, Shown::Missing(Absent::Undefined)));
     Value::Object(vars.map(|(name, x)| (name, value(x))).collect::<Map<_, _>>())
 }
 
-fn value(x: Shown) -> Value {
+pub fn value(x: Shown) -> Value {
     match x {
         Shown::Missing(_) => Value::Null,
         Shown::Bool(x) => json!(x),

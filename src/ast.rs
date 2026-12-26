@@ -658,7 +658,14 @@ impl Program {
                 m.values.iter().for_each(|&v| read[v] |= read[m.there]);
             }
         }
-        f.params.iter().map(|&p| read[p] || !f.vars[p].is_field()).collect()
+        // An item of a tuple cannot be left out.
+        let tuple = |v: VarId| {
+            let name = &f.vars[v].name;
+            let steps = name.match_indices('.').filter(|(i, _)| name[i + 1..].starts_with(|c: char| c.is_ascii_digit()));
+            steps.map(|(i, _)| &name[..i]).collect::<Vec<_>>()
+        };
+        let needed: Vec<&str> = f.params.iter().filter(|&&p| read[p]).flat_map(|&p| tuple(p)).collect();
+        f.params.iter().map(|&p| read[p] || !f.vars[p].is_field() || tuple(p).iter().any(|t| needed.contains(t))).collect()
     }
 
     fn reads(&self, e: &Expr, read: &mut [bool], known: &mut HashMap<usize, Vec<bool>>) {

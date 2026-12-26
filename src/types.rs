@@ -862,6 +862,9 @@ impl Types {
                 Ok(keys) => keys,
                 Err(why) => return unsupported(why),
             };
+            if keys.iter().any(|k| k.starts_with(|c: char| c.is_ascii_digit())) {
+                return unsupported("numbers as the keys of `Record` are not supported");
+            }
             let own: Vec<_> = keys.iter().map(|k| (k.to_string(), named_field(k).unwrap_or_else(|| of[1].clone()))).collect();
             return self.object(vec![], &own, m, open, left);
         }

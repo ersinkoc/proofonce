@@ -40,6 +40,7 @@ fn what_a_key_finds_is_known() {
         r#"export function main(m: Partial<Record<Plan, Item>>, k: Plan): int { ensures(r => r === 0 || m[k] !== undefined); const i = m[k]; if (!i) return 0; return i.price; }"#,
         r#"export function main(xs: { plan: Plan }[]): int { requires(xs.length < 9); ensures(r => r >= 0); return xs.reduce((s, x) => s + PLANS[x.plan].price, 0); }"#,
         r#"export function main(o: Required<{ a: int | undefined; b?: int }>): int { ensures(r => r === (o.a ?? 0) + 0 * o.b); requires(o.b === 1); return o.a ?? 0; }"#,
+        r#"export function main(m: Partial<Record<Plan, int>>): int { ensures(r => r === (m.free ?? 1)); return m["free"] ?? 1; }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");
@@ -58,6 +59,7 @@ fn keys_are_told_apart() {
         r#"export function main(m: Record<Plan, Opt>, k: Plan): int { ensures(r => r === (m.free.a ?? 0)); return m[k].a ?? 0; }"#,
         r#"export function main(o: Required<{ a: int | undefined }>): int { ensures(r => true); return o.a!; }"#,
         r#"export function main(o: Required<{ a: int | undefined }>): int { ensures(r => true); return o.a + 1 > 0 && o.a === undefined ? o.a : 1; }"#,
+        r#"export function main(m: Partial<Record<Plan, [int, int]>>): int { ensures(r => r === 2); return m.pro!.length; }"#,
     ] {
         let r = report(code);
         assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
@@ -82,6 +84,7 @@ fn other_uses_are_refused() {
         r#"export function main(o: Required<{ a?: int | undefined }>): int { ensures(r => true); return o.a; }"#,
         r#"export function main(o: Required<Partial<Item>>): int { ensures(r => true); return o.id; }"#,
         r#"export function main(o: Required<{ a0?: T; a1?: T; a2?: T; a3?: T; a4?: T; a5?: T; a6?: T; a7?: T; a8?: T; a9?: T; a10?: T; a11?: T; a12?: T; a13?: T; a14?: T; a15?: T; a16?: T; a17?: T; a18?: T; a19?: T; a20?: T; a21?: T; a22?: T; a23?: T; a24?: T; a25?: T; a26?: T; a27?: T; a28?: T; a29?: T; a30?: T; a31?: T; a32?: T; a33?: T; a34?: T; a35?: T; a36?: T; a37?: T; a38?: T; a39?: T; a40?: T; a41?: T; a42?: T; a43?: T; a44?: T; a45?: T; a46?: T; a47?: T; a48?: T; a49?: T; a50?: T; a51?: T; a52?: T; a53?: T; a54?: T; a55?: T; a56?: T; a57?: T; a58?: T; a59?: T }>): int { ensures(r => true); return o.a59; }"#,
+        r#"export function main(m: Record<"0" | "1", int>): int { ensures(r => true); return m["1"]; }"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}")).is_err(), "accepted: {code}");
     }

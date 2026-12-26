@@ -33,6 +33,8 @@ fn tuples_are_proved() {
         r#"export function main(a: int): int { requires(a < 5); ensures(r => true); const p: [int, int] = [inc(a), 2]; const [x] = p; return x; }"#,
         r#"export function main(ps: [string, int][]): string[] { ensures(r => r.length === ps.length); return ps.map(([k]) => k); }"#,
         r#"export function main(a: int): int { ensures(r => r === a); return fst([a, 2]); }"#,
+        r#"export function main(ps: [int, int][]): int { requires(ps.length > 0); ensures(r => r === 2); return ps[0].length; }"#,
+        r#"export function main(p: [int, int] | null): int { ensures(r => r === (p === null ? 0 : 2)); if (p === null) return 0; return p.length; }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");
@@ -50,6 +52,14 @@ fn the_items_are_told_apart() {
         r#"export function main(p: [int, int]): int { ensures(r => r === 3); return p.length; }"#,
         r#"export function main(a: int): int { ensures(r => r === a); let p: [int, int] = [a, 0]; p = [p[1], p[0]]; return p[0]; }"#,
         r#"export function main(p: [boolean, int]): int { ensures(r => r === p[1]); return p[0] ? p[1] : 0; }"#,
+        r#"export function main(ps: [int, int][]): int { ensures(r => r === 2); return ps[0].length; }"#,
+        r#"export function main(p: [int, int] | null): int { ensures(r => r === 2); return p!.length; }"#,
+        r#"export function main(ps: [int, [int, int]][]): int { ensures(r => r === 2); return ps[3][1].length; }"#,
+        r#"export function main(ps: [int, int][]): int { ensures(r => r === 2); return ps.at(-1)!.length; }"#,
+        r#"export function main(ps: [int, int][]): int { ensures(r => r === 2); return ps.find(p => p[0] > 1)!.length; }"#,
+        r#"export function main(ps: [int, int][], i: int): int { ensures(r => r === 2); const h = (y: int) => ps[y].length; return h(i); }"#,
+        r#"export function main(xs: int[], ps: [int, int][]): boolean { ensures(r => true); return xs.every(x => ps[4].length === 2); }"#,
+        r#"export function main(c: boolean): int { ensures(r => r === 2); let p: [int, int]; if (c) p = [1, 2]; return p!.length; }"#,
     ] {
         let r = report(code);
         assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
@@ -72,6 +82,10 @@ fn other_uses_are_refused() {
         r#"export function main(p: []): int { ensures(r => true); return 1; }"#,
         r#"export function main(p: [int, int]): int { ensures(r => true); let t = 0; for (const x of p) { t = x; } return t; }"#,
         r#"export function main(p: { a: int }): int { ensures(r => true); const [a] = p; return a; }"#,
+        r#"export function main(p: [int, int]): int { ensures(r => r === 2); const o = { ...p }; return o.length; }"#,
+        r#"export function main(p: [int, int]): [int, int] { ensures(r => true); return { ...p }; }"#,
+        r#"export function main(o: { at: [int, int] }): int { ensures(r => true); const [a] = { ...o.at }; return a; }"#,
+        r#"export function main(a: int): int { ensures(r => r === 2); const o = { 0: a, 1: a }; return o.length; }"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}{MORE}")).is_err(), "accepted: {code}");
     }

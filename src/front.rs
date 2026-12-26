@@ -3156,6 +3156,10 @@ impl Lower<'_> {
                             let Some(name) = name.filter(|n| n != "__proto__") else {
                                 return err(p.span, "only plain fields such as `name: value` are supported here");
                             };
+                            // Only tuples have such names here.
+                            if name.starts_with(|c: char| c.is_ascii_digit()) {
+                                return err(p.span, "a number as the name of a field is not supported");
+                            }
                             if written.iter().any(|w| **w == *name) {
                                 return err(p.span, format!("`{name}` is given twice"));
                             }
@@ -3180,6 +3184,10 @@ impl Lower<'_> {
                             let Some(Bound::Object(all)) = from else {
                                 return err(p.span, "only an object that has a name can be copied with `...`");
                             };
+                            // That would be an object without `length`, which cannot be taken apart.
+                            if types::is_tuple(&all) {
+                                return err(p.span, "`{ ...pair }` is no tuple any more; write `[pair[0], pair[1]]`");
+                            }
                             for (name, bound) in all {
                                 // Lists and texts have one that `...` does not copy.
                                 let tree = match name == "length" {
@@ -3857,7 +3865,11 @@ impl Lower<'_> {
                 let tag = fields.iter().find_map(|(_, ty)| if let Type::Only(tag, _) = ty { Some(&tag.field) } else { None });
                 let tag = tag.and_then(|tag| given.iter().find(|g| g.0 == *tag)).and_then(|g| if let Tree::One(e) = &g.1 { Some(e.clone()) } else { None });
                 for (f, t) in fields {
-                    let path = if path.is_empty() { f.clone() } else { format!("{path}.{f}") };
+                    let path = match (path.is_empty(), f.starts_with(|c: char| c.is_ascii_digit())) {
+                        (_, true) => format!("{path}[{f}]"),
+                        (true, _) => f.clone(),
+                        _ => format!("{path}.{f}"),
+                    };
                     if let Type::Only(only, ty) = t {
                         let Some(tag) = &tag else { return err(span, format!("`{}` has to be known here", only.field)) };
                         let given = given.iter().position(|g| g.0 == *f).map(|i| given.swap_remove(i).1);
@@ -4256,8 +4268,15 @@ impl Lower<'_> {
             Bound::Object(fields) => match fields.iter().find(|f| f.0 == name) {
                 Some((_, b)) => Ok(b.clone()),
                 None if types::is_tuple(fields) && name == "length" => {
-                    let kind = Kind::Int(fields.len() as i64);
-                    Ok(Bound::Value(Rc::new(Expr { ty: Ty::Int, kind, span: Span::new(span.end, span.end) })))
+                    let end = Span::new(span.end, span.end);
+                    let length = Expr { ty: Ty::Int, kind: Kind::Int(fields.len() as i64), span: end };
+                    // The tuple itself has to be there, which reading an item asks for.
+                    let mut computed = vec![];
+                    self.copy(of, span).failing(&mut computed);
+                    Ok(Bound::Value(Rc::new(match also(None, &mut computed.drain(..).take(1).collect(), &[], end) {
+                        Some(done) => needs(done, length, end),
+                        None => length,
+                    })))
                 }
                 None => err(span, format!("the type of this object has no field `{name}`")),
             },
@@ -4302,6 +4321,11 @@ impl Lower<'_> {
                             self.field(&of, &n.value.to_string(), m.span).map(Some)
                         }
                         (Bound::Object(all), i) if types::is_tuple(all) => err(i.span(), "the place in a tuple has to be written as a number"),
+                        // Plain values are for [`Self::entry`].
+                        (Bound::Object(all), js::Expression::StringLiteral(s)) => match all.iter().find(|f| *f.0 == *s.value) {
+                            Some((_, Bound::Object(_) | Bound::Maybe(..))) => self.field(&of, &s.value, m.span).map(Some),
+                            _ => Ok(None),
+                        },
                         (Bound::Object(_), _) => self.chosen(e, m),
                         _ => Ok(None),
                     }

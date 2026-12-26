@@ -751,7 +751,7 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
         .map(|(op, x)| {
             let x = match x {
                 Operand::Const(n) => n.to_string(),
-                Operand::Param(i) => f.vars[f.params[*i]].name.clone(),
+                Operand::Param(i) => crate::ast::in_source(&f.vars[f.params[*i]].name),
             };
             format!("draft({r} => {r} {} {x});", op.text())
         })

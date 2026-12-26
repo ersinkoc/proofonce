@@ -218,6 +218,14 @@ called(-(9.5));
     assert_eq!(a.done[0].1[0], "requires(isInt(a));", "{:?}", a.done);
 }
 
+#[test]
+fn items_of_tuples_and_fields_of_unions_are_named_as_in_the_source() {
+    assert_eq!(lines("function f(p: [int, int]): int { return p[0] + 1; }"), ["requires(isInt(p[0] + 1));", "draft(r => r > p[0]);"]);
+    assert_eq!(lines("function f(p: [int, [int, int]], n: int): int { return idiv(p[1][0], n); }"), ["requires(n !== 0);"]);
+    let union = "s: { kind: \"a\"; x: int } | { kind: \"b\" }";
+    assert_eq!(lines(&format!("function f({union}): int {{ if (s.kind === \"b\") return 0; return s.x + 1; }}")), ["requires(s.kind === \"b\" || isInt(s.x + 1));"]);
+}
+
 /// A guard would throw in a call that works today.
 #[test]
 fn values_that_are_not_whole_numbers_are_noticed() {

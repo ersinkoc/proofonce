@@ -2091,7 +2091,7 @@ fn always(e: &Expr, part: &str) -> bool {
     let one = |e: &Expr| always(e, part);
     match &e.kind {
         Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
-        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
+        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
     }
@@ -6888,11 +6888,11 @@ impl Lower<'_> {
     }
 
     /// The same for `toString`.
-    fn by_method(&self, span: Span) -> Res<()> {
+    fn by_method(&self, name: &str, span: Span) -> Res<()> {
         self.methods.set(true);
         self.converting(span)?;
         if self.constants.given {
-            return err(span, "this file may replace the methods of `String` or `Number`; write `String(...)` instead");
+            return err(span, format!("this file may replace the methods of `String` or `Number`, so `{name}` cannot be used here{}", if name == "toString" { "; write `String(...)` instead" } else { "" }));
         }
         Ok(())
     }
@@ -7081,8 +7081,28 @@ impl Lower<'_> {
                     }
                 });
             }
+            if let Some(at) = Where::ALL.into_iter().find(|w| w.method() == m.property.name)
+                && !m.optional
+                && let Ok(whole) = self.expr(&m.object)
+                && let Ty::Text(_) = whole.ty
+            {
+                self.by_method(at.method(), c.span)?;
+                let [part] = c.arguments.as_slice() else {
+                    return err(c.span, format!("`{}` of a text takes one text here", at.method()));
+                };
+                let part = self.expr(argument(part)?)?;
+                self.want(&part, ANY_TEXT)?;
+                // Others are never empty.
+                if self.types.text("").is_none() {
+                    return err(c.span, types::TOO_MANY_TEXTS);
+                }
+                if let (Kind::Text(i, _), Kind::Text(j, _)) = (&whole.kind, &part.kind) {
+                    return Ok(Expr { kind: Kind::Bool(at.holds(&self.types.known(*i), &self.types.known(*j))), ty: Ty::Bool, span: c.span });
+                }
+                return Ok(Expr { kind: Kind::Within(at, Box::new(whole), Box::new(part)), ty: Ty::Bool, span: c.span });
+            }
             if m.property.name == "toString" && c.arguments.is_empty() && !m.optional && (self.table(&m.object)?.is_none() || self.expr(&m.object).is_ok()) {
-                self.by_method(c.span)?;
+                self.by_method("toString", c.span)?;
                 let e = self.expr(&m.object)?;
                 return self.whole_text(e, c.span);
             }

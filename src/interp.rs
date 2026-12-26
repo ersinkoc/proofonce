@@ -485,6 +485,13 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
                 _ => return Err(Stop::TooBig),
             }
         }
+        Kind::Within(at, a, b) => {
+            let (a, b) = (content(m.prog, ev(a)?), content(m.prog, ev(b)?));
+            match (a, b) {
+                (Some(a), Some(b)) => at.holds(&a, &b) as Value,
+                _ => return Err(Stop::TooBig),
+            }
+        }
         Kind::Length(a) => match m.prog.text_length(ev(a)?) {
             // Node cannot make that one.
             n if n > LONGEST_IN_NODE => return Err(Stop::TooBig),
@@ -529,12 +536,36 @@ fn first_broken_requires(m: &Machine, func: usize, args: &[Value]) -> Res<Option
     Ok(None)
 }
 
+/// Texts with these parts somewhere in them, or only a piece of one.
+fn around(parts: &[Rc<str>]) -> Vec<String> {
+    let mut out = vec![];
+    for p in parts.iter().take(6) {
+        let c = ["a", "b", "c"].into_iter().find(|c| !p.contains(c)).unwrap_or("-");
+        out.extend([format!("{p}{c}"), format!("{c}{p}"), format!("{c}{p}{c}")]);
+        let half = p.char_indices().nth(p.chars().count() / 2).map_or(0, |(i, _)| i);
+        if half > 0 {
+            out.extend([p[..half].to_string(), p[half..].to_string()]);
+        }
+        out.extend(parts.iter().take(6).map(|q| format!("{p}{q}")));
+    }
+    out
+}
+
 /// Values of a type that are worth trying.
 fn values(prog: &Program, ty: Ty, pool: &[Value]) -> Vec<Value> {
     match ty {
         Ty::Bool => vec![0, 1],
         Ty::Int => pool.to_vec(),
-        ANY_TEXT => (0..prog.texts.len()).chain([MAX_TEXTS, MAX_TEXTS + 1, MAX_TEXTS + 11]).map(|i| i as Value).collect(),
+        ANY_TEXT => {
+            let mut all: Vec<Value> = (0..prog.texts.len()).chain([MAX_TEXTS, MAX_TEXTS + 1, MAX_TEXTS + 11]).map(|i| i as Value).collect();
+            for t in around(&prog.parts_asked_for()) {
+                let t = number_of(prog, &t);
+                if !all.contains(&t) {
+                    all.push(t);
+                }
+            }
+            all
+        }
         Ty::Text(_) => ty.members().into_iter().map(|i| i as Value).collect(),
         Ty::Column(_) => unreachable!("lists have no lists in them"),
     }

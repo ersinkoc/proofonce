@@ -13,12 +13,12 @@ pub fn not_ruled_out(prog: &Program, f: &Func) -> &'static str {
     let (mut calls, mut texts) = (false, false);
     walk_stmts(&f.body, &mut |e| {
         calls |= matches!(e.kind, Kind::Call(..));
-        texts |= matches!(e.kind, Kind::Concat(..) | Kind::Digits(_));
+        texts |= matches!(e.kind, Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..));
     });
     if calls {
         "the `ensures` of a function it calls is too weak to rule this out"
     } else if texts && prog.measures() {
-        "not everything about texts that are put together is known here, so this is not ruled out"
+        "not everything about what is in a text is known here, so this is not ruled out"
     } else {
         "what is known about its lists is too little to rule this out"
     }

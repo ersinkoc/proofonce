@@ -1069,6 +1069,47 @@ fn proofs_about_joined_texts_survive_execution() {
     soundness(1933, 60, put_together);
 }
 
+#[test]
+fn parts_of_texts_agree_with_node() {
+    texts_agree_with_node("parts_of_texts", 97, looked_into);
+}
+
+#[test]
+fn proofs_about_parts_of_texts_survive_execution() {
+    soundness(2133, 60, looked_into);
+}
+
+/// Questions about what is in a text, with letters that JavaScript counts as two.
+fn looked_into(r: &mut Rng, name: &str) -> String {
+    let part = |r: &mut Rng| r.pick(&["\"a\"", "\"ab\"", "\"b\"", "\"\"", "\"é😀\"", "\"😀\"", "\"5\"", "\"-\"", "s", "t", "k", "`${a}`", "\"aa\"", "\"ba\""]);
+    let whole = |r: &mut Rng| match r.below(5) {
+        0 | 1 => r.pick(&["s", "t", "k", "\"abba\"", "\"é😀\"", "(xs.at(0) ?? \"b\")"]).to_string(),
+        2 => format!("({} + {})", part(r), part(r)),
+        3 => format!("`{}${{{}}}{}`", r.pick(&["", "a", "-"]), part(r), r.pick(&["", "b", "5"])),
+        _ => format!("(a > 0 ? {} + \"b\" : {})", part(r), part(r)),
+    };
+    let ask = |r: &mut Rng| match r.below(7) {
+        0 => format!("xs.{}(x => x.{}({}))", r.pick(&["every", "some"]), r.pick(&["startsWith", "endsWith", "includes"]), r.pick(&["\"a\"", "s", "\"ab\""])),
+        1 => format!("{} === {}", whole(r), part(r)),
+        2 => format!("{}.length > {}", whole(r), r.pick(&["0", "1", "2", "s.length"])),
+        _ => format!("{}.{}({})", whole(r), r.pick(&["startsWith", "endsWith", "includes"]), part(r)),
+    };
+    let given = if r.below(2) == 0 { format!("  requires({});\n", ask(r)) } else { String::new() };
+    let claim = match r.below(4) {
+        0 => format!("!r || {}", ask(r)),
+        1 => format!("r || !{}", format!("({})", ask(r))),
+        2 => format!("r === ({})", ask(r)),
+        _ => r.pick(&["r", "!r"]).to_string(),
+    };
+    let body = match r.below(4) {
+        0 => format!("  if ({}) return {};\n  return {};\n", ask(r), ask(r), ask(r)),
+        1 => format!("  const w = {};\n  return w.{}({}) {} {};\n", whole(r), r.pick(&["startsWith", "endsWith", "includes"]), part(r), r.pick(&["&&", "||"]), ask(r)),
+        2 => format!("  let w = s;\n  if ({}) w = {};\n  return w.{}({});\n", ask(r), whole(r), r.pick(&["startsWith", "endsWith", "includes"]), part(r)),
+        _ => format!("  return {};\n", ask(r)),
+    };
+    format!("export function {name}(s: string, t: string, a: int, xs: string[], k: \"b\" | \"abb\"): boolean {{\n  requires(a > -9 && a < 9 && xs.length < 5 && s.length < 9 && t.length < 9 && xs.every(x => x.length < 9));\n{given}  ensures(r => {claim});\n{body}}}\n")
+}
+
 /// Texts put together, often to one that is written in the program too.
 fn put_together(r: &mut Rng, name: &str) -> String {
     fn text(r: &mut Rng, depth: usize) -> String {

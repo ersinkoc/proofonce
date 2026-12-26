@@ -84,6 +84,8 @@ struct Gen<'a> {
     columns: HashMap<String, String>,
     /// See [`Program::measures`].
     measures: bool,
+    /// See [`Program::looks_into_texts`].
+    looks: bool,
     /// See [`Program::whole_texts`].
     whole: Vec<usize>,
     /// The conditions of [`Func::throws`], and that none of them holds.
@@ -109,6 +111,13 @@ struct Lists {
     /// Lists that were made from others.
     made: Vec<Rc<Made>>,
     joined: Vec<Rc<Parts>>,
+    /// Texts that were put together, if anybody asks what is in one.
+    pieces: Vec<Rc<Pieces>>,
+    /// What was asked about texts: where, in which one, and the part that is
+    /// written in the source.
+    asked: Vec<(Where, String, usize)>,
+    /// Parts that were asked for, each with its text if that is written there.
+    parts: Vec<(Where, (Option<usize>, String))>,
     /// Places in lists with only some of the items: by the name of the function
     /// that says where they are from. Nothing new comes from a place that was
     /// itself found through one of these functions.
@@ -211,6 +220,29 @@ const MOST_COMPARED: usize = 6;
 /// Between which numbers variables and items are, going by simple conditions in
 /// `requires`. Only used to guess what may be true for sums.
 struct Ranges<'a>(&'a Program, HashMap<String, (i128, i128)>);
+
+/// A text that was put together from two, each with its place in
+/// [`Program::texts`] if it is written in the source.
+struct Pieces {
+    whole: String,
+    first: (Option<usize>, String),
+    second: (Option<usize>, String),
+}
+
+fn known_text(e: &Expr) -> Option<usize> {
+    match e.kind {
+        Kind::Text(i, _) => Some(i),
+        _ => None,
+    }
+}
+
+fn relation(at: Where) -> &'static str {
+    match at {
+        Where::Start => "starts",
+        Where::End => "ends",
+        Where::Anywhere => "inside",
+    }
+}
 
 fn says_missing(e: &Expr) -> bool {
     match &e.kind {
@@ -382,6 +414,7 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         ranges: Ranges(prog, HashMap::new()),
         columns: HashMap::new(),
         measures: prog.measures(),
+        looks: prog.looks_into_texts(),
         whole: if prog.measures() { prog.whole_texts() } else { vec![] },
         throws: vec![],
         returns: String::new(),
@@ -1035,7 +1068,7 @@ impl Gen<'_> {
         for f in ["concat (Int Int)", "after (Int Int)", "before (Int Int)", "digits (Int)", "number (Int)", "length (Int)"] {
             writeln!(self.text, "(declare-fun {f} Int)").unwrap();
         }
-        for f in ["starts (Int Int)", "ends (Int Int)", "is-number (Int)"] {
+        for f in ["starts (Int Int)", "ends (Int Int)", "inside (Int Int)", "is-number (Int)"] {
             writeln!(self.text, "(declare-fun {f} Bool)").unwrap();
         }
         for (i, t) in self.prog.texts.iter().enumerate() {
@@ -1096,6 +1129,114 @@ impl Gen<'_> {
                 }
             }
         }
+    }
+
+    /// Whether this part is there in that text, as far as it can be said without
+    /// asking for more. Either can be written in the source.
+    fn has(&self, at: Where, whole: &(Option<usize>, String), part: &(Option<usize>, String)) -> String {
+        let texts = &self.prog.texts;
+        match (whole.0, part.0) {
+            (Some(w), Some(p)) => at.holds(&texts[w], &texts[p]).to_string(),
+            _ => format!("({} {} {})", relation(at), part.1, whole.1),
+        }
+    }
+
+    fn within(&mut self, at: Where, whole: (Option<usize>, String), part: (Option<usize>, String)) -> String {
+        let term = self.has(at, &whole, &part);
+        let new = !self.lists.terms.contains_key(&term);
+        let r = self.define(Ty::Bool, term);
+        if !new || r == "true" || r == "false" {
+            return r;
+        }
+        let (long, short) = (self.length(&whole.1, false), self.length(&part.1, false));
+        let empty = self.empty();
+        let (x, y) = (&whole.1, &part.1);
+        writeln!(self.text, "(assert (=> {r} (and (<= {short} {long}) (=> (= {short} {long}) (= {x} {y})))))").unwrap();
+        writeln!(self.text, "(assert (=> (or (= {x} {y}) (= {y} {empty})) {r}))").unwrap();
+        if at != Where::Anywhere {
+            writeln!(self.text, "(assert (=> {r} (inside {y} {x})))").unwrap();
+        }
+        // The texts of the program that one of the two can be.
+        for i in self.whole.clone() {
+            let text = (Some(i), i.to_string());
+            if part.0.is_some() && whole.0.is_none() {
+                let is = self.has(at, &text, &part);
+                writeln!(self.text, "(assert (= ({} {y} {i}) {is}))", relation(at)).unwrap();
+            }
+            if whole.0.is_some() && part.0.is_none() {
+                let is = self.has(at, &whole, &text);
+                writeln!(self.text, "(assert (= ({} {i} {x}) {is}))", relation(at)).unwrap();
+            }
+        }
+        if let Some(p) = part.0 {
+            self.compare_parts(at, x, p);
+        }
+        if !self.lists.parts.iter().any(|q| q.0 == at && q.1.1 == part.1) {
+            self.lists.parts.push((at, part.clone()));
+            for made in self.lists.pieces.clone() {
+                self.part_of(&made, at, &part);
+            }
+        }
+        r
+    }
+
+    /// Two parts of one text, both written in the source: one can say that the
+    /// other is there as well, or that it is not.
+    fn compare_parts(&mut self, at: Where, x: &str, p: usize) {
+        let prog = self.prog;
+        let texts = &prog.texts;
+        for (other, _, q) in self.lists.asked.iter().filter(|a| a.1 == x).cloned().collect::<Vec<_>>() {
+            for ((at1, p1), (at2, p2)) in [((at, p), (other, q)), ((other, q), (at, p))] {
+                let (one, two) = (format!("({} {p1} {x})", relation(at1)), format!("({} {p2} {x})", relation(at2)));
+                if (at1 == at2 || at2 == Where::Anywhere) && at2.holds(&texts[p1], &texts[p2]) {
+                    writeln!(self.text, "(assert (=> {one} {two}))").unwrap();
+                }
+            }
+            if at == other && at != Where::Anywhere && !at.holds(&texts[p], &texts[q]) && !at.holds(&texts[q], &texts[p]) {
+                let both = [p, q].map(|p| format!("({} {p} {x})", relation(at)));
+                writeln!(self.text, "(assert (not (and {} {})))", both[0], both[1]).unwrap();
+            }
+        }
+        self.lists.asked.push((at, x.to_string(), p));
+    }
+
+    fn put_together(&mut self, made: Pieces) {
+        let (r, x, y) = (&made.whole, &made.first.1, &made.second.1);
+        writeln!(self.text, "(assert (and (starts {x} {r}) (ends {y} {r}) (inside {x} {r}) (inside {y} {r})))").unwrap();
+        let made = Rc::new(made);
+        self.lists.pieces.push(made.clone());
+        for (at, part) in self.lists.parts.clone() {
+            self.part_of(&made, at, &part);
+        }
+    }
+
+    /// What the two pieces say about a part of the whole.
+    fn part_of(&mut self, made: &Pieces, at: Where, part: &(Option<usize>, String)) {
+        let prog = self.prog;
+        let r = self.has(at, &(None, made.whole.clone()), part);
+        let [first, second] = [&made.first, &made.second].map(|t| self.has(at, t, part));
+        let one = part.0.is_some_and(|p| length_of(&prog.texts[p]) == 1);
+        let empty = self.empty();
+        match at {
+            Where::Anywhere if one => writeln!(self.text, "(assert (= {r} (or {first} {second})))"),
+            Where::Anywhere => writeln!(self.text, "(assert (=> (or {first} {second}) {r}))"),
+            Where::Start | Where::End => {
+                let (edge, other) = if at == Where::Start { (&made.first, first) } else { (&made.second, second) };
+                writeln!(self.text, "(assert (=> {other} {r}))").unwrap();
+                // Neither starts with the other one, so the whole does not either.
+                if let (Some(e), Some(p)) = (edge.0, part.0)
+                    && !at.holds(&prog.texts[p], &prog.texts[e])
+                    && !at.holds(&prog.texts[e], &prog.texts[p])
+                {
+                    writeln!(self.text, "(assert (not {r}))").unwrap();
+                }
+                if one {
+                    writeln!(self.text, "(assert (=> (not (= {} {empty})) (= {r} {other})))", edge.1).unwrap();
+                }
+                Ok(())
+            }
+        }
+        .unwrap();
     }
 
     fn define(&mut self, ty: Ty, term: String) -> String {
@@ -1359,12 +1500,20 @@ impl Gen<'_> {
                     // Either part and the whole say what the other part is.
                     writeln!(self.text, "(assert (and (= (after {x} {r}) {y}) (= (before {y} {r}) {x})))").unwrap();
                     self.told_by_ends(&r, (a, &x), (b, &y));
+                    if self.looks {
+                        self.put_together(Pieces { whole: r.clone(), first: (known_text(a), x.clone()), second: (known_text(b), y.clone()) });
+                    }
                 }
                 // Longer texts than there can be make the code stop.
                 if mode == Mode::Code {
                     self.assume(pc, &format!("(<= {all} {MAX_TEXT})"));
                 }
                 r
+            }
+            Kind::Within(at, a, b) => {
+                self.abstracted = true;
+                let (x, y) = (self.eval(a, env, pc, mode), self.eval(b, env, pc, mode));
+                self.within(*at, (known_text(a), x), (known_text(b), y))
             }
             Kind::Length(a) => {
                 let a = self.eval(a, env, pc, mode);
@@ -1823,6 +1972,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Abs(_) => "abs".into(),
         Kind::Length(_) => "length".into(),
         Kind::Concat(..) => "concat".into(),
+        Kind::Within(at, ..) => at.method().into(),
         Kind::Digits(_) => "digits".into(),
         Kind::IsInt(_) => "isint".into(),
         Kind::Call(i, _, n) => format!("call {i} {n}"),

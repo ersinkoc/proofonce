@@ -266,7 +266,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`. `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
 
-Not yet: `Map` and `Set`, lists in lists, lists that may be missing, parts of texts, bit operators, `try`, fractions, and recursion.
+Not yet: `Map` and `Set`, lists in lists, lists that may be missing, taking parts of texts, bit operators, `try`, fractions, and recursion.
 
 ### Calls
 
@@ -416,7 +416,17 @@ export function discount(tier: Tier, total: int): int {
 ```
 
 - The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
-- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. Nothing else is supported, such as looking at a part of a text.
+- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. Taking a part of a text, as in `name[0]` or `name.slice(1)`, is not supported yet.
+- `url.startsWith("https://")`, `endsWith` and `includes` can be asked, in code and in contracts:
+
+  ```ts
+  export function folder(path: string): string {
+    ensures(r => r.endsWith("/"));
+    return path.endsWith("/") ? path : path + "/";
+  }
+  ```
+
+  It is known what two parts written in the source say about each other, so a text that starts with `"https://"` also starts with `"http"` and not with `"ftp"`, and what the pieces of a text that is put together say about the whole. Not everything is: that `a + b` can have `"ab"` in it because of where `a` ends is only tried out. A second argument, as in `startsWith("a", 1)`, is not supported.
 - Texts are put together with `first + " " + last`, `` `item-${n}` `` or `out += line`, from texts, whole numbers and booleans. `String(n)` and `n.toString()` make a text of one value. How long the result is follows from its parts, two results are equal if their parts are, and `` `k${a}` === `k${b}` `` is known to mean `a === b`. Whether two different ways to put a text together give the same one is not always found out.
 - A text can only go where all its possible values are allowed. Checking `if (tier !== "none")` first does not change that.
 - Every `case` with statements has to end with `break`, `return`, `throw` or `continue`, and `break` cannot be anywhere else in it. Going on with the next one is not supported. `default` comes last, and variables need braces: `case 1: { const x = ...; break; }`.

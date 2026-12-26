@@ -200,6 +200,9 @@ pub enum Kind {
     Concat(Box<Expr>, Box<Expr>),
     /// A whole number as a text.
     Digits(Box<Expr>),
+    /// Whether the first text has the second one there. The empty text is in
+    /// [`Program::texts`] too.
+    Within(Where, Box<Expr>, Box<Expr>),
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
     IsInt(Vec<Expr>),
@@ -208,6 +211,33 @@ pub enum Kind {
     /// Call to another contracted function, by index into [`Program::funcs`], and
     /// which of its [`Func::results`] is used.
     Call(usize, Vec<Expr>, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Where {
+    Start,
+    End,
+    Anywhere,
+}
+
+impl Where {
+    pub const ALL: [Where; 3] = [Where::Start, Where::End, Where::Anywhere];
+
+    pub fn method(self) -> &'static str {
+        match self {
+            Where::Start => "startsWith",
+            Where::End => "endsWith",
+            Where::Anywhere => "includes",
+        }
+    }
+
+    pub fn holds(self, whole: &str, part: &str) -> bool {
+        match self {
+            Where::Start => whole.starts_with(part),
+            Where::End => whole.ends_with(part),
+            Where::Anywhere => whole.contains(part),
+        }
+    }
 }
 
 /// The sum of something over the items of a list before a place.
@@ -542,6 +572,7 @@ impl Expr {
             Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
+            | Kind::Within(_, a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
@@ -571,6 +602,7 @@ impl Expr {
             Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
+            | Kind::Within(_, a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
@@ -738,7 +770,29 @@ impl Program {
     /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
         let mut found = false;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..)));
+        found
+    }
+
+    /// Whether it is asked what is in a text.
+    pub fn looks_into_texts(&self) -> bool {
+        let mut found = false;
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..)));
+        found
+    }
+
+    /// The texts that are looked for in others.
+    pub fn parts_asked_for(&self) -> Vec<Rc<str>> {
+        let mut found: Vec<Rc<str>> = vec![];
+        self.each(&mut |e| {
+            if let Kind::Within(_, _, part) = &e.kind
+                && let Kind::Text(_, t) = &part.kind
+                && !t.is_empty()
+                && !found.contains(t)
+            {
+                found.push(t.clone());
+            }
+        });
         found
     }
 

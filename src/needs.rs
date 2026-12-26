@@ -278,11 +278,27 @@ fn is_choice(f: &Func, c: &Expr, a: &Expr) -> bool {
         }
     }
     let around: Vec<_> = f.maybes.iter().filter(|m| m.values.contains(&v)).map(|m| m.there).collect();
+    if f.maybes.iter().any(|m| m.kinds.is_some() && m.values.contains(&v)) {
+        return false;
+    }
     !around.is_empty() && asked.len() == around.len() && around.iter().all(|v| asked.contains(v))
 }
 
 /// `x === undefined`, or the opposite.
 pub fn presence(f: &Func, m: &Maybe, op: &str) -> String {
+    if let Some(kinds) = &m.kinds {
+        let tag = crate::ast::in_source(&f.vars[m.there].name).replace('!', "");
+        let there = op == "!==";
+        if kinds.texts.is_empty() {
+            return if kinds.has(1) == there { tag } else { format!("!{tag}") };
+        }
+        let one = |t: &std::rc::Rc<str>| format!("{tag} {} {}", if there { "===" } else { "!==" }, quoted(t));
+        let all: Vec<_> = kinds.texts.iter().map(one).collect();
+        return match there && all.len() > 1 {
+            true => format!("({})", all.join(" || ")),
+            false => all.join(" && "),
+        };
+    }
     format!("{} {op} {}", crate::ast::in_source(Maybe::path(&f.vars[m.there].name)).replace('!', ""), m.absent.text())
 }
 
@@ -296,12 +312,12 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Int(n) => (if *n < 0 { 7 } else { 9 }, n.to_string()),
         Kind::Bool(b) => (9, b.to_string()),
         Kind::Text(_, s) => (9, quoted(s)),
-        Kind::Var(v) => match f.maybes.iter().find(|m| m.there == *v) {
+        Kind::Var(v) => match f.maybes.iter().find(|m| m.there == *v && m.kinds.is_none()) {
             Some(m) => (3, presence(f, m, "!==")),
             None => (9, crate::ast::in_source(&f.vars[*v].name)),
         },
-        Kind::Not(a) if matches!(a.kind, Kind::Var(v) if f.maybes.iter().any(|m| m.there == v)) => {
-            let m = f.maybes.iter().find(|m| matches!(a.kind, Kind::Var(v) if m.there == v)).expect("just seen");
+        Kind::Not(a) if matches!(a.kind, Kind::Var(v) if f.maybes.iter().any(|m| m.there == v && m.kinds.is_none())) => {
+            let m = f.maybes.iter().find(|m| matches!(a.kind, Kind::Var(v) if m.there == v && m.kinds.is_none())).expect("just seen");
             (3, presence(f, m, "==="))
         }
         // `x?.y ?? other`, which cannot stand beside `||` without parentheses.

@@ -600,7 +600,7 @@ impl Loop<'_> {
             // The loop proves that they are there where it needs them.
             let value = bare(&value).map_or(value, |e| simple(&e));
             // Whether there is a value at all, if that can change.
-            let there = self.maybes.iter().find(|m| m.values.contains(&v) && changed.contains(&m.there)).map(|m| m.there);
+            let there = self.maybes.iter().find(|m| m.kinds.is_none() && m.values.contains(&v) && changed.contains(&m.there)).map(|m| m.there);
             let with = |there: Option<VarId>, b: bool| {
                 let known = |e: &Expr| matches!(e.kind, Kind::Var(w) if Some(w) == there).then(|| Some(boolean(Kind::Bool(b))));
                 replace(&value, &known).map(|e| simple(&e))

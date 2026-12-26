@@ -1403,6 +1403,8 @@ fn values(ty: &Type, path: &str, out: &mut Vec<(String, Ty)>) {
             values(item, &format!("{path}[]"), out);
             out[first..].iter_mut().for_each(|v| v.1 = column(v.1));
         }
+        Type::Only(_, ty) => values(ty, path, out),
+        Type::Flag(_) => unreachable!("never in a type that is resolved"),
         // Refused as results, see [`incomplete`].
         Type::Unsupported(_) => {}
     }
@@ -1423,34 +1425,60 @@ fn made(ty: &Type, next: &mut usize, out: &mut Vec<List>) {
             made(item, next, out);
             out.push(List { length, columns: (length + 1..*next).collect() });
         }
+        Type::Only(_, ty) => made(ty, next, out),
+        Type::Flag(_) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(_) => {}
     }
 }
 
 /// What may be missing in a type, by the places of [`values`], from the inside out.
-fn absent_values(ty: &Type, next: &mut usize, out: &mut Vec<Maybe>) {
+fn absent_values(ty: &Type, next: &mut usize, out: &mut Vec<Maybe>, types: &Types) {
     match ty {
         Type::Plain(_) => *next += 1,
-        Type::Object(fields) => fields.iter().for_each(|f| absent_values(&f.1, next, out)),
+        Type::Object(fields) => {
+            let mut places = vec![];
+            for (_, ty) in fields {
+                let first = *next;
+                absent_values(ty, next, out, types);
+                places.push(first..*next);
+            }
+            for (n, (_, ty)) in fields.iter().enumerate() {
+                let Type::Only(tag, ty) = ty else { continue };
+                let i = fields.iter().position(|f| f.0 == tag.field).expect("in every type of the union");
+                let kinds = Some(kinds(&fields[i].1, tag.set, types));
+                out.push(Maybe { there: places[i].start, values: places[n].clone().collect(), object: matches!(**ty, Type::Object(_)), absent: Absent::Undefined, kinds });
+            }
+        }
         Type::Maybe(absent, ty) => {
             let there = *next;
             *next += 1;
-            absent_values(ty, next, out);
+            absent_values(ty, next, out, types);
             let object = matches!(**ty, Type::Object(_));
-            out.push(Maybe { there, values: (there + 1..*next).collect(), object, absent: *absent });
+            out.push(Maybe { there, values: (there + 1..*next).collect(), object, absent: *absent, kinds: None });
         }
         Type::List(item) => {
             *next += 1;
-            absent_values(item, next, out);
+            absent_values(item, next, out, types);
         }
+        Type::Only(_, ty) => absent_values(ty, next, out, types),
+        Type::Flag(_) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(_) => {}
     }
+}
+
+/// The values of the field that tells the types of a union apart.
+fn kinds(tag: &Type, set: u128, types: &Types) -> Kinds {
+    let texts = match tag {
+        Type::Plain(Ty::Text(_)) => Ty::Text(set).members().into_iter().map(|i| types.known(i)).collect(),
+        _ => vec![],
+    };
+    Kinds { set, texts }
 }
 
 /// Whether nothing in it can be missing.
 fn is_plain(ty: &Type) -> bool {
     match ty {
-        Type::Maybe(..) => false,
+        Type::Maybe(..) | Type::Only(..) => false,
         Type::Object(all) => all.iter().all(|f| is_plain(&f.1)),
         _ => true,
     }
@@ -1465,7 +1493,8 @@ fn incomplete(ty: &Type) -> Option<String> {
             fields.iter().find_map(|(f, t)| incomplete(t).map(|why| format!("`{f}`: {why}")))
         }
         Type::List(item) => incomplete(item),
-        Type::Maybe(_, ty) => incomplete(ty),
+        Type::Maybe(_, ty) | Type::Only(_, ty) => incomplete(ty),
+        Type::Flag(_) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(why) => Some(why.clone()),
     }
 }
@@ -1533,6 +1562,7 @@ fn ty(t: &js::TSType, types: &Types) -> Res<Ty> {
         Type::Plain(ty) => Ok(ty),
         Type::Object(_) => err(t.span(), "an object cannot be used here"),
         Type::List(_) => err(t.span(), LIST),
+        Type::Only(..) | Type::Flag(_) => unreachable!("never on its own"),
         Type::Maybe(a, _) => err(t.span(), format!("a type with `{}` is not supported here yet", a.text())),
         Type::Unsupported(why) if why == types::SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`, `string`, and texts such as `\"a\" | \"b\"`"),
         Type::Unsupported(why) => err(t.span(), why),
@@ -1599,6 +1629,9 @@ enum Bound {
     Maybe(Absent, Box<Bound>, Box<Bound>),
     /// Something that has to be computed.
     Value(Rc<Expr>),
+    /// Whether the field that tells the types of a union apart, with this name, has
+    /// one of these values: see [`types::Tag`].
+    Is(String, Box<Bound>, u128),
     /// A function that is written in this one.
     Local(Rc<Local>),
     Unsupported(String),
@@ -2086,6 +2119,45 @@ fn column(ty: Ty) -> Ty {
     })
 }
 
+/// These fields as an object, where those that only some types of a union have can be
+/// missing.
+fn only(fields: &[(String, Type)], all: Vec<(String, Bound)>) -> Bound {
+    let tags: HashMap<String, Bound> = fields.iter().filter_map(|(_, ty)| {
+        let Type::Only(tag, _) = ty else { return None };
+        Some((tag.field.clone(), all.iter().find(|b| b.0 == tag.field)?.1.clone()))
+    }).collect();
+    Bound::Object(all.into_iter().zip(fields).map(|((name, b), (_, ty))| match ty {
+        Type::Only(tag, _) => {
+            let is = Bound::Is(tag.field.clone(), Box::new(tags[&tag.field].clone()), tag.set);
+            (name, Bound::Maybe(Absent::Undefined, Box::new(is), Box::new(b)))
+        }
+        _ => (name, b),
+    }).collect())
+}
+
+/// Whether a value is one of those that tell a type of a union apart.
+fn is_one_of(tag: &Expr, set: u128, types: &Types) -> Expr {
+    let end = Span::new(tag.span.end, tag.span.end);
+    let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
+    let Ty::Text(_) = tag.ty else {
+        return match set {
+            1 => boolean(Kind::Not(Box::new(tag.clone()))),
+            2 => tag.clone(),
+            _ => boolean(Kind::Bool(true)),
+        };
+    };
+    let one = |i: usize| {
+        let text = Expr { kind: Kind::Text(i, types.known(i)), ty: Ty::Text(1 << i), span: end };
+        boolean(Kind::Cmp(Cmp::Eq, Box::new(tag.clone()), Box::new(text)))
+    };
+    Ty::Text(set).members().into_iter().map(one).reduce(|a, b| boolean(Kind::Or(Box::new(a), Box::new(b)))).expect("at least one")
+}
+
+/// Whether this is a field that only some types of a union have.
+fn of_union(b: &Bound) -> bool {
+    matches!(b, Bound::Maybe(_, there, _) if matches!(**there, Bound::Is(..)))
+}
+
 /// Something that is computed, as if it had a name.
 fn bound_of(tree: Tree, span: Span) -> Res<Bound> {
     Ok(match tree {
@@ -2104,6 +2176,7 @@ fn at(item: &Bound, place: VarId) -> Bound {
         Bound::Var(column) => Bound::At(*column, place),
         Bound::Object(all) => Bound::Object(all.iter().map(|(n, b)| (n.clone(), at(b, place))).collect()),
         Bound::Maybe(a, there, value) => Bound::Maybe(*a, Box::new(at(there, place)), Box::new(at(value, place))),
+        Bound::Is(name, tag, set) => Bound::Is(name.clone(), Box::new(at(tag, place)), *set),
         other => other.clone(),
     }
 }
@@ -2126,6 +2199,7 @@ fn picked(item: &Bound, list: VarId, place: &Rc<Expr>) -> Bound {
         Bound::Maybe(a, there, value) => {
             Bound::Maybe(*a, Box::new(picked(there, list, place)), Box::new(picked(value, list, place)))
         }
+        Bound::Is(name, tag, set) => Bound::Is(name.clone(), Box::new(picked(tag, list, place)), *set),
         other => other.clone(),
     }
 }
@@ -2134,6 +2208,7 @@ fn picked(item: &Bound, list: VarId, place: &Rc<Expr>) -> Bound {
 fn is_read(b: &Bound) -> bool {
     match b {
         Bound::At(..) | Bound::Item(..) | Bound::Value(_) => true,
+        Bound::Is(_, tag, _) => is_read(tag),
         Bound::Object(all) => all.iter().any(|f| is_read(&f.1)),
         Bound::Maybe(_, there, value) => is_read(there) || is_read(value),
         _ => false,
@@ -2176,6 +2251,7 @@ fn is_object(b: &Bound) -> bool {
 fn is_computed(b: &Bound) -> bool {
     match b {
         Bound::Item(..) | Bound::Value(_) => true,
+        Bound::Is(_, tag, _) => is_computed(tag),
         Bound::Object(all) => all.iter().any(|f| is_computed(&f.1)),
         Bound::Maybe(_, there, _) => is_computed(there),
         _ => false,
@@ -2189,9 +2265,15 @@ fn item_type(item: &Bound, vars: &[Var]) -> Type {
             _ => unreachable!("a column"),
         },
         Bound::Object(all) => Type::Object(all.iter().map(|(n, b)| (n.clone(), item_type(b, vars))).collect()),
-        Bound::Maybe(a, _, value) => Type::Maybe(*a, Box::new(item_type(value, vars))),
+        Bound::Maybe(a, there, value) => {
+            let ty = Box::new(item_type(value, vars));
+            match &**there {
+                Bound::Is(field, _, set) => Type::Only(types::Tag { field: field.clone(), set: *set }, ty),
+                _ => Type::Maybe(*a, ty),
+            }
+        }
         Bound::Unsupported(why) => Type::Unsupported(why.clone()),
-        Bound::Table(_) | Bound::Local(_) | Bound::List(..) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) => unreachable!("never in a list"),
+        Bound::Table(_) | Bound::Local(_) | Bound::List(..) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Is(..) => unreachable!("never in a list"),
     }
 }
 
@@ -2374,7 +2456,7 @@ impl Lower<'_> {
             },
             absent_results: {
                 let mut all = vec![];
-                absent_values(&sig.ret, &mut 0, &mut all);
+                absent_values(&sig.ret, &mut 0, &mut all, self.types);
                 all
             },
             requires,
@@ -2516,12 +2598,12 @@ impl Lower<'_> {
                 params.push(self.variable(name.to_string(), *ty, false));
                 Bound::Var(params[params.len() - 1])
             }
-            Type::Object(fields) => Bound::Object(
-                fields
-                    .iter()
-                    .map(|(f, t)| (f.clone(), self.parameter(&format!("{name}.{f}"), t, params)))
-                    .collect(),
-            ),
+            Type::Object(fields) => {
+                let all = fields.iter().map(|(f, t)| (f.clone(), self.parameter(&format!("{name}.{f}"), t, params))).collect();
+                self.object(fields, all)
+            }
+            Type::Only(_, ty) => self.parameter(name, ty, params),
+            Type::Flag(_) => unreachable!("never in a type that is resolved"),
             Type::List(item) => {
                 let length = self.variable(format!("{name}.length"), Ty::Int, false);
                 params.push(length);
@@ -2540,10 +2622,27 @@ impl Lower<'_> {
         }
     }
 
+    /// An object with these variables, where a field that only some types of a union
+    /// have is there if the field that tells them apart says so.
+    fn object(&mut self, fields: &[(String, Type)], all: Vec<(String, Bound)>) -> Bound {
+        for (f, ty) in fields {
+            let Type::Only(tag, _) = ty else { continue };
+            let bound = |name: &str| &all.iter().find(|b| b.0 == name).expect("in every type of the union").1;
+            if let Bound::Var(there) = bound(&tag.field) {
+                let mut values = vec![];
+                all_vars(bound(f), &mut values);
+                let of = &fields.iter().find(|f| f.0 == tag.field).expect("just seen").1;
+                let kinds = Some(kinds(of, tag.set, self.types));
+                self.maybes.push(Maybe { there: *there, values, object: matches!(bound(f), Bound::Object(_)), absent: Absent::Undefined, kinds });
+            }
+        }
+        only(fields, all)
+    }
+
     fn maybe(&mut self, absent: Absent, there: VarId, bound: Bound) -> Bound {
         let mut values = vec![];
         all_vars(&bound, &mut values);
-        self.maybes.push(Maybe { there, values, object: matches!(bound, Bound::Object(_)), absent });
+        self.maybes.push(Maybe { there, values, object: matches!(bound, Bound::Object(_)), absent, kinds: None });
         Bound::Maybe(absent, Box::new(Bound::Var(there)), Box::new(bound))
     }
 
@@ -2554,9 +2653,12 @@ impl Lower<'_> {
                 params.push(self.variable(name.to_string(), column(*ty), false));
                 Bound::Var(params[params.len() - 1])
             }
-            Type::Object(fields) => Bound::Object(
-                fields.iter().map(|(f, t)| (f.clone(), self.columns(&format!("{name}.{f}"), t, params))).collect(),
-            ),
+            Type::Object(fields) => {
+                let all = fields.iter().map(|(f, t)| (f.clone(), self.columns(&format!("{name}.{f}"), t, params))).collect();
+                self.object(fields, all)
+            }
+            Type::Only(_, ty) => self.columns(name, ty, params),
+            Type::Flag(_) => unreachable!("never in a type that is resolved"),
             Type::Maybe(a, ty) => {
                 let there = self.variable(format!("({name} !== {})", a.text()), column(Ty::Bool), false);
                 params.push(there);
@@ -3121,6 +3223,10 @@ impl Lower<'_> {
             js::Expression::Identifier(_)
             | js::Expression::StaticMemberExpression(_)
             | js::Expression::ComputedMemberExpression(_) => match self.place(e)? {
+                Some(bound @ Bound::Maybe(..)) if of_union(&bound) => {
+                    let Tree::Maybe(_, there, value) = self.copy(&bound, e.span()) else { unreachable!("just seen") };
+                    Ok(tree_needs(&there, *value, e.span()))
+                }
                 Some(bound @ (Bound::Object(_) | Bound::List(..) | Bound::Maybe(..) | Bound::Unsupported(_))) => {
                     Ok(self.copy(&bound, e.span()))
                 }
@@ -3499,6 +3605,12 @@ impl Lower<'_> {
         let place = self.variable(" place".into(), Ty::Int, false);
         let expected = self.expected.take();
         let (item, mut only, mut computed) = self.layers(list, place, c)?;
+        // What a union says about its fields is only known by its type.
+        let mut declared = match (&expected, list) {
+            (_, Bound::List(_, item)) if !has_map(c) => Some(item_type(item, &self.vars)),
+            (Some(Type::List(ty)), _) => Some((**ty).clone()),
+            _ => None,
+        };
         self.expected = expected;
         let (value, at_body) = match map {
             true => self.mapped(&item, place, c)?,
@@ -3507,7 +3619,16 @@ impl Lower<'_> {
                 (self.copy(&item, Span::new(c.span.end, c.span.end)), c.span)
             }
         };
-        let ty = known(value.exact(&self.vars), &value, "");
+        if let Some(js::Expression::ArrowFunctionExpression(f)) = c.arguments.first().and_then(|a| a.as_expression())
+            && let Some(t) = &f.return_type
+            && map
+        {
+            declared = Some(self.types.resolve(&t.type_annotation));
+        }
+        let ty = match declared {
+            Some(Type::Object(all)) if types::is_union(&all) => Type::Object(all),
+            _ => known(value.exact(&self.vars), &value, ""),
+        };
         if let Type::Unsupported(why) = ty {
             return err(at_body, why);
         }
@@ -3622,6 +3743,10 @@ impl Lower<'_> {
             },
             Bound::Table(_) => Tree::Unsupported(TABLE.into()),
             Bound::Local(_) => Tree::Unsupported(FUNCTION.into()),
+            Bound::Is(_, tag, set) => {
+                let Tree::One(tag) = self.copy(tag, at) else { unreachable!("a single value") };
+                Tree::One(is_one_of(&tag, *set, self.types))
+            }
             Bound::List(length, item) => {
                 self.shared.borrow_mut().insert(*length);
                 Tree::List(*length, item.clone())
@@ -3681,6 +3806,7 @@ impl Lower<'_> {
                 absent(ty, span, out);
                 Ok(())
             }
+            (Type::Only(..) | Type::Flag(_), _) => unreachable!("seen with the object"),
             // The type does not say what is in there, or says something else.
             (Type::Maybe(_, ty), Tree::Unsupported(why)) => {
                 self.given.push((out.len(), span, format!("`{path}`: {why}")));
@@ -3713,8 +3839,16 @@ impl Lower<'_> {
             }
             (Type::Plain(ty), Tree::One(e)) if e.span.start < e.span.end => self.want(&e, *ty),
             (Type::Object(fields), Tree::Fields(mut given, written, exact)) => {
+                let tag = fields.iter().find_map(|(_, ty)| if let Type::Only(tag, _) = ty { Some(&tag.field) } else { None });
+                let tag = tag.and_then(|tag| given.iter().find(|g| g.0 == *tag)).and_then(|g| if let Tree::One(e) = &g.1 { Some(e.clone()) } else { None });
                 for (f, t) in fields {
                     let path = if path.is_empty() { f.clone() } else { format!("{path}.{f}") };
+                    if let Type::Only(only, ty) = t {
+                        let Some(tag) = &tag else { return err(span, format!("`{}` has to be known here", only.field)) };
+                        let given = given.iter().position(|g| g.0 == *f).map(|i| given.swap_remove(i).1);
+                        self.fit_only(only, ty, tag, given, &path, span, out)?;
+                        continue;
+                    }
                     match (given.iter().position(|g| g.0 == *f), t) {
                         (Some(i), _) => self.fit_fields(t, given.swap_remove(i).1, &path, span, out)?,
                         (None, Type::Unsupported(_)) => {}
@@ -3748,6 +3882,38 @@ impl Lower<'_> {
         }
     }
 
+    /// A field that only some types of a union have.
+    #[allow(clippy::too_many_arguments)]
+    fn fit_only(&mut self, only: &types::Tag, ty: &Type, tag: &Expr, given: Option<Tree>, path: &str, span: Span, out: &mut Vec<Expr>) -> Res<()> {
+        let possible = match (&tag.kind, tag.ty) {
+            (_, Ty::Text(set)) => set,
+            (Kind::Bool(b), _) => if *b { 2 } else { 1 },
+            _ => 3,
+        };
+        match given {
+            None | Some(Tree::Absent(Absent::Undefined, _)) if possible & only.set == 0 => {
+                anything(ty, Span::new(span.end, span.end), out);
+                Ok(())
+            }
+            None | Some(Tree::Absent(..)) => err(span, format!("`{path}` is missing here, which the type only allows for another `{}`", only.field)),
+            Some(Tree::Maybe(_, there, value)) => {
+                let needed = is_one_of(tag, only.set, self.types);
+                let bare = |e: &Expr| format!("{:?}", found::placed(e, Span::default()));
+                let value = match bare(&needed) == bare(&there) {
+                    true => *value,
+                    false => {
+                        let end = Span::new(span.end, span.end);
+                        let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
+                        let there = boolean(Kind::Or(Box::new(boolean(Kind::Not(Box::new(needed)))), Box::new(there)));
+                        tree_needs(&there, *value, span)
+                    }
+                };
+                self.fit_fields(ty, value, path, span, out)
+            }
+            Some(given) => self.fit_fields(ty, given, path, span, out),
+        }
+    }
+
     fn column(&self, v: VarId, span: Span, out: &mut Vec<Expr>) {
         out.push(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span: Span::new(span.end, span.end) });
     }
@@ -3774,6 +3940,11 @@ impl Lower<'_> {
             (Type::Object(fields), Bound::Object(given)) => {
                 for (f, t) in fields {
                     match (given.iter().find(|g| g.0 == *f), t) {
+                        (Some((_, Bound::Maybe(_, there, value))), Type::Only(tag, ty)) => match &**there {
+                            Bound::Is(field, _, set) if *field == tag.field && *set == tag.set => self.fit_items(ty, value, path, span, out)?,
+                            _ => return err(span, format!("the items of `{path}` have another type here")),
+                        },
+                        (Some(g), Type::Only(_, ty)) => self.fit_items(ty, &g.1, path, span, out)?,
                         (Some(g), _) => self.fit_items(t, &g.1, path, span, out)?,
                         (None, Type::Unsupported(_)) => {}
                         (None, Type::Maybe(_, ty)) => self.unknown_items(ty, unknown(&format!("{path}[].{f}")), span, out),
@@ -3825,7 +3996,9 @@ impl Lower<'_> {
             };
             match ty {
                 Type::Plain(ty) => one(*ty),
-                Type::Object(all) => Bound::Object(all.iter().map(|(n, t)| (n.clone(), build(t, next, part))).collect()),
+                Type::Object(all) => only(all, all.iter().map(|(n, t)| (n.clone(), build(t, next, part))).collect()),
+                Type::Only(_, ty) => build(ty, next, part),
+                Type::Flag(_) => unreachable!("never in a type that is resolved"),
                 Type::Maybe(a, ty) => {
                     let there = Box::new(one(Ty::Bool));
                     Bound::Maybe(*a, there, Box::new(build(ty, next, part)))
@@ -4023,6 +4196,7 @@ impl Lower<'_> {
                 self.rename(&Bound::Var(*length), &format!("{name}.length"));
                 self.rename(item, &format!("{name}[]"));
             }
+            Bound::Maybe(_, there, value) if matches!(**there, Bound::Is(..)) => self.rename(value, name),
             Bound::Maybe(a, there, value) => {
                 if let Bound::Var(there) = **there
                     && self.vars[there].name.starts_with("( ")
@@ -4031,7 +4205,7 @@ impl Lower<'_> {
                     self.rename(value, &format!("{name}!"));
                 }
             }
-            Bound::Table(_) | Bound::Local(_) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Unsupported(_) => {}
+            Bound::Table(_) | Bound::Local(_) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Is(..) | Bound::Unsupported(_) => {}
         }
     }
 
@@ -4076,7 +4250,7 @@ impl Lower<'_> {
             Bound::Maybe(..) if matches!(self.present(of.clone(), span), Bound::Object(_)) => {
                 self.field(&self.present(of.clone(), span), name, span)
             }
-            Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Maybe(..) => {
+            Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Is(..) | Bound::Maybe(..) => {
                 err(span, "only objects have fields")
             }
             Bound::Unsupported(why) => err(span, why.clone()),
@@ -4395,7 +4569,9 @@ impl Lower<'_> {
     }
 
     fn optional_bound(&self, b: Option<Bound>, span: Span) -> Option<Optional> {
-        let b = b.filter(|b| matches!(b, Bound::Maybe(..)))?;
+        // A field that only some types of a union have is no optional one: where it is
+        // read, it has to be there.
+        let b = b.filter(|b| matches!(b, Bound::Maybe(_, there, _) if !matches!(**there, Bound::Is(..))))?;
         match self.copy(&b, span) {
             Tree::Maybe(a, there, value) => Some(match *value {
                 Tree::One(value) => Optional::Maybe(a, there, Some(value)),
@@ -5131,7 +5307,7 @@ impl Lower<'_> {
                             out.push(Stmt::Set(v, (*e).clone()));
                             continue;
                         }
-                        Bound::List(..) | Bound::At(..) | Bound::Item(..) => return err(id.span, LIST),
+                        Bound::List(..) | Bound::At(..) | Bound::Item(..) | Bound::Is(..) => return err(id.span, LIST),
                         Bound::Unsupported(why) => return err(id.span, why),
                     };
                     let ty = self.vars[v].ty;
@@ -5816,6 +5992,18 @@ impl Lower<'_> {
         Ok(e)
     }
 
+    /// A field that only some types of a union have, which has to be there.
+    fn of_union(&self, b: &Bound, span: Span) -> Res<Expr> {
+        match self.copy(b, span) {
+            Tree::Maybe(_, there, value) => match *value {
+                Tree::One(value) => Ok(needs(there, value, span)),
+                Tree::Unsupported(why) => err(span, why),
+                _ => err(span, "an object cannot be used here; use its fields"),
+            },
+            _ => unreachable!("asked before"),
+        }
+    }
+
     fn any_expr(&mut self, e: &js::Expression) -> Res<Expr> {
         let span = e.span();
         let int = |kind| Ok(Expr { kind, ty: Ty::Int, span });
@@ -5841,6 +6029,7 @@ impl Lower<'_> {
                     _ => unreachable!("a single value"),
                 },
                 Some(Bound::Unsupported(why)) => err(span, why),
+                Some(b @ Bound::Maybe(..)) if of_union(&b) => self.of_union(&b, span),
                 Some(Bound::Maybe(..)) => match self.optional(e)? {
                     Some(Optional::Maybe(_, there, Some(value))) => Ok(needs(there, value, span)),
                     _ => err(span, "an object cannot be used here; use its fields"),
@@ -5898,6 +6087,7 @@ impl Lower<'_> {
                     Tree::One(e) => Ok(Expr { span, ..e }),
                     _ => unreachable!("a single value"),
                 },
+                (Some(b @ Bound::Maybe(..)), _) if of_union(&b) => self.of_union(&b, span),
                 (Some(Bound::Maybe(..)), _) => match self.optional(e)? {
                     Some(Optional::Maybe(_, there, Some(value))) => Ok(needs(there, value, span)),
                     _ => err(span, "an object cannot be used here; use its fields"),
@@ -6027,7 +6217,7 @@ impl Lower<'_> {
             Row::Bound(Bound::List(..)) => err(span, LIST),
             Row::Bound(Bound::Local(_)) => err(span, FUNCTION),
             Row::Bound(Bound::Maybe(..)) => err(span, "a value that may be missing cannot be looked up with a key yet"),
-            Row::Bound(b @ (Bound::At(..) | Bound::Item(..) | Bound::Value(_))) => match self.copy(&b, span) {
+            Row::Bound(b @ (Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Is(..))) => match self.copy(&b, span) {
                 Tree::One(e) => Ok(Expr { span, ..e }),
                 _ => unreachable!("a single value"),
             },
@@ -6467,6 +6657,8 @@ fn anything(ty: &Type, end: Span, out: &mut Vec<Expr>) {
         Type::Plain(ty) => *ty,
         Type::Object(all) => return all.iter().for_each(|f| anything(&f.1, end, out)),
         Type::Maybe(_, ty) => return absent(ty, end, out),
+        Type::Only(_, ty) => return anything(ty, end, out),
+        Type::Flag(_) => unreachable!("never in a type that is resolved"),
         Type::List(_) => unreachable!("refused with the type"),
         Type::Unsupported(_) => return,
     };
@@ -6478,8 +6670,9 @@ fn anything(ty: &Type, end: Span, out: &mut Vec<Expr>) {
     out.push(Expr { kind, ty, span: end });
 }
 
-fn same(a: &Type, b: &Type) -> bool {
+pub(crate) fn same(a: &Type, b: &Type) -> bool {
     match (a, b) {
+        (Type::Only(s, x), Type::Only(t, y)) => s == t && same(x, y),
         (Type::Maybe(a, x), Type::Maybe(b, y)) => a == b && same(x, y),
         (Type::Plain(a), Type::Plain(b)) => a == b,
         (Type::Object(a), Type::Object(b)) => {

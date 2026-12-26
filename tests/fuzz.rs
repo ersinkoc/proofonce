@@ -962,6 +962,39 @@ fn proofs_about_tuples_survive_execution() {
     soundness(1531, 40, paired);
 }
 
+/// Unions that a field tells apart: made, changed, in lists, given to functions.
+fn told_apart(r: &mut Rng, name: &str) -> String {
+    const S: &str = "{ kind: \"a\"; x: int; z: int } | { kind: \"b\"; y: Q; z: int } | { kind: \"c\" | \"e\"; x: int; z: int }";
+    fn number(r: &mut Rng) -> String {
+        r.pick(&["a", "p.v", "2", "s.z", "read(s)", "read(t)", "(s.kind === \"a\" ? s.x : 3)", "(t.kind === \"b\" ? t.y.v : t.x)", "(e.ok ? e.v : e.d)", "(e.ok && e.v > 0 ? e.v : 1)"]).to_string()
+    }
+    fn one(r: &mut Rng) -> String {
+        let v = |r: &mut Rng| r.pick(&["a", "p.v", "1", "a - p.v"]);
+        match r.below(3) {
+            0 => format!("{{ kind: \"{}\", x: {}, z: {} }}", r.pick(&["a", "c", "e"]), v(r), v(r)),
+            1 => format!("{{ kind: \"b\", y: p, z: {} }}", v(r)),
+            _ => format!("({} > {} ? {{ kind: \"a\", x: {}, z: 1 }} : {{ kind: \"b\", y: p, z: {} }})", v(r), v(r), v(r), v(r)),
+        }
+    }
+    let list = r.pick(&["os.map((o): S => o.v > 0 ? { kind: \"a\", x: o.v, z: a } : { kind: \"b\", y: o, z: o.v })", "[s, t, s]", "os.map((o, i): S => { if (i > 1) return { kind: \"e\", x: i, z: o.v }; return { kind: \"b\", y: o, z: i }; })"]).replace(": S", &format!(": {S}"));
+    let ask = r.pick(&["all.filter(q => q.kind === \"b\" && q.y.v > 0).length", "all.filter(q => q.kind !== \"b\").reduce((m, q) => m + (q.kind === \"b\" ? 0 : q.x), 0)", "(all.every(q => q.kind === \"b\" || q.x > q.z) ? 1 : 2)", "all.reduce((m, q) => m + (q.kind === \"a\" ? q.x : 1), 0)", "more"]);
+    let step = r.pick(&["for (const q of all) { if (q.kind === \"b\") { more = q.y.v; } else { more = q.x; } }", "for (const q of all) { switch (q.kind) { case \"a\": more += 1; break; case \"b\": more = q.z; break; default: more = q.x; } if (more > 9) more = 0; }", "if (t.kind !== \"b\") { more = t.x; } else { const { v } = t.y; more = v; }", "const first = all.find(q => q.kind === \"c\"); if (first && first.kind === \"c\") { more = first.x; }"]);
+    let claim = r.pick(&["r > -999", "r > -99", "r >= 0", "r !== 0", "r === a", "r < 60", "r >= a", "r === p.v + a", "r <= os.length"]);
+    let (first, second, third) = (one(r), one(r), one(r));
+    let (x, y) = (number(r), number(r));
+    with_missing(name, "int", claim, &format!("  const read = (q: {S}) => q.kind === \"b\" ? q.y.v : q.x + q.z;\n  const s: {S} = {first}; let more = 0;\n  let t: {S} = s; t = {second};\n  const e: {{ ok: true; v: int }} | {{ ok: false; d: int }} = a > p.v ? {{ ok: true, v: a }} : {{ ok: false, d: p.v }};\n  const all: ({S})[] = {list};\n  {step}\n  if (more > a) t = {third};\n  return {x} + {y} + {ask};\n"))
+}
+
+#[test]
+fn unions_agree_with_node() {
+    values_agree_with_node("told_apart", 73, told_apart);
+}
+
+#[test]
+fn proofs_about_unions_survive_execution() {
+    soundness(1532, 25, told_apart);
+}
+
 /// `0`, `""` and what is missing count as false.
 fn truthy(r: &mut Rng, name: &str) -> String {
     fn number(r: &mut Rng, depth: usize) -> String {

@@ -322,6 +322,30 @@ export function latest(a: int, b: int, c: int): int {
 - Lists take it by its name: `items.filter(isOpen)`, `items.map(line)`.
 - Write it above the first call. It cannot call itself, take or return a list, or have default values. If it looks through a list, it cannot be called for each item of one.
 
+### Unions with a `kind`
+
+```ts
+type Payment =
+  | { kind: "card"; amount: int; fee: int }
+  | { kind: "cash"; amount: int; paid: int };
+
+export function toCollect(p: Payment): int {
+  requires(p.amount >= 0 && p.amount <= 1_000_000);
+  requires(p.kind !== "card" || (p.fee >= 0 && p.fee <= 1000));
+  requires(p.kind !== "cash" || (p.paid >= 0 && p.paid <= p.amount));
+  ensures(r => p.kind === "card" ? r >= p.fee : r + p.paid === p.amount);
+
+  switch (p.kind) {
+    case "card": return p.amount + p.fee;
+    case "cash": return p.amount - p.paid;
+  }
+}
+```
+
+- One field has to tell the types apart, with other texts in each of them, or `true` and `false`, as in `{ ok: true; value: int } | { ok: false; error: string }`.
+- `p.fee` can only be read where `p.kind` is proved to be `"card"`. That goes further than TypeScript: a condition in `requires` or something known from a loop counts as well.
+- A field that only some of the types have cannot be a list or optional yet, and a field that several have needs the same type in all of them.
+
 ### `Record`, `Partial`, `Pick`
 
 ```ts

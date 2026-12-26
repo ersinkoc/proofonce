@@ -265,7 +265,7 @@ fn body_edits(src: &str, prog: &Program, index: usize) -> Vec<Edit> {
 fn maybes(f: &Func) -> impl Iterator<Item = &Maybe> {
     f.maybes.iter().filter(|m| {
         let Var { name, ty } = &f.vars[m.there];
-        f.params.contains(&m.there) && !Maybe::path(name).contains(' ') && *ty == Ty::Bool
+        f.params.contains(&m.there) && !Maybe::path(name).contains(' ') && (*ty == Ty::Bool || m.kinds.is_some() && matches!(ty, Ty::Text(_)))
     })
 }
 

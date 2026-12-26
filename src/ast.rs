@@ -343,6 +343,23 @@ pub struct Maybe {
     /// Whether it is an object.
     pub object: bool,
     pub absent: Absent,
+    /// Set for a field that only some types of a union have. Then `there` is the field
+    /// that tells them apart, and these are its values: see [`Kinds::has`].
+    pub kinds: Option<Kinds>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Kinds {
+    pub set: u128,
+    /// Empty if they are `true` or `false`.
+    pub texts: Vec<Rc<str>>,
+}
+
+impl Kinds {
+    /// Texts are places in [`Program::texts`], and booleans 0 or 1.
+    pub fn has(&self, value: i128) -> bool {
+        (0..128).contains(&value) && self.set >> value & 1 == 1
+    }
 }
 
 impl Maybe {
@@ -634,7 +651,7 @@ impl Program {
         // One of them alone would not say what the value is.
         for m in &f.maybes {
             read[m.there] |= m.values.iter().any(|&v| read[v] || !f.vars[v].is_field());
-            if !m.object {
+            if !m.object && m.kinds.is_none() {
                 m.values.iter().for_each(|&v| read[v] |= read[m.there]);
             }
         }

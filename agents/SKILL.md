@@ -103,6 +103,7 @@ export function sumTo(n: int): int {
 
 - Top-level functions and `const f = (...) => { ... }`, with `int`, `boolean`, `string` and texts such as `"gold" | "silver"` for parameters, results and locals; texts can only be compared with `===` and `!==`, assigned, passed on and returned
 - Small functions inside of such a function, without a contract: `const line = (i: Item) => i.price * i.count;`, also with `const`, `if` and `return` in braces, or as `function line(...) { ... }`. Every call is proved as if the body were written there. Define them above the first call; `list.map(line)` and `list.filter(isOpen)` work. They cannot call themselves, take or return a list, or assign to names around them
+- Unions of object types with a field that tells them apart: `{ kind: "card"; fee: int } | { kind: "cash"; paid: int }`, or `ok: true` and `ok: false`. Check that field first with `if`, `switch` or `?:`, also in contracts: `requires(p.kind !== "card" || p.fee >= 0)`
 - `Record<Plan, int>` with known keys (not `Record<string, ...>`), `Partial`, `Required`, `Pick`, `Omit`, `Readonly`; `limits[plan]` and `limits[plan].price` if the type of `plan` lists the keys
 - Tuples such as `[int, string]`: `p[0]`, `const [a, b] = p`, `pairs.filter(([k, n]) => n > 0)`, and `[a, b]` where a type says that it is one. Without `?`, `...` and the methods of lists
 - Parameters that are objects of an `interface` or `type`, in the same file or imported from another file of the project: read their fields, take them apart, pass them on

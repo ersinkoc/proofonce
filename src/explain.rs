@@ -266,11 +266,14 @@ fn present(
     x: Shown,
     get: &dyn Fn(VarId) -> Option<interp::Value>,
 ) -> Option<(String, Shown)> {
-    let missing = |m: &Maybe| get(m.there) == Some(0);
+    let missing = |m: &Maybe| match &m.kinds {
+        Some(kinds) => get(m.there).is_some_and(|x| !kinds.has(x)),
+        None => get(m.there) == Some(0),
+    };
     if maybes.iter().any(|m| m.values.contains(&v) && missing(m)) {
         return None;
     }
-    match maybes.iter().find(|m| m.there == v) {
+    match maybes.iter().find(|m| m.there == v && m.kinds.is_none()) {
         None => Some((name.replace('!', ""), x)),
         Some(m) => {
             let path = Maybe::path(name).replace('!', "");

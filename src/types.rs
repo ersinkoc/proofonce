@@ -26,8 +26,22 @@ pub(crate) enum Type {
     List(Box<Type>),
     /// It can be `undefined` or `null` instead.
     Maybe(Absent, Box<Type>),
+    /// A field that only some of the types in a union have: only there if the field
+    /// that tells them apart has one of these values.
+    Only(Tag, Box<Type>),
+    /// `true` or `false` as a type. Only the fields of a union are ever looked at
+    /// for this, see [`Types::resolve`].
+    Flag(bool),
     /// Values of this type can be around, but not be used. The text says why.
     Unsupported(String),
+}
+
+/// The field that tells the types in a union apart, and some of its values: texts by
+/// their places, or `1` for `false` and `2` for `true`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Tag {
+    pub(crate) field: String,
+    pub(crate) set: u128,
 }
 
 fn unsupported(why: impl Into<String>) -> Type {
@@ -58,6 +72,8 @@ enum Shape {
     Readonly(Box<Shape>),
     Object(Vec<(String, Shape)>),
     List(Box<Shape>),
+    /// `true` or `false`
+    Flag(bool),
     /// `[int, string]`
     Tuple(Vec<Shape>),
     /// The same, written with this name.
@@ -98,6 +114,7 @@ impl Shape {
             js::TSType::TSUndefinedKeyword(_) => Shape::Absent(Absent::Undefined),
             js::TSType::TSNullKeyword(_) => Shape::Absent(Absent::Null),
             js::TSType::TSLiteralType(l) => match &l.literal {
+                js::TSLiteral::BooleanLiteral(b) => Shape::Flag(b.value),
                 js::TSLiteral::StringLiteral(s) if !s.lone_surrogates => Shape::Text(s.value.as_str().into()),
                 _ => no(SUPPORTED),
             },
@@ -707,13 +724,25 @@ impl Types {
     }
 
     pub(crate) fn resolve(&self, t: &js::TSType) -> Type {
-        self.within(&Shape::new(t), &self.main, &mut vec![], &mut MAX_SIZE.clone())
+        fn plain(ty: Type) -> Type {
+            let inside = |ty: Box<Type>| Box::new(plain(*ty));
+            match ty {
+                Type::Flag(_) => Type::Plain(Ty::Bool),
+                Type::Object(all) => Type::Object(all.into_iter().map(|(n, t)| (n, plain(t))).collect()),
+                Type::List(ty) => Type::List(inside(ty)),
+                Type::Maybe(a, ty) => Type::Maybe(a, inside(ty)),
+                Type::Only(tag, ty) => Type::Only(tag, inside(ty)),
+                ty => ty,
+            }
+        }
+        plain(self.within(&Shape::new(t), &self.main, &mut vec![], &mut MAX_SIZE.clone()))
     }
 
     /// `left` is what remains of [`MAX_SIZE`].
     fn within(&self, s: &Shape, m: &Rc<Module>, open: &mut Open, left: &mut usize) -> Type {
         match s {
             Shape::Bool => Type::Plain(Ty::Bool),
+            Shape::Flag(b) => Type::Flag(*b),
             Shape::Number => unsupported(format!("{FRACTIONAL} verified code{}", self.place(m))),
             Shape::String => Type::Plain(ANY_TEXT),
             Shape::Text(s) => match self.text(s) {
@@ -727,6 +756,7 @@ impl Types {
                     _ => unreachable!("just seen"),
                 };
                 let (mut absent, mut value) = (None, None);
+                let mut objects = vec![];
                 for s in all {
                     if !spend(left) {
                         return unsupported(TOO_LARGE);
@@ -745,6 +775,19 @@ impl Types {
                     }
                     value = match (value, ty) {
                         (a, None) => a,
+                        // Put together at the end, when all are known.
+                        (None, Some(Type::Object(fields))) if !is_tuple(&fields) => {
+                            objects.push(fields.clone());
+                            Some(Type::Object(fields))
+                        }
+                        (Some(Type::Object(a)), Some(Type::Object(b))) if !is_tuple(&a) && !is_tuple(&b) => {
+                            objects.push(b);
+                            Some(Type::Object(a))
+                        }
+                        (Some(Type::Flag(a)), Some(Type::Flag(b))) if a == b => Some(Type::Flag(a)),
+                        (Some(Type::Flag(_) | Type::Plain(Ty::Bool)), Some(Type::Flag(_) | Type::Plain(Ty::Bool))) => {
+                            Some(Type::Plain(Ty::Bool))
+                        }
                         (None, b) => b,
                         (Some(Type::Plain(a @ Ty::Text(_))), Some(Type::Plain(b @ Ty::Text(_)))) => {
                             Some(Type::Plain(a.or(b).expect("both are texts")))
@@ -752,7 +795,11 @@ impl Types {
                         _ => return unsupported(SUPPORTED),
                     };
                 }
+                if objects.len() > 1 {
+                    value = Some(union(objects));
+                }
                 match (absent, value) {
+                    (_, Some(ty @ Type::Unsupported(_))) => ty,
                     (None, Some(ty)) => ty,
                     (Some(a), Some(ty)) if has_list(&ty) => unsupported(maybe_list(a)),
                     (Some(a), Some(ty)) => Type::Maybe(a, Box::new(ty)),
@@ -819,7 +866,7 @@ impl Types {
             return self.object(vec![], &own, m, open, left);
         }
         let mut fields = match self.within(&of[0], m, open, left) {
-            Type::Object(fields) if !is_tuple(&fields) => fields,
+            Type::Object(fields) if !is_tuple(&fields) && !is_union(&fields) => fields,
             Type::Unsupported(why) => return unsupported(why),
             _ => return unsupported(format!("`{name}` is only supported for object types")),
         };
@@ -836,7 +883,7 @@ impl Types {
                     let shape = own.and_then(|own| own.iter().find(|f| f.0 == *name)).map(|f| &f.1);
                     *ty = match shape {
                         // Whatever is not known for sure is refused, also when it is too large.
-                        Some(Shape::Optional(s)) if matches!(self.within(&s[1], m, open, left), Type::Plain(_) | Type::Object(_) | Type::List(_)) => {
+                        Some(Shape::Optional(s)) if matches!(self.within(&s[1], m, open, left), Type::Plain(_) | Type::Object(_) | Type::List(_) | Type::Flag(_)) => {
                             (**inner).clone()
                         }
                         Some(Shape::Optional(_)) | None => unsupported("whether `Required` changes this field is not known here; write out the type"),
@@ -978,13 +1025,13 @@ impl Types {
         let mut inherited: Vec<(String, Type)> = vec![];
         for base in extends {
             match self.within(base, m, open, left) {
-                Type::Object(fields) => {
+                Type::Object(fields) if !is_union(&fields) => {
                     let names: HashSet<String> = fields.iter().map(|f| f.0.clone()).collect();
                     inherited.retain(|g| !names.contains(&g.0));
                     inherited.extend(fields);
                 }
                 Type::Unsupported(why) => return Type::Unsupported(why),
-                Type::Plain(_) | Type::List(_) | Type::Maybe(..) => return unsupported("this form of `extends` is not supported"),
+                _ => return unsupported("this form of `extends` is not supported"),
             }
         }
         self.object(inherited, own, m, open, left)
@@ -1014,6 +1061,70 @@ impl Types {
     }
 }
 
+/// One type for all of these: the fields that only some have say when they are there.
+fn union(all: Vec<Vec<(String, Type)>>) -> Type {
+    const APART: &str = "object types in a union need a field that tells them apart, such as `kind: \"a\"` in one and `kind: \"b\"` in the other";
+    // Texts and flags cannot be mixed: their numbers mean something else.
+    let set = |ty: &Type| match ty {
+        Type::Plain(ty @ Ty::Text(set)) if *ty != ANY_TEXT => Some((true, *set)),
+        Type::Flag(b) => Some((false, if *b { 2 } else { 1 })),
+        _ => None,
+    };
+    let of = |fields: &[(String, Type)], name: &str| fields.iter().find(|f| f.0 == name).and_then(|f| set(&f.1));
+    let tag = all[0].iter().map(|f| &f.0).find(|name| {
+        let mut seen: Option<(bool, u128)> = None;
+        all.iter().all(|fields| match (of(fields, name), seen) {
+            (Some(x), None) => {
+                seen = Some(x);
+                true
+            }
+            (Some(x), Some(s)) if x.0 == s.0 && x.1 & s.1 == 0 => {
+                seen = Some((x.0, x.1 | s.1));
+                true
+            }
+            _ => false,
+        })
+    });
+    let Some(tag) = tag.cloned() else { return unsupported(APART) };
+    let mut names: Vec<&String> = vec![];
+    for (name, _) in all.iter().flatten() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let one = |name: &String| {
+        let (mut ty, mut there, mut everywhere): (Option<Type>, u128, bool) = (None, 0, true);
+        for fields in &all {
+            let Some((_, t)) = fields.iter().find(|f| f.0 == *name) else {
+                everywhere = false;
+                continue;
+            };
+            there |= of(fields, &tag).expect("just seen").1;
+            ty = Some(match (ty, t) {
+                (None, t) => t.clone(),
+                (Some(ty @ Type::Unsupported(_)), _) => ty,
+                (_, ty @ Type::Unsupported(_)) => ty.clone(),
+                (Some(Type::Plain(a)), Type::Plain(b)) if a.or(*b).is_some() => Type::Plain(a.or(*b).expect("just seen")),
+                (Some(Type::Flag(_) | Type::Plain(Ty::Bool)), Type::Flag(_) | Type::Plain(Ty::Bool)) => Type::Plain(Ty::Bool),
+                (Some(a), b) if front::same(&a, b) => a,
+                _ => unsupported(format!("`{name}` has different types in this union")),
+            });
+        }
+        match ty.expect("it is in one of them") {
+            ty if everywhere => ty,
+            ty @ Type::Unsupported(_) => ty,
+            Type::Maybe(..) => unsupported(format!("`{name}` is only in some of the types of a union, and can be missing there as well, which is not supported yet")),
+            ty if has_list(&ty) => unsupported(format!("`{name}` is a list, or has one, and is only in some of the types of a union, which is not supported yet")),
+            ty => Type::Only(Tag { field: tag.clone(), set: there }, Box::new(ty)),
+        }
+    };
+    Type::Object(names.into_iter().map(|n| (n.clone(), one(n))).collect())
+}
+
+pub(crate) fn is_union(fields: &[(String, Type)]) -> bool {
+    fields.iter().any(|f| matches!(f.1, Type::Only(..)))
+}
+
 /// Whether an object with these fields is a tuple.
 pub(crate) fn is_tuple<T>(fields: &[(String, T)]) -> bool {
     fields.first().is_some_and(|f| f.0.starts_with(|c: char| c.is_ascii_digit()))
@@ -1023,7 +1134,7 @@ pub(crate) fn has_list(t: &Type) -> bool {
     match t {
         Type::List(_) => true,
         Type::Object(fields) => fields.iter().any(|f| has_list(&f.1)),
-        Type::Maybe(_, ty) => has_list(ty),
+        Type::Maybe(_, ty) | Type::Only(_, ty) => has_list(ty),
         _ => false,
     }
 }

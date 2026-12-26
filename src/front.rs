@@ -6830,12 +6830,56 @@ impl Lower<'_> {
         }
     }
 
+    /// `LIST.some(x => ...)` and `LIST.every(x => ...)`: the condition is written out
+    /// for each item, and only computed until the answer is known.
+    fn each_known(&mut self, list: &js::Expression, some: bool, c: &js::CallExpression) -> Res<Expr> {
+        const FORM: &str = "a function such as `item => item === x`, written in place, is supported here";
+        let (None, Some((_, Row::Node(Node::List(all))))) = self.rows(list).map(|(k, r)| (k, r.into_iter().next()))? else {
+            return err(list.span(), "only a constant list can be searched");
+        };
+        self.unpatched(c.span)?;
+        let [f] = c.arguments.as_slice() else { return err(c.span, FORM) };
+        let js::Expression::ArrowFunctionExpression(f) = argument(f)?.bare() else { return err(c.span, FORM) };
+        let (names, body) = match (f.params.items.as_slice(), value_of(f)) {
+            (names @ ([_] | [_, _]), Some(body)) if !f.r#async && f.type_parameters.is_none() && f.params.rest.is_none() => (names, body),
+            _ => return err(f.span, FORM),
+        };
+        if all.len() > 64 {
+            return err(c.span, "a constant list with more than 64 items cannot be looked through here");
+        }
+        let end = Span::new(c.span.end, c.span.end);
+        let mut tests = vec![];
+        for (i, node) in all.iter().enumerate() {
+            let mut scope = Scope::new();
+            for (p, n) in names.iter().zip(0..) {
+                let js::BindingPattern::BindingIdentifier(id) = &p.pattern else { return err(p.span, FORM) };
+                if p.initializer.is_some() {
+                    return err(p.span, FORM);
+                }
+                self.can_bind(id.name.as_str(), id.span)?;
+                let node = if n == 0 { node.clone() } else { Node::Int(i as i64) };
+                scope.insert(id.name.to_string(), Some(Bound::Table(Rc::new(Table::of(node)))));
+            }
+            self.scopes.push(scope);
+            let test = self.test(body);
+            self.scopes.pop();
+            tests.push(test?);
+        }
+        let last = tests.pop().unwrap_or(Expr { kind: Kind::Bool(!some), ty: Ty::Bool, span: end });
+        let all = tests.into_iter().rev().fold(last, |rest, test| {
+            let kind = if some { Kind::Or(Box::new(test), Box::new(rest)) } else { Kind::And(Box::new(test), Box::new(rest)) };
+            Expr { kind, ty: Ty::Bool, span: end }
+        });
+        Ok(Expr { span: c.span, ..all })
+    }
+
     /// `LIST.indexOf(x)` and `LIST.includes(x)`.
     fn search(&mut self, list: &js::Expression, name: &str, c: &js::CallExpression) -> Res<Expr> {
         let place = match name {
             "indexOf" => true,
             "includes" => false,
-            _ => return err(c.span, "of a constant list only `indexOf` and `includes` can be called"),
+            "some" | "every" => return self.each_known(list, name == "some", c),
+            _ => return err(c.span, "of a constant list only `indexOf`, `includes`, `some` and `every` can be called"),
         };
         let (None, Some((_, Row::Node(Node::List(all))))) = self.rows(list).map(|(k, r)| (k, r.into_iter().next()))? else {
             return err(list.span(), "only a constant list can be searched");

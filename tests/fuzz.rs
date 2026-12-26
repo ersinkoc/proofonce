@@ -1135,7 +1135,8 @@ fn looked_into(r: &mut Rng, name: &str) -> String {
         3 => format!("`{}${{{}}}{}`", r.pick(&["", "a", "-"]), part(r), r.pick(&["", "b", "5"])),
         _ => format!("(a > 0 ? {} + \"b\" : {})", part(r), part(r)),
     };
-    let ask = |r: &mut Rng| match r.below(7) {
+    let ask = |r: &mut Rng| match r.below(8) {
+        7 => format!("[\"a\", \"ab\", \"é😀\"].{}((p, i) => {}.{}(p){})", r.pick(&["some", "every"]), whole(r), r.pick(&["startsWith", "endsWith", "includes"]), r.pick(&["", " && i !== 1", " || xs.includes(p)", " !== (p === t)"])),
         0 => format!("xs.{}(x => x.{}({}))", r.pick(&["every", "some"]), r.pick(&["startsWith", "endsWith", "includes"]), r.pick(&["\"a\"", "s", "\"ab\""])),
         1 => format!("{} === {}", whole(r), part(r)),
         2 => format!("{}.length > {}", whole(r), r.pick(&["0", "1", "2", "s.length"])),

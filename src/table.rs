@@ -36,6 +36,13 @@ pub(crate) struct Table {
     readonly: bool,
 }
 
+impl Table {
+    /// An item of a list, for code that only reads it.
+    pub fn of(node: Node) -> Table {
+        Table { node, frozen: true, readonly: true }
+    }
+}
+
 impl Node {
     fn is_group(&self) -> bool {
         matches!(self, Node::Object(_) | Node::List(_))
@@ -469,6 +476,16 @@ impl Uses {
             && ["indexOf", "lastIndexOf", "includes", "join"].contains(&m.property.name.as_str())
         {
             self.read(&m.object, Some(Step::Items));
+        }
+        // The third argument of the function would be the list itself.
+        if let js::Expression::StaticMemberExpression(m) = &c.callee
+            && ["some", "every"].contains(&m.property.name.as_str())
+            && let [f] = c.arguments.as_slice()
+            && let Some(js::Expression::ArrowFunctionExpression(f)) = f.as_expression().map(|f| f.get_inner_expression())
+            && f.params.items.len() < 3
+            && f.params.rest.is_none()
+        {
+            self.read(&m.object, Some(Step::Entries));
         }
         // A method gets the object that it is called on.
         self.bar(&c.callee);

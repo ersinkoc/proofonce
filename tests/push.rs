@@ -60,6 +60,8 @@ fn only_own_lists_are_filled() {
         r#"function f(a: int): int { ensures(r => r === 1); const out: int[] = []; if (a > 1) { return 1; } else out.push(1); return out.length; }"#,
         r#"function f(xs: int[]): int { ensures(r => r === xs.length); const out: int[] = []; if (xs.length > 1) for (const x of xs) out.push(x); return out.length; }"#,
         r#"function f(a: int): int { ensures(r => r === 1); const out: int[] = []; out.push(out.push(3)); return out.length; }"#,
+        r#"function f(xs: int[]): int { requires(xs.length === 1); ensures(r => r <= 1); let n = 0; for (let i = 0, out: int[] = []; i < 3; xs.forEach(x => { out.push(x); })) { invariant(() => i >= 0 && i <= 3 && n >= 0 && n <= 1); decreases(() => 3 - i); n = out.length; i++; } return n; }"#,
+        r#"function f(xs: int[]): int { requires(xs.length === 1); ensures(r => r <= 1); let n = 0; for (let i = 0, out: int[] = []; i < 3; i++) { invariant(() => i >= 0 && i <= 3 && n >= 0 && n <= 1); decreases(() => 3 - i); n = out.length; xs.forEach(x => { out.push(x); }); } return n; }"#,
         r#"function f(xs: int[]): int[] { ensures(r => true); const out: int[] = []; for (const out of xs) { out.push(1); } return out; }"#,
         r#"function f(xs: int[]): int[] { ensures(r => true); const out: int[] = []; for (const x of xs) { const out = x; out.push(1); } return out; }"#,
         r#"function f(xs: int[]): int[] { ensures(r => true); const out: int[] = []; for (const x of xs) { for (const y of xs) { out.push(y); } } return out; }"#,

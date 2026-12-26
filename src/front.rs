@@ -4183,6 +4183,14 @@ impl Lower<'_> {
             Some(js::ForStatementInit::VariableDeclaration(v)) => {
                 self.hoist([&**v])?;
                 self.declare(v, &mut out)?;
+                // The update is in the same scope, but runs again and again: no list
+                // from here can get more items, however that is written.
+                let here = self.scopes.last().expect("the scope of the loop");
+                for b in here.values().flatten() {
+                    if let Bound::List(length, _) = b {
+                        self.fresh.remove(length);
+                    }
+                }
             }
             Some(init) => return err(init.span(), "declare the loop variable with `let` here"),
         }
@@ -4195,10 +4203,6 @@ impl Lower<'_> {
             self.loop_body(&f.body)?;
         let mut update = vec![];
         if let Some(u) = &f.update {
-            // It runs again and again, but the list would only get one item.
-            if push_call(u).is_some() {
-                return err(u.span(), "`push` is not supported here; put it into the loop");
-            }
             self.expr_stmt(u, &mut update)?;
         }
         self.scopes.pop();

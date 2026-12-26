@@ -3099,6 +3099,10 @@ impl Lower<'_> {
         let Bound::List(length, item) = list else { unreachable!("asked before") };
         let scope = self.scopes.len() - 2;
         let (old, empty) = self.growing(name, scope, span)?;
+        // `for...of` would go on with the new items, and never end.
+        if matches!(&old, Bound::List(same, _) if same == length) {
+            return err(span, "a loop cannot add to the list that it goes through");
+        }
         if self.for_item {
             return err(span, FORM);
         }
@@ -4191,6 +4195,10 @@ impl Lower<'_> {
             self.loop_body(&f.body)?;
         let mut update = vec![];
         if let Some(u) = &f.update {
+            // It runs again and again, but the list would only get one item.
+            if push_call(u).is_some() {
+                return err(u.span(), "`push` is not supported here; put it into the loop");
+            }
             self.expr_stmt(u, &mut update)?;
         }
         self.scopes.pop();

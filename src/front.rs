@@ -1959,6 +1959,14 @@ fn push_call<'e, 'a>(e: &'e js::Expression<'a>) -> Option<(&'e str, &'e js::Call
     (m.property.name == "push" && !m.optional && !c.optional && c.type_arguments.is_none()).then(|| (id.name.as_str(), &**c))
 }
 
+/// The statements in this one, without blocks around them.
+fn flat<'e, 'a>(s: &'e js::Statement<'a>) -> Vec<&'e js::Statement<'a>> {
+    match s {
+        js::Statement::BlockStatement(b) => b.body.iter().flat_map(flat).collect(),
+        s => vec![s],
+    }
+}
+
 /// The list that this adds to, if it does nothing else.
 fn only_pushes<'e>(s: &'e js::Statement) -> Option<&'e str> {
     let same = |all: &mut dyn Iterator<Item = &'e js::Statement<'e>>| {
@@ -3210,10 +3218,21 @@ impl Lower<'_> {
             [f] => (f, None),
             _ => return err(c.span, SUMS),
         };
+        let before = self.computed.len();
         let (length, sum, place, value) = self.callback(list, c, argument(f)?, true)?;
+        // `sum > x ? sum : x` has the same `x` twice, and only one is kept.
+        if let (Kind::Ite(..), Some((_, term))) = (&value.kind, found::largest(&value, sum.expect("asked for"))) {
+            let mut kept = vec![];
+            term.walk(&mut |e| kept.push(e.span));
+            let mut n = 0;
+            self.computed.retain(|c| {
+                n += 1;
+                n <= before || !value.span.contains_inclusive(c.1) || kept.contains(&c.1)
+            });
+        }
         let start = match start {
             Some(start) => start,
-            None => self.first_item(length, &upto, sum.expect("asked for"), place, &value, c)?,
+            None => self.first_item(list, &upto, sum.expect("asked for"), place, &value, c)?,
         };
         let sum = sum.expect("asked for");
         let end = Span::new(c.span.end, c.span.end);
@@ -3231,13 +3250,16 @@ impl Lower<'_> {
 
     /// What `reduce` starts with if nothing is given: it throws for an empty list, and
     /// goes on with the first item. A sum can start with 0 and take that one as well.
-    fn first_item(&mut self, list: VarId, upto: &Expr, sum: VarId, place: VarId, value: &Expr, c: &js::CallExpression) -> Res<Expr> {
+    fn first_item(&mut self, list: &Bound, upto: &Expr, sum: VarId, place: VarId, value: &Expr, c: &js::CallExpression) -> Res<Expr> {
         const FORM: &str = "without a start value, `reduce` is only supported for a list of whole numbers itself, as in `xs.reduce((a, b) => a + b)`; give it a start value";
         let end = Span::new(c.span.end, c.span.end);
         let part = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if matches!(m.object.bare(), js::Expression::CallExpression(_)));
-        if part || !matches!(upto.kind, Kind::Var(_)) {
+        let Bound::List(list, item) = list else { unreachable!("asked before") };
+        // Of an object, JavaScript would take all of it and not only one field.
+        if part || !matches!(upto.kind, Kind::Var(_)) || !matches!(item_type(item, &self.vars), Type::Plain(Ty::Int)) {
             return err(c.span, FORM);
         }
+        let list = *list;
         let most = found::largest(value, sum);
         let added = most.is_none();
         let Some(Kind::At(column, at)) = most.map(|m| m.1).or_else(|| found::added(value, sum)).map(|e| e.kind) else {
@@ -3808,7 +3830,7 @@ impl Lower<'_> {
     /// other name, and is declared in the block that this is directly in, so that
     /// it always gets them.
     fn growing(&self, name: &str, scope: usize, at: Span) -> Res<(Bound, bool)> {
-        const HERE: &str = "`push`, `sort` and `reverse` are only supported for a list that is made in the same block, as in `const out: int[] = []`, and has no other name";
+        const HERE: &str = "`push`, `sort` and `reverse` are only supported for a list that is made in the same block, as in `const out: int[] = []`, and has no other name; an `if` can do nothing else than `push` to it";
         if let Some(Some(Bound::Table(_))) = self.scopes[scope].get(name) {
             return err(at, "write the type of the list, as in `const out: int[] = [3, 1, 2]`; without it, its items are taken for constants");
         }
@@ -4038,11 +4060,7 @@ impl Lower<'_> {
         let no = both(&within, boolean(Kind::Not(Box::new(yes.clone()))));
         for (s, only) in [(Some(&i.consequent), yes), (i.alternate.as_ref(), no)] {
             let Some(s) = s else { continue };
-            let all = match s {
-                js::Statement::BlockStatement(b) => b.body.as_slice(),
-                s => std::slice::from_ref(s),
-            };
-            for s in all {
+            for s in flat(s) {
                 if let js::Statement::IfStatement(i) = s {
                     let test = self.test(&i.test)?;
                     self.pushes_of(i, test, Some(only.clone()), ty, parts, out)?;

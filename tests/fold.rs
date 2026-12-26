@@ -31,6 +31,8 @@ fn the_first_item_can_be_the_start() {
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => xs.every(x => r <= x)); return xs.reduce((a, b) => b >= a ? a : b); }"#,
         r#"export function main(xs: int[]): boolean { ensures(r => !r || xs.length > 0); return xs.length > 0 && xs.reduce((a, b) => a > b ? a : b) > 3; }"#,
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => r === xs.reduce((a, b) => Math.max(a, b))); let m = xs[0]; for (const x of xs) { if (x > m) m = x; } return m; }"#,
+        r#"export function main(xs: int[]): int { ensures(r => r >= 0); return xs.reduce((m, x) => m > idiv(9, 4) + Math.abs(x) % 5 ? m : idiv(9, 4) + Math.abs(x) % 5, 0); }"#,
+        r#"export function main(xs: Item[]): int { requires(xs.every(x => x.price >= 0 && x.price < 1000 && x.qty >= 0 && x.qty < 1000)); ensures(r => xs.every(x => x.price * x.qty <= r)); return xs.reduce((m, x) => m > x.price * x.qty ? m : x.price * x.qty, 0); }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");
@@ -47,6 +49,8 @@ fn other_claims_are_not_proved() {
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => true); return xs.reduce((a, b) => a + b); }"#,
         r#"export function main(xs: int[]): int { ensures(r => r === 0 || r === xs.reduce((a, b) => a > b ? a : b)); return 1 - 1 + xs.length; }"#,
         r#"export function main(xs: int[]): boolean { ensures(r => true); return xs.length >= 0 && xs.reduce((a, b) => a > b ? a : b) > 3; }"#,
+        r#"export function main(xs: int[]): int { ensures(r => r >= 0); return xs.reduce((m, x) => m > idiv(9, x) ? m : idiv(9, x), 0); }"#,
+        r#"export function main(xs: Item[]): int { ensures(r => r >= 0); return xs.reduce((m, x) => m > x.price * x.qty ? m : x.price * x.qty, 0); }"#,
     ] {
         let r = report(code);
         assert!(!r.problems.is_empty() && r.feasible == Some(true), "{r:?}\n{code}");
@@ -64,6 +68,9 @@ fn other_forms_are_refused() {
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => true); return xs.reduce((a, b) => a + (b > 0 ? b : 0)); }"#,
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => true); return xs.map(x => x + 0).reduce((a, b) => a + b); }"#,
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => true); return xs.reduce((a, b) => 5); }"#,
+        r#"export function main(xs: { p: int }[]): string { requires(xs.length === 2 && xs[0].p === 5 && xs[1].p === 3); ensures(r => r === "5"); return String(xs.reduce((a: any, b) => (a > b.p ? a : b.p))); }"#,
+        r#"export function main(xs: { p: int }[]): boolean { requires(xs.length === 2 && xs[0].p === 5 && xs[1].p === 3); ensures(r => r); return xs.reduce((a: any, b) => a + b.p) === 8; }"#,
+        r#"export function main(xs: [int, int][]): string { requires(xs.length === 1 && xs[0][1] === 5); ensures(r => r === "5"); return String(xs.reduce((a: any, [k, v]) => (a > v ? a : v))); }"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}{MORE}")).is_err(), "accepted: {code}");
     }

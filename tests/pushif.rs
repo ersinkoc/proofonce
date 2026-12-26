@@ -32,6 +32,8 @@ fn items_can_be_added_under_a_condition() {
         r#"export function main(a: int): Item[] { ensures((r: Item[]) => r.every(x => x.qty === 1)); const e: Item[] = []; if (a > 0) e.push({ id: a, price: 0, qty: 1 }); return e; }"#,
         r#"export function main(a: int, xs: int[]): int[] { ensures((r: int[]) => r.every(x => x > 0)); const e: int[] = []; if (a > 0) e.push(a); for (const x of xs) { if (x > 0) e.push(x); } return e; }"#,
         r#"export function main(a: int, d: int): int[] { ensures(r => r.length <= 1); const e: int[] = []; if (d !== 0 && idiv(4, d) > 1) e.push(idiv(4, d)); return e; }"#,
+        r#"export function main(a: int): int[] { ensures(r => r.length === 2 || a <= 0); const e: int[] = []; if (a > 0) { { e.push(1); { e.push(2); } } } return e; }"#,
+        r#"export function main(a: int): int[] { ensures(r => r.length === 1 || a === 0); const e: int[] = []; if (a > 0) e.push(1); else { { if (a < 0) { e.push(2); } } } return e; }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");

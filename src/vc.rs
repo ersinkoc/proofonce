@@ -1078,6 +1078,7 @@ impl Gen<'_> {
             writeln!(self.text, "(declare-fun {} (Int) Int)", how.method()).unwrap();
         }
         writeln!(self.text, "(declare-fun letter (Int Int) Int)").unwrap();
+        writeln!(self.text, "(declare-fun pad-start (Int Int Int) Int)\n(declare-fun pad-end (Int Int Int) Int)").unwrap();
         for f in ["starts (Int Int)", "ends (Int Int)", "inside (Int Int)", "is-number (Int)"] {
             writeln!(self.text, "(declare-fun {f} Bool)").unwrap();
         }
@@ -1588,6 +1589,10 @@ impl Gen<'_> {
                     let length = self.length(&r, true);
                     // Further away from zero there are exponents.
                     writeln!(self.text, "(assert (=> {} (and (is-number {r}) (= (number {r}) {n}) (<= 1 {length} 17))))", safe(&n)).unwrap();
+                    for digits in 1..=4u32 {
+                        let next = 10i64.pow(digits);
+                        writeln!(self.text, "(assert (and (=> (and (<= 0 {n}) (< {n} {next})) (<= {length} {digits})) (=> (and (<= {next} {n}) (<= {n} {MAX_SAFE})) (< {digits} {length}))))").unwrap();
+                    }
                 }
                 r
             }
@@ -1623,6 +1628,37 @@ impl Gen<'_> {
                 self.abstracted = true;
                 let a = self.eval(a, env, pc, mode);
                 self.changed(*how, &a)
+            }
+            Kind::Pad(at, a, n, (fill, letters)) => {
+                self.abstracted = true;
+                let (x, n) = (self.eval(a, env, pc, mode), self.eval(n, env, pc, mode));
+                let prog = self.prog;
+                let f = if *at == Where::Start { "pad-start" } else { "pad-end" };
+                let term = format!("({f} {x} {n} {fill})");
+                let new = !self.lists.terms.contains_key(&term);
+                let r = self.define(ANY_TEXT, term);
+                if new {
+                    self.typed(&r, ANY_TEXT);
+                    let (before, after) = (self.length(&x, false), self.length(&r, true));
+                    // Nothing is said about longer ones, which make the code stop.
+                    let fits = format!("(<= {n} {MAX_TEXT})");
+                    let other = if *at == Where::Start { "ends" } else { "starts" };
+                    writeln!(self.text, "(assert (=> (<= {n} {before}) (= {r} {x})))").unwrap();
+                    writeln!(self.text, "(assert (=> (and {fits} (< {before} {n})) (= {after} {n})))").unwrap();
+                    writeln!(self.text, "(assert (=> {fits} (and ({other} {x} {r}) (inside {x} {r}))))").unwrap();
+                    if let Ok(n) = n.parse::<usize>().map_err(|_| ()).and_then(|n| if n <= 64 { Ok(n) } else { Err(()) }) {
+                        for t in self.whole.clone() {
+                            let new = crate::ast::padded(*at, &prog.texts[t], n, letters);
+                            if let Some(i) = prog.texts.iter().position(|t| **t == *new) {
+                                writeln!(self.text, "(assert (= ({f} {t} {n} {fill}) {i}))").unwrap();
+                            }
+                        }
+                    }
+                }
+                if mode == Mode::Code {
+                    self.assume(pc, &format!("(<= {n} {MAX_TEXT})"));
+                }
+                r
             }
             Kind::Letter(outside, a, i) => {
                 self.abstracted = true;
@@ -2106,6 +2142,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Within(at, ..) => at.method().into(),
         Kind::Changed(how, _) => how.method().into(),
         Kind::Letter(o, ..) => format!("letter {o:?}"),
+        Kind::Pad(at, _, _, (fill, _)) => format!("pad {at:?} {fill}"),
         Kind::Digits(_) => "digits".into(),
         Kind::IsInt(_) => "isint".into(),
         Kind::Call(i, _, n) => format!("call {i} {n}"),

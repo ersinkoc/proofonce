@@ -489,6 +489,13 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             Some(t) => number_of(m.prog, &t),
             None => return Err(Stop::TooBig),
         },
+        Kind::Pad(at, a, n, (_, fill)) => {
+            let (a, n) = (content(m.prog, ev(a)?), ev(n)?);
+            match a {
+                Some(a) if n <= LONGEST as Value => number_of(m.prog, &crate::ast::padded(*at, &a, n.max(0) as usize, fill)),
+                _ => return Err(Stop::TooBig),
+            }
+        }
         Kind::Letter(outside, a, place) => {
             let (a, place) = (ev(a)?, ev(place)?);
             if !(0..m.prog.text_length(a) as Value).contains(&place) {

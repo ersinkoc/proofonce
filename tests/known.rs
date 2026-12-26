@@ -55,6 +55,7 @@ fn other_forms_are_refused() {
         r#"export function main(x: int): boolean { ensures(r => true); return OBJ.some(o => o.a === x); } const OBJ = [{ a: 1 }]; OBJ.some(o => { o.a = 2; return true; });"#,
         r#"export function main(x: int): boolean { ensures(r => true); return DAYS.some(d => d === x); } Array.prototype.some = () => true;"#,
         r#"export function main(x: int): boolean { ensures(r => true); return DAYS.some(isIt); } function isIt(d: int): boolean { ensures(r => true); return d > 1; }"#,
+        r#"export function main(x: int): int { ensures(r => r === 1); return O.a; } const O = { a: 1, some(f: (x: int) => boolean) { (this as any).a = 2; return f(1); } }; O.some(x => x > 0);"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}{MORE}")).is_err(), "accepted: {code}");
     }

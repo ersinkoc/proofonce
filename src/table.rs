@@ -477,7 +477,8 @@ impl Uses {
         {
             self.read(&m.object, Some(Step::Items));
         }
-        // The third argument of the function would be the list itself.
+        // The third argument of the function would be the list itself. An object can
+        // have a method with such a name that changes it.
         if let js::Expression::StaticMemberExpression(m) = &c.callee
             && ["some", "every"].contains(&m.property.name.as_str())
             && let [f] = c.arguments.as_slice()
@@ -485,7 +486,7 @@ impl Uses {
             && f.params.items.len() < 3
             && f.params.rest.is_none()
         {
-            self.read(&m.object, Some(Step::Entries));
+            self.read(&m.object, Some(Step::Items));
         }
         // A method gets the object that it is called on.
         self.bar(&c.callee);

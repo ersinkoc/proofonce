@@ -2092,7 +2092,7 @@ fn always(e: &Expr, part: &str) -> bool {
     let one = |e: &Expr| always(e, part);
     match &e.kind {
         Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
-        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::Letter(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
+        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
     }
@@ -7177,6 +7177,26 @@ impl Lower<'_> {
                     return err(c.span, types::TOO_MANY_TEXTS);
                 }
                 return Ok(Expr { kind: Kind::Changed(how, Box::new(e)), ty: ANY_TEXT, span: c.span });
+            }
+            if let Some(at) = [("padStart", Where::Start), ("padEnd", Where::End)].iter().find(|w| w.0 == m.property.name).map(|w| w.1)
+                && !m.optional
+                && let [length, fill @ ..] = c.arguments.as_slice()
+                && fill.len() < 2
+                && let Some(whole) = self.text(&m.object)
+            {
+                self.by_method(m.property.name.as_str(), c.span)?;
+                let length = self.expr(argument(length)?)?;
+                self.want(&length, Ty::Int)?;
+                let fill = match fill.first() {
+                    None => self.types.text(" ").map(|i| (i, " ".into())),
+                    Some(f) => match self.expr(argument(f)?)?.kind {
+                        Kind::Text(i, t) if t.is_ascii() && !t.is_empty() => Some((i, t)),
+                        _ => return err(f.span(), "what fills the text has to be written here, in plain letters, digits and signs, such as `\"0\"`"),
+                    },
+                };
+                // Others are never empty.
+                let (Some(fill), Some(_)) = (fill, self.types.text("")) else { return err(c.span, types::TOO_MANY_TEXTS) };
+                return Ok(Expr { kind: Kind::Pad(at, Box::new(whole), Box::new(length), fill), ty: ANY_TEXT, span: c.span });
             }
             if m.property.name == "charAt"
                 && !m.optional

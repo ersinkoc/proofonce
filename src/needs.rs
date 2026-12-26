@@ -110,6 +110,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         // The names in there are only for the list.
         Kind::Call(..) | Kind::At(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => return None,
         Kind::Item(..) | Kind::Upto(..) | Kind::Letter(Outside::Fails, ..) => return None,
+        Kind::Pad(at, a, n, fill) => Kind::Pad(*at, sub(a)?, sub(n)?, fill.clone()),
         Kind::Letter(o, a, i) => Kind::Letter(*o, sub(a)?, sub(i)?),
     };
     let e = Expr { kind, ty: e.ty, span: Span::default() };
@@ -391,6 +392,10 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Max(v) => (9, format!("Math.max({})", list(v))),
         Kind::Length(a) => (9, format!("{}.length", text(f, a, 9))),
         Kind::Changed(how, a) => (9, format!("{}.{}()", text(f, a, 9), how.method())),
+        Kind::Pad(at, a, n, (_, fill)) => {
+            let name = if *at == Where::Start { "padStart" } else { "padEnd" };
+            (9, format!("{}.{name}({}, {fill:?})", text(f, a, 9), text(f, n, 0)))
+        }
         Kind::Letter(Outside::Empty, a, i) => (9, format!("{}.charAt({})", text(f, a, 9), text(f, i, 0))),
         Kind::Within(at, a, b) => (9, format!("{}.{}({})", text(f, a, 9), at.method(), text(f, b, 0))),
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),

@@ -208,6 +208,9 @@ pub enum Kind {
     /// `text[i]`, where the place has to be in the text, or `text.charAt(i)`, which
     /// gives `""` outside of it.
     Letter(Outside, Box<Expr>, Box<Expr>),
+    /// `text.padStart(length, fill)`, or `padEnd`. What fills it is written there, in
+    /// ASCII, not empty, and has this place in [`Program::texts`].
+    Pad(Where, Box<Expr>, Box<Expr>, (usize, Rc<str>)),
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
     IsInt(Vec<Expr>),
@@ -291,6 +294,13 @@ impl Change {
             Change::Lower => text.to_ascii_lowercase(),
         })
     }
+}
+
+/// `text.padStart(length, fill)` or `padEnd`. `fill` has only ASCII.
+pub fn padded(at: Where, text: &str, length: usize, fill: &str) -> String {
+    let more = length.saturating_sub(length_of(text) as usize);
+    let more: String = fill.chars().cycle().take(more).collect();
+    if at == Where::Start { more + text } else { text.to_string() + &more }
 }
 
 /// `text[i]`, if that is a text by itself and not a half of a letter.
@@ -633,6 +643,7 @@ impl Expr {
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
             | Kind::Letter(_, a, b)
+            | Kind::Pad(_, a, b, _)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
@@ -664,6 +675,7 @@ impl Expr {
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
             | Kind::Letter(_, a, b)
+            | Kind::Pad(_, a, b, _)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
@@ -831,14 +843,14 @@ impl Program {
     /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
         let mut found = false;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::Letter(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::Letter(..) | Kind::Pad(..)));
         found
     }
 
     /// Whether it is asked what is in a text.
     pub fn looks_into_texts(&self) -> bool {
         let mut found = false;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::Letter(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::Letter(..) | Kind::Pad(..)));
         found
     }
 

@@ -276,7 +276,7 @@ fn refuses_malformed_loops() {
         ("for (let i = 0; i < n; i++) { if (n > 5) { i--; } }", "body changes `i`"),
         ("let m = n; for (let i = 0; i < m; i++) { m++; }", "depends on `m`"),
         ("for (let i = 1; i < 2 * i; i++) {}", "depends on `i`"),
-        ("do {} while (n > 1);", "only `while`"),
+        ("do {} while (n > 1);", "the loop needs `decreases"),
     ] {
         let msg = refused(&f(code));
         assert!(msg.contains(part), "{code}\n{msg}");

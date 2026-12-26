@@ -972,6 +972,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             relies: Cell::new(false),
             copied: vec![],
             fresh: HashMap::new(),
+            twice: false,
             shared: Default::default(),
             expected: None,
             unsure: vec![],
@@ -1647,6 +1648,16 @@ fn can_fail(k: &Kind) -> Option<Failing> {
     })
 }
 
+/// Whether something leaves the loop that the statements are in, or goes on with it.
+fn jumps(all: &[Stmt]) -> bool {
+    all.iter().any(|s| match s {
+        Stmt::Break(_) | Stmt::Continue(_) => true,
+        Stmt::If(_, a, b, _) => jumps(a) || b.as_deref().is_some_and(jumps),
+        Stmt::Block(b) => jumps(b),
+        _ => false,
+    })
+}
+
 /// `continue;`, or `return;` in a `forEach`.
 fn goes_on(s: &js::Statement, each: bool) -> bool {
     match s {
@@ -2112,6 +2123,8 @@ struct Lower<'c> {
     fresh: HashMap<VarId, bool>,
     /// Lists that something else may know as well.
     shared: std::cell::RefCell<HashSet<VarId>>,
+    /// In a `do ... while`, whose body is there twice.
+    twice: bool,
     /// The type that the next value is for, if that is written.
     expected: Option<Type>,
     unsure: Vec<(usize, usize, Span, String)>,
@@ -3595,6 +3608,42 @@ impl Lower<'_> {
         Ok(out)
     }
 
+    /// `const [a, b] = xs`, which is the same as `const a = xs[0], b = xs[1]`.
+    fn items(&mut self, p: &js::ArrayPattern, init: &js::Expression, mutable: bool, out: &mut Vec<Stmt>) -> Res<()> {
+        self.unpatched(p.span)?;
+        if let Some(rest) = &p.rest {
+            return err(rest.span, "`...` is not supported here; use `slice`");
+        }
+        let Some(Bound::List(list, item)) = self.place(init)? else {
+            return err(init.span(), "only a list that has a name can be taken apart like this");
+        };
+        for (i, e) in p.elements.iter().enumerate() {
+            let Some(e) = e else { continue };
+            let js::BindingPattern::BindingIdentifier(id) = e else {
+                return err(e.span(), "only plain names are supported here");
+            };
+            let place = Expr { kind: Kind::Int(i as i64), ty: Ty::Int, span: id.span };
+            let bound = picked(&item, list, &Rc::new(place));
+            if !is_read(&bound) {
+                return err(id.span, "none of the fields of these items can be used");
+            }
+            match self.copy(&bound, id.span) {
+                Tree::One(e) => {
+                    let v = self.bind(id.name.as_str(), e.ty, mutable, id.span)?;
+                    out.push(Stmt::Set(v, e));
+                }
+                tree => {
+                    let ty = tree.ty(&self.vars);
+                    let mut values = vec![];
+                    self.fit(&ty, tree, "", id.span, &mut values)?;
+                    let vars = self.bind_object(id.name.as_str(), &ty, id.span)?;
+                    out.extend(vars.into_iter().zip(values).map(|(v, e)| Stmt::Set(v, e)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `{ size = 20 }`: the default is used if the field is `undefined`.
     fn or_default(&self, bound: Bound, default: &js::Expression) -> Res<Bound> {
         // Without the constants of the file, because the name may mean something else here.
@@ -4051,9 +4100,9 @@ impl Lower<'_> {
                 _ => return err(c.span, LABEL),
             },
             js::Statement::ForOfStatement(f) => out.push(self.for_of(f)?),
-            js::Statement::DoWhileStatement(_)
-            | js::Statement::ForInStatement(_) => {
-                return err(s.span(), "only `while`, `for (...; ...; ...)` and `for (... of list)` loops are supported so far");
+            js::Statement::DoWhileStatement(w) => self.do_while(w, out)?,
+            js::Statement::ForInStatement(_) => {
+                return err(s.span(), "only `while`, `do ... while`, `for (...; ...; ...)` and `for (... of list)` loops are supported so far");
             }
             _ => return err(s.span(), "this statement is outside the verified subset"),
         }
@@ -4149,15 +4198,38 @@ impl Lower<'_> {
         Ok(out)
     }
 
+    /// The body once, and then a `while` loop: what the annotations say has to hold
+    /// whenever the condition is about to be evaluated, which is not before the body
+    /// ran for the first time.
+    fn do_while(&mut self, w: &js::DoWhileStatement, out: &mut Vec<Stmt>) -> Res<()> {
+        if std::mem::replace(&mut self.twice, true) {
+            return err(w.span, "a `do ... while` in another one is not supported");
+        }
+        let first = self.loop_body(&w.body)?.body;
+        if jumps(&first) {
+            return err(w.span, "`break` and `continue` are not supported in `do ... while`; use `while`");
+        }
+        out.push(Stmt::Block(first));
+        let head = Span::new(w.test.span().start, w.test.span().end + 1);
+        out.push(self.repeat(&w.test, &w.body, head, w.span)?);
+        self.twice = false;
+        Ok(())
+    }
+
     fn while_loop(&mut self, w: &js::WhileStatement) -> Res<Stmt> {
-        let cond = self.test(&w.test)?;
-        let LoopBody { invariants, decreases, body, annotations_end } = self.loop_body(&w.body)?;
+        self.repeat(&w.test, &w.body, Span::new(w.span.start, w.test.span().end + 1), w.span)
+    }
+
+    fn repeat(&mut self, test: &js::Expression, body: &js::Statement, head: Span, span: Span) -> Res<Stmt> {
+        let cond = self.test(test)?;
+        let at = body.span();
+        let LoopBody { invariants, decreases, body, annotations_end } = self.loop_body(body)?;
         let Some(decreases) = decreases else {
             if annotations_end.is_none() {
-                return err(w.body.span(), "the loop body needs braces");
+                return err(at, "the loop body needs braces");
             }
             return err(
-                Span::new(w.span.start, w.test.span().end + 1),
+                head,
                 format!("the loop needs {DECREASES}"),
             );
         };
@@ -4168,7 +4240,7 @@ impl Lower<'_> {
             body,
             update: vec![],
             annotations_end,
-            span: w.span,
+            span,
         })))
     }
 
@@ -4557,8 +4629,12 @@ impl Lower<'_> {
                 }
                 continue;
             }
+            if let js::BindingPattern::ArrayPattern(p) = &d.id {
+                self.items(p, init, mutable, out)?;
+                continue;
+            }
             let js::BindingPattern::BindingIdentifier(id) = &d.id else {
-                return err(d.span, "taking arrays apart is not supported");
+                return err(d.span, "a default value is not supported here");
             };
             let written = |t: &js::Expression| matches!(t.get_inner_expression(), js::Expression::ArrayExpression(a) if !a.elements.is_empty());
             let as_list = d.type_annotation.as_ref().is_some_and(|t| matches!(self.types.resolve(&t.type_annotation), Type::List(_)));
@@ -5444,7 +5520,22 @@ impl Lower<'_> {
     }
 
     fn ints(&mut self, c: &js::CallExpression) -> Res<Vec<Expr>> {
-        c.arguments.iter().map(|a| self.typed(argument(a)?, Ty::Int)).collect()
+        let mut all = vec![];
+        for a in &c.arguments {
+            // `Math.max(...[a, b])`
+            if let js::Argument::SpreadElement(s) = a
+                && let js::Expression::ArrayExpression(list) = s.argument.without_parentheses()
+            {
+                self.unpatched(s.span)?;
+                for e in &list.elements {
+                    let Some(e) = e.as_expression() else { return err(e.span(), "only plain values are supported here") };
+                    all.push(self.typed(e, Ty::Int)?);
+                }
+                continue;
+            }
+            all.push(self.typed(argument(a)?, Ty::Int)?);
+        }
+        Ok(all)
     }
 
     fn math(&mut self, name: &str, c: &js::CallExpression) -> Res<Expr> {

@@ -212,7 +212,9 @@ fn search(prog: &Program, index: usize, o: &Obligation) -> Verdict {
 fn lint(prog: &Program, index: usize, vcs: &vc::Vcs, smt: &mut Smt, report: &mut Report) {
     for (span, query) in &vcs.branches {
         let inside = report.dead.iter().any(|d| d.contains_inclusive(*span));
-        if !inside && smt.check(query, QUICK) == Answer::Unsat {
+        // The body of a `do ... while` is there twice.
+        let mut copies = vcs.branches.iter().filter(|b| b.0 == *span && b.1 != *query);
+        if !inside && smt.check(query, QUICK) == Answer::Unsat && copies.all(|b| smt.check(&b.1, QUICK) == Answer::Unsat) {
             report.dead.push(*span);
         }
     }

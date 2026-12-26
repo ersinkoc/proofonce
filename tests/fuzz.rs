@@ -794,6 +794,28 @@ fn proofs_about_items_beside_others_survive_execution() {
     soundness(1527, 40, shifted);
 }
 
+/// `do ... while`, and lists that are taken apart.
+fn once_more(r: &mut Rng, name: &str) -> String {
+    let first = r.pick(&["  if (os.length < 1) return 3;\n  let [x] = os; const y = x;\n", "  if (os.length < 2) return 3;\n  const [, y] = os; const x = y;\n", "  const x = p, y = p;\n", "  if (os.length < 2) return 3;\n  const [x, y] = os;\n"]);
+    let step = |r: &mut Rng| r.pick(&["if (t < 50 && t > -50) t += x.v;", "if (t > 0) t -= 1;", "if (y.v > t) t++;", "if (k === 1) return t;", "if (os.length > k + 1 && k >= 0) t = os[k].v;", "for (const o of os) { if (o.v > 2) break; t++; }", "{ const z = t + 1; t = z; }", "t = Math.max(...[t, y.v], a);", "if (y.d !== undefined) { t = y.d; } else { t = 0; }"]).to_string();
+    let steps = if r.below(3) == 0 { format!("{} {}", step(r), step(r)) } else { step(r) };
+    let on = r.pick(&["k > 0", "k > 0 && t < 5", "t < 3 && k > 0", "k > 2"]);
+    let keep = r.pick(&["true", "true", "true", "t >= 0", "t >= a"]);
+    let body = format!("{first}  let t = {}; let k = {};\n  do {{ invariant(() => k <= 3 && t >= -20 && t <= 20 && ({keep})); decreases(() => k + 1); k--; {steps} t = Math.max(-20, Math.min(t, 20)); }} while ({on});\n  return t;\n", r.pick(&["0", "a", "x.v"]), r.pick(&["3", "0", "1", "2"]));
+    let claim = r.pick(&["r > -999", "r > -99", "r <= 20", "r >= -20", "r >= 0", "r !== 2", "r === a", "r < 9", "r <= os.length", "r >= a || r === 3"]);
+    with_missing(name, "int", claim, &body)
+}
+
+#[test]
+fn loops_that_run_once_agree_with_node() {
+    values_agree_with_node("once_more", 69, once_more);
+}
+
+#[test]
+fn proofs_about_loops_that_run_once_survive_execution() {
+    soundness(1528, 40, once_more);
+}
+
 /// `0`, `""` and what is missing count as false.
 fn truthy(r: &mut Rng, name: &str) -> String {
     fn number(r: &mut Rng, depth: usize) -> String {

@@ -363,7 +363,7 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         ranges: Ranges(prog, HashMap::new()),
         columns: HashMap::new(),
         measures: prog.measures(),
-        whole: prog.whole_texts(),
+        whole: if prog.measures() { prog.whole_texts() } else { vec![] },
         throws: vec![],
         returns: String::new(),
     };

@@ -157,7 +157,7 @@ export function lineTotal(price: int, count: int): int {
 }
 ```
 
-- Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` or `f(x / 100)`, also through variables, fields like `{ weight: 1.5 }`, parameters and results. This works across the files you name, but goes by names, so it can see a fraction where there is none. It misses calls of methods such as `this.f(x / 2)`, and values from outside, such as an option set to `Infinity`.
+- Functions with a trace of fractions keep `number`: `net * 1.2`, `a / b`, or a call such as `f(9.5)` or `f(x / 100)`, also through variables, fields like `{ weight: 1.5 }`, parameters, items of tuples and results. This works across the files you name, but goes by names, so it can see a fraction where there is none. It misses calls of methods such as `this.f(x / 2)`, functions that are handed on, as in `.then(f)`, numbers that only get too large while the code runs, and values from outside, such as an option set to `Infinity`.
 - Fields of object types are converted if a function with a new contract reads them. The type may be used elsewhere, so your word covers those places as well.
 - Only the files you name are changed. If a type is in another file, `add` prints the command that names both: `proofonce add --int src/types.ts src/cart.ts`. Name the files that use the type as well, and their fractions are noticed.
 - `requires(isInt(...))` stops other values at the border. It is written where unverified code can call the function at that moment: when it is exported, or used by code in the file that is not verified. If you export a function later, add the line yourself. **Calls with a fraction now throw**, also from files that `add` has not seen.

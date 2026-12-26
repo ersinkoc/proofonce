@@ -104,8 +104,17 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         constants: HashMap::new(),
         patched: vec![],
         converts: vec![],
+        given: vec![],
     };
     let unit = lower_program(&ret.program, &root, &mut link)?;
+    // Also files that only pass something on are run.
+    if link.funcs.iter().flatten().any(|f| f.relies || f.converts) {
+        let mut done = HashSet::new();
+        while let Some(m) = files.loaded().into_iter().find(|m| !done.contains(&m.path)) {
+            done.insert(m.path.clone());
+            link.constants_of(&m);
+        }
+    }
     let out = Program {
         funcs: link.funcs.into_iter().map(|f| f.expect("every function was translated")).collect(),
         own: unit.index.len(),
@@ -129,7 +138,8 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         }
         for f in out.funcs.iter().filter(|f| f.converts) {
             let own = f.source.as_ref().map_or_else(|| root.name(), |s| s.path.clone());
-            if let Some(other) = link.converts.iter().find(|p| **p != own) {
+            let given = link.given.iter().filter(|_| f.methods);
+            if let Some(other) = link.converts.iter().chain(given).find(|p| **p != own) {
                 let msg = format!("`{}` relies on `String` and `Number`, and {other} may replace a part of them", f.name);
                 diags.push(Diag { span: if f.source.is_none() { f.name_span } else { Span::default() }, msg });
             }
@@ -150,6 +160,8 @@ struct Link<'f> {
     patched: Vec<String>,
     /// The same for `String` and `Number`.
     converts: Vec<String>,
+    /// The same for their methods.
+    given: Vec<String>,
     files: &'f Files,
     texts: Texts,
     root: Rc<Module>,
@@ -254,6 +266,9 @@ impl Link<'_> {
         }
         if scan.tables.converts {
             self.converts.push(m.name());
+        }
+        if scan.tables.given {
+            self.given.push(m.name());
         }
         self.constants.insert(path, out.clone());
         out
@@ -950,6 +965,9 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
     if scan.tables.converts {
         link.converts.push(m.name());
     }
+    if scan.tables.given {
+        link.given.push(m.name());
+    }
     let mut sigs = vec![];
     for r in &contracted {
         match signature(r, &types, &constants) {
@@ -1009,6 +1027,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             maybes: vec![],
             relies: Cell::new(false),
             converts: Cell::new(false),
+            methods: Cell::new(false),
             copied: vec![],
             fresh: HashMap::new(),
             unnamed: HashMap::new(),
@@ -1309,6 +1328,8 @@ struct Constants {
     patched: bool,
     /// `String` or `Number` is something else somewhere in the file.
     globals: bool,
+    /// Whether their methods may be replaced.
+    given: bool,
 }
 
 impl Constants {
@@ -1323,6 +1344,7 @@ fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constan
     let object = scan.has_object();
     out.patched = scan.patched();
     let global = |name: &String| matches!(name.as_str(), "String" | "Number");
+    out.given = scan.tables.given;
     out.globals = scan.tables.converts || scan.bound.iter().any(|b| global(&b.0)) || scan.assigned.iter().any(|b| global(&b.0));
     for s in &program.body {
         let (v, exported) = match s {
@@ -1769,6 +1791,7 @@ fn places(e: &Expr, out: &mut Vec<(VarId, String)>) {
         // Every part of a result is the same call.
         Kind::Call(i, args, _) => out.push((*i, format!("call {args:?}"))),
         Kind::Needs(there, _) if marked(there).is_none() => out.push((0, format!("needs {there:?}"))),
+        Kind::Place(place, length) => out.push((0, format!("place {place:?} {length}"))),
         _ => {}
     });
 }
@@ -1828,6 +1851,7 @@ fn can_fail(k: &Kind) -> Option<Failing> {
         Kind::Div(..) => Failing::Div,
         Kind::Item(..) | Kind::Upto(..) => Failing::Place,
         Kind::Needs(there, _) if marked(there).is_none() => Failing::Missing,
+        Kind::Place(..) => Failing::Missing,
         Kind::Call(i, ..) => Failing::Call(*i),
         _ => return None,
     })
@@ -2066,7 +2090,7 @@ fn always(e: &Expr, part: &str) -> bool {
     }
     let one = |e: &Expr| always(e, part);
     match &e.kind {
-        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) => one(a),
+        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
         Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
@@ -2507,6 +2531,7 @@ struct Lower<'c> {
     relies: Cell<bool>,
     /// See [`Func::converts`].
     converts: Cell<bool>,
+    methods: Cell<bool>,
     /// See [`Func::copied`].
     copied: Vec<(String, Span)>,
     /// Lists that the function made and gave one name, by their length: only these
@@ -2627,6 +2652,7 @@ impl Lower<'_> {
             maybes: self.maybes,
             relies: self.relies.get(),
             converts: self.converts.get(),
+            methods: self.methods.get(),
             copied: self.copied,
             unsure: self.unsure,
             lists: self.lists.into_iter().filter(|l| params.contains(&l.length)).collect(),
@@ -6474,6 +6500,7 @@ impl Lower<'_> {
         let boolean = |kind| Ok(Expr { kind, ty: Ty::Bool, span });
         match e {
             js::Expression::ParenthesizedExpression(p) => self.expr(&p.expression),
+            e if !std::ptr::eq(e, e.bare()) => self.expr(e.bare()),
             js::Expression::TSNonNullExpression(_) if of_place(e).is_some() => self.expr(of_place(e).expect("just seen")),
             js::Expression::TSNonNullExpression(n) => match self.optional(&n.expression)? {
                 Some(Optional::Maybe(_, there, Some(value))) => Ok(needs(there, value, span)),
@@ -6762,11 +6789,7 @@ impl Lower<'_> {
                 return err(span, "there is nothing in this list");
             }
             // The place is proved to be in the list.
-            let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: key.span });
-            let boolean = |kind| Expr { kind, ty: Ty::Bool, span: key.span };
-            let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(key.clone()), int(Kind::Int(0))));
-            let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(key.clone()), int(Kind::Int(all.len() as i64))));
-            let key = needs(both(first, last), key, span);
+            let key = Expr { kind: Kind::Place(Box::new(key), all.len() as i64), ty: Ty::Int, span };
             self.computed.extend(can_fail(&key.kind).map(|what| (what, key.span)));
             return Ok((Some(key), all.iter().enumerate().map(|(i, n)| (i.to_string().into(), Row::Node(n.clone()))).collect()));
         }
@@ -6835,6 +6858,14 @@ impl Lower<'_> {
                 let Some(i) = self.types.text(&n.to_string()) else { return err(e.span, types::TOO_MANY_TEXTS) };
                 Ok(Expr { kind: Kind::Text(i, self.types.known(i)), ty: Ty::Text(1 << i), span: end })
             }
+            // `DAYS[i]`: then it is one of these texts.
+            (Kind::Pick(key, rows, last), Ty::Int)
+                if rows.len() < 20 && rows.iter().map(|r| &r.1).chain([&**last]).all(|v| matches!(v.kind, Kind::Int(_))) =>
+            {
+                let rows = rows.iter().map(|(k, v)| Ok((k.clone(), self.in_text(v.clone())?))).collect::<Res<Vec<_>>>()?;
+                let last = self.in_text((**last).clone())?;
+                Ok(Expr { span: e.span, ty: ANY_TEXT, kind: Kind::Pick(key.clone(), rows, Box::new(last)) })
+            }
             (_, Ty::Int) => Ok(Expr { span: e.span, ty: ANY_TEXT, kind: Kind::Digits(Box::new(e)) }),
             (_, Ty::Bool) => {
                 let [yes, no] = ["true", "false"].map(|s| self.types.text(s));
@@ -6856,13 +6887,24 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// The same for `toString`.
+    fn by_method(&self, span: Span) -> Res<()> {
+        self.methods.set(true);
+        self.converting(span)?;
+        if self.constants.given {
+            return err(span, "this file may replace the methods of `String` or `Number`; write `String(...)` instead");
+        }
+        Ok(())
+    }
+
     /// `String(n)`
     fn whole_text(&self, e: Expr, span: Span) -> Res<Expr> {
         // Others are never empty.
         if self.types.text("").is_none() {
             return err(span, types::TOO_MANY_TEXTS);
         }
-        self.in_text(e)
+        // To TypeScript it can be any text.
+        Ok(Expr { ty: ANY_TEXT, ..self.in_text(e)? })
     }
 
     /// `a + b` where at least one is a text, which makes a text of the other.
@@ -7039,8 +7081,8 @@ impl Lower<'_> {
                     }
                 });
             }
-            if m.property.name == "toString" && c.arguments.is_empty() && !m.optional && self.table(&m.object)?.is_none() {
-                self.converting(c.span)?;
+            if m.property.name == "toString" && c.arguments.is_empty() && !m.optional && (self.table(&m.object)?.is_none() || self.expr(&m.object).is_ok()) {
+                self.by_method(c.span)?;
                 let e = self.expr(&m.object)?;
                 return self.whole_text(e, c.span);
             }

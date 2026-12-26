@@ -39,6 +39,12 @@ fn small_forms_are_proved() {
         r#"export function main(xs: Item[]): Item[] { ensures(r => r.length === xs.length); return xs.map(x => ({ ...x, qty: 0 }) satisfies Item); }"#,
         r#"export function main(n: int): string { ensures(r => r === "a"); const String = (x: int): string => "a"; return String(n); }"#,
         r#"export function main(b: boolean): string { ensures(r => r === (b ? "true" : "false") && `${b}!`.length > 4); return String(b); }"#,
+        r#"export function main(n: int): int { ensures(r => r === n); return n satisfies int; }"#,
+        r#"export function main(b: boolean): "a" | "b" { ensures(r => r === (b ? "a" : "b")); const s = b ? ("a" as const) : ("b" as const); return s; }"#,
+        r#"export function main(i: int): string { requires(i >= 0 && i < 4); ensures(r => r.length === 2); const T = [31, 28, 31, 30]; return T[i].toString(); }"#,
+        r#"export function main(k: "a" | "b"): string { ensures(r => r !== ""); let v = String(k); if (k === "a") v = "c"; return v; }"#,
+        r#"export function main(n: int): string { ensures(r => r === String(n)); return `${n satisfies int}`; }"#,
+        r#"export function main(i: int, j: int): int { requires(i >= 0 && j >= 0 && i < 100 && j < 100); ensures(r => r >= 0 && r < 4); const T = [1, 2, 3, 0]; return T[(T[(T[(T[i % 4] + j) % 4] + i) % 4] + j) % 4]; }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");
@@ -56,6 +62,7 @@ fn other_claims_are_not_proved() {
         r#"export function main(n: int): string { ensures(r => r !== "12"); return String(n); }"#,
         r#"export function main(m: int): int { requires(m >= 0 && m < 9); ensures(r => true); return [1, 2][inc(m) > 1 ? 0 : 1]; }"#,
         r#"export function main(b: boolean): string { ensures(r => r.length === 4); return `${b}`; }"#,
+        r#"export function main(i: int): int { requires(i >= 0 && i < 4); ensures(r => r >= 0); const T = [1, 2, 3, 4]; return T[T[i]]; }"#,
     ] {
         let r = report(code);
         assert!(!r.problems.is_empty() && r.feasible == Some(true), "{r:?}\n{code}");

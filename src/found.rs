@@ -43,6 +43,7 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
         Kind::Neg(a) => Kind::Neg(one(a)?),
         Kind::Item(l, c, i) => Kind::Item(*l, *c, one(i)?),
         Kind::Upto(l, i) => Kind::Upto(*l, one(i)?),
+        Kind::Place(i, n) => Kind::Place(one(i)?, *n),
         Kind::Needs(a, b) => Kind::Needs(one(a)?, one(b)?),
         Kind::Not(a) => Kind::Not(one(a)?),
         Kind::Abs(a) => Kind::Abs(one(a)?),
@@ -105,7 +106,7 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
         e.span = at;
         match &mut e.kind {
             Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => {}
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => go(a, at),
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => go(a, at),
             Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
                 go(a, at);
                 go(b, at);
@@ -159,7 +160,7 @@ pub fn put_in(e: &mut Expr, given: &HashMap<VarId, Expr>, places: &mut HashMap<V
         }
         Kind::At(_, p) => *p = places.get(p).copied().unwrap_or(*p),
         Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) => {}
-        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => go(a),
+        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => go(a),
         Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
             go(a);
             go(b);
@@ -192,7 +193,7 @@ pub fn put_in(e: &mut Expr, given: &HashMap<VarId, Expr>, places: &mut HashMap<V
 /// Without asking whether anything is there.
 fn bare(e: &Expr) -> Option<Expr> {
     replace(e, &|e| match &e.kind {
-        Kind::Needs(_, value) => Some(bare(value)),
+        Kind::Needs(_, value) | Kind::Place(value, _) => Some(bare(value)),
         _ => None,
     })
 }

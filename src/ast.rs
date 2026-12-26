@@ -182,6 +182,8 @@ pub enum Kind {
     /// The number in `list.slice(0, n)`, which has to be a place in the list or its
     /// length.
     Upto(VarId, Box<Expr>),
+    /// A place in a list that is written in the source, which has that many items.
+    Place(Box<Expr>, i64),
     /// Whether something holds for every item of a list, which is known by the
     /// variable for its length, that comes before a place. The second variable is
     /// the place of the item, and only used by [`Kind::At`].
@@ -449,6 +451,8 @@ pub struct Func {
     pub relies: bool,
     /// The same for `String` and `Number`.
     pub converts: bool,
+    /// The same for `toString`.
+    pub methods: bool,
     /// Fields that `...` copies.
     pub copied: Vec<(String, Span)>,
     /// Invariants that nobody wrote.
@@ -535,7 +539,7 @@ impl Expr {
                 Some(step) => vec![&s.upto, &step.start, &step.value],
                 None => vec![&s.upto, &s.term],
             },
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Div(_, a, b)
@@ -564,7 +568,7 @@ impl Expr {
                 }
                 all
             }
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Div(_, a, b)

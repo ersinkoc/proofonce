@@ -236,8 +236,11 @@ pub(crate) struct Uses {
     plain: HashSet<Span>,
     /// Something in `Object` or `Array` may be replaced.
     pub patched: bool,
-    /// The same for `String`, `Number` and `Boolean`.
+    /// Whether `String`, `Number` or `Boolean` may be something else.
     pub converts: bool,
+    /// Whether somebody gets one of them, and could change their methods. That
+    /// changes nothing for `String(n)`.
+    pub given: bool,
     /// The same, if these names are not variables of the file.
     pub global: Vec<(String, Span)>,
     /// `X.prototype`, which is fine if `X` is a class or function of the file, or
@@ -327,7 +330,7 @@ impl Uses {
         // What `eval` runs can use every name.
         let given = is_builtin(&id.name) || id.name == "globalThis";
         self.patched |= given && !self.plain.contains(&id.span) || ["eval", "Function", "Reflect"].contains(&&*id.name);
-        self.converts |= converts(&id.name) && !self.plain.contains(&id.span);
+        self.given |= converts(&id.name) && !self.plain.contains(&id.span);
         // Whoever gets the global object can replace everything in it.
         self.global(id, GLOBAL[1..].contains(&&*id.name) && !self.plain.contains(&id.span));
     }
@@ -493,7 +496,8 @@ impl Uses {
         let inner = t.get_expression().and_then(|e| e.get_inner_expression().as_member_expression());
         if let Some(name) = t.as_member_expression().or(inner).and_then(|m| m.static_property_name()) {
             self.patched |= ["Object", "freeze"].contains(&name);
-            self.converts |= converts(name) || name == "toString";
+            self.converts |= converts(name);
+            self.given |= name == "toString";
         }
     }
 

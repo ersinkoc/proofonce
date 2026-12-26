@@ -224,7 +224,7 @@ fn says_missing(e: &Expr) -> bool {
 fn length_key(text: &Expr, env: &Env) -> Option<String> {
     match &text.kind {
         Kind::Var(v) | Kind::At(v, _) | Kind::Item(_, v, _) => Some(format!("length {}", env[*v])),
-        Kind::Needs(_, value) => length_key(value, env),
+        Kind::Needs(_, value) | Kind::Place(value, _) => length_key(value, env),
         _ => None,
     }
 }
@@ -263,7 +263,7 @@ impl<'a> Ranges<'a> {
             self.limit(a, Cmp::Le, by, env);
             self.limit(a, Cmp::Ge, (-by.1, -by.0), env);
         }
-        if let Kind::Needs(_, value) = &e.kind {
+        if let Kind::Needs(_, value) | Kind::Place(value, _) = &e.kind {
             return self.limit(value, op, by, env);
         }
         // `(x ?? 0) >= 0`
@@ -301,7 +301,7 @@ impl<'a> Ranges<'a> {
         let (low, high) = match &e.kind {
             Kind::Int(n) => (*n as i128, *n as i128),
             Kind::Var(v) | Kind::At(v, _) | Kind::Item(_, v, _) => self.1.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
-            Kind::Needs(_, value) => of(value),
+            Kind::Needs(_, value) | Kind::Place(value, _) => of(value),
             Kind::First(..) => (-1, MAX_LENGTH as i128 - 1),
             Kind::Length(t) => {
                 let (l, h) = length_key(t, env).and_then(|key| self.1.get(&key).copied()).unwrap_or((0, ALL));
@@ -1296,6 +1296,13 @@ impl Gen<'_> {
                 }
                 self.eval(value, env, pc, mode)
             }
+            Kind::Place(place, length) => {
+                let i = self.eval(place, env, pc, mode);
+                if mode != Mode::Trusted {
+                    self.oblige(Fail::Missing, e.span, pc, &format!("(and (<= 0 {i}) (< {i} {length}))"));
+                }
+                i
+            }
             Kind::Upto(list, place) => {
                 let i = self.eval(place, env, pc, mode);
                 if mode != Mode::Trusted {
@@ -1782,7 +1789,7 @@ fn is_extreme(list: &str, upto: &str, place: VarId, holds: &Expr, env: &Env) -> 
 /// value, so they are told apart by which question they belong to.
 fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
     // Whether it is there is asked elsewhere.
-    if let Kind::Needs(_, value) = &e.kind {
+    if let Kind::Needs(_, value) | Kind::Place(value, _) = &e.kind {
         return asked(value, env, places);
     }
     let of = |v: &VarId| match places.iter().position(|p| p == v) {
@@ -1798,7 +1805,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::At(c, p) => format!("{} at {}", env[*c], of(p)),
         Kind::Item(_, c, _) => format!("{}[]", env[*c]),
         Kind::Upto(..) => "upto".into(),
-        Kind::Needs(..) => unreachable!("seen before"),
+        Kind::Needs(..) | Kind::Place(..) => unreachable!("seen before"),
         Kind::Int(n) => n.to_string(),
         Kind::Bool(b) => b.to_string(),
         Kind::Text(i, _) => format!("text {i}"),

@@ -94,7 +94,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Arith(op, a, b) => Kind::Arith(*op, sub(a)?, sub(b)?),
         Kind::Div(op, a, b) => Kind::Div(*op, sub(a)?, sub(b)?),
         Kind::Cmp(op, a, b) => Kind::Cmp(*op, sub(a)?, sub(b)?),
-        Kind::Needs(_, a) => return substitute(a, env),
+        Kind::Needs(_, a) | Kind::Place(a, _) => return substitute(a, env),
         Kind::And(a, b) => Kind::And(sub(a)?, sub(b)?),
         Kind::Or(a, b) => Kind::Or(sub(a)?, sub(b)?),
         Kind::Ite(c, a, b) => Kind::Ite(sub(c)?, sub(a)?, sub(b)?),
@@ -168,6 +168,15 @@ impl Walk<'_> {
                 }
             }
             Kind::Needs(there, _) => self.need(Fail::Missing, e.span, guard, substitute(there, env)),
+            Kind::Place(i, length) => {
+                let int = |n| Box::new(Expr { kind: Kind::Int(n), ty: Ty::Int, span: Span::default() });
+                let goal = substitute(i, env).map(|i| {
+                    let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(i.clone()), int(0)));
+                    let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(i), int(*length)));
+                    boolean(Kind::And(Box::new(first), Box::new(last)))
+                });
+                self.need(Fail::Missing, e.span, guard, goal);
+            }
             Kind::Item(list, _, i) => {
                 let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: Span::default() });
                 let goal = substitute(i, env).zip(env[*list].clone()).map(|(i, length)| {
@@ -371,7 +380,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Length(a) => (9, format!("{}.length", text(f, a, 9))),
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),
         Kind::IsInt(v) => (9, format!("isInt({})", list(v))),
-        Kind::Needs(_, a) => return text(f, a, min),
+        Kind::Needs(_, a) | Kind::Place(a, _) => return text(f, a, min),
         Kind::Call(..) => unreachable!("contracts do not contain calls"),
         Kind::At(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
     };

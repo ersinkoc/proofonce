@@ -408,6 +408,10 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             }
             ev(value)?
         }
+        Kind::Place(place, length) => match ev(place)? {
+            i if (0..*length as Value).contains(&i) => i,
+            _ => return Err(Stop::Fail(Fail::Missing, e.span)),
+        },
         Kind::Upto(list, place) => {
             let i = ev(place)?;
             if i < 0 || i > env[*list] {

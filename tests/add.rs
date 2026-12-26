@@ -285,6 +285,26 @@ fn values_that_are_not_whole_numbers_are_noticed() {
     }
 }
 
+/// The same for items of tuples, and for other ways to call a function.
+#[test]
+fn calls_with_fractions_are_noticed_however_they_are_written() {
+    let one = "function f(a: number): number { return a > 1 ? 1 : 0; }";
+    let pair = "function f(p: [number, number]): number { return p[0] - p[1]; }";
+    let within = "function f(x: number, [lo, hi]: [number, number]): boolean { return lo <= x && x <= hi; }";
+    for (f, call, converts) in [
+        (pair, "f([0.5, 2]);", false), (pair, "const q: [number, number] = [0.5, 2]; f(q);", false), (pair, "f([1, 2]);", true),
+        (within, "f(1, [0.5, 2]);", false), (within, "f(1, [1, 2.5]);", false), (within, "f(1, [1, 2]);", true),
+        (one, "(f)(0.5);", false), (one, "f!(0.5);", false), (one, "(f as any)(0.5);", false), (one, "(0, f)(0.5);", false),
+        (one, "const g = f; g(0.5);", false), (one, "const g = f; g(5);", true), (one, "f.call(null, 0.5);", false), (one, "f.bind(null, 0.5)();", false),
+        (one, "const [x] = [0.5]; f(x);", false), (one, "const l = [0.5]; f(l.length);", true),
+        (one, "f(Math.floor(2 ** 60));", false), (one, "f(Math.pow(2, 0.5));", false), (one, "f(Number(`1.5`));", false), (one, "f(3e9 * 3e6 * 2);", false),
+        (one, "f(Number(\"0x10\"));", true), (one, "f(+\"0b11\");", true), (one, "f((4 + 2) / 3);", true), (one, "f(Math.round(2.5));", true), (one, "f(0.5 * 2);", true),
+    ] {
+        let a = run_with(&format!("export {f}\n{call}\n"), true);
+        assert_eq!(!a.done.is_empty(), converts, "{f} {call}");
+    }
+}
+
 #[test]
 fn guards_do_not_get_in_the_way_of_verified_callers() {
     let a = run_with("export function least(a: number, b: number): number { return Math.min(a, b); }

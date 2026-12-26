@@ -428,6 +428,14 @@ pub fn shown(path: &Path) -> String {
 pub struct Files(Option<Rc<Place>>);
 
 impl Files {
+    /// The files that were read so far, in a fixed order.
+    pub(crate) fn loaded(&self) -> Vec<Rc<Module>> {
+        let Some(place) = &self.0 else { return vec![] };
+        let mut all: Vec<_> = place.seen.borrow().modules.values().flatten().cloned().collect();
+        all.sort_by(|a, b| a.path.cmp(&b.path));
+        all
+    }
+
     /// Whether a class in a file that was read has such a getter.
     pub(crate) fn has_getter(&self, name: &str) -> bool {
         let Some(place) = &self.0 else { return false };

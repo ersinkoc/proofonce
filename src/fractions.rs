@@ -338,10 +338,13 @@ impl Find<'_> {
     /// Whether this is a fraction by itself. Collects what else it depends on.
     fn fraction(&self, e: &js::Expression, from: &mut Sources) -> bool {
         use js::Expression as E;
+        if let Some(n) = number(e) {
+            return !is_whole(n);
+        }
         // Not `any`: all sides have to be looked at.
         let mut all = |list: &[&E]| list.iter().fold(false, |yes, e| self.fraction(e, from) | yes);
         match e.get_inner_expression() {
-            E::NumericLiteral(n) => n.value.fract() != 0.0 || n.value.abs() > MAX_SAFE as f64,
+            E::NumericLiteral(n) => !is_whole(n.value),
             E::UnaryExpression(u) => {
                 matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus)
                     && match u.argument.get_inner_expression() {
@@ -356,21 +359,9 @@ impl Find<'_> {
                     }
             }
             E::BinaryExpression(b) => match b.operator {
-                BinaryOperator::Division => match (number(&b.left), number(&b.right)) {
-                    (Some(a), Some(b)) => {
-                        let v = a / b;
-                        !v.is_finite() || v.fract() != 0.0 || v.abs() > MAX_SAFE as f64
-                    }
-                    _ => true,
-                },
-                BinaryOperator::Exponential => match (number(&b.left), number(&b.right)) {
-                    (Some(a), Some(b)) => {
-                        let v = a.powf(b);
-                        !v.is_finite() || v.fract() != 0.0 || v.abs() > MAX_SAFE as f64
-                    }
-                    (_, Some(n)) if n >= 0.0 && n.fract() == 0.0 => self.fraction(&b.left, from),
-                    _ => true,
-                },
+                BinaryOperator::Division => true,
+                // `2 ** n` can be a half.
+                BinaryOperator::Exponential => !number(&b.right).is_some_and(|n| n >= 0.0 && n.fract() == 0.0) || all(&[&b.left]),
                 BinaryOperator::Remainder => match number(&b.right) {
                     Some(0.0) => true,
                     _ => all(&[&b.left, &b.right]),
@@ -386,14 +377,6 @@ impl Find<'_> {
                     };
                     if bad_operand(&b.left) || bad_operand(&b.right) {
                         true
-                    } else if let (Some(a), Some(r)) = (number(&b.left), number(&b.right)) {
-                        let v = match b.operator {
-                            BinaryOperator::Addition => a + r,
-                            BinaryOperator::Subtraction => a - r,
-                            BinaryOperator::Multiplication => a * r,
-                            _ => unreachable!(),
-                        };
-                        !v.is_finite() || v.fract() != 0.0 || v.abs() > MAX_SAFE as f64
                     } else {
                         all(&[&b.left, &b.right])
                     }
@@ -401,6 +384,8 @@ impl Find<'_> {
                 _ => false,
             },
             E::ConditionalExpression(c) => all(&[&c.consequent, &c.alternate]),
+            // A tuple with a fraction in it.
+            E::ArrayExpression(a) => a.elements.iter().filter_map(|e| e.as_expression()).fold(false, |yes, e| all(&[e]) | yes),
             E::LogicalExpression(l) => all(&[&l.left, &l.right]),
             E::SequenceExpression(s) => s.expressions.last().is_some_and(|e| all(&[e])),
             E::AssignmentExpression(a) => all(&[&a.right]),
@@ -432,6 +417,11 @@ impl Find<'_> {
 
     /// Reading `o.x`, where `o` can also be a namespace.
     fn member(&self, m: &js::MemberExpression, from: &mut Sources) -> bool {
+        if let js::MemberExpression::ComputedMemberExpression(c) = m
+            && let Some(n) = number(&c.expression)
+        {
+            from.nodes.push(Node::Field(n.to_string()));
+        }
         if let Some(name) = m.static_property_name() {
             if let Some(import) = self.in_space(m.object(), name) {
                 from.nodes.push(Node::ImportedValue(import.name));
@@ -451,8 +441,7 @@ impl Find<'_> {
     fn imported(&self, callee: &js::Expression) -> Option<Import> {
         match callee {
             js::Expression::Identifier(id) => self.imports.get(id.name.as_str()).cloned(),
-            js::Expression::StaticMemberExpression(m) => self.in_space(&m.object, m.property.name.as_str()),
-            _ => None,
+            e => e.as_member_expression().and_then(|m| self.in_space(m.object(), m.static_property_name()?)),
         }
     }
 
@@ -463,7 +452,8 @@ impl Find<'_> {
             let args = c.arguments.iter().filter_map(|a| a.as_expression());
             args.fold(false, |yes, e| self.fraction(e, from) | yes)
         };
-        if let Some(import) = self.imported(&c.callee) {
+        let callee = called_function(&c.callee);
+        if let Some(import) = self.imported(callee) {
             from.nodes.push(Node::ImportedResult(import.name.clone()));
             // Most give back a fraction if they get one.
             let mut inner = Sources::default();
@@ -474,7 +464,7 @@ impl Find<'_> {
             from.otherwise.push((import.module.map(|m| (m, import.name)), inner.nodes));
             return false;
         }
-        match &c.callee {
+        match callee {
             E::StaticMemberExpression(m) if is_named(&m.object, "Math") => match m.property.name.as_str() {
                 "floor" | "ceil" | "trunc" | "round" | "sign" => {
                     c.arguments.iter().filter_map(|a| a.as_expression()).any(is_non_safe)
@@ -555,7 +545,7 @@ impl Find<'_> {
 
     fn add(&mut self, to: Node, from: Sources, fraction: bool, value: &js::Expression) {
         if fraction || !from.nodes.is_empty() {
-            let value = match number(value) {
+            let value = match literal(value) {
                 Some(n) => n.to_string(),
                 None => format!("`{}`", short(self.src, value.span())),
             };
@@ -595,6 +585,18 @@ impl Find<'_> {
                             self.link(to, Node::Field(key.to_string()), id.span);
                         }
                         (inner, _) => self.take_apart(inner),
+                    }
+                }
+            }
+            js::BindingPattern::ArrayPattern(a) => {
+                for (i, p) in a.elements.iter().enumerate() {
+                    match p {
+                        Some(js::BindingPattern::BindingIdentifier(id)) => {
+                            let to = self.declare(id.name.as_str());
+                            self.link(to, Node::Field(i.to_string()), id.span);
+                        }
+                        Some(p) => self.take_apart(p),
+                        None => {}
                     }
                 }
             }
@@ -645,6 +647,15 @@ impl Find<'_> {
 
     /// The arguments of `f(...)`, `module.f(...)` and `new C(...)`.
     fn call(&mut self, callee: &js::Expression, arguments: &[js::Argument]) {
+        let callee = called_function(callee);
+        // `f.call(self, ...)`
+        if let js::Expression::StaticMemberExpression(m) = callee
+            && ["call", "bind"].contains(&m.property.name.as_str())
+            && let Some(rest) = arguments.get(1..)
+            && matches!(m.object.get_inner_expression(), js::Expression::Identifier(id) if !self.spaces.contains_key(id.name.as_str()))
+        {
+            return self.call(&m.object, rest);
+        }
         for (i, a) in arguments.iter().enumerate() {
             let to = match (self.imported(callee), callee) {
                 (Some(import), _) => Node::Imported(import.name, i),
@@ -695,11 +706,7 @@ const NON_WHOLE_NUMBERS: [&str; 6] = [
 
 /// Whether converting this text to a number yields a non-safe integer.
 fn non_int_text(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() {
-        return false;
-    }
-    !t.parse::<f64>().is_ok_and(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE as f64)
+    !is_whole(of_text(s))
 }
 
 fn is_global(e: &js::Expression) -> bool {
@@ -744,7 +751,7 @@ fn bad_array_number(a: &js::ArrayExpression) -> bool {
         [] => false,
         [single] => match single.as_expression() {
             Some(e) => match e.get_inner_expression() {
-                js::Expression::NumericLiteral(n) => n.value.fract() != 0.0 || n.value.abs() > MAX_SAFE as f64,
+                js::Expression::NumericLiteral(n) => !is_whole(n.value),
                 js::Expression::StringLiteral(s) => non_int_text(&s.value),
                 _ => true,
             },
@@ -774,6 +781,14 @@ fn bad_parse_int(c: &js::CallExpression) -> bool {
     )
 }
 
+/// `(f)(x)`, `f!(x)` and `(0, f)(x)` call `f`.
+fn called_function<'a, 'b>(e: &'b js::Expression<'a>) -> &'b js::Expression<'a> {
+    match e.get_inner_expression() {
+        js::Expression::SequenceExpression(s) => s.expressions.last().map_or(e, called_function),
+        e => e,
+    }
+}
+
 fn is_named(e: &js::Expression, name: &str) -> bool {
     matches!(e, js::Expression::Identifier(id) if id.name == name)
 }
@@ -782,22 +797,115 @@ fn is_function(e: &js::Expression) -> bool {
     matches!(e, js::Expression::ArrowFunctionExpression(_) | js::Expression::FunctionExpression(_))
 }
 
-/// The value of a number literal, with or without a sign, or of the largest `int`.
-fn number(e: &js::Expression) -> Option<f64> {
+/// The value of a number literal, with or without a sign.
+fn literal(e: &js::Expression) -> Option<f64> {
     match e.get_inner_expression() {
         js::Expression::NumericLiteral(n) => Some(n.value),
-        js::Expression::UnaryExpression(u) => match u.operator {
-            UnaryOperator::UnaryNegation => number(&u.argument).map(|n| -n),
-            UnaryOperator::UnaryPlus => number(&u.argument),
-            _ => None,
-        },
-        js::Expression::StaticMemberExpression(m) if is_named(&m.object, "Number") => match m.property.name.as_str() {
-            "MAX_SAFE_INTEGER" => Some(MAX_SAFE as f64),
-            "MIN_SAFE_INTEGER" => Some(-(MAX_SAFE as f64)),
-            _ => None,
-        },
+        js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => literal(&u.argument).map(|n| -n),
+        js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryPlus => literal(&u.argument),
         _ => None,
     }
+}
+
+/// The value of an expression that is always the same number, as JavaScript
+/// computes it.
+fn number(e: &js::Expression) -> Option<f64> {
+    use js::Expression as E;
+    match e.get_inner_expression() {
+        E::NumericLiteral(n) => Some(n.value),
+        E::Identifier(id) => match id.name.as_str() {
+            "NaN" => Some(f64::NAN),
+            "Infinity" => Some(f64::INFINITY),
+            _ => None,
+        },
+        E::UnaryExpression(u) => match u.operator {
+            UnaryOperator::UnaryNegation => converted(&u.argument).map(|n| -n),
+            UnaryOperator::UnaryPlus => converted(&u.argument),
+            _ => None,
+        },
+        E::BinaryExpression(b) => {
+            let (x, y) = (number(&b.left)?, number(&b.right)?);
+            Some(match b.operator {
+                BinaryOperator::Addition => x + y,
+                BinaryOperator::Subtraction => x - y,
+                BinaryOperator::Multiplication => x * y,
+                BinaryOperator::Division => x / y,
+                BinaryOperator::Remainder => x % y,
+                BinaryOperator::Exponential => x.powf(y),
+                _ => return None,
+            })
+        }
+        E::StaticMemberExpression(m) if is_named(&m.object, "Number") => Some(match m.property.name.as_str() {
+            "MAX_SAFE_INTEGER" => MAX_SAFE as f64,
+            "MIN_SAFE_INTEGER" => -(MAX_SAFE as f64),
+            "MAX_VALUE" => f64::MAX,
+            "NaN" => f64::NAN,
+            _ => return None,
+        }),
+        E::CallExpression(c) => {
+            let all = || c.arguments.iter().map(|a| a.as_expression().and_then(number)).collect::<Option<Vec<_>>>();
+            match &c.callee {
+                E::Identifier(id) if id.name == "Number" => match c.arguments.as_slice() {
+                    [] => Some(0.0),
+                    [a, ..] => converted(a.as_expression()?),
+                },
+                E::StaticMemberExpression(m) if is_named(&m.object, "Math") => {
+                    let all = all()?;
+                    let first = all.first().copied().unwrap_or(f64::NAN);
+                    let nan = all.iter().any(|n| n.is_nan());
+                    Some(match m.property.name.as_str() {
+                        "floor" => first.floor(),
+                        "ceil" => first.ceil(),
+                        "trunc" => first.trunc(),
+                        // Halves go up, also below zero.
+                        "round" if first.fract() == 0.0 => first,
+                        "round" => (first + 0.5).floor(),
+                        "abs" => first.abs(),
+                        "max" | "min" if nan => f64::NAN,
+                        "max" => all.into_iter().fold(f64::NEG_INFINITY, f64::max),
+                        "min" => all.into_iter().fold(f64::INFINITY, f64::min),
+                        "pow" => first.powf(all.get(1).copied().unwrap_or(f64::NAN)),
+                        "sqrt" => first.sqrt(),
+                        _ => return None,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The same after JavaScript made a number of it.
+fn converted(e: &js::Expression) -> Option<f64> {
+    match e.get_inner_expression() {
+        js::Expression::StringLiteral(s) => Some(of_text(&s.value)),
+        js::Expression::TemplateLiteral(t) if t.expressions.is_empty() => Some(of_text(t.quasis.first()?.value.cooked.as_deref()?)),
+        js::Expression::BooleanLiteral(b) => Some(f64::from(u8::from(b.value))),
+        js::Expression::NullLiteral(_) => Some(0.0),
+        _ => number(e),
+    }
+}
+
+/// `Number(text)`
+fn of_text(s: &str) -> f64 {
+    let t = s.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace() && c != '\u{85}');
+    for (start, base) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+        if t.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(start)) {
+            return u64::from_str_radix(&t[2..], base).ok().filter(|_| !t[2..].starts_with('+')).map_or(f64::NAN, |n| n as f64);
+        }
+    }
+    match t.trim_start_matches(['+', '-']) {
+        "" if t.is_empty() => 0.0,
+        n if n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')) => t.parse().unwrap_or(f64::NAN),
+        // Also "Infinity".
+        _ => f64::NAN,
+    }
+}
+
+/// Whether `int` can hold it.
+fn is_whole(n: f64) -> bool {
+    n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE as f64
 }
 
 fn alias(t: Option<&js::TSTypeAnnotation>) -> Option<String> {
@@ -921,6 +1029,17 @@ impl<'a> Visit<'a> for Find<'_> {
                     self.const_vals.insert((id.name.to_string(), self.here()), v);
                 }
                 self.flow(to.clone(), value);
+                // `const g = f;`
+                if let js::Expression::Identifier(f) = value.get_inner_expression() {
+                    for i in 0..8 {
+                        let given = Node::Argument(id.name.to_string(), i);
+                        match self.imports.get(f.name.as_str()).cloned() {
+                            Some(import) => self.link(Node::Imported(import.name, i), given, it.span),
+                            None => self.link(Node::Argument(f.name.to_string(), i), given, it.span),
+                        }
+                    }
+                    self.link(Node::Result(id.name.to_string()), Node::Result(f.name.to_string()), it.span);
+                }
                 self.next = is_function(value).then(|| id.name.to_string());
             }
             self.written_with(it.type_annotation.as_deref(), to, it.span);
@@ -940,7 +1059,7 @@ impl<'a> Visit<'a> for Find<'_> {
                     oxc_syntax::operator::UpdateOperator::Decrement => a - 1.0,
                 };
                 self.const_vals.insert(key.clone(), next);
-                if !next.is_finite() || next.fract() != 0.0 || next.abs() > MAX_SAFE as f64 {
+                if !is_whole(next) {
                     self.flows.push(Flow {
                         to: Node::Var(key.0, key.1),
                         from: vec![],
@@ -992,7 +1111,7 @@ impl<'a> Visit<'a> for Find<'_> {
                             AssignmentOperator::Exponential => a.powf(b),
                             _ => unreachable!(),
                         };
-                        overflow = !next.is_finite() || next.fract() != 0.0 || next.abs() > MAX_SAFE as f64;
+                        overflow = !is_whole(next);
                         self.const_vals.insert(key, next);
                     }
                     _ => {
@@ -1026,6 +1145,16 @@ impl<'a> Visit<'a> for Find<'_> {
             self.flow(Node::Field(name.to_string()), &it.value);
         }
         walk::walk_object_property(self, it);
+    }
+
+    /// Items of a tuple are fields with a number.
+    fn visit_array_expression(&mut self, it: &js::ArrayExpression<'a>) {
+        for (i, e) in it.elements.iter().enumerate() {
+            if let Some(e) = e.as_expression() {
+                self.flow(Node::Field(i.to_string()), e);
+            }
+        }
+        walk::walk_array_expression(self, it);
     }
 
     fn visit_property_definition(&mut self, it: &js::PropertyDefinition<'a>) {

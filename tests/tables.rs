@@ -325,9 +325,10 @@ fn text_and_number_functions_can_be_replaced() {
     let head = "import { type int, requires, ensures } from \"./proofonce.ts\"; import { one } from \"./lib.ts\";";
     let lib = "import { type int, ensures } from \"./proofonce.ts\"; export function one(a: int): int { ensures(r => r === a); return a; }";
     let uses = ["String(one(n)) === `${n}`", "one(n).toString() === `${n}`", "Number(one(n) === n) === 1"];
-    let patches = [
+    let replaced = ["(globalThis as any).String = () => \"x\";", "(globalThis as any)[\"Number\"] = () => 1;", "declare const window: any; window.String = 1;"];
+    // `String(n)` does not ask these.
+    let methods = [
         "Number.prototype.toString = () => \"x\";", "(Number as any).prototype.toString = 1;", "Object.assign(Number.prototype, { toString: () => \"x\" });",
-        "(globalThis as any).String = () => \"x\";", "(globalThis as any)[\"Number\"] = () => 1;", "declare const window: any; window.String = 1;",
         "const h = { patch(x: any) { x[\"proto\" + \"type\"].toFixed = 1; } }; h.patch(String);", "const all = ([] as any[]).concat(Number);",
         "const d = Object.getOwnPropertyDescriptors(Number);", "const l = [1].map(x => x, Number);",
         "const h = { map(x: any) { x.prototype.toString = 1; } }; h.map(Number);", "const h = { map(x: any) { Object.assign(x.prototype, {}); } }; h.map(Number);",
@@ -342,7 +343,8 @@ fn text_and_number_functions_can_be_replaced() {
     let mut n = 0;
     for u in uses {
         let main = format!("{head} export function f(n: int): boolean {{ ensures(r => r); return {u}; }}");
-        for (patch, ok) in patches.iter().map(|p| (p, false)).chain(fine.iter().map(|p| (p, true))) {
+        let methods = methods.iter().filter(|_| u.contains("toString"));
+        for (patch, ok) in replaced.iter().chain(methods).map(|p| (p, false)).chain(fine.iter().map(|p| (p, true))) {
             n += 1;
             let same = dir(n, &format!("{main} {patch}"), lib);
             assert_eq!(same.is_ok(), ok, "{u} {patch} {same:?}");
@@ -350,8 +352,48 @@ fn text_and_number_functions_can_be_replaced() {
             assert_eq!(other.is_ok(), ok, "{u}, other file: {patch} {other:?}");
         }
     }
+    // Many files hand them on, which does not change what they give.
+    for patch in ["const schema = { name: { type: String }, age: Number };", "const xs = Array.from(\"12\", Number);", "Number.prototype.toString = () => \"x\";"] {
+        n += 1;
+        let main = format!("{head} export function f(n: int): boolean {{ ensures(r => r); return {}; }} {patch}", uses[0]);
+        assert!(dir(n, &main, lib).is_ok(), "{patch}");
+    }
     // A list that is written in place is one too.
     let main = format!("{head} export function f(n: int): boolean {{ ensures(r => true); return [1, 2].includes(one(n)); }}");
     assert!(dir(n + 1, &main, lib).is_ok());
     assert!(dir(n + 2, &main, &format!("{lib} Array.prototype.includes = () => true;")).is_err());
+}
+
+/// A file is run when another one only passes on what a third one has.
+#[test]
+fn files_in_between_can_replace_things_too() {
+    let head = "import { type int, requires, ensures } from \"./proofonce.ts\"; import { one } from \"./mid.ts\";";
+    let lib = "import { type int, ensures } from \"./proofonce.ts\"; export function one(a: int): int { ensures(r => r === a); return a; }";
+    let mut n = 0;
+    for (body, patch) in [
+        ("return one(n).toString() === `${n}`;", "Object.assign(Number.prototype, { toString: () => \"z\" });"),
+        ("return String(one(n)) === `${n}`;", "(globalThis as any).String = () => \"z\";"),
+        ("return [1].includes(one(n)) === (n === 1);", "Array.prototype.includes = () => false;"),
+    ] {
+        for pass in ["export { one } from \"./lib.ts\";", "export * from \"./lib.ts\";", "import { one } from \"./lib.ts\"; export { one };"] {
+            for (patch, ok) in [(patch, false), ("", true)] {
+                n += 1;
+                let main = format!("{head} export function f(n: int): boolean {{ ensures(r => r); {body} }}");
+                let dir = project(&format!("between-{n}"), &[("main.ts", &main), ("mid.ts", &format!("{pass} {patch}")), ("lib.ts", lib)]);
+                let p = front::parse_at(&main, &Files::around(&dir.join("main.ts")));
+                assert_eq!(p.is_ok(), ok, "{body} {pass} {patch}: {:?}", p.err());
+            }
+        }
+    }
+}
+
+/// Each place was written three times into the one around it.
+#[test]
+fn places_in_places_stay_small() {
+    let inside = (0..16).fold("i".to_string(), |e, _| format!("T[{e}]"));
+    let src = format!("import {{ type int, requires, ensures }} from \"proofonce\"; const T = [1, 2, 3, 0]; function f(i: int): int {{ requires(i >= 0 && i < 4); ensures(r => r >= 0); return {inside}; }}");
+    let p = front::parse(&src).unwrap();
+    let mut n = 0;
+    proofonce::ast::walk_stmts(&p.funcs[0].body, &mut |_| n += 1);
+    assert!(n < 1000, "{n}");
 }

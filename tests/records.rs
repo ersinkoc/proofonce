@@ -6,6 +6,7 @@ use proofonce::verify::{Report, Verdict, verify};
 
 const HEAD: &str = r#"import { type int, requires, ensures } from "./proofonce.ts"; interface Item { id: int; price: int; qty: int }
 interface Opt { a?: int; b: int; c: string }
+type T = int | undefined;
 type Plan = "free" | "pro";
 const PLANS = Object.freeze({ free: Object.freeze({ price: 0, name: "f", max: Object.freeze({ seats: 1 }) }), pro: Object.freeze({ price: 9, name: "p", max: Object.freeze({ seats: 5 }), extra: 1 }) });
 const USED = { free: { price: 0 }, pro: { price: 9 } }; export const show = () => console.log(USED);
@@ -80,6 +81,7 @@ fn other_uses_are_refused() {
         r#"export function main(k: "free" | "none"): int { ensures(r => true); const p = PLANS[k]; return p.price; }"#,
         r#"export function main(o: Required<{ a?: int | undefined }>): int { ensures(r => true); return o.a; }"#,
         r#"export function main(o: Required<Partial<Item>>): int { ensures(r => true); return o.id; }"#,
+        r#"export function main(o: Required<{ a0?: T; a1?: T; a2?: T; a3?: T; a4?: T; a5?: T; a6?: T; a7?: T; a8?: T; a9?: T; a10?: T; a11?: T; a12?: T; a13?: T; a14?: T; a15?: T; a16?: T; a17?: T; a18?: T; a19?: T; a20?: T; a21?: T; a22?: T; a23?: T; a24?: T; a25?: T; a26?: T; a27?: T; a28?: T; a29?: T; a30?: T; a31?: T; a32?: T; a33?: T; a34?: T; a35?: T; a36?: T; a37?: T; a38?: T; a39?: T; a40?: T; a41?: T; a42?: T; a43?: T; a44?: T; a45?: T; a46?: T; a47?: T; a48?: T; a49?: T; a50?: T; a51?: T; a52?: T; a53?: T; a54?: T; a55?: T; a56?: T; a57?: T; a58?: T; a59?: T }>): int { ensures(r => true); return o.a59; }"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}")).is_err(), "accepted: {code}");
     }

@@ -835,7 +835,10 @@ impl Types {
                     let Type::Maybe(Absent::Undefined, inner) = &ty else { continue };
                     let shape = own.and_then(|own| own.iter().find(|f| f.0 == *name)).map(|f| &f.1);
                     *ty = match shape {
-                        Some(Shape::Optional(s)) if !matches!(self.within(&s[1], m, open, left), Type::Maybe(..)) => (**inner).clone(),
+                        // Whatever is not known for sure is refused, also when it is too large.
+                        Some(Shape::Optional(s)) if matches!(self.within(&s[1], m, open, left), Type::Plain(_) | Type::Object(_) | Type::List(_)) => {
+                            (**inner).clone()
+                        }
                         Some(Shape::Optional(_)) | None => unsupported("whether `Required` changes this field is not known here; write out the type"),
                         Some(_) => continue,
                     };

@@ -50,7 +50,7 @@ fn unsupported(why: impl Into<String>) -> Type {
 
 pub(crate) const FRACTIONAL: &str = "`number` may be fractional; use `int` for";
 pub(crate) const SUPPORTED: &str = "supported types: `int`, `boolean`, `string`, texts such as `\"a\" | \"b\"`, object types, and lists of these";
-pub(crate) const TOO_MANY_TEXTS: &str = "more than 128 different texts in one file are not supported";
+pub(crate) const TOO_MANY_TEXTS: &str = "more than 127 different texts in one file, with those of the functions it calls, are not supported";
 const GENERIC: &str = "generic types are not supported";
 const TOO_LARGE: &str = "a type of this size is not supported";
 /// Fields and names of types that are looked at for one parameter. More would
@@ -448,7 +448,7 @@ struct Seen {
     /// Canonical path of each loaded module, so different spellings share one `Rc<Module>`.
     by_real: HashMap<PathBuf, PathBuf>,
     found: HashMap<(PathBuf, String), Result<PathBuf, String>>,
-    libraries: HashMap<(PathBuf, String), Result<(), String>>,
+    libraries: HashMap<(PathBuf, String, bool), Result<(), String>>,
 }
 
 impl fmt::Debug for Files {
@@ -544,13 +544,13 @@ impl Files {
     }
 
     /// Whether `from` is the library when imported by this file.
-    fn library(&self, by: &Path, from: &str) -> Result<(), String> {
+    fn library(&self, by: &Path, from: &str, throws: bool) -> Result<(), String> {
         let Some(place) = &self.0 else { return Err("the library cannot be checked here".into()) };
-        let key = (by.to_path_buf(), from.to_string());
+        let key = (by.to_path_buf(), from.to_string(), throws);
         if let Some(ok) = place.seen.borrow().libraries.get(&key) {
             return ok.clone();
         }
-        let ok = front::check_library(by, from, false).map_err(|e| format!("{}: {e}", shown(by)));
+        let ok = front::check_library(by, from, throws).map_err(|e| format!("{}: {e}", shown(by)));
         place.seen.borrow_mut().libraries.insert(key, ok.clone());
         ok
     }
@@ -700,8 +700,8 @@ impl Types {
     }
 
     /// Whether the file imports the real library with this path.
-    pub(crate) fn library(&self, from: &str) -> Result<(), String> {
-        self.files.library(&self.main.path, from)
+    pub(crate) fn library(&self, from: &str, throws: bool) -> Result<(), String> {
+        self.files.library(&self.main.path, from, throws)
     }
 
     /// The text at a place.
@@ -716,7 +716,8 @@ impl Types {
             return Some(i);
         }
         texts.push(s.into());
-        if texts.len() > MAX_TEXTS {
+        // All of them together must not look like any text.
+        if texts.len() >= MAX_TEXTS {
             texts.pop();
             return None;
         }
@@ -939,7 +940,7 @@ impl Types {
             Declared::Interface { extends, own } => self.interface(extends, own, m, open, left),
             Declared::Import { from, name: there } => match self.find(m, from, there, false, &mut vec![]) {
                 Ok(Origin::Declared(m, name)) => self.named(&name, &m, open, left),
-                Ok(Origin::Library(by, from)) => match self.files.library(&by.path, &from) {
+                Ok(Origin::Library(by, from)) => match self.files.library(&by.path, &from, false) {
                     Ok(()) => Type::Plain(Ty::Int),
                     Err(why) => unsupported(why),
                 },

@@ -40,6 +40,7 @@ thread_local! {
     static MADE: RefCell<(Vec<Rc<str>>, HashMap<Rc<str>, usize>)> = RefCell::default();
 }
 
+const LONGEST_IN_NODE: i64 = (1 << 29) - 24;
 /// Longer texts are not put together here.
 const LONGEST: usize = 10_000;
 
@@ -480,7 +481,11 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
                 _ => return Err(Stop::TooBig),
             }
         }
-        Kind::Length(a) => m.prog.text_length(ev(a)?) as Value,
+        Kind::Length(a) => match m.prog.text_length(ev(a)?) {
+            // Node cannot make that one.
+            n if n > LONGEST_IN_NODE => return Err(Stop::TooBig),
+            n => n as Value,
+        },
         Kind::Abs(a) => ev(a)?.checked_abs().ok_or(Stop::TooBig)?,
         Kind::IsInt(v) => {
             let vals = v.iter().map(ev).collect::<Res<Vec<_>>>()?;
@@ -610,7 +615,8 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
                 c[pick]
             })
             .collect();
-        if first_broken_requires(&Machine::new(prog, 0), func, &args) == Ok(None) {
+        // Throwing on purpose is one of the things that it does.
+        if matches!(first_broken_requires(&Machine::new(prog, 0), func, &args), Ok(None | Some(Fail::CallThrows(..)))) {
             out.push(args);
             if out.len() == limit {
                 break;

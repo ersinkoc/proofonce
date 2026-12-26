@@ -885,12 +885,15 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
         index.insert(r.name.name.to_string(), base + i);
     }
     for (name, span) in &scan.assigned {
-        if index.contains_key(name) && !scan.is_local(name, *span) || RESERVED.contains(&name.as_str()) {
+        let free = name == "throws" && !imports.contains("throws");
+        if index.contains_key(name) && !scan.is_local(name, *span) || RESERVED.contains(&name.as_str()) && !free {
             diags.push(Diag { span: *span, msg: format!("`{name}` cannot be reassigned") });
         }
     }
     for (name, span, scope) in &scan.bound {
-        if RESERVED.contains(&name.as_str()) && !library.spans.contains(span) {
+        // Older code can use this name for something else.
+        let free = name == "throws" && !imports.contains("throws");
+        if RESERVED.contains(&name.as_str()) && !free && !library.spans.contains(span) {
             diags.push(Diag {
                 span: *span,
                 msg: format!("`{name}` is reserved for the verifier and cannot be redefined"),
@@ -928,7 +931,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
     if other {
         // The proofs are about the real `idiv`, also when it is used over there.
         for (from, span) in &library.files {
-            if let Err(why) = types.library(from) {
+            if let Err(why) = types.library(from, imports.contains("throws")) {
                 return err(*span, why).map_err(|d| vec![d]);
             }
         }
@@ -1988,6 +1991,17 @@ fn is_quiet(e: &js::Expression) -> bool {
     match e.without_parentheses() {
         js::Expression::NewExpression(n) => {
             matches!(&n.callee, js::Expression::Identifier(_)) && n.arguments.iter().all(|a| a.as_expression().is_some_and(is_quiet))
+        }
+        js::Expression::CallExpression(c) => {
+            let known = match &c.callee {
+                js::Expression::Identifier(id) => matches!(id.name.as_str(), "Error" | "TypeError" | "RangeError" | "String" | "Number"),
+                js::Expression::StaticMemberExpression(m) => match m.property.name.as_str() {
+                    "stringify" => matches!(&m.object, js::Expression::Identifier(id) if id.name == "JSON"),
+                    name => ["toFixed", "toString", "join", "toLowerCase", "toUpperCase", "trim", "slice"].contains(&name) && is_quiet(&m.object),
+                },
+                _ => false,
+            };
+            known && c.arguments.iter().all(|a| a.as_expression().is_some_and(is_quiet))
         }
         js::Expression::TemplateLiteral(t) => t.expressions.iter().all(is_quiet),
         js::Expression::BinaryExpression(b) => is_quiet(&b.left) && is_quiet(&b.right),

@@ -61,6 +61,13 @@ fn a_throw_has_its_exact_condition_or_none() {
     assert_eq!(got, ["throws(n < 0, n > 9);"]);
     let got = lines("function f(k: string): int { switch (k) { case \"a\": return 1; default: throw new Error(\"unknown \" + k); } }");
     assert_eq!(got[0], "throws(k !== \"a\");");
+    // The other conditions are not for calls that throw already.
+    let got = lines("function f(a: int, b: int): int { if (a < 0) throw new Error(\"negative\"); return Math.floor(a / b); }");
+    assert_eq!(got[..2], ["requires(a < 0 || b !== 0);", "throws(a < 0);"]);
+    let got = lines("function f(name: string): int { if (name.length > 50) throw Error(\"long: \" + String(name.length)); return name.length; }");
+    assert_eq!(got[0], "throws(name.length > 50);");
+    let got = lines("function f(a: int): int { if (a * 0 === 1) throw new Error(\"never\"); return a; }");
+    assert_eq!(got, ["draft(r => r === a);"]);
     // What is thrown is not only made there.
     let got = lines("function g(a: int): int { return a; } function f(n: int): int { if (n < 0) throw g(n); return n; }");
     assert_eq!(got[0], "requires(n >= 0);");

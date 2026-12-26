@@ -192,7 +192,9 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
     outline = front::outline_with(src, &more)?;
     let library = outline.runtime.as_ref().map_or(options.library, |r| &r.0).to_string();
     // The library that is there may be older.
-    let throws = options.path.is_none_or(|p| front::check_library(p, &library, true).is_ok());
+    let throws = options.path.is_none_or(|p| front::check_library(p, &library, true).is_ok())
+        // Another thing with that name may be in the file.
+        && (outline.names.iter().any(|n| n == "throws") || !src.contains("throws"));
     // These include the text that was given, which can be newer than the disk.
     others.retain_mut(|o| o.convert(&outline.traces, options.path, &library));
 
@@ -517,9 +519,12 @@ impl Failure {
 /// The source with a proved contract for one function, and the lines of it.
 /// `throws` says whether it may say when it throws.
 fn contract(work: &str, prog: &Program, index: usize, throws: bool, smt: &mut Smt) -> Result<(String, Vec<String>), Failure> {
-    // One that is never seen to run may be there for what cannot happen.
-    let runs = |a: Vec<Value>| matches!(interp::run(prog, index, &a, QUICK), Err(Stop::Fail(Fail::Throw, _)));
-    let throws = throws && interp::samples(prog, index, 500).into_iter().any(runs);
+    // One that is there for what cannot happen needs nothing.
+    let throws = throws
+        && vc::generate(prog, index)
+            .obligations
+            .iter()
+            .any(|o| o.fail == Fail::Throw && smt.check(&o.query, smt::QUICK) != Answer::Unsat);
     for conditions in if throws { thrown(prog, index) } else { vec![] } {
         let mut p = prog.clone();
         p.funcs[index].throws = conditions;

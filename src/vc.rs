@@ -220,6 +220,15 @@ fn says_missing(e: &Expr) -> bool {
     }
 }
 
+/// For the length of a text that has a place of its own.
+fn length_key(text: &Expr, env: &Env) -> Option<String> {
+    match &text.kind {
+        Kind::Var(v) | Kind::At(v, _) | Kind::Item(_, v, _) => Some(format!("length {}", env[*v])),
+        Kind::Needs(_, value) => length_key(value, env),
+        _ => None,
+    }
+}
+
 impl<'a> Ranges<'a> {
     fn new(prog: &'a Program, f: &Func, env: &Env) -> Ranges<'a> {
         let mut out = Ranges(prog, HashMap::new());
@@ -263,7 +272,14 @@ impl<'a> Ranges<'a> {
         {
             return self.limit(a, op, by, env);
         }
-        let (Kind::Var(v) | Kind::At(v, _)) = e.kind else { return };
+        let known = match &e.kind {
+            Kind::Var(v) | Kind::At(v, _) => env[*v].clone(),
+            Kind::Length(t) => match length_key(t, env) {
+                Some(key) => key,
+                None => return,
+            },
+            _ => return,
+        };
         let (mut low, mut high) = self.of(e, env);
         match op {
             Cmp::Eq => (low, high) = (low.max(by.0), high.min(by.1)),
@@ -273,7 +289,7 @@ impl<'a> Ranges<'a> {
             Cmp::Gt => low = low.max(by.0 + 1),
             Cmp::Ge => low = low.max(by.0),
         }
-        self.1.insert(env[v].clone(), (low, high));
+        self.1.insert(known, (low, high));
     }
 
     fn of(&self, e: &Expr, env: &Env) -> (i128, i128) {
@@ -287,7 +303,10 @@ impl<'a> Ranges<'a> {
             Kind::Var(v) | Kind::At(v, _) | Kind::Item(_, v, _) => self.1.get(&env[*v]).copied().unwrap_or((-ALL, ALL)),
             Kind::Needs(_, value) => of(value),
             Kind::First(..) => (-1, MAX_LENGTH as i128 - 1),
-            Kind::Length(_) => (0, MAX_TEXT as i128),
+            Kind::Length(t) => {
+                let (l, h) = length_key(t, env).and_then(|key| self.1.get(&key).copied()).unwrap_or((0, ALL));
+                (l.max(0), h.min(MAX_TEXT as i128))
+            }
             Kind::Neg(a) => (-of(a).1, -of(a).0),
             Kind::Abs(a) => {
                 let (l, h) = of(a);

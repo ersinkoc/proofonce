@@ -307,8 +307,8 @@ fn texts_are_compared() {
         assert!(msg.contains(part), "{code}\n{msg}");
     }
     let many: Vec<String> = (0..129).map(|i| format!("t === \"{i}\"")).collect();
-    assert!(refused(&format!("function f(t: string): boolean {{ requires(true); return {}; }}", many.join(" || "))).contains("128 different texts"));
-    let fits = reports(&format!("function f(t: string): boolean {{ requires(true); return {}; }}", many[..128].join(" || ")));
+    assert!(refused(&format!("function f(t: string): boolean {{ requires(true); return {}; }}", many.join(" || "))).contains("127 different texts"));
+    let fits = reports(&format!("function f(t: string): boolean {{ requires(true); return {}; }}", many[..127].join(" || ")));
     assert!(fits[0].ok());
 }
 

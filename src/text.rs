@@ -110,7 +110,8 @@ fn print_report(src: &str, prog: &Program, index: usize, r: &Report, strict: boo
     }
     let trivial: Vec<_> = explain::trivial(prog, f, r).iter().map(|t| format!("`{t}`")).collect();
     if !trivial.is_empty() {
-        println!("    {weak}  weak contract: a body of just {} would pass too", trivial.join(" or "));
+        let after = if f.throws.is_empty() { "" } else { " after the `throw`" };
+        println!("    {weak}  weak contract: a body of just {}{after} would pass too", trivial.join(" or "));
     }
 }
 

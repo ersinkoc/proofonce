@@ -134,7 +134,7 @@ export function remaining(total: int, used: int): int {
 ```
 
 - **`requires` is written for you.** It follows from the code: without it some step can fail. It never contains invented limits, and it is not written if it would forbid a sampled call that works today. Since `requires` runs, a call that used to return `NaN` now throws.
-- **`throws` keeps your errors.** A function that throws on purpose gets `throws(...)` with the exact condition, so it still throws what it did before. With an installed `proofonce` older than 0.2.1, or if no exact condition is found, it is a `requires` instead.
+- **`throws` keeps your errors.** A function that throws on purpose gets `throws(...)` with the exact condition, so it still throws what it did before. With an installed `proofonce` older than 0.2.1, or if no exact condition is found, it is a `requires` instead. That is also so if making the message calls a function that proofonce does not know.
 - **`draft` waits for you.** The code only says what it does, not what it should do. If a draft is what you want, rename it to `ensures`. If it surprises you, you may have found a bug.
 - **Loop invariants** that the proof needs are added too.
 
@@ -420,7 +420,7 @@ export function discount(tier: Tier, total: int): int {
 - Texts are put together with `first + " " + last`, `` `item-${n}` `` or `out += line`, from texts and whole numbers. How long the result is follows from its parts, two results are equal if their parts are, and `` `k${a}` === `k${b}` `` is known to mean `a === b`. Whether two different ways to put a text together give the same one is not always found out. A boolean has to be written as a text first, `on ? "yes" : "no"`. Constants can be put together too: ``const KEY = `${PREFIX}-` ``.
 - A text can only go where all its possible values are allowed. Checking `if (tier !== "none")` first does not change that.
 - Every `case` with statements has to end with `break`, `return`, `throw` or `continue`, and `break` cannot be anywhere else in it. Going on with the next one is not supported. `default` comes last, and variables need braces: `case 1: { const x = ...; break; }`.
-- One file can mention 128 different texts.
+- One file can mention 127 different texts, counting those of the functions that it calls.
 
 ### Objects
 
@@ -632,6 +632,7 @@ export function total(items: Item[]): int {
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
 - **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`. Replacing `Object.freeze` or methods of lists such as `indexOf`, and adding fields to `Object.prototype`, is looked for in the file and in those whose functions or constants it uses. Other modules are not read, such as one that is only there as `import "./setup"`, and names that are only put together when the code runs, as in `x[a + b]`, are not noticed.
 - **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
+- **Errors that can be made.** What `throw new NotFound(id)` runs to make the error is not looked at, so a constructor that never ends is not noticed.
 - **Enough memory.** JavaScript stops with an error when there is no memory left, or when a text gets longer than the engine allows (about 537 million characters in Node). A proof is about runs in which that does not happen.
 - **Lists without holes.** `Array(3)` and `[1, , 2]` have places without an item, which TypeScript does not notice.
 - **Constant objects that are left alone.** proofonce reads the file that has a constant object and the file that uses it, but not all others. After `as const` TypeScript refuses `PRICES.pro = 0` there, but not a change through another name or `any`. `Object.freeze` stops every change when the code runs.

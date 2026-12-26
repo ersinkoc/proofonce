@@ -74,6 +74,9 @@ pub fn repair(src: &str, prog: &Program, index: usize, report: &Report, smt: &mu
             break;
         }
         let Ok(new) = prog.parse_again(&edit.apply(src)) else { continue };
+        if new.funcs[index].misfits() > prog.funcs[index].misfits() {
+            continue;
+        }
         // Running is far cheaper than proving, so filter with it first.
         if bad.iter().any(|a| interp::run(&new, index, a, interp::PATIENT).is_err()) {
             continue;
@@ -318,6 +321,9 @@ fn precondition(
         let edit = Edit { span: at, text: format!("\n  requires({cond});") };
         // Fails for every candidate alike when `requires` is not imported.
         let Ok(new) = prog.parse_again(&edit.apply(src)) else { return None };
+        if new.funcs[index].misfits() > prog.funcs[index].misfits() {
+            continue;
+        }
         let allowed = working
             .iter()
             .filter(|a| interp::run(&new, index, a, QUICK) != Err(Stop::Precondition))

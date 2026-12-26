@@ -367,3 +367,18 @@ fn what_types_say_is_not_written_again() {
     let color = run(&format!("{head}function f(c: Color, n: int): int {{ return Math.floor(n / c); }}"));
     assert!(color.source.contains("requires(c !== 0);"), "{}", color.source);
 }
+
+/// `tsc` says that `c !== 0` has no overlap if no color is 0.
+#[test]
+fn typescript_accepts_what_is_written_about_an_enum() {
+    let head = "import { type int } from \"proofonce\";\nenum Color { Red = 1, Green }\ninterface O { c: Color }\n";
+    for (code, want) in [
+        ("function f(c: Color, n: int): int { return Math.floor(n / c); }", "requires(c < 0 || c > 0);"),
+        ("function f(o: O, n: int): int { return Math.floor(n / o.c); }", "requires(o.c < 0 || o.c > 0);"),
+        ("function f(c?: Color): int { return Math.floor(7 / (c ?? 1)); }", "requires((c ?? 1) < 0 || (c ?? 1) > 0);"),
+        ("const T = { 1: 5, 4: 2 }; function f(c: Color): int { return T[c]; }", "requires(c === 1 || c >= 4 && c <= 4);"),
+    ] {
+        let out = run(&format!("{head}{code}"));
+        assert!(out.source.contains(want), "{}", out.source);
+    }
+}

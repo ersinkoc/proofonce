@@ -182,8 +182,8 @@ pub enum Kind {
     /// The number in `list.slice(0, n)`, which has to be a place in the list or its
     /// length.
     Upto(VarId, Box<Expr>),
-    /// A place in a list that is written in the source, which has that many items.
-    Place(Box<Expr>, i64),
+    /// The place of an entry in a list or object that is written in the source.
+    Place(Box<Expr>, Entries),
     /// Whether something holds for every item of a list, which is known by the
     /// variable for its length, that comes before a place. The second variable is
     /// the place of the item, and only used by [`Kind::At`].
@@ -452,6 +452,24 @@ pub struct Ensures {
     pub pred: Expr,
 }
 
+/// The numbers that lead to something.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Entries {
+    /// `0` and the ones after it, that many: a list.
+    First(i64),
+    /// These, at least one: an object with numbers as names.
+    These(Rc<[i64]>),
+}
+
+impl Entries {
+    pub fn has(&self, n: i64) -> bool {
+        match self {
+            Entries::First(length) => (0..*length).contains(&n),
+            Entries::These(all) => all.contains(&n),
+        }
+    }
+}
+
 /// The variables that stand for a list. It has as many items as `length` says,
 /// and [`MAX_LENGTH`] at most.
 #[derive(Clone, Debug)]
@@ -554,6 +572,7 @@ pub struct Func {
     pub methods: bool,
     /// Fields that `...` copies.
     pub copied: Vec<(String, Span)>,
+    pub expects: Expects,
     /// Invariants that nobody wrote.
     pub found: Vec<crate::found::Found>,
     /// The value that is returned, without a name, or every field of the object
@@ -574,6 +593,48 @@ pub struct Func {
     pub contract_end: u32,
     /// Byte offset of the closing brace.
     pub body_end: u32,
+}
+
+/// The numbers that TypeScript expects, going by types such as `1 | 2` or an `enum`.
+/// It refuses `=== 3` for them.
+#[derive(Clone, Debug, Default)]
+pub struct Expects {
+    pub values: Vec<(VarId, Vec<i64>)>,
+    /// For the result, and whether other numbers without a fixed value do not fit.
+    pub result: Option<(Vec<i64>, bool)>,
+}
+
+impl Expects {
+    /// The numbers that TypeScript takes this for, if it is not just any.
+    fn of(&self, e: &Expr) -> Option<Vec<i64>> {
+        match &e.kind {
+            Kind::Int(n) => Some(vec![*n]),
+            Kind::Var(v) => self.values.iter().find(|x| x.0 == *v).map(|x| x.1.clone()),
+            Kind::Needs(_, a) | Kind::Place(a, _) => self.of(a),
+            Kind::Ite(_, a, b) => Some([self.of(a)?, self.of(b)?].concat()),
+            _ => None,
+        }
+    }
+
+    /// Whether TypeScript would say that these two are never the same.
+    pub fn apart(&self, a: &Expr, b: &Expr) -> bool {
+        let plain = |e: &Expr| matches!(e.kind, Kind::Int(_));
+        match (self.of(a), self.of(b)) {
+            (Some(x), Some(y)) => !(plain(a) && plain(b)) && !x.iter().any(|n| y.contains(n)),
+            _ => false,
+        }
+    }
+
+    /// Whether it would refuse to return this.
+    fn wrong(&self, e: &Expr) -> bool {
+        let Some((numbers, sure)) = &self.result else { return false };
+        match &e.kind {
+            Kind::Int(n) => !numbers.contains(n),
+            Kind::Ite(_, a, b) => self.wrong(a) || self.wrong(b),
+            Kind::Arith(..) | Kind::Div(..) | Kind::Neg(_) | Kind::Abs(_) | Kind::Min(_) | Kind::Max(_) => *sure,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1001,6 +1062,48 @@ impl Var {
 }
 
 impl Func {
+    /// How many parts TypeScript would refuse, as far as that is known. Text that is
+    /// written into the source must not add any.
+    pub fn misfits(&self) -> usize {
+        let mut n = 0;
+        let mut look = |e: &Expr| {
+            e.walk(&mut |e| {
+                if let Kind::Cmp(Cmp::Eq | Cmp::Ne, a, b) = &e.kind {
+                    n += self.expects.apart(a, b) as usize;
+                }
+            })
+        };
+        self.requires.iter().chain(&self.throws).for_each(&mut look);
+        each_expr(&self.body, &mut look);
+        fn returned(all: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+            for s in all {
+                match s {
+                    Stmt::Return(v, _) if v.len() == 1 => f(&v[0]),
+                    Stmt::If(_, a, b, _) => {
+                        returned(a, f);
+                        returned(b.as_deref().unwrap_or_default(), f);
+                    }
+                    Stmt::Block(b) => returned(b, f),
+                    Stmt::While(w) => returned(&w.body, f),
+                    _ => {}
+                }
+            }
+        }
+        returned(&self.body, &mut |e| n += self.expects.wrong(e) as usize);
+        for e in &self.ensures {
+            let mut with = self.expects.clone();
+            if let ([v], Some((numbers, _))) = (e.result.as_slice(), &self.expects.result) {
+                with.values.push((*v, numbers.clone()));
+            }
+            e.pred.walk(&mut |e| {
+                if let Kind::Cmp(Cmp::Eq | Cmp::Ne, a, b) = &e.kind {
+                    n += with.apart(a, b) as usize;
+                }
+            });
+        }
+        n
+    }
+
     /// The innermost thing that this belongs to and that may be missing.
     pub fn maybe(&self, value: VarId) -> Option<&Maybe> {
         self.maybes.iter().find(|m| m.values.contains(&value))

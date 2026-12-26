@@ -34,17 +34,19 @@ pub(crate) struct Table {
     /// Written with `as const` and without another type, so that TypeScript
     /// refuses changes in all files.
     readonly: bool,
+    /// It is an `enum`.
+    named: bool,
 }
 
 impl Table {
     /// TypeScript refuses to change an `enum`, in all files.
     pub fn of_enum(node: Node) -> Table {
-        Table { node, frozen: false, readonly: true }
+        Table { node, frozen: false, readonly: true, named: true }
     }
 
     /// An item of a list, for code that only reads it.
     pub fn of(node: Node) -> Table {
-        Table { node, frozen: true, readonly: true }
+        Table { node, frozen: true, readonly: true, named: false }
     }
 }
 
@@ -79,7 +81,7 @@ impl Table {
     /// is `typed` can allow changes that `as const` does not.
     pub fn new(e: &js::Expression, object: bool, typed: bool, value: &dyn Fn(&js::Expression) -> Option<Kind>) -> Option<Table> {
         let (node, frozen) = build(e, object, value);
-        node.is_group().then(|| Table { node, frozen, readonly: is_const(e) && !typed })
+        node.is_group().then(|| Table { node, frozen, readonly: is_const(e) && !typed, named: false })
     }
 
     /// Whether every value in it is known, so that nothing else ran for it.
@@ -106,6 +108,9 @@ impl Table {
                 real && only_reads(&self.node, steps)
             };
             if !uses.harmless.contains(&at) && !uses.reads.get(&at).is_some_and(reads) {
+                if self.named {
+                    return Some("of an `enum`, only `E.Name` and `E[n]` are supported, for names and numbers that it has; this file uses it in another way".into());
+                }
                 return Some(format!("this file uses it in a way that could change what is inside; {FREEZE}"));
             }
         }

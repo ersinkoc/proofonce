@@ -408,8 +408,8 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             }
             ev(value)?
         }
-        Kind::Place(place, length) => match ev(place)? {
-            i if (0..*length as Value).contains(&i) => i,
+        Kind::Place(place, all) => match ev(place)? {
+            i if i64::try_from(i).is_ok_and(|i| all.has(i)) => i,
             _ => return Err(Stop::Fail(Fail::Missing, e.span)),
         },
         Kind::Upto(list, place) => {

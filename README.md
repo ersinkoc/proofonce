@@ -324,11 +324,13 @@ export function pieces(unit: Unit): int {
 }
 ```
 
-- `rate: 7 | 19` is an `int` with a contract: the body can rely on it, and every verified call has to prove it. As a return type, it is proved like an `ensures`. This holds for parameters, results and the fields of objects in them. In lists, unions, values that may be missing and parameters that are taken apart, it is only an `int`.
+- `rate: 7 | 19` is an `int` with a contract: the body can rely on it, and every verified call has to prove it. As a return type, it is proved like an `ensures`. The function still needs a `requires` or `ensures` of its own, because functions without one are not checked at all. This holds for parameters, results and the fields of objects in them. In lists, unions, values that may be missing and parameters that are taken apart, it is only an `int`.
 - An `enum` with numbers is an `int` as well, and nothing more is known about it, because TypeScript lets every `number` be one. Write `default` in a `switch`, or `requires` if other numbers must not come in.
 - An `enum` with texts, such as `enum Mode { On = "on", Off = "off" }`, is like `"on" | "off"`.
-- The values have to be written there, as whole numbers or texts, or left out. `Unit.Box`, `Unit[10]`, the type `Unit.Box`, `const enum` and an `enum` from another file work too.
-- Not yet: `Unit[unit]`, values such as `1 << 2`, an `enum` with numbers and texts, and `declare enum`.
+- The values have to be written there, as texts or whole numbers, also as `1 << 2` and `Read | Write`, or left out. `Unit.Box`, `Unit[10]`, the type `Unit.Box`, `const enum` and an `enum` from another file work too.
+- `Unit[unit]` gives the name, if the number is proved to be one of the `enum`: `requires(unit === Unit.Box || unit === Unit.Pallet)`.
+- `add` and `--fix` keep to what TypeScript accepts: where `unit !== 5` is refused because no unit is 5, they write `unit < 5 || unit > 5`.
+- Not yet: other computed values, an `enum` with numbers and texts, and `declare enum`.
 - Node does not run files with an `enum` by itself; they have to be compiled first, for example with `tsc`.
 
 ### Constant objects and lists
@@ -350,6 +352,7 @@ export function upgradeCost(from: Plan, to: Plan): int {
 If somebody makes `starter` more expensive than `pro`, this proof fails.
 
 - Of an object: `PRICES.pro`, `PRICES[plan]`, and `PLANS[plan].price` for objects in objects. The type of `plan` has to say which keys there are; a plain `string` is refused. `plan` can also choose a field of an object that is a parameter.
+- With numbers as names: `FEES[level]` for `const FEES = { 1: 500, 2: 900 }`, if `level` is proved to be one of them, for example by its type `1 | 2`.
 - Of a list: `ORDER.indexOf(x)`, `ORDER.includes(x)`, `SCHEMES.some(s => url.startsWith(s))` and `every` for up to 64 items (128 combinations if one is in the other), `ORDER.length`, `ORDER[0]` and `DAYS[month - 1]`, where the place is proved to be in the list. Lists can also be written in the function itself, or right where they are used: `["gold", "silver"].includes(tier)`.
 - `const` does not protect what is inside. So every use in the file has to be one that only reads a value. Is it something else, such as `show(PRICES)`? Then write `Object.freeze({ ... })`, also around the objects and lists in it. A file that could replace a part of `Object` or `Array` themselves cannot use tables.
 - With `export`, `as const` or `Object.freeze` is needed. `as const` only counts if the variable has no written type, because `const PRICES: Record<Plan, number> = ...` allows changes again; use `satisfies` instead.

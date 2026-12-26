@@ -33,9 +33,10 @@ pub(crate) enum Type {
     /// `true` or `false` as a type. Only the fields of a union are ever looked at
     /// for this, see [`Types::resolve`].
     Flag(bool),
-    /// Whole numbers as a type, such as `1 | 2`. Like flags, these are only seen by
-    /// those who ask for them, see [`Types::numbers`].
-    Digits(Vec<i64>),
+    /// Whole numbers as a type, such as `1 | 2`, and whether a value has to be one of
+    /// them. For an `enum` it does not. Like flags, these are only seen by those who
+    /// ask for them, see [`Types::numbers`].
+    Digits(Vec<i64>, bool),
     /// Values of this type can be around, but not be used. The text says why.
     Unsupported(String),
 }
@@ -189,25 +190,51 @@ impl Shape {
 /// value is written there.
 fn members(e: &js::TSEnumDeclaration) -> Vec<(String, Shape)> {
     let mut next = Some(0.0);
-    let mut out = vec![];
+    let mut out: Vec<(String, Shape)> = vec![];
     for m in &e.body.members {
         let shape = match &m.initializer {
-            None => next.map_or_else(|| Shape::Unsupported(VALUES.into()), digit),
+            None => next.map(digit),
             // With `"B" as any`, TypeScript would make a way back for texts too.
             Some(e) => match e.without_parentheses() {
-                js::Expression::StringLiteral(s) if !s.lone_surrogates => Shape::Text(s.value.as_str().into()),
-                js::Expression::NumericLiteral(n) => digit(n.value),
-                js::Expression::UnaryExpression(u) if u.operator == js::UnaryOperator::UnaryNegation => match &u.argument {
-                    js::Expression::NumericLiteral(n) => digit(-n.value),
-                    _ => Shape::Unsupported(VALUES.into()),
-                },
-                _ => Shape::Unsupported(VALUES.into()),
+                js::Expression::StringLiteral(s) if !s.lone_surrogates => Some(Shape::Text(s.value.as_str().into())),
+                e => member_value(e, &out).map(digit),
             },
         };
+        let shape = shape.unwrap_or_else(|| Shape::Unsupported(VALUES.into()));
         next = if let Shape::Digit(n) = &shape { Some(*n as f64 + 1.0) } else { None };
         out.push((m.id.static_name().to_string(), shape));
     }
     out
+}
+
+/// `4`, `-1`, `1 << 2` and `Read | Write`, where the names are further up.
+fn member_value(e: &js::Expression, known: &[(String, Shape)]) -> Option<f64> {
+    use js::{BinaryOperator as Op, UnaryOperator};
+    match e.without_parentheses() {
+        js::Expression::NumericLiteral(n) => Some(n.value),
+        js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => Some(-member_value(&u.argument, known)?),
+        js::Expression::Identifier(id) => match known.iter().find(|m| m.0 == id.name.as_str())?.1 {
+            Shape::Digit(n) => Some(n as f64),
+            _ => None,
+        },
+        js::Expression::BinaryExpression(b) => {
+            // Bit operators work on 32 bits.
+            let bits = |e| member_value(e, known).filter(|n| n.fract() == 0.0 && *n >= i32::MIN as f64 && *n <= i32::MAX as f64).map(|n| n as i32);
+            let (x, y) = (bits(&b.left)?, bits(&b.right)?);
+            match b.operator {
+                Op::ShiftLeft if (0..32).contains(&y) => Some((x << y) as f64),
+                Op::BitwiseOR => Some((x | y) as f64),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The first name in an `enum` with a value that is not supported.
+pub(crate) fn unknown_member(e: &js::TSEnumDeclaration) -> Option<String> {
+    let bad = members(e).into_iter().find(|m| matches!(m.1, Shape::Unsupported(_)))?;
+    Some(format!("{VALUES}; that is not so for `{}`", bad.0))
 }
 
 /// An `enum` as the object that it is when the code runs: numbers lead back to
@@ -240,7 +267,7 @@ pub(crate) fn enum_table(e: &js::TSEnumDeclaration) -> Node {
     Node::Object(out.into())
 }
 
-const VALUES: &str = "the values of an `enum` have to be written there, as whole numbers or texts";
+const VALUES: &str = "the values of an `enum` have to be written there, as whole numbers such as `4` or `1 << 2`, or as texts";
 
 fn digit(n: f64) -> Shape {
     match n.fract() == 0.0 && n.abs() <= crate::ast::MAX_SAFE as f64 {
@@ -824,7 +851,7 @@ impl Types {
             let inside = |ty: Box<Type>| Box::new(plain(*ty));
             match ty {
                 Type::Flag(_) => Type::Plain(Ty::Bool),
-                Type::Digits(_) => Type::Plain(Ty::Int),
+                Type::Digits(..) => Type::Plain(Ty::Int),
                 Type::Object(all) => Type::Object(all.into_iter().map(|(n, t)| (n, plain(t))).collect()),
                 Type::List(ty) => Type::List(inside(ty)),
                 Type::Maybe(a, ty) => Type::Maybe(a, inside(ty)),
@@ -838,16 +865,22 @@ impl Types {
     /// Where values of this type can only be some whole numbers: the names of the
     /// fields that lead there, and the numbers.
     pub(crate) fn numbers(&self, t: &js::TSType) -> Vec<(Vec<String>, Vec<i64>)> {
-        fn go(ty: &Type, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Vec<i64>)>) {
+        self.numbered(t).into_iter().filter(|n| n.2 && !n.0.iter().any(|p| p == "!")).map(|n| (n.0, n.1)).collect()
+    }
+
+    /// The same, also where TypeScript only expects these numbers, and for values that
+    /// may be missing, which are called `!`.
+    pub(crate) fn numbered(&self, t: &js::TSType) -> Vec<(Vec<String>, Vec<i64>, bool)> {
+        fn go(ty: &Type, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Vec<i64>, bool)>) {
+            let mut inside = |name: &str, ty| {
+                path.push(name.into());
+                go(ty, path, out);
+                path.pop();
+            };
             match ty {
-                Type::Digits(all) => out.push((path.clone(), all.clone())),
-                Type::Object(fields) if !is_union(fields) => {
-                    for (name, ty) in fields {
-                        path.push(name.clone());
-                        go(ty, path, out);
-                        path.pop();
-                    }
-                }
+                Type::Digits(all, sure) => out.push((path.clone(), all.clone(), *sure)),
+                Type::Object(fields) if !is_union(fields) => fields.iter().for_each(|(name, ty)| inside(name, ty)),
+                Type::Maybe(_, ty) => inside("!", ty),
                 _ => {}
             }
         }
@@ -861,7 +894,7 @@ impl Types {
         match s {
             Shape::Bool => Type::Plain(Ty::Bool),
             Shape::Flag(b) => Type::Flag(*b),
-            Shape::Digit(n) => Type::Digits(vec![*n]),
+            Shape::Digit(n) => Type::Digits(vec![*n], true),
             Shape::Member(name, member) => self.member(name, member, m),
             Shape::Number => unsupported(format!("{FRACTIONAL} verified code{}", self.place(m))),
             Shape::String => Type::Plain(ANY_TEXT),
@@ -904,14 +937,14 @@ impl Types {
                             objects.push(b);
                             Some(Type::Object(a))
                         }
-                        (Some(Type::Digits(mut a)), Some(Type::Digits(b))) => {
+                        (Some(Type::Digits(mut a, sure)), Some(Type::Digits(b, too))) => {
                             a.extend(b);
                             a.sort_unstable();
                             a.dedup();
-                            Some(Type::Digits(a))
+                            Some(Type::Digits(a, sure && too))
                         }
                         // `int | 5` can be any of them.
-                        (Some(Type::Digits(_)), Some(Type::Plain(Ty::Int))) | (Some(Type::Plain(Ty::Int)), Some(Type::Digits(_))) => {
+                        (Some(Type::Digits(..)), Some(Type::Plain(Ty::Int))) | (Some(Type::Plain(Ty::Int)), Some(Type::Digits(..))) => {
                             Some(Type::Plain(Ty::Int))
                         }
                         // `Color.Red | Color.Blue`
@@ -1018,7 +1051,7 @@ impl Types {
                     let shape = own.and_then(|own| own.iter().find(|f| f.0 == *name)).map(|f| &f.1);
                     *ty = match shape {
                         // Whatever is not known for sure is refused, also when it is too large.
-                        Some(Shape::Optional(s)) if matches!(self.within(&s[1], m, open, left), Type::Plain(_) | Type::Object(_) | Type::List(_) | Type::Flag(_) | Type::Digits(_)) => {
+                        Some(Shape::Optional(s)) if matches!(self.within(&s[1], m, open, left), Type::Plain(_) | Type::Object(_) | Type::List(_) | Type::Flag(_) | Type::Digits(..)) => {
                             (**inner).clone()
                         }
                         Some(Shape::Optional(_)) | None => unsupported("whether `Required` changes this field is not known here; write out the type"),
@@ -1069,7 +1102,9 @@ impl Types {
             Declared::Unsupported(why) => unsupported(format!("`{name}` {why}")),
             Declared::Alias(s) => self.within(s, m, open, left),
             // TypeScript lets every number be one of these, so nothing is known about it.
-            Declared::Enum(all) if !all.is_empty() && all.iter().all(|v| matches!(v.1, Shape::Digit(_))) => Type::Plain(Ty::Int),
+            Declared::Enum(all) if !all.is_empty() && all.iter().all(|v| matches!(v.1, Shape::Digit(_))) => {
+                Type::Digits(all.iter().filter_map(|v| if let Shape::Digit(n) = v.1 { Some(n) } else { None }).collect(), false)
+            }
             Declared::Enum(all) if !all.is_empty() && all.iter().all(|v| matches!(v.1, Shape::Text(_))) => {
                 self.within(&Shape::Union(all.iter().map(|v| v.1.clone()).collect()), m, open, left)
             }
@@ -1092,7 +1127,7 @@ impl Types {
     fn member(&self, name: &str, member: &str, m: &Rc<Module>) -> Type {
         match m.declared.get(name).map(Vec::as_slice) {
             Some([Declared::Enum(all)]) => match all.iter().find(|v| v.0 == member).map(|v| &v.1) {
-                Some(Shape::Digit(_)) => Type::Plain(Ty::Int),
+                Some(Shape::Digit(n)) => Type::Digits(vec![*n], false),
                 Some(Shape::Text(s)) => match self.text(s) {
                     Some(i) => Type::Plain(Ty::Text(1 << i)),
                     None => unsupported(TOO_MANY_TEXTS),
@@ -1275,7 +1310,7 @@ fn union(all: Vec<Vec<(String, Type)>>) -> Type {
                 (_, ty @ Type::Unsupported(_)) => ty.clone(),
                 (Some(Type::Plain(a)), Type::Plain(b)) if a.or(*b).is_some() => Type::Plain(a.or(*b).expect("just seen")),
                 (Some(Type::Flag(_) | Type::Plain(Ty::Bool)), Type::Flag(_) | Type::Plain(Ty::Bool)) => Type::Plain(Ty::Bool),
-                (Some(Type::Digits(_) | Type::Plain(Ty::Int)), Type::Digits(_) | Type::Plain(Ty::Int)) => Type::Plain(Ty::Int),
+                (Some(Type::Digits(..) | Type::Plain(Ty::Int)), Type::Digits(..) | Type::Plain(Ty::Int)) => Type::Plain(Ty::Int),
                 (Some(a), b) if front::same(&a, b) => a,
                 _ => unsupported(format!("`{name}` has different types in this union")),
             });

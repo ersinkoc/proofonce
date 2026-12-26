@@ -43,7 +43,7 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
         Kind::Neg(a) => Kind::Neg(one(a)?),
         Kind::Item(l, c, i) => Kind::Item(*l, *c, one(i)?),
         Kind::Upto(l, i) => Kind::Upto(*l, one(i)?),
-        Kind::Place(i, n) => Kind::Place(one(i)?, *n),
+        Kind::Place(i, n) => Kind::Place(one(i)?, n.clone()),
         Kind::Needs(a, b) => Kind::Needs(one(a)?, one(b)?),
         Kind::Not(a) => Kind::Not(one(a)?),
         Kind::Abs(a) => Kind::Abs(one(a)?),

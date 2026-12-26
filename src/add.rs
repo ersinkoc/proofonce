@@ -791,6 +791,8 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
         });
         Expr { kind: Kind::Cmp(op, int(Kind::Var(result)), x), ty: Ty::Bool, span }
     };
+    let mut expects = f.expects.clone();
+    expects.values.extend(expects.result.clone().map(|r| (result, r.0)));
     let mut kept: Vec<(Cmp, Operand)> = vec![];
     for op in [Cmp::Eq, Cmp::Gt, Cmp::Lt, Cmp::Ge, Cmp::Le] {
         for &x in &operands {
@@ -801,7 +803,8 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
                 };
                 op.holds(*r, x)
             });
-            if !ok || Instant::now() > deadline {
+            let refused = matches!(&fact(op, x).kind, Kind::Cmp(Cmp::Eq, a, b) if expects.apart(a, b));
+            if !ok || refused || Instant::now() > deadline {
                 continue;
             }
             let mut p = prog.clone();

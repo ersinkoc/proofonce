@@ -172,12 +172,19 @@ impl Walk<'_> {
                 }
             }
             Kind::Needs(there, _) => self.need(Fail::Missing, e.span, guard, substitute(there, env)),
-            Kind::Place(i, length) => {
-                let int = |n| Box::new(Expr { kind: Kind::Int(n), ty: Ty::Int, span: Span::default() });
-                let goal = substitute(i, env).map(|i| {
-                    let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(i.clone()), int(0)));
-                    let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(i), int(*length)));
-                    boolean(Kind::And(Box::new(first), Box::new(last)))
+            Kind::Place(i, all) => {
+                let compared = |op, i: &Expr, n| {
+                    let n = Expr { kind: Kind::Int(n), ty: Ty::Int, span: Span::default() };
+                    boolean(Kind::Cmp(op, Box::new(i.clone()), Box::new(n)))
+                };
+                let goal = substitute(i, env).map(|i| match all {
+                    Entries::First(length) => {
+                        boolean(Kind::And(Box::new(compared(Cmp::Ge, &i, 0)), Box::new(compared(Cmp::Lt, &i, *length))))
+                    }
+                    Entries::These(all) => {
+                        let one = all.iter().map(|&n| compared(Cmp::Eq, &i, n));
+                        one.reduce(|a, b| boolean(Kind::Or(Box::new(a), Box::new(b)))).expect("at least one")
+                    }
                 });
                 self.need(Fail::Missing, e.span, guard, goal);
             }
@@ -369,6 +376,14 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         }
         Kind::Or(a, b) => binary("||", 1, a, b),
         Kind::And(a, b) => binary("&&", 2, a, b),
+        // TypeScript refuses `color !== 0` if no color is 0.
+        Kind::Cmp(op @ (Cmp::Eq | Cmp::Ne), a, b) if f.expects.apart(a, b) => {
+            let (a, b) = (text(f, a, 5), text(f, b, 5));
+            match op {
+                Cmp::Eq => (2, format!("{a} >= {b} && {a} <= {b}")),
+                _ => (1, format!("{a} < {b} || {a} > {b}")),
+            }
+        }
         Kind::Cmp(op @ (Cmp::Eq | Cmp::Ne), a, b) => binary(op.text(), 3, a, b),
         Kind::Cmp(op, a, b) => binary(op.text(), 4, a, b),
         Kind::Digits(a) => (9, format!("`${{{}}}`", text(f, a, 0))),

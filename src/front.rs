@@ -1039,6 +1039,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             unsure: vec![],
             given: vec![],
             copies: 1,
+            most_copies: 1,
             computed: vec![],
             marks: HashMap::new(),
             found: vec![],
@@ -1361,7 +1362,10 @@ fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constan
             let twice = out.plain.insert(name.clone(), None).is_some();
             out.tables.remove(&name);
             if !twice && !e.declare {
-                let t = scan.check(&name, Rc::new(Table::of_enum(types::enum_table(e))), exported);
+                let t = match types::unknown_member(e) {
+                    Some(why) => Err(why),
+                    None => scan.check(&name, Rc::new(Table::of_enum(types::enum_table(e))), exported),
+                };
                 out.tables.insert(name, t);
             }
             continue;
@@ -1540,7 +1544,7 @@ fn values(ty: &Type, path: &str, out: &mut Vec<(String, Ty)>) {
             out[first..].iter_mut().for_each(|v| v.1 = column(v.1));
         }
         Type::Only(_, ty) => values(ty, path, out),
-        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
         // Refused as results, see [`incomplete`].
         Type::Unsupported(_) => {}
     }
@@ -1562,7 +1566,7 @@ fn made(ty: &Type, next: &mut usize, out: &mut Vec<List>) {
             out.push(List { length, columns: (length + 1..*next).collect() });
         }
         Type::Only(_, ty) => made(ty, next, out),
-        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(_) => {}
     }
 }
@@ -1597,7 +1601,7 @@ fn absent_values(ty: &Type, next: &mut usize, out: &mut Vec<Maybe>, types: &Type
             absent_values(item, next, out, types);
         }
         Type::Only(_, ty) => absent_values(ty, next, out, types),
-        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(_) => {}
     }
 }
@@ -1630,7 +1634,7 @@ fn incomplete(ty: &Type) -> Option<String> {
         }
         Type::List(item) => incomplete(item),
         Type::Maybe(_, ty) | Type::Only(_, ty) => incomplete(ty),
-        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(why) => Some(why.clone()),
     }
 }
@@ -1704,7 +1708,7 @@ fn ty(t: &js::TSType, types: &Types) -> Res<Ty> {
         Type::Plain(ty) => Ok(ty),
         Type::Object(_) => err(t.span(), "an object cannot be used here"),
         Type::List(_) => err(t.span(), LIST),
-        Type::Only(..) | Type::Flag(_) | Type::Digits(_) => unreachable!("never on its own"),
+        Type::Only(..) | Type::Flag(_) | Type::Digits(..) => unreachable!("never on its own"),
         Type::Maybe(a, _) => err(t.span(), format!("a type with `{}` is not supported here yet", a.text())),
         Type::Unsupported(why) if why == types::SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`, `string`, and texts such as `\"a\" | \"b\"`"),
         Type::Unsupported(why) => err(t.span(), why),
@@ -1789,6 +1793,8 @@ struct Local {
     value: Tree,
     /// Whether it looks through a list.
     asks: bool,
+    /// How often a condition about constant lists is written out in it.
+    copies: usize,
 }
 
 /// A value that is computed, or the fields of an object with the names of those
@@ -1816,7 +1822,7 @@ fn places(e: &Expr, out: &mut Vec<(VarId, String)>) {
         Kind::Call(i, args, _) => out.push((*i, format!("call {args:?}"))),
         Kind::Needs(there, _) if marked(there).is_none() => out.push((0, format!("needs {there:?}"))),
         Kind::Letter(Outside::Fails, a, i) => out.push((0, format!("letter {a:?} {i:?}"))),
-        Kind::Place(place, length) => out.push((0, format!("place {place:?} {length}"))),
+        Kind::Place(place, length) => out.push((0, format!("place {place:?} {length:?}"))),
         _ => {}
     });
 }
@@ -2579,6 +2585,8 @@ struct Lower<'c> {
     given: Vec<(usize, Span, String)>,
     /// How often the condition of a constant list is being written out, with those around it.
     copies: usize,
+    /// The most of these so far.
+    most_copies: usize,
     /// Everything that was translated and can fail.
     computed: Vec<(Failing, Span)>,
     /// The numbers of [`mark`], by the place of the call. The same call can be
@@ -2680,6 +2688,21 @@ impl Lower<'_> {
         for s in statements {
             self.stmt(s, &mut body)?;
         }
+        let mut expects = Expects::default();
+        for p in &r.params.items {
+            let (js::BindingPattern::BindingIdentifier(id), Some(t)) = (&p.pattern, &p.type_annotation) else { continue };
+            for (path, numbers, _) in self.types.numbered(&t.type_annotation) {
+                let mut name = id.name.to_string() + if p.optional { "!" } else { "" };
+                path.iter().for_each(|p| name += &if p == "!" { p.clone() } else { format!(".{p}") });
+                expects.values.extend(params.iter().find(|&&v| self.vars[v].name == name).map(|&v| (v, numbers)));
+            }
+        }
+        if let Some(t) = r.ret
+            && let [(path, numbers, sure)] = self.types.numbered(&t.type_annotation).as_slice()
+            && path.is_empty()
+        {
+            expects.result = Some((numbers.clone(), *sure));
+        }
         let before: Vec<_> = requires.iter().chain(&throws).cloned().collect();
         self.nothing_is_lost(&before, &ensures, &body)?;
         Ok(Func {
@@ -2695,6 +2718,7 @@ impl Lower<'_> {
             converts: self.converts.get(),
             methods: self.methods.get(),
             copied: self.copied,
+            expects,
             unsure: self.unsure,
             lists: self.lists.into_iter().filter(|l| params.contains(&l.length)).collect(),
             vars: self.vars,
@@ -2877,7 +2901,7 @@ impl Lower<'_> {
                 self.object(fields, all)
             }
             Type::Only(_, ty) => self.parameter(name, ty, params),
-            Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
+            Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
             Type::List(item) => {
                 let length = self.variable(format!("{name}.length"), Ty::Int, false);
                 params.push(length);
@@ -2932,7 +2956,7 @@ impl Lower<'_> {
                 self.object(fields, all)
             }
             Type::Only(_, ty) => self.columns(name, ty, params),
-            Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
+            Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
             Type::Maybe(a, ty) => {
                 let there = self.variable(format!("({name} !== {})", a.text()), column(Ty::Bool), false);
                 params.push(there);
@@ -4253,7 +4277,7 @@ impl Lower<'_> {
                 absent(ty, span, out);
                 Ok(())
             }
-            (Type::Only(..) | Type::Flag(_) | Type::Digits(_), _) => unreachable!("seen with the object"),
+            (Type::Only(..) | Type::Flag(_) | Type::Digits(..), _) => unreachable!("seen with the object"),
             // The type does not say what is in there, or says something else.
             (Type::Maybe(_, ty), Tree::Unsupported(why)) => {
                 self.given.push((out.len(), span, format!("`{path}`: {why}")));
@@ -4468,7 +4492,7 @@ impl Lower<'_> {
                 Type::Plain(ty) => one(*ty),
                 Type::Object(all) => only(all, all.iter().map(|(n, t)| (n.clone(), build(t, next, part))).collect()),
                 Type::Only(_, ty) => build(ty, next, part),
-                Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
+                Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
                 Type::Maybe(a, ty) => {
                     let there = Box::new(one(Ty::Bool));
                     Bound::Maybe(*a, there, Box::new(build(ty, next, part)))
@@ -5976,6 +6000,7 @@ impl Lower<'_> {
         self.scopes.push(scope);
         // It computes nothing before it is called.
         let before = std::mem::take(&mut self.computed);
+        let copies = std::mem::replace(&mut self.most_copies, self.copies);
         self.gives = ret.map(|t| self.types.resolve(&t.type_annotation));
         let value = match value {
             Some(e) => {
@@ -5986,6 +6011,7 @@ impl Lower<'_> {
         }?;
         (self.gives, self.expected) = (None, None);
         let computed = std::mem::replace(&mut self.computed, before);
+        let copies = std::mem::replace(&mut self.most_copies, copies);
         self.scopes.pop();
         let value = match (value, ret.map(|t| self.types.resolve(&t.type_annotation))) {
             // It is always there, but callers can ask.
@@ -6026,7 +6052,7 @@ impl Lower<'_> {
                 }
             });
         }
-        let local = Local { name: name.to_string(), params: types, vars, value, asks };
+        let local = Local { name: name.to_string(), params: types, vars, value, asks, copies };
         self.scopes.last_mut().expect("at least one scope").insert(name.to_string(), Some(Bound::Local(Rc::new(local))));
         Ok(())
     }
@@ -6148,6 +6174,7 @@ impl Lower<'_> {
     }
 
     fn put_in(&mut self, f: &Local, args: Vec<Expr>, span: Span, part: bool) -> Res<Tree> {
+        self.more_copies(f.copies, span)?;
         let end = Span::new(span.end, span.end);
         let (mut asks, mut calls, mut size) = (false, false, 0);
         let sizes: HashMap<VarId, usize> = f.vars.iter().copied().zip(args.iter().map(|a| {
@@ -6856,9 +6883,21 @@ impl Lower<'_> {
                 return err(span, "there is nothing in this list");
             }
             // The place is proved to be in the list.
-            let key = Expr { kind: Kind::Place(Box::new(key), all.len() as i64), ty: Ty::Int, span };
+            let key = Expr { kind: Kind::Place(Box::new(key), Entries::First(all.len() as i64)), ty: Ty::Int, span };
             self.computed.extend(can_fail(&key.kind).map(|what| (what, key.span)));
             return Ok((Some(key), all.iter().enumerate().map(|(i, n)| (i.to_string().into(), Row::Node(n.clone()))).collect()));
+        }
+        if let (Ty::Int, Row::Node(Node::Object(all))) = (key.ty, &of) {
+            let is_place = |name: &str| name.parse::<i64>().is_ok_and(|n| n.to_string() == name && (-MAX_SAFE..=MAX_SAFE).contains(&n));
+            let all: Vec<_> = all.iter().filter(|e| is_place(&e.0)).collect();
+            if all.is_empty() {
+                return err(span, "this object has no entries with a whole number as their name");
+            }
+            // The number is proved to be one of the names.
+            let names = all.iter().map(|e| e.0.parse().expect("just seen")).collect();
+            let key = Expr { kind: Kind::Place(Box::new(key), Entries::These(names)), ty: Ty::Int, span };
+            self.computed.extend(can_fail(&key.kind).map(|what| (what, key.span)));
+            return Ok((Some(key), all.into_iter().map(|(name, n)| (name.as_str().into(), Row::Node(n.clone()))).collect()));
         }
         let Ty::Text(_) = key.ty else {
             return err(key.span, "a number as a key has to be a literal here");
@@ -6908,14 +6947,21 @@ impl Lower<'_> {
         if all.len() > 64 {
             return err(c.span, "a constant list with more than 64 items cannot be looked through here");
         }
-        let copies = self.copies * all.len().max(1);
-        if copies > MAX_COPIES {
-            return err(c.span, format!("constant lists in each other cannot be looked through here if that makes more than {MAX_COPIES} combinations"));
-        }
+        let copies = self.more_copies(all.len().max(1), c.span)?;
         let before = std::mem::replace(&mut self.copies, copies);
         let out = self.written_out(&all, some, names, body, c.span);
         self.copies = before;
         out
+    }
+
+    /// How many there are if each of those so far is written out this often.
+    fn more_copies(&mut self, times: usize, span: Span) -> Res<usize> {
+        let copies = self.copies * times;
+        if copies > MAX_COPIES {
+            return err(span, format!("constant lists in each other cannot be looked through here if that makes more than {MAX_COPIES} combinations"));
+        }
+        self.most_copies = self.most_copies.max(copies);
+        Ok(copies)
     }
 
     fn written_out(&mut self, all: &[Node], some: bool, names: &[js::FormalParameter], body: &js::Expression, span: Span) -> Res<Expr> {
@@ -7550,7 +7596,7 @@ fn anything(ty: &Type, end: Span, out: &mut Vec<Expr>) {
         Type::Object(all) => return all.iter().for_each(|f| anything(&f.1, end, out)),
         Type::Maybe(_, ty) => return absent(ty, end, out),
         Type::Only(_, ty) => return anything(ty, end, out),
-        Type::Flag(_) | Type::Digits(_) => unreachable!("never in a type that is resolved"),
+        Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
         Type::List(_) => unreachable!("refused with the type"),
         Type::Unsupported(_) => return,
     };

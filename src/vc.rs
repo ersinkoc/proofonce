@@ -1546,10 +1546,16 @@ impl Gen<'_> {
                 }
                 self.eval(value, env, pc, mode)
             }
-            Kind::Place(place, length) => {
+            Kind::Place(place, all) => {
                 let i = self.eval(place, env, pc, mode);
                 if mode != Mode::Trusted {
-                    self.oblige(Fail::Missing, e.span, pc, &format!("(and (<= 0 {i}) (< {i} {length}))"));
+                    let goal = match all {
+                        Entries::First(length) => format!("(and (<= 0 {i}) (< {i} {length}))"),
+                        Entries::These(all) => {
+                            format!("(or false{})", all.iter().map(|&n| format!(" (= {i} {})", int(n))).collect::<String>())
+                        }
+                    };
+                    self.oblige(Fail::Missing, e.span, pc, &goal);
                 }
                 i
             }

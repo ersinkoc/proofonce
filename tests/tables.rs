@@ -331,6 +331,7 @@ fn text_and_number_functions_can_be_replaced() {
         "const h = { patch(x: any) { x[\"proto\" + \"type\"].toFixed = 1; } }; h.patch(String);", "const all = ([] as any[]).concat(Number);",
         "const d = Object.getOwnPropertyDescriptors(Number);", "const l = [1].map(x => x, Number);",
         "const h = { map(x: any) { x.prototype.toString = 1; } }; h.map(Number);", "const h = { map(x: any) { Object.assign(x.prototype, {}); } }; h.map(Number);",
+        "const h = { map(x: any, k: string, m: string) { x[k][m] = 1; } }; h.map(Number, \"prototype\", \"toString\");",
         "const N = Number; (N as any).prototype.toString = 1;", "[Number].forEach(N => { (N as any).prototype.toString = 1; });", "patch(String); function patch(s: any) { s.prototype.toString = 1; }",
     ];
     let fine = ["const xs = [\"1\"].map(Number).filter(Boolean);", "const m = Number.MAX_SAFE_INTEGER;", "const t = typeof String;", "const p = Number.parseInt(\"7\") + Number(\"8\");"];

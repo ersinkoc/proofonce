@@ -755,14 +755,21 @@ fn bad_array_number(a: &js::ArrayExpression) -> bool {
 }
 
 fn bad_parse_int(c: &js::CallExpression) -> bool {
+    let base = match c.arguments.get(1).map(|a| a.as_expression().and_then(number)) {
+        None => 10,
+        Some(Some(n)) if n.fract() == 0.0 && (2.0..=36.0).contains(&n) => n as u32,
+        // Which digits count is only known when the code runs.
+        Some(_) => return true,
+    };
     matches!(
         c.arguments.first().and_then(|a| a.as_expression()).map(js::Expression::get_inner_expression),
         // It reads as far as there are digits: `parseInt("12px")` is 12.
         Some(js::Expression::StringLiteral(s)) if {
             let text = s.value.trim();
             let text = text.strip_prefix(['+', '-']).unwrap_or(text);
-            let digits = text.find(|c: char| !c.is_ascii_digit()).map_or(text, |end| &text[..end]);
-            non_int_text(digits) || digits.is_empty()
+            let digits = text.chars().map_while(|c| c.to_digit(base));
+            let n = digits.fold(None, |n, d| Some(n.unwrap_or(0.0) * f64::from(base) + f64::from(d)));
+            n.is_none_or(|n| n > MAX_SAFE as f64)
         }
     )
 }

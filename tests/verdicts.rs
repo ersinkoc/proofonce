@@ -296,7 +296,6 @@ fn texts_are_compared() {
         ("function f(t: Tier): boolean { requires(true); return t < \"gold\"; }", "expected `int`"),
         ("function f(t: Tier): int { requires(true); return t + 1; }", "expected `int`"),
         ("function f(t: string): int { requires(true); return t.length; }", "only objects have fields"),
-        ("function f(t: string): boolean { requires(true); return !t; }", "expected `boolean`"),
         ("function f(t: Tier): int { requires(isInt(t)); return 1; }", "expected `int`"),
         ("function f(t: Tier, a: int): boolean { requires(true); return t === a; }", "expected a text"),
         ("function f(t: Tier, a: int): int { requires(true); const x = a > 0 ? t : a; return 1; }", "expected a text"),

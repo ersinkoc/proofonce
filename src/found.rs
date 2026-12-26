@@ -174,6 +174,9 @@ fn run(stmts: &[&Stmt], mut env: Env, paths: &mut usize) -> Option<Tree> {
     let now = |e: &Expr, env: &Env| {
         replace(e, &|e| match &e.kind {
             Kind::Var(v) => env.get(v).cloned(),
+            // A list that is made in the loop is not there outside of it.
+            Kind::Item(list, ..) | Kind::Upto(list, _) if env.contains_key(list) => Some(None),
+            Kind::At(column, _) if env.contains_key(column) => Some(None),
             _ => None,
         })
     };

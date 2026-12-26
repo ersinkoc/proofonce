@@ -84,6 +84,9 @@ struct Gen<'a> {
     columns: HashMap<String, String>,
 }
 
+/// How far to follow places that lead to other places.
+const DEPTH: usize = 3;
+
 /// What is known about lists. Z3 is never asked about all items. Whatever holds
 /// for all of them is told to it for each place that matters instead, which can
 /// only hide a proof, and never make one up.
@@ -106,6 +109,8 @@ struct Lists {
     derived: Vec<(String, String)>,
     sums: Vec<Rc<Total>>,
     compared: Vec<Rc<Compared>>,
+    /// How many places led to the current one, each through a question about all items.
+    depth: usize,
     /// The name for what was asked before.
     known: HashMap<String, String>,
     /// Functions that are called, as they were declared.
@@ -721,8 +726,11 @@ impl Gen<'_> {
     }
 
     /// A list that nothing is known about but that it is one.
-    fn list(&mut self, length: &str, columns: &[String]) {
-        writeln!(self.text, "(assert (and (<= 0 {length}) (<= {length} {MAX_LENGTH})))").unwrap();
+    ///
+    /// Its length can be computed from others, so it says something about them, and
+    /// that is only true if the code gets there.
+    fn list(&mut self, length: &str, columns: &[String], pc: &str) {
+        self.assume(pc, &format!("(and (<= 0 {length}) (<= {length} {MAX_LENGTH}))"));
         self.columns.extend(columns.iter().map(|c| (c.clone(), length.to_string())));
         self.add_example(length, "0");
     }
@@ -732,7 +740,7 @@ impl Gen<'_> {
         let all: Vec<_> = func.results.iter().map(|r| self.fresh(r.1)).collect();
         for l in &func.made {
             let columns: Vec<_> = l.columns.iter().map(|&c| all[c].clone()).collect();
-            self.list(&all[l.length], &columns);
+            self.list(&all[l.length], &columns, "true");
         }
         all
     }
@@ -771,7 +779,7 @@ impl Gen<'_> {
         let columns: Vec<_> = m.values.iter().zip(&m.new[1..]).map(|(_, &v)| self.declare(self.func.vars[v].ty)).collect();
         let made = Rc::new(Made { from: from.clone(), to: to.clone(), columns: columns.clone(), place: m.place, values: m.values.clone(), env: env.clone(), pc: pc.to_string(), only });
         self.lists.made.push(made.clone());
-        self.list(&to, &columns);
+        self.list(&to, &columns, pc);
         for p in self.lists.places.clone() {
             if p.0 == from {
                 self.tell_made(&made, &from, &p.1);
@@ -1066,8 +1074,15 @@ impl Gen<'_> {
                 if mode != Mode::Trusted {
                     self.oblige(Fail::Place, e.span, pc, &below(&i, &list));
                 }
-                // What holds for all items holds for this one.
-                self.add_place(&list, &i);
+                // What holds for all items holds for this one. In something about all
+                // items, as in `xs.every((x, i) => i === 0 || xs[i - 1] <= x)`, each
+                // place leads to the next one, without end.
+                let deeper = usize::from(self.about_item);
+                if self.lists.depth + deeper <= DEPTH {
+                    self.lists.depth += deeper;
+                    self.add_place(&list, &i);
+                    self.lists.depth -= deeper;
+                }
                 let name = self.define(e.ty, format!("({} {i})", env[*column]));
                 self.typed(&name, e.ty);
                 name
@@ -1290,6 +1305,10 @@ impl Gen<'_> {
     }
 
     fn remember(&mut self, v: VarId, name: String) {
+        // A list that was made in the code is not shown.
+        if matches!(self.func.vars[v].ty, Ty::Column(_)) {
+            return;
+        }
         self.state.retain(|s| s.0 != v);
         self.state.push((v, name));
     }

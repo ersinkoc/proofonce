@@ -255,7 +255,7 @@ export function g(o: O): int {{ ensures(r => r === o.a); return o.a; }}");
     let (code, text) = run(&dir, &["main.ts"]);
     assert_eq!(code, 2);
     assert!(text.contains("use `int` for the field `a` in types.ts"), "{text}");
-    std::fs::write(dir.join("types.ts"), ty("int").replace("b: boolean", "b: int")).unwrap();
+    std::fs::write(dir.join("types.ts"), ty("int").replace("b: boolean", "b: { c: int }[]")).unwrap();
     assert_eq!(run(&dir, &["main.ts"]).0, 2);
 }
 

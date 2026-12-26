@@ -3163,7 +3163,7 @@ impl Lower<'_> {
             Ok((lower.tree(a, None)?, a.span()))
         };
         // The item, or something in the loop, could have the same name.
-        if !matches!(self.lookup(name, span)?, Some(Bound::Unsupported(_))) {
+        if self.scopes.iter().rposition(|s| s.contains_key(name)) != Some(scope) {
             return err(span, FORM);
         }
         let (value, at_value) = match last {
@@ -4877,15 +4877,63 @@ impl Lower<'_> {
                         }
                         Ok(Expr { span, ..there })
                     }
-                    // A missing boolean counts as `false`.
-                    Some(Optional::Maybe(_, there, Some(value))) if value.ty == Ty::Bool => {
+                    // What is missing counts as `false`.
+                    Some(Optional::Maybe(_, there, Some(value))) => {
+                        let value = self.counts(value)?;
                         Ok(Expr { kind: Kind::And(Box::new(there), Box::new(value)), ty: Ty::Bool, span })
                     }
-                    _ => self.typed(e, Ty::Bool),
+                    _ => {
+                        let e = self.expr(e)?;
+                        self.counts(e)
+                    }
                 }
             }
-            _ => self.typed(e, Ty::Bool),
+            _ => {
+                let e = self.expr(e)?;
+                self.counts(e)
+            }
         }
+    }
+
+    /// Whether a value counts as true: `0` and an empty text do not.
+    fn counts(&self, e: Expr) -> Res<Expr> {
+        let span = e.span;
+        let nothing = match e.ty {
+            Ty::Bool => return Ok(e),
+            Ty::Int => Kind::Int(0),
+            Ty::Text(_) => match self.types.text("") {
+                Some(i) => Kind::Text(i, "".into()),
+                None => return err(span, types::TOO_MANY_TEXTS),
+            },
+            Ty::Column(_) => unreachable!("never a value"),
+        };
+        let nothing = Expr { ty: literal(&nothing), kind: nothing, span: Span::new(span.end, span.end) };
+        Ok(Expr { kind: Kind::Cmp(Cmp::Ne, Box::new(e), Box::new(nothing)), ty: Ty::Bool, span })
+    }
+
+    /// `a || b` and `a && b` where the result is one of the two values.
+    fn one_of(&mut self, l: &js::LogicalExpression) -> Res<Expr> {
+        let (there, value) = match self.optional(&l.left)? {
+            Some(Optional::Maybe(_, there, Some(value))) => (Some(there), value),
+            _ => (None, self.expr(&l.left)?),
+        };
+        let or = l.operator == LogicalOperator::Or;
+        if there.is_none() && value.ty == Ty::Bool {
+            let (a, b) = (Box::new(value), self.boxed(&l.right, Ty::Bool)?);
+            return Ok(Expr { kind: if or { Kind::Or(a, b) } else { Kind::And(a, b) }, ty: Ty::Bool, span: l.span });
+        }
+        if !or && there.is_some() {
+            return err(l.left.span(), "the result can be missing here; use `?:`");
+        }
+        let counts = self.counts(value.clone())?;
+        let test = match there {
+            Some(there) => Expr { kind: Kind::And(Box::new(there), Box::new(counts)), ty: Ty::Bool, span: l.left.span() },
+            None => counts,
+        };
+        let other = self.expr(&l.right)?;
+        let Some(ty) = value.ty.or(other.ty) else { return self.want(&other, value.ty).map(|()| other) };
+        let (a, b) = if or { (value, other) } else { (other, value) };
+        Ok(Expr { kind: Kind::Ite(Box::new(test), Box::new(a), Box::new(b)), ty, span: l.span })
     }
 
     fn boxed(&mut self, e: &js::Expression, ty: Ty) -> Res<Box<Expr>> {
@@ -5031,14 +5079,7 @@ impl Lower<'_> {
                 let Some(ty) = value.ty.or(other.ty) else { return self.want(&other, value.ty).map(|()| other) };
                 Ok(Expr { ty, kind: Kind::Ite(Box::new(there), Box::new(value), Box::new(other)), span })
             }
-            js::Expression::LogicalExpression(l) => {
-                let make = match l.operator {
-                    LogicalOperator::And => Kind::And,
-                    LogicalOperator::Or => Kind::Or,
-                    LogicalOperator::Coalesce => unreachable!("just seen"),
-                };
-                boolean(make(self.boxed(&l.left, Ty::Bool)?, self.boxed(&l.right, Ty::Bool)?))
-            }
+            js::Expression::LogicalExpression(l) => self.one_of(l),
             js::Expression::ConditionalExpression(c) => {
                 let test = Box::new(self.test(&c.test)?);
                 let a = self.expr(&c.consequent)?;

@@ -69,7 +69,6 @@ fn other_forms_are_refused() {
         (r#"function f(xs: int[]): int { ensures(r => true); for (const y of xs) { xs.forEach(x => { continue; }); } return 1; }"#, "`forEach` cannot be left"),
         (r#"function f(xs: int[]): int { ensures(r => true); return xs.slice(0, 1).at(0) ?? 1; }"#, "slice"),
         (r#"function f(xs: int[]): int { ensures(r => true); return xs.filter(x => x > 1).at(0) ?? 1; }"#, "after `filter(...)`"),
-        (r#"function f(xs: int[]): int { ensures(r => true); return xs.filter(x => x).length; }"#, "expected `boolean`"),
     ] {
         match front::parse(&format!("{HEAD}{code}")) {
             Ok(_) => panic!("accepted: {code}"),

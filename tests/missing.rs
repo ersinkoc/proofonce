@@ -167,8 +167,6 @@ fn what_is_not_known_is_refused() {
         ("function f(a: int): boolean { ensures(r => true); return a === undefined; }", "never missing"),
         ("function f(a: int): int { ensures(r => true); return a ?? 1; }", "only supported after"),
         ("function f(a: int): int { ensures(r => true); return a!; }", "only supported for"),
-        ("function f(p: P): int { ensures(r => true); if (!p.off) return 1; return 2; }", "but also `0`"),
-        ("function f(p: P): int { ensures(r => true); if (p.off) return 1; return 2; }", "but also `0`"),
         ("function f(p: P): int { ensures(r => true); return id(undefined); }", "`undefined` can only"),
         ("function f({ nil = 3 }: P): int { ensures(r => true); return nil!; }", "never `undefined`"),
         ("function f({ price = 3 }: P): int { ensures(r => true); return price; }", "never `undefined`"),

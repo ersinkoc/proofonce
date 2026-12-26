@@ -400,7 +400,7 @@ export function discountOf(p: Product): int {
 - Check with `=== undefined`, `=== null` or `== null`, or use `??`. `if`, `&&`, `||`, `?:` and an early `return` count as checks. TypeScript trusts `!`; proofonce proves it.
 - Objects can be missing as well, such as `user: User | null` or `address?: Address`. `if (!user) return 0;` counts as a check, and `user?.address?.zip ?? 0` needs none. If a text or a number has everything that the type asks for, as in `{ length: int } | null`, write `user === null`: TypeScript also takes `""` for such a type, and that counts as `false`.
 - `p.discount === 5` works without a check. It is `false` if the value is missing.
-- `if (p.discount)` is refused for numbers and texts: it is also false for `0` and `""`. For an optional boolean such as `verbose?: boolean`, `if (options.verbose)` is fine. Write `if (p.discount !== undefined)`.
+- `0`, `""` and what is missing count as `false`, as in JavaScript: `if (!n)`, `n || 5` and `list.length ? a : b` are computed that way. If you meant only a missing value, as in `discount || 5`, you get a counterexample with `0`; write `discount ?? 5`.
 - An object can have more in it than its type says. If the type does not mention `discount` at all, TypeScript still accepts the object as a `Product`. proofonce does as well, unless the function that gets it reads `discount`.
 - Not yet: types with both `null` and `undefined`, lists that may be missing, taking apart an object in place that may be missing, and changing such a variable.
 

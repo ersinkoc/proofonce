@@ -760,6 +760,86 @@ fn joined(r: &mut Rng, name: &str) -> String {
     with_missing(name, "int", claim, &format!("  {change}\n  const xs: Q[] = {one};\n  const ys: Q[] = {two};\n  {after}\n  return {};\n", r.pick(&[&x, &format!("{x} + {y}")])))
 }
 
+/// Questions about all items that look at the items beside them, and lists that are
+/// made in loops which stop early.
+fn shifted(r: &mut Rng, name: &str) -> String {
+    let at = |r: &mut Rng| r.pick(&["i > 0 && os[i - 1].v", "i + 1 < os.length && os[i + 1].v", "os[os.length - 1 - i].v", "i > 1 && os[i - 2].v"]).to_string();
+    let test = |r: &mut Rng| {
+        let there = at(r);
+        let op = r.pick(&["<=", "<", "===", "!=="]);
+        format!("({there} {op} {})", r.pick(&["o.v", "a", "o.v + 1"]))
+    };
+    let list = |r: &mut Rng| r.pick(&["[o]", "[o, p]", "os.filter(x => x.v > 0)", "os.slice(0, 1)", "[p, ...os]"]).to_string();
+    let body = match r.below(4) {
+        0 => format!("  return os.{}((o, i) => {}) ? {} : 0;\n", r.pick(&["every", "some"]), test(r), r.pick(&["1", "a", "os.length"])),
+        1 => format!("  return os.filter((o, i) => {}).length;\n", test(r)),
+        2 => format!("  return os.findIndex((o, i) => {});\n", test(r)),
+        _ => {
+            let made = list(r);
+            let leave = r.pick(&["break;", "return z.length;", "return z[0].v;"]);
+            format!("  let t = 0;\n  for (const o of os) {{ const z = {made}; if (z.length > 0 && z[0].v {} a) {leave} t += {}; }}\n  return t;\n", r.pick(&[">", "<", "==="]), r.pick(&["1", "z.length"]))
+        }
+    };
+    let claim = r.pick(&["r > -999", "r >= -1", "r >= 0", "r <= os.length", "r !== 2", "r === 0", "r === (os.every((o, i) => i === 0 || os[i - 1].v <= o.v) ? 1 : 0)"]);
+    with_missing(name, "int", claim, &body)
+}
+
+#[test]
+fn items_beside_others_agree_with_node() {
+    values_agree_with_node("shifted", 68, shifted);
+}
+
+#[test]
+fn proofs_about_items_beside_others_survive_execution() {
+    soundness(1527, 40, shifted);
+}
+
+/// `0`, `""` and what is missing count as false.
+fn truthy(r: &mut Rng, name: &str) -> String {
+    fn number(r: &mut Rng, depth: usize) -> String {
+        if depth == 0 || r.below(4) == 0 {
+            return r.pick(&["a", "p.v", "(a - 1)", "os.length", "2", "0", "idiv(4, p.v)"]).to_string();
+        }
+        let d = depth - 1;
+        match r.below(5) {
+            0 => format!("({} || {})", number(r, d), number(r, d)),
+            1 => format!("({} && {})", number(r, d), number(r, d)),
+            2 => format!("({} || {})", r.pick(&["b", "p.d"]), number(r, d)),
+            3 => format!("({} ? {} : {})", test(r, d), number(r, d), number(r, d)),
+            _ => format!("({} ?? {})", r.pick(&["b", "p.d"]), number(r, d)),
+        }
+    }
+    fn test(r: &mut Rng, depth: usize) -> String {
+        if depth == 0 || r.below(4) == 0 {
+            return r.pick(&["a", "b", "p.v", "p.d", "p.on", "os.length", "!b", "!p.d", "!a", "a > 0", "os.at(0)", "os.at(0)?.v"]).to_string();
+        }
+        let d = depth - 1;
+        match r.below(4) {
+            0 => format!("({} || {})", test(r, d), test(r, d)),
+            1 => format!("({} && {})", test(r, d), test(r, d)),
+            2 => format!("!{}", number(r, d)),
+            _ => number(r, d),
+        }
+    }
+    let body = match r.below(3) {
+        0 => format!("  if ({}) return {};\n  return {};\n", test(r, 2), number(r, 1), number(r, 2)),
+        1 => format!("  const k = {};\n  return k || {};\n", number(r, 2), number(r, 1)),
+        _ => format!("  return {} ? {} : {};\n", test(r, 2), number(r, 2), number(r, 1)),
+    };
+    let claim = r.pick(&["r > -999", "r >= 0", "r !== 0", "r === a", "r !== 2", "r === (b ?? a)", "r === (b || a)"]);
+    with_missing(name, "int", claim, &body)
+}
+
+#[test]
+fn what_counts_as_true_agrees_with_node() {
+    values_agree_with_node("truthy", 67, truthy);
+}
+
+#[test]
+fn proofs_about_what_counts_as_true_survive_execution() {
+    soundness(1526, 40, truthy);
+}
+
 /// Lists that get their items one after the other.
 fn filled(r: &mut Rng, name: &str) -> String {
     let value = |r: &mut Rng| r.pick(&["o", "{ v: o.v }", "{ v: o.v + 1, d: o.d }", "{ ...o, v: a }", "{ v: a, d: b }", "{ v: idiv(6, o.v) }", "(o.on ? o : { v: 0 })", "p"]).to_string();

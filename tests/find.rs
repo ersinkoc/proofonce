@@ -94,7 +94,6 @@ fn other_forms_are_refused() {
         ("function f(xs: int[], ys: int[]): boolean { ensures(r => true); return xs.every(x => ys.includes(x)); }", "for each item"),
         ("function f(xs: int[], ys: int[]): boolean { ensures(r => true); return xs.includes(ys.indexOf(1)); }", "for each item"),
         ("function f(xs: int[], ys: int[]): boolean { ensures(r => true); return xs.some(x => ys.find(y => y === x) === 1); }", "for each item"),
-        ("function f(xs: int[]): int { ensures(r => true); if (xs.find(x => x > 1)) return 1; return 0; }", "but also `0`"),
         ("function f(xs: int[]): boolean { ensures(r => true); return xs.includes(\"a\"); }", "expected"),
         ("function f(ts: (\"a\" | \"b\")[], n: int): boolean { ensures(r => true); return ts.includes(n); }", "expected"),
         ("function f(ps: P[]): int { ensures(r => true); return ps.find(p => p.id === 1); }", "use its fields"),

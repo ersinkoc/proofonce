@@ -489,10 +489,13 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             Some(t) => number_of(m.prog, &t),
             None => return Err(Stop::TooBig),
         },
-        Kind::Letter(a, place) => {
+        Kind::Letter(outside, a, place) => {
             let (a, place) = (ev(a)?, ev(place)?);
             if !(0..m.prog.text_length(a) as Value).contains(&place) {
-                return Err(Stop::Fail(Fail::Missing, e.span));
+                return match outside {
+                    Outside::Fails => Err(Stop::Fail(Fail::Missing, e.span)),
+                    Outside::Empty => Ok(number_of(m.prog, "")),
+                };
             }
             match content(m.prog, a).and_then(|t| crate::ast::letter(&t, place)) {
                 Some(t) => number_of(m.prog, &t),

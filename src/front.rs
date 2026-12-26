@@ -1791,7 +1791,7 @@ fn places(e: &Expr, out: &mut Vec<(VarId, String)>) {
         // Every part of a result is the same call.
         Kind::Call(i, args, _) => out.push((*i, format!("call {args:?}"))),
         Kind::Needs(there, _) if marked(there).is_none() => out.push((0, format!("needs {there:?}"))),
-        Kind::Letter(a, i) => out.push((0, format!("letter {a:?} {i:?}"))),
+        Kind::Letter(Outside::Fails, a, i) => out.push((0, format!("letter {a:?} {i:?}"))),
         Kind::Place(place, length) => out.push((0, format!("place {place:?} {length}"))),
         _ => {}
     });
@@ -1852,7 +1852,7 @@ fn can_fail(k: &Kind) -> Option<Failing> {
         Kind::Div(..) => Failing::Div,
         Kind::Item(..) | Kind::Upto(..) => Failing::Place,
         Kind::Needs(there, _) if marked(there).is_none() => Failing::Missing,
-        Kind::Place(..) | Kind::Letter(..) => Failing::Missing,
+        Kind::Place(..) | Kind::Letter(Outside::Fails, ..) => Failing::Missing,
         Kind::Call(i, ..) => Failing::Call(*i),
         _ => return None,
     })
@@ -2092,7 +2092,7 @@ fn always(e: &Expr, part: &str) -> bool {
     let one = |e: &Expr| always(e, part);
     match &e.kind {
         Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
-        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::Letter(a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
+        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::Letter(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
     }
@@ -6518,7 +6518,7 @@ impl Lower<'_> {
             js::Expression::ComputedMemberExpression(m) if !m.optional && self.text(&m.object).is_some() => {
                 let whole = self.text(&m.object).expect("just seen");
                 let place = self.expr(&m.expression)?;
-                self.letter(whole, place, span)
+                self.letter(Outside::Fails, whole, place, span)
             }
             js::Expression::ComputedMemberExpression(_) => match self.place(e)? {
                 Some(b @ (Bound::Item(..) | Bound::Var(_) | Bound::At(..) | Bound::Value(_))) => match self.copy(&b, span) {
@@ -6888,14 +6888,14 @@ impl Lower<'_> {
         self.expr(e).ok().filter(|e| matches!(e.ty, Ty::Text(_)))
     }
 
-    /// `text[i]`
-    fn letter(&mut self, whole: Expr, place: Expr, span: Span) -> Res<Expr> {
+    /// `text[i]` and `text.charAt(i)`
+    fn letter(&mut self, outside: Outside, whole: Expr, place: Expr, span: Span) -> Res<Expr> {
         self.want(&place, Ty::Int)?;
         // Others are never empty.
         if self.types.text("").is_none() {
             return err(span, types::TOO_MANY_TEXTS);
         }
-        Ok(Expr { kind: Kind::Letter(Box::new(whole), Box::new(place)), ty: ANY_TEXT, span })
+        Ok(Expr { kind: Kind::Letter(outside, Box::new(whole), Box::new(place)), ty: ANY_TEXT, span })
     }
 
     /// Nobody may have replaced what makes texts and numbers of values.
@@ -7141,16 +7141,7 @@ impl Lower<'_> {
             {
                 self.by_method("charAt", c.span)?;
                 let place = self.expr(argument(place)?)?;
-                self.want(&place, Ty::Int)?;
-                let end = Span::new(c.span.end, c.span.end);
-                let Some(empty) = self.types.text("") else { return err(c.span, types::TOO_MANY_TEXTS) };
-                let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: end });
-                let boolean = |kind| Expr { kind, ty: Ty::Bool, span: end };
-                let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(place.clone()), int(Kind::Int(0))));
-                let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(place.clone()), int(Kind::Length(Box::new(whole.clone())))));
-                let letter = self.letter(whole, place, end)?;
-                let none = Expr { kind: Kind::Text(empty, "".into()), ty: Ty::Text(1 << empty), span: end };
-                return Ok(Expr { kind: Kind::Ite(Box::new(both(first, last)), Box::new(letter), Box::new(none)), ty: ANY_TEXT, span: c.span });
+                return self.letter(Outside::Empty, whole, place, c.span);
             }
             if m.property.name == "toString" && c.arguments.is_empty() && !m.optional && (self.table(&m.object)?.is_none() || self.expr(&m.object).is_ok()) {
                 self.by_method("toString", c.span)?;

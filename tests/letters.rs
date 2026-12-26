@@ -40,6 +40,8 @@ fn letters_of_texts_are_read() {
         r#"export function main(o: { name: string }): string { requires(o.name !== ""); ensures(r => r.length >= 2); return o.name[0].toUpperCase() + "."; }"#,
         r#"export function main(xs: string[]): string[] { ensures(r => r.length === xs.length); return xs.map(x => x.trim().toLowerCase()); }"#,
         r#"export function main(k: "ab" | "cd"): string { ensures(r => r === "a" || r === "c"); return k[0]; }"#,
+        r#"export function main(s: string): string { ensures(r => r.length <= 1); return s.charAt(0).charAt(0).charAt(0).charAt(0).charAt(0).charAt(0).charAt(0).charAt(0).charAt(0).charAt(0).charAt(0).charAt(0); }"#,
+        r#"export function main(s: string, i: int): string { ensures(r => (r === "") === (i < 0 || i >= s.length)); return s.charAt(i); }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");
@@ -57,6 +59,8 @@ fn other_claims_are_not_proved() {
         r#"export function main(s: string): string { ensures(r => r !== ""); return s.charAt(0); }"#,
         r#"export function main(a: string, b: string): string { ensures(r => r === a.trim() + b.trim()); return (a + b).trim(); }"#,
         r#"export function main(s: string): boolean { requires(s.length > 1); ensures(r => !r); return s[0] === s[1]; }"#,
+        r#"export function main(xs: string[], i: int): string { requires(i < 0); ensures(r => r === ""); return xs[0].charAt(i); }"#,
+        r#"export function main(s: string, n: int): boolean { ensures(r => r); return "ab".charAt(-1) === "" && s.charAt(idiv(4, n)) === s.charAt(idiv(4, n)); }"#,
     ] {
         let r = report(code);
         assert!(!r.problems.is_empty() && r.feasible == Some(true), "{r:?}\n{code}");

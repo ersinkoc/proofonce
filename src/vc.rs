@@ -1624,14 +1624,22 @@ impl Gen<'_> {
                 let a = self.eval(a, env, pc, mode);
                 self.changed(*how, &a)
             }
-            Kind::Letter(a, i) => {
+            Kind::Letter(outside, a, i) => {
                 self.abstracted = true;
                 let (x, i) = (self.eval(a, env, pc, mode), self.eval(i, env, pc, mode));
-                if mode != Mode::Trusted {
-                    let length = self.length(&x, false);
-                    self.oblige(Fail::Missing, e.span, pc, &format!("(and (<= 0 {i}) (< {i} {length}))"));
+                let length = self.length(&x, false);
+                let there = format!("(and (<= 0 {i}) (< {i} {length}))");
+                if *outside == Outside::Fails && mode != Mode::Trusted {
+                    self.oblige(Fail::Missing, e.span, pc, &there);
                 }
-                self.letter((known_text(a), x), &i)
+                let letter = self.letter((known_text(a), x), &i);
+                match outside {
+                    Outside::Fails => letter,
+                    Outside::Empty => {
+                        let empty = self.empty();
+                        self.define(ANY_TEXT, format!("(ite {there} {letter} {empty})"))
+                    }
+                }
             }
             Kind::Within(at, a, b) => {
                 self.abstracted = true;
@@ -2097,7 +2105,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Concat(..) => "concat".into(),
         Kind::Within(at, ..) => at.method().into(),
         Kind::Changed(how, _) => how.method().into(),
-        Kind::Letter(..) => "letter".into(),
+        Kind::Letter(o, ..) => format!("letter {o:?}"),
         Kind::Digits(_) => "digits".into(),
         Kind::IsInt(_) => "isint".into(),
         Kind::Call(i, _, n) => format!("call {i} {n}"),

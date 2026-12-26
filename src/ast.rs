@@ -205,8 +205,9 @@ pub enum Kind {
     Within(Where, Box<Expr>, Box<Expr>),
     /// `text.trim()` and the like.
     Changed(Change, Box<Expr>),
-    /// `text[i]`, where the place has to be in the text.
-    Letter(Box<Expr>, Box<Expr>),
+    /// `text[i]`, where the place has to be in the text, or `text.charAt(i)`, which
+    /// gives `""` outside of it.
+    Letter(Outside, Box<Expr>, Box<Expr>),
     /// `isInt(...)`: always true for a variable, but a contract can also compute
     /// something that leaves the safe range.
     IsInt(Vec<Expr>),
@@ -242,6 +243,12 @@ impl Where {
             Where::Anywhere => whole.contains(part),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Outside {
+    Fails,
+    Empty,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -625,7 +632,7 @@ impl Expr {
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
-            | Kind::Letter(a, b)
+            | Kind::Letter(_, a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)
@@ -656,7 +663,7 @@ impl Expr {
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
-            | Kind::Letter(a, b)
+            | Kind::Letter(_, a, b)
             | Kind::Div(_, a, b)
             | Kind::Cmp(_, a, b)
             | Kind::And(a, b)

@@ -109,7 +109,8 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::IsInt(v) => Kind::IsInt(all(v)?),
         // The names in there are only for the list.
         Kind::Call(..) | Kind::At(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => return None,
-        Kind::Item(..) | Kind::Upto(..) | Kind::Letter(..) => return None,
+        Kind::Item(..) | Kind::Upto(..) | Kind::Letter(Outside::Fails, ..) => return None,
+        Kind::Letter(o, a, i) => Kind::Letter(*o, sub(a)?, sub(i)?),
     };
     let e = Expr { kind, ty: e.ty, span: Span::default() };
     (size(&e) <= SIZE).then_some(e)
@@ -179,7 +180,7 @@ impl Walk<'_> {
                 });
                 self.need(Fail::Missing, e.span, guard, goal);
             }
-            Kind::Letter(a, i) => {
+            Kind::Letter(Outside::Fails, a, i) => {
                 let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: Span::default() });
                 let goal = substitute(a, env).zip(substitute(i, env)).map(|(a, i)| {
                     let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(i.clone()), int(Kind::Int(0))));
@@ -390,12 +391,13 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Max(v) => (9, format!("Math.max({})", list(v))),
         Kind::Length(a) => (9, format!("{}.length", text(f, a, 9))),
         Kind::Changed(how, a) => (9, format!("{}.{}()", text(f, a, 9), how.method())),
+        Kind::Letter(Outside::Empty, a, i) => (9, format!("{}.charAt({})", text(f, a, 9), text(f, i, 0))),
         Kind::Within(at, a, b) => (9, format!("{}.{}({})", text(f, a, 9), at.method(), text(f, b, 0))),
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),
         Kind::IsInt(v) => (9, format!("isInt({})", list(v))),
         Kind::Needs(_, a) | Kind::Place(a, _) => return text(f, a, min),
         Kind::Call(..) => unreachable!("contracts do not contain calls"),
-        Kind::At(..) | Kind::Letter(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
+        Kind::At(..) | Kind::Letter(Outside::Fails, ..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
     };
     if level < min { format!("({s})") } else { s }
 }

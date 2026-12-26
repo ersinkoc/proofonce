@@ -878,6 +878,11 @@ impl Program {
                     }
                 }
             }
+            Kind::Within(_, _, part) => {
+                if let Kind::Text(i, _) = part.kind {
+                    parts[i] += 1;
+                }
+            }
             _ => {}
         });
         let typed = |i: usize| self.funcs.iter().flat_map(|f| f.vars.iter().map(|v| v.ty).chain(f.results.iter().map(|r| r.1))).any(|ty| match ty {

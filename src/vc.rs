@@ -227,6 +227,10 @@ struct Ranges<'a>(&'a Program, HashMap<String, (i128, i128)>);
 /// [`Program::texts`] if it is written in the source.
 struct Pieces {
     whole: String,
+    /// That it is not longer than texts can be. Otherwise there is no such text,
+    /// and nothing may be said about it: a claim would hold everywhere, also where
+    /// the code never puts it together.
+    fits: String,
     first: (Option<usize>, String),
     second: (Option<usize>, String),
 }
@@ -1194,7 +1198,8 @@ impl Gen<'_> {
     fn compare_parts(&mut self, at: Where, x: &str, p: usize) {
         let prog = self.prog;
         let texts = &prog.texts;
-        for (other, _, q) in self.lists.asked.iter().filter(|a| a.1 == x).cloned().collect::<Vec<_>>() {
+        // Every question takes these along, so a long chain only looks at the last ones.
+        for (other, _, q) in self.lists.asked.iter().rev().filter(|a| a.1 == x).take(16).cloned().collect::<Vec<_>>() {
             for ((at1, p1), (at2, p2)) in [((at, p), (other, q)), ((other, q), (at, p))] {
                 let (one, two) = (format!("({} {p1} {x})", relation(at1)), format!("({} {p2} {x})", relation(at2)));
                 if (at1 == at2 || at2 == Where::Anywhere) && at2.holds(&texts[p1], &texts[p2]) {
@@ -1303,8 +1308,8 @@ impl Gen<'_> {
     }
 
     fn put_together(&mut self, made: Pieces) {
-        let (r, x, y) = (&made.whole, &made.first.1, &made.second.1);
-        writeln!(self.text, "(assert (and (starts {x} {r}) (ends {y} {r}) (inside {x} {r}) (inside {y} {r})))").unwrap();
+        let (r, x, y, fits) = (&made.whole, &made.first.1, &made.second.1, &made.fits);
+        writeln!(self.text, "(assert (=> {fits} (and (starts {x} {r}) (ends {y} {r}) (inside {x} {r}) (inside {y} {r}))))").unwrap();
         let made = Rc::new(made);
         self.lists.pieces.push(made.clone());
         for (at, part) in self.lists.parts.clone() {
@@ -1319,21 +1324,22 @@ impl Gen<'_> {
         let [first, second] = [&made.first, &made.second].map(|t| self.has(at, t, part));
         let one = part.0.is_some_and(|p| length_of(&prog.texts[p]) == 1);
         let empty = self.empty();
+        let fits = &made.fits;
         match at {
-            Where::Anywhere if one => writeln!(self.text, "(assert (= {r} (or {first} {second})))"),
-            Where::Anywhere => writeln!(self.text, "(assert (=> (or {first} {second}) {r}))"),
+            Where::Anywhere if one => writeln!(self.text, "(assert (=> {fits} (= {r} (or {first} {second}))))"),
+            Where::Anywhere => writeln!(self.text, "(assert (=> (and {fits} (or {first} {second})) {r}))"),
             Where::Start | Where::End => {
                 let (edge, other) = if at == Where::Start { (&made.first, first) } else { (&made.second, second) };
-                writeln!(self.text, "(assert (=> {other} {r}))").unwrap();
+                writeln!(self.text, "(assert (=> (and {fits} {other}) {r}))").unwrap();
                 // Neither starts with the other one, so the whole does not either.
                 if let (Some(e), Some(p)) = (edge.0, part.0)
                     && !at.holds(&prog.texts[p], &prog.texts[e])
                     && !at.holds(&prog.texts[e], &prog.texts[p])
                 {
-                    writeln!(self.text, "(assert (not {r}))").unwrap();
+                    writeln!(self.text, "(assert (=> {fits} (not {r})))").unwrap();
                 }
                 if one {
-                    writeln!(self.text, "(assert (=> (not (= {} {empty})) (= {r} {other})))", edge.1).unwrap();
+                    writeln!(self.text, "(assert (=> (and {fits} (not (= {} {empty}))) (= {r} {other})))", edge.1).unwrap();
                 }
                 Ok(())
             }
@@ -1603,7 +1609,8 @@ impl Gen<'_> {
                     writeln!(self.text, "(assert (and (= (after {x} {r}) {y}) (= (before {y} {r}) {x})))").unwrap();
                     self.told_by_ends(&r, (a, &x), (b, &y));
                     if self.looks {
-                        self.put_together(Pieces { whole: r.clone(), first: (known_text(a), x.clone()), second: (known_text(b), y.clone()) });
+                        let fits = self.define(Ty::Bool, format!("(<= {all} {MAX_TEXT})"));
+                        self.put_together(Pieces { whole: r.clone(), fits, first: (known_text(a), x.clone()), second: (known_text(b), y.clone()) });
                     }
                 }
                 // Longer texts than there can be make the code stop.

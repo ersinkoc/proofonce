@@ -58,6 +58,7 @@ fn other_claims_are_not_proved() {
         r#"export function main(s: string): boolean { ensures(r => !r); return s.startsWith("ab") && s.endsWith("ba"); }"#,
         r#"export function main(c: string): boolean { ensures(r => !r || c.length === 1); return "aeiou".includes(c); }"#,
         r#"export function main(a: string, b: string): boolean { ensures(r => !r); return ("x" + a).startsWith("x" + b); }"#,
+        r#"export function main(a: string): int { ensures(r => r < 5); if (a.length < 1000) { const b = a + a; const c = b + b; const d = c + c; return (d + "!").startsWith(d) ? 1 : 2; } return a.length === 268435456 && !a.includes("!") ? 5 : 4; }"#,
     ] {
         let r = report(code);
         assert!(!r.problems.is_empty() && r.feasible == Some(true), "{r:?}\n{code}");

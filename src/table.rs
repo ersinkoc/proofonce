@@ -435,11 +435,13 @@ impl Uses {
         self.plain(&c.callee);
         if let js::Expression::StaticMemberExpression(m) = &c.callee {
             self.plain(&m.object);
-            // `list.map(Number)`
-            for a in c.arguments.iter().filter_map(|a| a.as_expression()) {
-                if matches!(a, js::Expression::Identifier(id) if converts(&id.name)) {
-                    self.plain(a);
-                }
+            // `list.map(Number)`. Should `map` be a function of the file instead, what
+            // it does to `prototype` or `toString` is noticed there.
+            if ["map", "flatMap", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex"].contains(&m.property.name.as_str())
+                && let Some(a @ js::Expression::Identifier(id)) = c.arguments.first().and_then(|a| a.as_expression())
+                && converts(&id.name)
+            {
+                self.plain(a);
             }
             // `Array.prototype.slice.call(x)`
             if ["call", "apply"].contains(&m.property.name.as_str())

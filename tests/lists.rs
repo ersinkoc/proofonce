@@ -169,7 +169,7 @@ fn functions_are_called_for_each_item() {
 fn other_uses_are_refused() {
     for (code, part) in [
         ("xs.push(1); return 1;", ""), ("xs[0] = 1; return 1;", ""), ("xs.length = 0; return 1;", "cannot be changed"),
-        ("const ys = xs; ys.sort(); return 1;", ""), ("let ys = xs; return 1;", ""), ("return xs.every((x, i, all) => x > i) ? 1 : 2;", "only the form"), ("return xs.every(x => { const y = x; return y > 1; }) ? 1 : 2;", "only the form"),
+        ("const ys = xs; ys.sort(); return 1;", ""), ("let ys = xs; return 1;", ""), ("return xs.every((x, i, all) => x > i) ? 1 : 2;", "only the form"), ("return xs.every(x => { let y = x; return y > 1; }) ? 1 : 2;", "can only have `const`"),
         ("return xs?.every(x => x > 1) ? 1 : 2;", ""),
         ("return xs.every?.(x => x > 1) ? 1 : 2;", ""), ("return xs.every(ok2) ? 1 : 2;", "contracted function"), ("return xs.every(both) ? 1 : 2;", "one item"), ("return xs.every(whole) ? 1 : 2;", "one item"), ("return xs.every(x => long(xs)) ? 1 : 2;", "takes a list"), ("const ok = 1; return xs.every(ok) ? 1 : 2;", "contracted function"), ("return xs.some(x => recursive(x)) ? 1 : 2;", ""),
         ("return xs.every((x = 1) => x > 1) ? 1 : 2;", "only the form"),

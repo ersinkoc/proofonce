@@ -304,6 +304,23 @@ If somebody makes `starter` more expensive than `pro`, this proof fails.
 - A list in the function itself can only have constants in it.
 - Not yet: `ORDER[i]` with a variable, and entries that are missing in some of the objects.
 
+### Functions in a function
+
+```ts
+export function latest(a: int, b: int, c: int): int {
+  ensures(r => r >= a && r >= b && r >= c);
+  ensures(r => r === a || r === b || r === c);
+
+  const later = (x: int, y: int) => x > y ? x : y;
+  return later(a, later(b, c));
+}
+```
+
+- A small function in another one needs no contract: each call is proved as if its body were written there. `const f = (x: int) => value`, `const f = (x: int) => { ... }` and `function f(x: int) { ... }` work. The body can have `const`, `if` and `return`.
+- It can use the names around it, and sees the values that they have when it is called. It cannot change them.
+- Lists take it by its name: `items.filter(isOpen)`, `items.map(line)`.
+- Write it above the first call. It cannot call itself, take or return a list, or have default values. If it looks through a list, it cannot be called for each item of one.
+
 ### Texts and `switch`
 
 ```ts
@@ -435,7 +452,7 @@ export function remaining(ships: Ship[]): int {
 ```
 
 - `length`, `every`, `some` and `filter(...).length` of a parameter, or of a field of one, in code and in contracts. The items are `int`, `boolean`, texts, or objects with such fields.
-- The condition is written in place, as `item => condition`, `({ size }) => condition`, `(item, i) => condition` or `item => { return condition; }`. It can use parameters and local variables.
+- The condition is written in place, as `item => condition`, `({ size }) => condition`, `(item, i) => condition` or `item => { ... }` with `const`, `if` and `return`. It can use parameters and local variables.
 - In code, the condition can call contracted functions: `ships.some(s => sameShip(s, ship))`, or `ships.every(isValid)` if `isValid` takes one item. What such a function promises with `ensures` is all that is known about it.
 - `filter(...)` can come before `every`, `some`, `find`, `reduce` and another `filter`: `items.filter(i => i.on).reduce((sum, i) => sum + i.price, 0)`.
 - `items.at(-1)` is the last item, or `undefined`.

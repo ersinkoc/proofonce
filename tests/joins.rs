@@ -71,7 +71,7 @@ fn other_forms_are_refused() {
     for (code, why) in [
         (r#"function f(xs: int[]): int { ensures(r => true); const ys = []; return 1; }"#, "write the type of the list"),
         (r#"function f(xs: int[]): int { ensures(r => true); return xs.filter(x => x > 0).some((x, i) => i > 1) ? 1 : 0; }"#, "the place is only known"),
-        (r#"function f(xs: int[]): int { ensures(r => true); return xs.some(x => { const y = x; return y > 0; }) ? 1 : 0; }"#, "only the form"),
+        (r#"function f(xs: int[]): int { ensures(r => true); return xs.some(x => { let y = x; return y > 0; }) ? 1 : 0; }"#, "can only have `const`"),
         (r#"function f(xs: int[]): int { ensures(r => [1, r].length === 2); return 1; }"#, ""),
         (r#"function f(xs: int[]): int[] { ensures(r => true); return [1, , 2]; }"#, "a value is missing"),
         (r#"function f(xs: int[]): int[] { ensures(r => true); return [xs]; }"#, "lists in lists"),

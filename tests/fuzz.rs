@@ -869,6 +869,64 @@ fn proofs_about_questions_in_questions_survive_execution() {
     soundness(1529, 10, nested);
 }
 
+/// Functions inside of a function, and small bodies for the methods of lists.
+fn within(r: &mut Rng, name: &str) -> String {
+    fn number(r: &mut Rng) -> String {
+        r.pick(&["x", "x", "k", "a", "2", "p.v", "(p.d ?? 1)", "os.length"]).to_string()
+    }
+    fn body(r: &mut Rng) -> String {
+        let value = |r: &mut Rng| match r.below(4) {
+            0 => format!("{} + {}", number(r), number(r)),
+            1 => format!("Math.max({}, {})", number(r), number(r)),
+            2 => format!("{} - x", number(r)),
+            _ => number(r),
+        };
+        match r.below(5) {
+            0 => format!("{{ if (x > {}) return {}; return {}; }}", number(r), value(r), value(r)),
+            1 => format!("{{ const a = {}; return a > 0 ? a : {}; }}", value(r).replace('a', "p.v").replace("Mp.vth.mp.vx", "Math.max"), number(r)),
+            2 => format!("{{ if (x === {}) {{ const x = {}; return x; }} else if (k > 1) {{ return {}; }} return x; }}", number(r), number(r).replace('x', "k"), value(r)),
+            3 => format!("os.{}(o => o.v {} x) ? {} : {}", r.pick(&["some", "every"]), r.pick(&["<", "===", ">="]), number(r), number(r)),
+            _ => value(r),
+        }
+    }
+    let f = body(r);
+    let looks = f.starts_with("os.");
+    let f = match (r.below(2), f.starts_with('{')) {
+        (0, true) => format!("function f(x: int): int {f}"),
+        (0, false) => format!("function f(x: int) {{ return {f}; }}"),
+        _ => format!("const f = (x: int) => {f};"),
+    };
+    let g = r.pick(&["const g = (x: int, y: int) => x > y ? x : f(y);", "const g = (y: int, x: int): int => { const z = f(x); return y > z ? z : y; };", "function g({ v, d }: { v: int; d?: int }, x: int) { return d === undefined ? f(x) : v; }", "const g = (q: Q, x: int) => q.d ?? f(x);", "const g = (x: int, f: int) => x + f + k;", "const g = (x: int, y: int) => ({ v: f(x), d: y });", "const g = (x: int, y: int) => x > y ? undefined : f(x);"]);
+    let (first, field) = if g.contains("d?: int") || g.contains("q: Q") { ("p", "") } else if g.contains("({ v: f") { ("a", ".v") } else if g.contains("undefined : f") { ("a", " ?? 7") } else { ("a", "") };
+    let call = |r: &mut Rng| match r.below(if looks { 4 } else { 7 }) {
+        0 => format!("f({})", r.pick(&["a", "k", "p.v", "3"])),
+        1 => format!("f(f({}))", if looks { "1" } else { "a" }).replace(if looks { "f(f(1))" } else { "" }, if looks { "f(1)" } else { "" }),
+        2 | 3 => format!("(g({first}, {}){field})", r.pick(&["k", "2", "a"])),
+        4 => format!("os.filter(o => f(o.v) > {}).length", r.pick(&["0", "a"])),
+        5 => "xs.filter(o => { const y = f(o); if (y > 2) return false; return y !== o; }).length".into(),
+        _ => format!("(xs.map(f)[{}] ?? 9)", r.pick(&["0", "1"])),
+    };
+    let (one, two) = (call(r), call(r));
+    let change = r.pick(&["", "k = 2;", "k += a;", "for (const o of os) { if (o.v > k) k = o.v; }", "if (b !== undefined) { k = b; }"]);
+    let claim = r.pick(&["r > -999", "r > -99", "r >= 0", "r !== 0", "r === a", "r < 40", "r >= a", "r === p.v + a", "r <= os.length"]);
+    let first = if one.contains("?? 9") || two.contains("?? 9") { "  if (os.length < 2) return 0;\n" } else { "" };
+    let (one, two) = (one.replace(" ?? 9", ""), two.replace(" ?? 9", ""));
+    // A new list needs a name.
+    let (one, two) = (one.replace("xs.map(f)", "ys"), two.replace("xs.map(f)", "ys"));
+    let ys = if one.contains("ys[") || two.contains("ys[") { " const ys = xs.map(f);" } else { "" };
+    with_missing(name, "int", claim, &format!("{first}  const xs = os.map(o => o.v); let k = {};\n  {f}\n  {g}\n {ys} const one = {one};\n  {change}\n  return one + {two};\n", r.pick(&["0", "1", "a"])))
+}
+
+#[test]
+fn functions_in_functions_agree_with_node() {
+    values_agree_with_node("within", 71, within);
+}
+
+#[test]
+fn proofs_about_functions_in_functions_survive_execution() {
+    soundness(1530, 60, within);
+}
+
 /// `0`, `""` and what is missing count as false.
 fn truthy(r: &mut Rng, name: &str) -> String {
     fn number(r: &mut Rng, depth: usize) -> String {

@@ -131,6 +131,61 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
     e
 }
 
+/// Puts values where these variables are. Variables that only mean something in a
+/// part of it, for places in lists, become new ones.
+pub fn put_in(e: &mut Expr, given: &HashMap<VarId, Expr>, places: &mut HashMap<VarId, VarId>, new: &mut dyn FnMut(VarId) -> VarId) {
+    let mut own = |v: &mut VarId, places: &mut HashMap<VarId, VarId>| *v = *places.entry(*v).or_insert_with(|| new(*v));
+    match &mut e.kind {
+        Kind::Every(_, _, p, _) | Kind::Count(_, _, p, _) | Kind::First(_, _, p, _) => own(p, places),
+        Kind::Sum(s) => {
+            own(&mut s.place, places);
+            if let Some(step) = &mut s.step {
+                own(&mut step.sum, places);
+            }
+        }
+        _ => {}
+    }
+    let mut go = |e: &mut Expr| put_in(e, given, places, new);
+    match &mut e.kind {
+        Kind::Var(v) => {
+            if let Some(value) = given.get(v) {
+                *e = value.clone();
+            } else if let Some(p) = places.get(v) {
+                *v = *p;
+            }
+        }
+        Kind::At(_, p) => *p = places.get(p).copied().unwrap_or(*p),
+        Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) => {}
+        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Item(_, _, a) | Kind::Upto(_, a) => go(a),
+        Kind::Arith(_, a, b) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
+            go(a);
+            go(b);
+        }
+        Kind::Ite(c, a, b) => [c, a, b].into_iter().for_each(|e| go(e)),
+        Kind::Pick(key, rows, last) => {
+            go(key);
+            go(last);
+            for (k, v) in rows {
+                go(k);
+                go(v);
+            }
+        }
+        Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v, _) => v.iter_mut().for_each(go),
+        Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) | Kind::First(_, n, _, p) => {
+            go(n);
+            go(p);
+        }
+        Kind::Sum(s) => {
+            go(&mut s.upto);
+            go(&mut s.term);
+            if let Some(step) = &mut s.step {
+                go(&mut step.start);
+                go(&mut step.value);
+            }
+        }
+    }
+}
+
 /// Without asking whether anything is there.
 fn bare(e: &Expr) -> Option<Expr> {
     replace(e, &|e| match &e.kind {

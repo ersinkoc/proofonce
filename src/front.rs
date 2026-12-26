@@ -3862,6 +3862,7 @@ impl Lower<'_> {
             }
             (Type::Plain(ty), Tree::One(e)) if e.span.start < e.span.end => self.want(&e, *ty),
             (Type::Object(fields), Tree::Fields(mut given, written, exact)) => {
+                let union = given.iter().any(|g| matches!(g.1, Tree::Maybe(Absent::Hidden, ..)));
                 let tag = fields.iter().find_map(|(_, ty)| if let Type::Only(tag, _) = ty { Some(&tag.field) } else { None });
                 let tag = tag.and_then(|tag| given.iter().find(|g| g.0 == *tag)).and_then(|g| if let Tree::One(e) = &g.1 { Some(e.clone()) } else { None });
                 for (f, t) in fields {
@@ -3874,6 +3875,20 @@ impl Lower<'_> {
                         let Some(tag) = &tag else { return err(span, format!("`{}` has to be known here", only.field)) };
                         let given = given.iter().position(|g| g.0 == *f).map(|i| given.swap_remove(i).1);
                         self.fit_only(only, ty, tag, given, &path, span, out)?;
+                        continue;
+                    }
+                    // `if (s.kind === "a") return f(s);`: that it is one of these is proved.
+                    if union
+                        && let Type::Plain(ty @ Ty::Text(set)) = t
+                        && let Some(i) = given.iter().position(|g| g.0 == *f)
+                        && let Tree::One(e) = &given[i].1
+                        && matches!(e.ty, Ty::Text(_))
+                        && !e.ty.fits(*ty)
+                    {
+                        let is = is_one_of(e, *set, self.types);
+                        let value = needs(is, e.clone(), Span::new(span.end, span.end));
+                        given.swap_remove(i);
+                        out.push(Expr { ty: *ty, ..value });
                         continue;
                     }
                     match (given.iter().position(|g| g.0 == *f), t) {
@@ -4502,6 +4517,8 @@ impl Lower<'_> {
         };
         let Some((there, of)) = before else { return Ok(None) };
         let (there, of) = match of {
+            // It may be there although the type only mentions it for others.
+            of if m.optional && of_union(&of) => return err(m.span, "only some of the types in this union have this; check which one it is, and use `.`"),
             Bound::Maybe(_, flag, value) if m.optional => {
                 let Tree::One(flag) = self.copy(&flag, m.span) else { unreachable!("a single value") };
                 let flag = match there {

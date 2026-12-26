@@ -612,7 +612,7 @@ fn requires(
             }
             let at_step = |n: &Need| n.fail == o.fail && n.span == o.span;
             for (at, need) in needs.iter().enumerate().filter(|(_, n)| at_step(n)) {
-                let Some(c) = choose(need, &working, |c| with(std::slice::from_ref(c)), index) else {
+                let Some(c) = choose(prog, need, &working, |c| with(std::slice::from_ref(c)), index) else {
                     continue;
                 };
                 let text = show(&prog.funcs[index], &c);
@@ -648,16 +648,42 @@ fn requires(
 /// The shorter form, unless it would forbid calls that work today. The longer
 /// one can do that too, when a step is only reached under unknown conditions.
 fn choose(
+    prog: &Program,
     need: &Need,
     working: &[Vec<Value>],
     with: impl Fn(&Expr) -> Program,
     index: usize,
 ) -> Option<Expr> {
     // With no working call to look at, nothing speaks for the shorter form.
-    let plain = need.plain().filter(|_| !working.is_empty());
+    let f = &prog.funcs[index];
+    // A field that only some types of a union have cannot be read without asking.
+    let reads_union = |e: &Expr| {
+        let mut found = false;
+        e.walk(&mut |e| found |= matches!(e.kind, Kind::Var(v) if f.maybe(v).is_some_and(|m| m.kinds.is_some())));
+        found
+    };
+    let plain = need.plain().filter(|e| !working.is_empty() && !reads_union(e));
     [plain, need.guarded()].into_iter().flatten().find(|c| {
         let p = with(c);
-        !working.iter().any(|a| interp::run(&p, index, a, QUICK) == Err(Stop::Precondition))
+        let forbidden = |a: &Vec<Value>| interp::run(&p, index, a, QUICK) == Err(Stop::Precondition);
+        // The same calls with extreme values where the condition looks at them.
+        let mut places = vec![];
+        c.walk(&mut |e| {
+            if let Kind::Var(v) = e.kind
+                && f.vars[v].ty == Ty::Int
+                && !f.lists.iter().any(|l| l.length == v)
+            {
+                places.extend(f.params.iter().position(|p| *p == v));
+            }
+        });
+        let max = MAX_SAFE as Value;
+        let extreme = working.iter().take(60).flat_map(|a| [0, max, -max].map(|x| {
+            let mut a = a.clone();
+            places.iter().for_each(|&i| a[i] = x);
+            a
+        }));
+        let works = |a: &Vec<Value>| interp::run(prog, index, a, QUICK).is_ok();
+        !working.iter().any(forbidden) && !extreme.into_iter().any(|a| forbidden(&a) && works(&a))
     })
 }
 

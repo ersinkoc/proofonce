@@ -226,6 +226,13 @@ fn items_of_tuples_and_fields_of_unions_are_named_as_in_the_source() {
     assert_eq!(lines(&format!("function f({union}): int {{ if (s.kind === \"b\") return 0; return s.x + 1; }}")), ["requires(s.kind === \"b\" || isInt(s.x + 1));"]);
 }
 
+#[test]
+fn a_condition_is_only_for_the_calls_that_need_it() {
+    let switch = "switch (k) { case \"box\": return w * h; case \"dot\": return 0; }";
+    let one = lines(&format!("function f(k: \"box\" | \"dot\", w: int, h: int): int {{ {switch} }}"));
+    assert_eq!(one[0], "requires(k !== \"box\" || isInt(w * h));");
+}
+
 /// A guard would throw in a call that works today.
 #[test]
 fn values_that_are_not_whole_numbers_are_noticed() {

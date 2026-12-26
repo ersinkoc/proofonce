@@ -806,7 +806,7 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
                 .iter()
                 .filter(|o| o.fail == Fail::Ensures(0))
                 .all(|o| smt.check(&o.query, smt::QUICK) == Answer::Unsat);
-            if proved && !follows(&about, result, &kept, (op, x), &fact, smt) {
+            if proved && !follows(prog, &about, result, &kept, (op, x), &fact, smt) {
                 kept.push((op, x));
             }
         }
@@ -815,7 +815,7 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
     let mut i = 0;
     while i < kept.len() {
         let fact_i = kept.remove(i);
-        if !follows(&about, result, &kept, fact_i, &fact, smt) {
+        if !follows(prog, &about, result, &kept, fact_i, &fact, smt) {
             kept.insert(i, fact_i);
             i += 1;
         }
@@ -836,6 +836,7 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
 }
 
 fn follows(
+    prog: &Program,
     about: &Func,
     result: VarId,
     kept: &[(Cmp, Operand)],
@@ -852,6 +853,6 @@ fn follows(
     f.vars.push(Var { name: String::new(), ty: Ty::Int });
     let unused = f.vars.len() - 1;
     f.ensures = vec![Ensures { draft: false, result: vec![unused], pred: fact(new.0, new.1) }];
-    let p = Program { funcs: vec![f], ..Program::default() };
+    let p = Program { funcs: vec![f], texts: prog.texts.clone(), ..Program::default() };
     verify::holds(&p, 0, smt)
 }

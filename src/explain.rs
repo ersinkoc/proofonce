@@ -8,6 +8,22 @@ use proofonce::repair::Edit;
 use proofonce::vc::{self, Trivial};
 use proofonce::verify::{Problem, Report};
 
+/// Why there may be no proof for something that was not seen to fail.
+pub fn not_ruled_out(prog: &Program, f: &Func) -> &'static str {
+    let (mut calls, mut texts) = (false, false);
+    walk_stmts(&f.body, &mut |e| {
+        calls |= matches!(e.kind, Kind::Call(..));
+        texts |= matches!(e.kind, Kind::Concat(..) | Kind::Digits(_));
+    });
+    if calls {
+        "the `ensures` of a function it calls is too weak to rule this out"
+    } else if texts && prog.measures() {
+        "not everything about texts that are put together is known here, so this is not ruled out"
+    } else {
+        "what is known about its lists is too little to rule this out"
+    }
+}
+
 pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
     let f = &prog.funcs[index];
     match p.fail {

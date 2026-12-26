@@ -732,13 +732,39 @@ impl Program {
     /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
         let mut found = false;
-        let mut look = |e: &Expr| e.walk(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_)));
-        for f in &self.funcs {
-            f.requires.iter().chain(&f.throws).for_each(&mut look);
-            f.ensures.iter().for_each(|e| look(&e.pred));
-            each_expr(&f.body, &mut look);
-        }
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_)));
         found
+    }
+
+    /// Every expression, with those in it.
+    fn each(&self, look: &mut dyn FnMut(&Expr)) {
+        for f in &self.funcs {
+            f.requires.iter().chain(&f.throws).for_each(|e| e.walk(&mut *look));
+            f.ensures.iter().for_each(|e| e.pred.walk(&mut *look));
+            each_expr(&f.body, &mut |e| e.walk(&mut *look));
+        }
+    }
+
+    /// The texts that are more than a part of another one, so that what was put
+    /// together could be one of them.
+    pub fn whole_texts(&self) -> Vec<usize> {
+        let (mut all, mut parts) = (vec![0usize; self.texts.len()], vec![0usize; self.texts.len()]);
+        self.each(&mut |e| match &e.kind {
+            Kind::Text(i, _) => all[*i] += 1,
+            Kind::Concat(a, b) => {
+                for e in [a, b] {
+                    if let Kind::Text(i, _) = e.kind {
+                        parts[i] += 1;
+                    }
+                }
+            }
+            _ => {}
+        });
+        let typed = |i: usize| self.funcs.iter().flat_map(|f| f.vars.iter().map(|v| v.ty).chain(f.results.iter().map(|r| r.1))).any(|ty| match ty {
+            Ty::Text(set) | Ty::Column(Item::Text(set)) => set != u128::MAX && set >> i & 1 == 1,
+            _ => false,
+        });
+        (0..self.texts.len()).filter(|&i| all[i] > parts[i] || typed(i)).collect()
     }
 
     /// The parameters that matter for a function: all plain ones, and the

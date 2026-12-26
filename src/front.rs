@@ -1337,10 +1337,29 @@ fn constant(e: &js::Expression, known: &Constants, types: &Types) -> Option<Kind
             n.value as i64
         }
         js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => -int(&u.argument)?,
+        js::Expression::TemplateLiteral(t) => {
+            let mut all = String::new();
+            for (n, part) in t.quasis.iter().enumerate() {
+                all += part.value.cooked.as_ref().filter(|_| !part.lone_surrogates)?.as_str();
+                if let Some(e) = t.expressions.get(n) {
+                    all += &as_text(constant(e, known, types)?)?;
+                }
+            }
+            return Some(Kind::Text(types.text(&all)?, all.into()));
+        }
+        js::Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+            match (constant(&b.left, known, types)?, constant(&b.right, known, types)?) {
+                (Kind::Int(x), Kind::Int(y)) => x.checked_add(y)?,
+                (x, y) if matches!(x, Kind::Text(..)) || matches!(y, Kind::Text(..)) => {
+                    let all = as_text(x)? + &as_text(y)?;
+                    return Some(Kind::Text(types.text(&all)?, all.into()));
+                }
+                _ => return None,
+            }
+        }
         js::Expression::BinaryExpression(b) => {
             let (x, y) = (int(&b.left)?, int(&b.right)?);
             match b.operator {
-                BinaryOperator::Addition => x.checked_add(y)?,
                 BinaryOperator::Subtraction => x.checked_sub(y)?,
                 BinaryOperator::Multiplication => x.checked_mul(y)?,
                 _ => return None,
@@ -1349,6 +1368,15 @@ fn constant(e: &js::Expression, known: &Constants, types: &Types) -> Option<Kind
         _ => return None,
     };
     (-MAX_SAFE..=MAX_SAFE).contains(&n).then_some(Kind::Int(n))
+}
+
+/// What a constant is as a part of a text.
+fn as_text(k: Kind) -> Option<String> {
+    match k {
+        Kind::Text(_, s) => Some(s.to_string()),
+        Kind::Int(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// The value of `T.a` or `T["a"].b` for a table.
@@ -6651,6 +6679,7 @@ impl Lower<'_> {
                 None => err(span, format!("there is no `{name}` here")),
             },
             Row::Node(Node::Unknown) => err(span, literal_of(&Node::Unknown, self.types).expect_err("not a value")),
+            Row::Node(Node::Text(s)) if name == "length" => Ok(Row::Node(Node::Int(length_of(&s)))),
             Row::Node(_) => err(span, "only objects have fields"),
         }
     }
@@ -6680,21 +6709,23 @@ impl Lower<'_> {
         Ok(Expr { kind: Kind::Pick(x, rows, Box::new(Expr { kind: last, ty, span: end })), ty, span: c.span })
     }
 
+    /// What `${...}` makes of a value.
+    fn in_text(&self, e: Expr) -> Res<Expr> {
+        let end = Span::new(e.span.end, e.span.end);
+        match (&e.kind, e.ty) {
+            (_, Ty::Text(_)) => Ok(e),
+            (Kind::Int(n), _) => {
+                let Some(i) = self.types.text(&n.to_string()) else { return err(e.span, types::TOO_MANY_TEXTS) };
+                Ok(Expr { kind: Kind::Text(i, self.types.known(i)), ty: Ty::Text(1 << i), span: end })
+            }
+            (_, Ty::Int) => Ok(Expr { span: e.span, ty: ANY_TEXT, kind: Kind::Digits(Box::new(e)) }),
+            _ => err(e.span, "only texts and whole numbers can be put into a text; write `on ? \"yes\" : \"no\"` for a boolean"),
+        }
+    }
+
     /// `a + b` where at least one is a text, which makes a text of the other.
     fn concat(&self, a: Expr, b: Expr, span: Span) -> Res<Expr> {
-        let text = |e: Expr| {
-            let end = Span::new(e.span.end, e.span.end);
-            match (&e.kind, e.ty) {
-                (_, Ty::Text(_)) => Ok(e),
-                (Kind::Int(n), _) => {
-                    let Some(i) = self.types.text(&n.to_string()) else { return err(e.span, types::TOO_MANY_TEXTS) };
-                    Ok(Expr { kind: Kind::Text(i, self.types.known(i)), ty: Ty::Text(1 << i), span: end })
-                }
-                (_, Ty::Int) => Ok(Expr { span: e.span, ty: ANY_TEXT, kind: Kind::Digits(Box::new(e)) }),
-                _ => err(e.span, "only texts and whole numbers can be put into a text; write `on ? \"yes\" : \"no\"` for a boolean"),
-            }
-        };
-        let (a, b) = (text(a)?, text(b)?);
+        let (a, b) = (self.in_text(a)?, self.in_text(b)?);
         // Others are never empty.
         if self.types.text("").is_none() {
             return err(span, types::TOO_MANY_TEXTS);
@@ -6705,6 +6736,22 @@ impl Lower<'_> {
             return Ok(Expr { kind: Kind::Text(i, both.into()), ty: Ty::Text(1 << i), span: Span::new(span.end, span.end) });
         }
         Ok(Expr { kind: Kind::Concat(Box::new(a), Box::new(b)), ty: ANY_TEXT, span })
+    }
+
+    /// A part of a text. `m < 10 ? "0" + m : m` can be a text or a number.
+    fn part(&mut self, e: &js::Expression) -> Res<Expr> {
+        let js::Expression::ConditionalExpression(c) = e.without_parentheses() else { return self.expr(e) };
+        let (test, a, b) = (self.test(&c.test)?, self.part(&c.consequent)?, self.part(&c.alternate)?);
+        let (a, b) = match (a.ty, b.ty) {
+            (Ty::Text(_), Ty::Int) => (a, self.in_text(b)?),
+            (Ty::Int, Ty::Text(_)) => (self.in_text(a)?, b),
+            _ => return self.expr(e),
+        };
+        let ty = match (a.ty, b.ty) {
+            (Ty::Text(x), Ty::Text(y)) => Ty::Text(x | y),
+            _ => unreachable!("both are texts now"),
+        };
+        Ok(Expr { kind: Kind::Ite(Box::new(test), Box::new(a), Box::new(b)), ty, span: e.span() })
     }
 
     /// `item-${n}`
@@ -6719,7 +6766,7 @@ impl Lower<'_> {
                 next.push(Expr { kind: Kind::Text(i, self.types.known(i)), ty: Ty::Text(1 << i), span: Span::new(part.span.end, part.span.end) });
             }
             if let Some(e) = t.expressions.get(n) {
-                next.push(self.expr(e)?);
+                next.push(self.part(e)?);
             }
             for e in next {
                 all = Some(match all {
@@ -6753,7 +6800,8 @@ impl Lower<'_> {
             _ => None,
         };
         if let Some(op) = arith {
-            let (x, y) = (self.expr(&b.left)?, self.expr(&b.right)?);
+            let mut one = |e| if op == Arith::Add { self.part(e) } else { self.expr(e) };
+            let (x, y) = (one(&b.left)?, one(&b.right)?);
             if op == Arith::Add && [x.ty, y.ty].iter().any(|t| matches!(t, Ty::Text(_))) {
                 return self.concat(x, y, b.span);
             }

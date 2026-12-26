@@ -137,7 +137,7 @@ fn print_problem(src: &str, prog: &Program, index: usize, p: &Problem) {
                 println!("      not a failure that was seen: the code runs fine for {}", call(args));
             }
             if state.is_empty() {
-                println!("      the `ensures` of a function it calls is too weak to rule this out");
+                println!("      {}", explain::not_ruled_out(prog, f));
             } else {
                 println!(
                     "      the invariants and contracts do not rule out: {}{}",

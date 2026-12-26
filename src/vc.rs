@@ -84,6 +84,8 @@ struct Gen<'a> {
     columns: HashMap<String, String>,
     /// See [`Program::measures`].
     measures: bool,
+    /// See [`Program::whole_texts`].
+    whole: Vec<usize>,
     /// The conditions of [`Func::throws`], and that none of them holds.
     throws: Vec<String>,
     returns: String,
@@ -361,12 +363,12 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         ranges: Ranges(prog, HashMap::new()),
         columns: HashMap::new(),
         measures: prog.measures(),
+        whole: prog.whole_texts(),
         throws: vec![],
         returns: String::new(),
     };
     if g.measures {
-        g.text += "(declare-fun concat (Int Int) Int)\n(declare-fun after (Int Int) Int)\n(declare-fun before (Int Int) Int)\n";
-        g.text += "(declare-fun digits (Int) Int)\n(declare-fun number (Int) Int)\n";
+        g.about_texts();
     }
     let mut env = vec!["unbound".to_string(); func.vars.len()];
     let mut params = vec![];
@@ -1009,32 +1011,70 @@ impl Gen<'_> {
         name
     }
 
-    fn length(&mut self, text: &str, ty: Ty) -> String {
-        let known: Vec<_> = match ty {
-            ANY_TEXT => (0..self.prog.texts.len()).collect(),
-            ty => ty.members(),
-        };
-        let other = format!("(+ 1 (mod (- {text} {MAX_TEXTS}) {MAX_TEXT}))");
-        let length = known.iter().rev().fold(other, |rest, &i| format!("(ite (= {text} {i}) {} {rest})", length_of(&self.prog.texts[i])));
-        self.define(Ty::Int, length)
+    /// What is true about the texts of the program, whatever else is asked.
+    fn about_texts(&mut self) {
+        for f in ["concat (Int Int)", "after (Int Int)", "before (Int Int)", "digits (Int)", "number (Int)", "length (Int)"] {
+            writeln!(self.text, "(declare-fun {f} Int)").unwrap();
+        }
+        for f in ["starts (Int Int)", "ends (Int Int)", "is-number (Int)"] {
+            writeln!(self.text, "(declare-fun {f} Bool)").unwrap();
+        }
+        for (i, t) in self.prog.texts.iter().enumerate() {
+            writeln!(self.text, "(assert (= (length {i}) {}))", length_of(t)).unwrap();
+            match t.parse::<i64>().ok().filter(|n| **t == *n.to_string()) {
+                Some(n) => {
+                    let n = if n < 0 { format!("(- {})", n.unsigned_abs()) } else { n.to_string() };
+                    writeln!(self.text, "(assert (and (= (digits {n}) {i}) (= (number {i}) {n})))").unwrap();
+                }
+                None => writeln!(self.text, "(assert (not (is-number {i})))").unwrap(),
+            }
+        }
     }
 
-    /// Whether two texts together are one of the program, where one of the two is
-    /// written there.
-    fn told_by_ends(&mut self, r: &str, (a, x): (&Expr, &str), (b, y): (&Expr, &str)) {
+    /// `made` is for texts that are put together: which number they have says nothing.
+    fn length(&mut self, text: &str, made: bool) -> String {
+        let term = format!("(length {text})");
+        let new = !self.lists.terms.contains_key(&term);
+        let length = self.define(Ty::Int, term);
+        if new && text.parse::<usize>().is_err() {
+            let known = self.prog.texts.len();
+            let longest = self.prog.texts.iter().map(|t| length_of(t)).max().unwrap_or(0);
+            writeln!(self.text, "(assert (=> (< {text} {known}) (<= 0 {length} {longest})))").unwrap();
+            let is = if made { format!("(<= 1 {length} {MAX_TEXT})") } else { format!("(= {length} (+ 1 (mod (- {text} {MAX_TEXTS}) {MAX_TEXT})))") };
+            writeln!(self.text, "(assert (=> (<= {known} {text}) {is}))").unwrap();
+            writeln!(self.text, "(assert (= (= {length} 0) (= {text} {})))", self.empty()).unwrap();
+        }
+        length
+    }
+
+    fn empty(&self) -> usize {
+        self.prog.texts.iter().position(|t| t.is_empty()).expect("the front end asks for it")
+    }
+
+    /// Which texts of the program two texts can be together, where one of the two
+    /// is written there.
+    fn told_by_ends(&mut self, r: &str, a: (&Expr, &str), b: (&Expr, &str)) {
         let prog = self.prog;
-        let written = |e: &Expr| if let Kind::Text(i, _) = e.kind { Some(prog.texts[i].clone()) } else { None };
-        let (rest, of): (Vec<_>, _) = match (written(a), written(b)) {
-            (Some(a), _) => (prog.texts.iter().map(|t| t.strip_prefix(&*a)).collect(), y),
-            (_, Some(b)) => (prog.texts.iter().map(|t| t.strip_suffix(&*b)).collect(), x),
-            _ => return,
-        };
-        for (i, rest) in rest.into_iter().enumerate() {
-            match rest.map(|rest| prog.texts.iter().position(|t| **t == *rest)) {
-                None => writeln!(self.text, "(assert (not (= {r} {i})))").unwrap(),
-                Some(Some(n)) => writeln!(self.text, "(assert (= (= {r} {i}) (= {of} {n})))").unwrap(),
-                // That text is not in the program.
-                Some(None) => {}
+        for (at_start, (e, of)) in [(true, a), (false, b)] {
+            let Kind::Text(end, _) = e.kind else { continue };
+            let does = if at_start { "starts" } else { "ends" };
+            writeln!(self.text, "(assert ({does} {of} {r}))").unwrap();
+            // Once for each end.
+            if self.lists.terms.insert(format!("{does} {end}"), String::new()).is_some() {
+                continue;
+            }
+            for i in self.whole.clone() {
+                let t = &prog.texts[i];
+                let rest = if at_start { t.strip_prefix(&*prog.texts[end]) } else { t.strip_suffix(&*prog.texts[end]) };
+                let Some(rest) = rest else {
+                    writeln!(self.text, "(assert (not ({does} {end} {i})))").unwrap();
+                    continue;
+                };
+                // Otherwise that text is not in the program.
+                if let Some(n) = prog.texts.iter().position(|t| **t == *rest) {
+                    let (both, part) = if at_start { (format!("(concat {end} {n})"), "after") } else { (format!("(concat {n} {end})"), "before") };
+                    writeln!(self.text, "(assert (and (= {both} {i}) (= ({part} {end} {i}) {n})))").unwrap();
+                }
             }
         }
     }
@@ -1270,16 +1310,9 @@ impl Gen<'_> {
                 let r = self.define(ANY_TEXT, format!("(digits {n})"));
                 if new {
                     self.typed(&r, ANY_TEXT);
-                    let length = self.length(&r, ANY_TEXT);
+                    let length = self.length(&r, true);
                     // Further away from zero there are exponents.
-                    writeln!(self.text, "(assert (=> {} (and (= (number {r}) {n}) (<= 1 {length} 17))))", safe(&n)).unwrap();
-                    for i in 0..self.prog.texts.len() {
-                        let is = match self.prog.texts[i].parse::<i64>().ok().filter(|k| *self.prog.texts[i] == *k.to_string()) {
-                            Some(k) => format!("(= {n} {})", if k < 0 { format!("(- {})", k.unsigned_abs()) } else { k.to_string() }),
-                            None => "false".into(),
-                        };
-                        writeln!(self.text, "(assert (=> {} (= (= {r} {i}) {is})))", safe(&n)).unwrap();
-                    }
+                    writeln!(self.text, "(assert (=> {} (and (is-number {r}) (= (number {r}) {n}) (<= 1 {length} 17))))", safe(&n)).unwrap();
                 }
                 r
             }
@@ -1289,12 +1322,12 @@ impl Gen<'_> {
                 let term = format!("(concat {x} {y})");
                 let new = !self.lists.terms.contains_key(&term);
                 let r = self.define(ANY_TEXT, term);
-                let lengths = [(&r, ANY_TEXT), (&x, a.ty), (&y, b.ty)].map(|(t, ty)| self.length(t, ty));
+                let lengths = [(&r, true), (&x, false), (&y, false)].map(|(t, made)| self.length(t, made));
                 let [whole, first, second] = lengths;
                 let all = format!("(+ {first} {second})");
                 if new {
                     self.typed(&r, ANY_TEXT);
-                    let empty = self.prog.texts.iter().position(|t| t.is_empty()).expect("the front end asks for it");
+                    let empty = self.empty();
                     writeln!(self.text, "(assert (=> (<= {all} {MAX_TEXT}) (= {whole} {all})))").unwrap();
                     writeln!(self.text, "(assert (and (=> (= {x} {empty}) (= {r} {y})) (=> (= {y} {empty}) (= {r} {x}))))").unwrap();
                     // Either part and the whole say what the other part is.
@@ -1308,9 +1341,8 @@ impl Gen<'_> {
                 r
             }
             Kind::Length(a) => {
-                let ty = a.ty;
                 let a = self.eval(a, env, pc, mode);
-                self.length(&a, ty)
+                self.length(&a, false)
             }
             Kind::Abs(a) => {
                 let a = self.eval(a, env, pc, mode);

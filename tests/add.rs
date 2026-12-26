@@ -244,6 +244,15 @@ fn a_condition_is_only_for_the_calls_that_need_it() {
     assert_eq!(one[0], "requires(k !== \"box\" || isInt(w * h));");
 }
 
+/// These asked about texts that a smaller program did not have.
+#[test]
+fn functions_with_texts_and_numbers_get_drafts() {
+    let got = lines("function f(s: string): int { if (\"k\" + s === \"ka\") return 1; return 2; }");
+    assert_eq!(got, ["draft(r => r > 0);", "draft(r => r <= 2);"]);
+    let got = lines("function f(k: \"a\" | \"bc\", n: int): int { if (k.length > 1) return 1; return `${n}`.length > 3 ? 1 : 1; }");
+    assert_eq!(got, ["draft(r => r === 1);"]);
+}
+
 /// A guard would throw in a call that works today.
 #[test]
 fn values_that_are_not_whole_numbers_are_noticed() {

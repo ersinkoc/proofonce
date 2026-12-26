@@ -26,7 +26,8 @@ const CONVERTED: &str = "int/*proofonce*/";
 /// The same in an object type or type alias, which functions share.
 const CONVERTED_TYPE: &str = "int/*proofonce:type*/";
 /// Names a contract can need, as they are imported.
-const NAMES: [(&str, &str); 6] = [
+const NAMES: [(&str, &str); 7] = [
+    ("throws", "throws"),
     ("int", "type int"),
     ("requires", "requires"),
     ("ensures", "ensures"),
@@ -190,6 +191,8 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
     let (mut others, more) = others(&options, &disk)?;
     outline = front::outline_with(src, &more)?;
     let library = outline.runtime.as_ref().map_or(options.library, |r| &r.0).to_string();
+    // The library that is there may be older.
+    let throws = options.path.is_none_or(|p| front::check_library(p, &library, true).is_ok());
     // These include the text that was given, which can be newer than the disk.
     others.retain_mut(|o| o.convert(&outline.traces, options.path, &library));
 
@@ -252,7 +255,7 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
             out.skipped.push((name, "it takes apart a parameter with default values, for which types are not converted yet; write `int` there yourself".into()));
             continue;
         }
-        let result = contract(&work, &prog, i, smt).or_else(|e| match (e, guard(&prog, i)) {
+        let result = contract(&work, &prog, i, throws, smt).or_else(|e| match (e, guard(&prog, i)) {
             // The guard is a contract too, and callers need one.
             (Failure::NothingToSay, Some(g)) if numeric(&name) => {
                 Ok((replace_placeholder(&work, &name, &format!("\n  {g}\n")), vec![g]))
@@ -512,7 +515,45 @@ impl Failure {
 }
 
 /// The source with a proved contract for one function, and the lines of it.
-fn contract(work: &str, prog: &Program, index: usize, smt: &mut Smt) -> Result<(String, Vec<String>), Failure> {
+/// `throws` says whether it may say when it throws.
+fn contract(work: &str, prog: &Program, index: usize, throws: bool, smt: &mut Smt) -> Result<(String, Vec<String>), Failure> {
+    // One that is never seen to run may be there for what cannot happen.
+    let runs = |a: Vec<Value>| matches!(interp::run(prog, index, &a, QUICK), Err(Stop::Fail(Fail::Throw, _)));
+    let throws = throws && interp::samples(prog, index, 500).into_iter().any(runs);
+    for conditions in if throws { thrown(prog, index) } else { vec![] } {
+        let mut p = prog.clone();
+        p.funcs[index].throws = conditions;
+        if let Ok(done) = contract_for(work, &p, index, smt) {
+            return Ok(done);
+        }
+    }
+    contract_for(work, prog, index, smt)
+}
+
+/// What could be the condition for its `throw`s, the shorter form first. It is
+/// only written if it is proved to be the exact one.
+fn thrown(prog: &Program, index: usize) -> Vec<Vec<Expr>> {
+    let f = &prog.funcs[index];
+    let paths: Vec<Vec<Expr>> = needs(prog, index).into_iter().filter(|n| n.fail == Fail::Throw).map(|n| n.guard).collect();
+    if paths.is_empty() || paths.iter().any(Vec::is_empty) {
+        return vec![];
+    }
+    let all = |of: &dyn Fn(&Vec<Expr>) -> Expr| {
+        let mut out: Vec<Expr> = vec![];
+        for e in paths.iter().map(of) {
+            if !out.iter().any(|o| show(f, o) == show(f, &e)) {
+                out.push(e);
+            }
+        }
+        out
+    };
+    let and = |a: Expr, b: Expr| Expr { span: a.span, kind: Kind::And(Box::new(a), Box::new(b)), ty: Ty::Bool };
+    let last = all(&|p| p.last().expect("not empty").clone());
+    let whole = all(&|p| p.iter().cloned().reduce(and).expect("not empty"));
+    vec![last, whole]
+}
+
+fn contract_for(work: &str, prog: &Program, index: usize, smt: &mut Smt) -> Result<(String, Vec<String>), Failure> {
     let name = &prog.funcs[index].name;
     let deadline = Instant::now() + BUDGET;
     let requires = requires(prog, index, deadline, smt)?;
@@ -522,18 +563,27 @@ fn contract(work: &str, prog: &Program, index: usize, smt: &mut Smt) -> Result<(
     let f = &prog.funcs[index];
     let mut lines: Vec<String> =
         requires.iter().map(|r| format!("requires({});", show(f, r))).collect();
+    if !f.throws.is_empty() {
+        lines.push(format!("throws({});", f.throws.iter().map(|t| show(f, t)).collect::<Vec<_>>().join(", ")));
+    }
+    let before = lines.len();
     // Facts about the result may need invariants, which are found again below.
     let strong = suggest::with_strongest(&trial, index, smt);
     let drafts = drafts(&strong, index, deadline, smt);
     for keep in [drafts.len(), 0] {
-        lines.truncate(requires.len());
+        lines.truncate(before);
         lines.extend(drafts[..keep].iter().cloned());
         if lines.is_empty() {
             break;
         }
         let text: String = lines.iter().map(|l| format!("\n  {l}")).collect();
         let new = replace_placeholder(work, name, &format!("{text}\n"));
-        let p = prog.parse_again(&new).expect("the contract uses parameters only");
+        let p = match prog.parse_again(&new) {
+            Ok(p) => p,
+            // Not every `throw` can be one that is meant to run.
+            Err(_) if !f.throws.is_empty() => return Err(Failure::NothingToSay),
+            Err(d) => panic!("the contract uses parameters only: {d:?}"),
+        };
         if verify::holds(&p, index, smt) {
             return Ok((new, lines));
         }
@@ -588,7 +638,7 @@ fn requires(
     }
     let working: Vec<Vec<Value>> = interp::samples(prog, index, 1000)
         .into_iter()
-        .filter(|a| interp::run(prog, index, a, QUICK).is_ok())
+        .filter(|a| matches!(interp::run(prog, index, a, QUICK), Ok(_) | Err(Stop::Thrown)))
         .collect();
     let mut found: Vec<Expr> = vec![];
     // Where each condition comes from, to keep them in the order of the steps.
@@ -682,7 +732,7 @@ fn choose(
             places.iter().for_each(|&i| a[i] = x);
             a
         }));
-        let works = |a: &Vec<Value>| interp::run(prog, index, a, QUICK).is_ok();
+        let works = |a: &Vec<Value>| matches!(interp::run(prog, index, a, QUICK), Ok(_) | Err(Stop::Thrown));
         !working.iter().any(forbidden) && !extreme.into_iter().any(|a| forbidden(&a) && works(&a))
     })
 }
@@ -723,6 +773,7 @@ fn drafts(prog: &Program, index: usize, deadline: Instant, smt: &mut Smt) -> Vec
 
     // The result as an extra parameter, to see what follows from what.
     let mut about = f.clone();
+    about.throws.clear();
     let result = about.vars.len();
     about.vars.push(Var { name: String::new(), ty: Ty::Int });
     let fact = |op: Cmp, x: Operand| {

@@ -550,7 +550,7 @@ impl Files {
         if let Some(ok) = place.seen.borrow().libraries.get(&key) {
             return ok.clone();
         }
-        let ok = front::check_library(by, from).map_err(|e| format!("{}: {e}", shown(by)));
+        let ok = front::check_library(by, from, false).map_err(|e| format!("{}: {e}", shown(by)));
         place.seen.borrow_mut().libraries.insert(key, ok.clone());
         ok
     }

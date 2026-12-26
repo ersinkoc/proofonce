@@ -90,7 +90,8 @@ export function sumTo(n: int): int {
 }
 ```
 
-- `requires` and `ensures` come first in the function. `requires` also runs, so breaking it throws.
+- `requires`, `throws` and `ensures` come first in the function. `requires` also runs, so breaking it throws.
+- `throws(n < 0)` is for a function that checks its arguments itself and throws, such as `if (n < 0) throw new Error(...)`. It must be the exact condition, and verified callers have to avoid it. It needs `proofonce` 0.2.1 or newer (`npm install proofonce@latest`). Do not remove such a check to make a proof pass.
 - `requires(list.every(...))` looks at every item in each call. Mention that if the list can be long.
 - `invariant` and `decreases` come first in the loop body and take `() => ...`. An invariant holds before the first iteration, after each one, and when the loop ends.
 - A `for` loop that counts by one needs no `decreases` and no range for its counter. `for (const item of list)` takes no `decreases`, and usually needs no `invariant`: run the check first. Every other loop needs `decreases`: a number that shrinks and never drops below zero.
@@ -110,7 +111,7 @@ export function sumTo(n: int): int {
 - Values that may be missing: `discount?: int`, `size?: int` for a parameter, `int | null`, `User | undefined`. Check with `=== undefined`, `=== null`, `if (!user)` for objects, or use `??` and `?.`. `x!` is accepted if the value is proved to be there. `if (x)`, `!x` and `x || 5` are computed as in JavaScript, so `0` and `""` count as `false`: use `??` or `=== undefined` if only a missing value is meant. They are refused for types that a text fits, such as `{ length: int }`. Functions can return such values, as in `User | undefined`; say in `ensures` when the result is missing: `ensures(r => (r === undefined) === (n < 0))`. Not for lists, and not both `null` and `undefined`
 - Returning objects, with contracts such as `ensures(r => r.net + r.tax === gross)`; `const s = f(x)`, `f(x).net`, `{ ...s, tax: 0 }` with `...` first; write out a field called `length`. `let best = items[0]` and `best = item` work for objects without lists, `best.price = 5` does not
 - `switch`, if every `case` with statements ends with `break`, `return`, `throw` or `continue`, and `default` comes last
-- `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `break` and `continue` without labels, `do { ... } while (...)` without them, `const [a, b] = list` if the list is long enough, `return`, `throw` (which must be unreachable)
+- `let`, `const`, `if`, `while`, `for (...; ...; ...)` with braces, `break` and `continue` without labels, `do { ... } while (...)` without them, `const [a, b] = list` if the list is long enough, `return`, `throw new Error(...)` (which must be unreachable unless `throws` says when it runs)
 - `+ - * %`, comparisons with `===`, `&& || !`, `?:`, `idiv(a, b)`
 - Top-level `const` with a whole number, a boolean or a text, such as `24 * 60`, in the same file or imported by name
 - Lists as parameters: `length`, `every`, `some` and `filter(...).length`, with a condition written in place such as `s => s.size > 0`, which in code can call contracted functions, and sums with `reduce((sum, i) => sum + i.price, 0)`, also in contracts. The largest value is `reduce((most, i) => Math.max(most, i.price), 0)`; `Math.max(...list)` is refused. A condition can ask a second list with `every`, `some` or `includes`: `wanted.every(id => known.includes(id))`. Also `find(...)`, whose result may be missing, `findIndex(...)`, and for lists of plain values `indexOf(x)` and `includes(x)`. `filter(...)` can come before `length`, `every`, `some`, `find`, `reduce` and `filter`; `list.at(-1)` may be missing

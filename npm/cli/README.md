@@ -40,7 +40,7 @@ the value may be missing here
   counterexample (executed): items = [{ price: 0, qty: 0 }]
 ```
 
-It covers whole numbers, booleans, texts such as `"gold" | "silver"`, objects, lists, optional values, `null` and `undefined`, constants, loops and calls across files. Early prototype. See the [documentation](https://github.com/ersinkoc/proofonce#readme) for what it can verify and what a proof rests on.
+It covers whole numbers, booleans, texts, objects, tuples, unions with a `kind`, lists, functions that throw on purpose, optional values, `null` and `undefined`, constants, loops and calls across files. Early prototype. See the [documentation](https://github.com/ersinkoc/proofonce#readme) for what it can verify and what a proof rests on.
 
 Ready-made binaries exist for Windows x64, macOS 13.3 or newer (Apple Silicon and Intel) and Linux x64 and arm64 with glibc 2.28 or newer. Nothing is downloaded or run during installation; npm picks the package for your system.
 

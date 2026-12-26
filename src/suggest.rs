@@ -209,7 +209,7 @@ fn candidates(func: &Func) -> Vec<Candidate> {
         }
     };
     func.ensures.iter().for_each(|e| e.pred.walk(&mut note));
-    func.requires.iter().for_each(|r| r.walk(&mut note));
+    func.requires.iter().chain(&func.throws).for_each(|r| r.walk(&mut note));
     walk_stmts(&func.body, &mut note);
 
     let mut out: Vec<Candidate> = vec![];

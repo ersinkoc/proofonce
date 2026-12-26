@@ -75,6 +75,8 @@ fn problem(c: &Checked, p: &Problem) -> Value {
         Fail::Overflow => "unsafe_integer",
         Fail::Round => "inexact_rounding",
         Fail::CallRequires(..) => "requires_of_callee",
+        Fail::CallThrows(..) => "throws_of_callee",
+        Fail::NotThrown(_) => "returns_despite_throws",
         Fail::Ensures(n) if f.ensures[n].draft => "draft",
         Fail::Ensures(_) => "ensures",
         Fail::Assert => "assert",

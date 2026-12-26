@@ -295,13 +295,13 @@ fn texts_are_compared() {
         ("function f(t: Tier): int { requires(true); let x: Tier = \"gold\"; x = \"none\"; return 1; }", "a text that is not allowed"),
         ("function f(t: Tier): boolean { requires(true); return t < \"gold\"; }", "expected `int`"),
         ("function f(t: Tier): int { requires(true); return t + 1; }", "expected `int`"),
-        ("function f(t: string): int { requires(true); return t.length; }", "only objects have fields"),
+        ("function f(t: string): int { requires(true); return t.size; }", "only `length` is supported"),
         ("function f(t: Tier): int { requires(isInt(t)); return 1; }", "expected `int`"),
         ("function f(t: Tier, a: int): boolean { requires(true); return t === a; }", "expected a text"),
         ("function f(t: Tier, a: int): int { requires(true); const x = a > 0 ? t : a; return 1; }", "expected a text"),
         ("function f(t: \"a\" | 1): int { requires(true); return 1; }", "supported types"),
         ("function f(t: Tier | undefined | null): int { requires(true); return 1; }", "`null` and also `undefined`"),
-        ("function f(a: int): boolean { requires(true); return \"\\ud800\" === \"\\ud801\"; }", "128 different texts"),
+        ("function f(a: int): boolean { requires(true); return \"\\ud800\" === \"\\ud801\"; }", "half of a character"),
     ] {
         let msg = refused(&format!("{TIER}{code}"));
         assert!(msg.contains(part), "{code}\n{msg}");
@@ -516,6 +516,22 @@ fn the_installed_package_must_be_the_real_one() {
         assert!(check().unwrap().contains("differs"), "{f}");
         std::fs::write(package.join(f), text(f)).unwrap();
     }
+    // The version before `throws` is fine for whoever does not use that.
+    let old = |f: &str| {
+        let t = text(f).replace("\"0.2.1\"", "\"0.2.0\"");
+        match t.find("/** The function throws if") {
+            Some(i) => format!("{}{}", &t[..i], &t[i + 1 + t[i + 1..].find("/** ").unwrap()..]),
+            None => t,
+        }
+    };
+    files.iter().for_each(|f| std::fs::write(package.join(f), old(f)).unwrap());
+    assert_eq!(check(), None);
+    let p = front::parse("import { type int, throws } from \"proofonce\";
+        export function f(a: int): int { throws(a < 0); if (a < 0) throw new Error(\"no\"); return a; }").unwrap();
+    let new = || front::check_runtime(&p, &root.join("src/deep/code.ts")).pop().map(|d| d.msg);
+    assert!(new().unwrap().contains("has no `throws` yet; run `npm install proofonce@"));
+    files.iter().for_each(|f| std::fs::write(package.join(f), text(f)).unwrap());
+    assert_eq!((check(), new()), (None, None));
     // A project with the same name imports itself, not the installed package.
     std::fs::write(root.join("package.json"), r#"{ "name": "proofonce", "exports": "./x.js" }"#).unwrap();
     assert!(check().is_some());

@@ -6,6 +6,8 @@ export function requires(...conditions) {
         if (!ok)
             throw new Error("requires violated");
 }
+/** The function throws if one of these holds, and only then. Proved ahead of time; callers have to avoid it. */
+export function throws(..._conditions) { }
 /** Postcondition. Proved ahead of time, so it costs nothing here. */
 export function ensures(_predicate) { }
 /** A postcondition that nobody has confirmed yet. Rename it to `ensures` if it is what you want. */

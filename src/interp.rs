@@ -79,6 +79,8 @@ pub enum Stop {
     Fail(Fail, Span),
     /// The arguments do not satisfy the function's own `requires`.
     Precondition,
+    /// It threw, as its `throws` says.
+    Thrown,
     /// A contract computed something beyond `i128`; no conclusion possible.
     TooBig,
     /// The loops ran longer than allowed; no conclusion possible.
@@ -138,8 +140,18 @@ fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Vec<Value>> {
         }
     }
     let end = Span::new(f.body_end, f.body_end + 1);
-    let Flow::Return(v, at) = exec(m, &f.body, &mut env)? else {
-        return Err(Stop::Fail(Fail::MissingReturn, end));
+    let mut throws = None;
+    for (n, t) in f.throws.iter().enumerate() {
+        if throws.is_none() && eval(m, t, &env, Mode::Spec)? != 0 {
+            throws = Some(n);
+        }
+    }
+    let (v, at) = match (exec(m, &f.body, &mut env)?, throws) {
+        (Flow::Return(v, at), None) => (v, at),
+        (Flow::Return(_, at), Some(n)) => return Err(Stop::Fail(Fail::NotThrown(n), at)),
+        (Flow::Throw(_), Some(_)) => return Err(Stop::Thrown),
+        (Flow::Throw(at), None) => return Err(Stop::Fail(Fail::Throw, at)),
+        _ => return Err(Stop::Fail(Fail::MissingReturn, end)),
     };
     for (i, e) in f.ensures.iter().enumerate() {
         for (&var, &v) in e.result.iter().zip(&v) {
@@ -157,6 +169,7 @@ enum Flow {
     /// It goes on with what follows.
     Next,
     Return(Vec<Value>, Span),
+    Throw(Span),
     Break,
     Continue,
 }
@@ -246,7 +259,7 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                 let values = all.iter().map(|e| eval(m, e, env, Mode::Code)).collect::<Res<_>>()?;
                 Flow::Return(values, *span)
             }
-            Stmt::Throw(span) => return Err(Stop::Fail(Fail::Throw, *span)),
+            Stmt::Throw(span) => Flow::Throw(*span),
             Stmt::Assert(e) => {
                 if eval(m, e, env, Mode::Spec)? == 0 {
                     return Err(Stop::Fail(Fail::Assert, e.span));
@@ -284,7 +297,7 @@ fn run_loop(m: &Machine, w: &While, env: &mut Vec<Value>) -> Res<Flow> {
         match exec(m, &w.body, env)? {
             Flow::Next | Flow::Continue => {}
             Flow::Break => break,
-            end @ Flow::Return(..) => return Ok(end),
+            end @ (Flow::Return(..) | Flow::Throw(_)) => return Ok(end),
         }
         exec(m, &w.update, env)?;
         invariants(env, Fail::InvariantStep)?;
@@ -480,12 +493,13 @@ fn call(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Vec<Value>> {
     let Kind::Call(i, args, _) = &e.kind else { unreachable!("only for calls") };
     let args = args.iter().map(|a| eval(m, a, env, mode)).collect::<Res<Vec<_>>>()?;
     match first_broken_requires(m, *i, &args)? {
-        Some(n) => Err(Stop::Fail(Fail::CallRequires(*i, n), e.span)),
+        Some(fail) => Err(Stop::Fail(fail, e.span)),
         None => enter(m, *i, &args),
     }
 }
 
-fn first_broken_requires(m: &Machine, func: usize, args: &[Value]) -> Res<Option<usize>> {
+/// Why a function must not be called with these.
+fn first_broken_requires(m: &Machine, func: usize, args: &[Value]) -> Res<Option<Fail>> {
     let f = &m.prog.funcs[func];
     let mut env = vec![0; f.vars.len()];
     for (&p, &a) in f.params.iter().zip(args) {
@@ -493,7 +507,12 @@ fn first_broken_requires(m: &Machine, func: usize, args: &[Value]) -> Res<Option
     }
     for (n, r) in f.requires.iter().enumerate() {
         if eval(m, r, &env, Mode::Spec)? == 0 {
-            return Ok(Some(n));
+            return Ok(Some(Fail::CallRequires(func, n)));
+        }
+    }
+    for (n, t) in f.throws.iter().enumerate() {
+        if eval(m, t, &env, Mode::Spec)? != 0 {
+            return Ok(Some(Fail::CallThrows(func, n)));
         }
     }
     Ok(None)

@@ -458,6 +458,8 @@ pub struct Func {
     /// names are like those of variables, but without one for the result itself.
     pub absent_results: Vec<Maybe>,
     pub requires: Vec<Expr>,
+    /// It throws on purpose if one of these holds, and only then.
+    pub throws: Vec<Expr>,
     pub ensures: Vec<Ensures>,
     pub body: Vec<Stmt>,
     pub name_span: Span,
@@ -483,6 +485,8 @@ pub struct Program {
     pub skipped: Vec<String>,
     /// Import paths of the runtime library.
     pub runtime: Vec<(String, Span)>,
+    /// Whether `throws` is imported or used, which older runtimes do not have.
+    pub throws: bool,
     /// Where types from other files are looked up.
     pub files: crate::types::Files,
     /// Names imported from the library, and where that import starts.
@@ -502,6 +506,10 @@ pub enum Fail {
     Round,
     /// The n-th `requires` of the callee does not hold.
     CallRequires(usize, usize),
+    /// The n-th `throws` of the callee may hold.
+    CallThrows(usize, usize),
+    /// It returns although the n-th `throws` says that it does not.
+    NotThrown(usize),
     /// The n-th `ensures` does not hold for the returned value.
     Ensures(usize),
     Assert,
@@ -726,7 +734,7 @@ impl Program {
         let mut found = false;
         let mut look = |e: &Expr| e.walk(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_)));
         for f in &self.funcs {
-            f.requires.iter().for_each(&mut look);
+            f.requires.iter().chain(&f.throws).for_each(&mut look);
             f.ensures.iter().for_each(|e| look(&e.pred));
             each_expr(&f.body, &mut look);
         }
@@ -744,7 +752,7 @@ impl Program {
         let f = &self.funcs[index];
         let mut read = vec![false; f.vars.len()];
         let mut note = |e: &Expr| self.reads(e, &mut read, known);
-        f.requires.iter().for_each(&mut note);
+        f.requires.iter().chain(&f.throws).for_each(&mut note);
         f.ensures.iter().for_each(|e| note(&e.pred));
         each_expr(&f.body, &mut note);
         // One of them alone would not say what the value is.

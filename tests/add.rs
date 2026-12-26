@@ -52,7 +52,18 @@ fn does_not_forbid_calls_that_work() {
 #[test]
 fn a_throw_becomes_a_condition() {
     let got = lines("function f(x: int, lo: int, hi: int): int { if (lo > hi || x === 3) throw 1; return Math.max(lo, Math.min(hi, x)); }");
-    assert_eq!(got, ["requires(lo <= hi && x !== 3);", "draft(r => r >= lo);", "draft(r => r <= hi);"]);
+    assert_eq!(got, ["throws(lo > hi || x === 3);", "draft(r => r >= lo);", "draft(r => r <= hi);"]);
+}
+
+#[test]
+fn a_throw_has_its_exact_condition_or_none() {
+    let got = lines("function f(n: int): string { if (n < 0) throw 1; if (n > 9) throw 2; return `${n}`; }");
+    assert_eq!(got, ["throws(n < 0, n > 9);"]);
+    let got = lines("function f(k: string): int { switch (k) { case \"a\": return 1; default: throw new Error(\"unknown \" + k); } }");
+    assert_eq!(got[0], "throws(k !== \"a\");");
+    // What is thrown is not only made there.
+    let got = lines("function g(a: int): int { return a; } function f(n: int): int { if (n < 0) throw g(n); return n; }");
+    assert_eq!(got[0], "requires(n >= 0);");
 }
 
 #[test]

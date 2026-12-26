@@ -2,6 +2,8 @@
 export type int = number;
 /** Precondition. Still checked at run time, because unverified code may call in. */
 export declare function requires(...conditions: boolean[]): void;
+/** The function throws if one of these holds, and only then. Proved ahead of time; callers have to avoid it. */
+export declare function throws(..._conditions: boolean[]): void;
 /** Postcondition. Proved ahead of time, so it costs nothing here. */
 export declare function ensures(_predicate: (result: any) => boolean): void;
 /** A postcondition that nobody has confirmed yet. Rename it to `ensures` if it is what you want. */

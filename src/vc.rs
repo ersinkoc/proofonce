@@ -84,6 +84,9 @@ struct Gen<'a> {
     columns: HashMap<String, String>,
     /// See [`Program::measures`].
     measures: bool,
+    /// The conditions of [`Func::throws`], and that none of them holds.
+    throws: Vec<String>,
+    returns: String,
 }
 
 /// How far to follow places that lead to other places.
@@ -358,6 +361,8 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         ranges: Ranges(prog, HashMap::new()),
         columns: HashMap::new(),
         measures: prog.measures(),
+        throws: vec![],
+        returns: String::new(),
     };
     if g.measures {
         g.text += "(declare-fun concat (Int Int) Int)\n(declare-fun after (Int Int) Int)\n(declare-fun before (Int Int) Int)\n";
@@ -382,6 +387,14 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
         g.assume("true", &t);
     }
     let feasible = g.text.clone();
+    let throws: Vec<_> = func.throws.iter().map(|t| g.eval(t, &env, "true", Mode::Spec)).collect();
+    // Nothing is returned if it throws, so `ensures` is not about that.
+    g.returns = throws.iter().fold("true".to_string(), |all, t| {
+        let not = g.define(Ty::Bool, format!("(not {t})"));
+        g.and(&all, &not)
+    });
+    g.throws = throws;
+    let ready = g.text.len();
     let (lists, abstracted) = (g.lists.clone(), g.abstracted);
 
     // Definedness of `ensures` for an arbitrary result; the clauses themselves
@@ -396,20 +409,21 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
             }
             env[v] = name;
         }
-        let t = g.eval(&e.pred, &env, "true", Mode::Spec);
+        let returns = g.returns.clone();
+        let t = g.eval(&e.pred, &env, &returns, Mode::Spec);
         // Each of them is proved, so the next one can rely on it.
         if !e.draft {
-            g.assume("true", &t);
+            g.assume(&returns, &t);
         }
     }
     g.abstracted = abstracted;
     g.state.clear();
-    g.text.truncate(feasible.len());
+    g.text.truncate(ready);
     // Names that are gone must not be used again.
     g.lists = lists.clone();
 
     let trivial = g.trivial(&env);
-    g.text.truncate(feasible.len());
+    g.text.truncate(ready);
     g.lists = lists;
     g.abstracted = abstracted;
 
@@ -1353,6 +1367,15 @@ impl Gen<'_> {
                 self.oblige(Fail::CallRequires(index, n), span, pc, &t);
             }
         }
+        for (n, t) in callee.throws.iter().enumerate() {
+            let t = self.eval(t, &env, pc, Mode::Trusted);
+            let not = self.define(Ty::Bool, format!("(not {t})"));
+            if mode == Mode::Trusted {
+                allowed = self.and(&allowed, &not);
+            } else {
+                self.oblige(Fail::CallThrows(index, n), span, pc, &not);
+            }
+        }
         self.abstracted = true;
         // The same lists give the same result.
         let key = format!("call {index} {}", callee.params.iter().map(|&p| env[p].as_str()).collect::<Vec<_>>().join(" "));
@@ -1420,12 +1443,17 @@ impl Gen<'_> {
                     return None;
                 }
                 Stmt::Throw(span) => {
-                    self.oblige(Fail::Throw, *span, &pc, "false");
+                    let any = self.define(Ty::Bool, format!("(or false {})", self.throws.join(" ")));
+                    self.oblige(Fail::Throw, *span, &pc, if self.throws.is_empty() { "false" } else { &any });
                     return None;
                 }
                 Stmt::Return(all, span) => {
                     let r: Vec<_> = all.iter().map(|e| self.eval(e, &env, &pc, Mode::Code)).collect();
                     let func = self.func;
+                    for (n, t) in self.throws.clone().iter().enumerate() {
+                        let not = self.define(Ty::Bool, format!("(not {t})"));
+                        self.oblige(Fail::NotThrown(n), *span, &pc, &not);
+                    }
                     for (i, c) in func.ensures.iter().enumerate() {
                         store(&mut env, &c.result, &r);
                         let t = self.eval(&c.pred, &env, &pc, Mode::Trusted);

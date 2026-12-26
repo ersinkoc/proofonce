@@ -1103,6 +1103,37 @@ fn proofs_about_lengths_of_texts_survive_execution() {
     soundness(1833, 60, measured);
 }
 
+/// Functions that throw on purpose, and others that call them.
+fn throwing(r: &mut Rng, name: &str) -> String {
+    let test = |r: &mut Rng| format!("{} {} {}", r.pick(&["a", "b", "a - b", "xs.length", "s.length"]), r.pick(&["<", ">", "===", "!==", "<="]), r.pick(&["0", "b", "2", "-1"]));
+    let (x, y) = (test(r), test(r));
+    let (when, body) = match r.below(6) {
+        0 => (format!("{x}, {y}"), format!("  if ({x}) throw new Error(`no ${{a}}`);\n  if ({y}) {{ throw new RangeError(s); }}\n")),
+        1 => (format!("({x}) && ({y})"), format!("  if ({x}) {{ if ({y}) throw new Error(\"both\"); }}\n")),
+        2 => (format!("({x}) || ({y})"), format!("  if ({x} || {y}) throw new Error(\"one\");\n")),
+        3 => ("xs.some(x => x < b)".to_string(), "  for (const x of xs) { if (x < b) throw new Error(\"small\"); }\n".to_string()),
+        4 => (x.clone(), format!("  if ({y}) throw new Error(\"other\");\n")),
+        _ => ("!xs.includes(a)".to_string(), "  if (xs.indexOf(a) < 0) throw new Error(\"none\");\n".to_string()),
+    };
+    let claim = r.pick(&["r >= 0", "r === a", "r !== b", "r <= 9", "r >= a", "r > xs.length"]);
+    let result = r.pick(&["a", "Math.max(a, b)", "a - b", "xs.length", "a < 0 ? 0 : a"]);
+    let limits = "a > -9 && a < 9 && b > -9 && b < 9 && xs.length < 5 && s.length < 5";
+    let main = if r.below(2) == 0 {
+        format!("  requires({limits});\n  throws({when});\n  ensures(r => {claim});\n{body}  return {result};\n}}\n")
+    } else {
+        // `inner` is proved on its own in the same way.
+        let guard = if r.below(3) == 0 { x } else { "a < 0".to_string() };
+        format!("  requires({limits});\n  ensures(r => {claim});\n  if ({guard}) return 0;\n  return inner(a) + {result};\n}}\nfunction inner(n: int): int {{ throws(n < 0); ensures(r => r >= 0 && r <= n); if (n < 0) throw new Error(\"negative\"); return n > 3 ? 3 : n; }}\n")
+    };
+    let main = format!("export function {name}(a: int, b: int, xs: int[], s: string): int {{\n{main}");
+    format!("import {{ throws }} from \"./proofonce.ts\";\n{main}")
+}
+
+#[test]
+fn proofs_about_throwing_survive_execution() {
+    soundness(2033, 150, throwing);
+}
+
 /// Lists that are sorted and reversed. Items with the same number keep their order.
 fn in_order(r: &mut Rng, name: &str) -> String {
     let by = |r: &mut Rng| r.pick(&["(x, y) => x.k - y.k", "(x, y) => y.k - x.k", "(x, y) => x.q.v - y.q.v", "(x, y) => y.n - x.n"]);

@@ -21,13 +21,20 @@ pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
             let src = c.source.as_ref().map_or(src, |s| &s.text);
             format!("`{}` requires `{}`, which may not hold", c.name, text(src, c.requires[n].span))
         }
+        Fail::CallThrows(c, n) => {
+            let c = &prog.funcs[c];
+            let src = c.source.as_ref().map_or(src, |s| &s.text);
+            format!("`{}` throws if `{}`, which may be so here", c.name, text(src, c.throws[n].span))
+        }
+        Fail::NotThrown(n) => format!("this can return although `throws({})` says that it throws", text(src, f.throws[n].span)),
         Fail::Ensures(n) => {
             let e = &f.ensures[n];
             let name = if e.draft { "draft" } else { "ensures" };
             format!("`{name} {}` does not hold", text(src, e.pred.span))
         }
         Fail::Assert => "`assert` does not hold".to_string(),
-        Fail::Throw => "this `throw` should be unreachable but can run".to_string(),
+        Fail::Throw if f.throws.is_empty() => "this `throw` should be unreachable but can run; if it is meant to, say when with `throws(...)`".to_string(),
+        Fail::Throw => "this `throw` can run when no `throws` says so".to_string(),
         Fail::InvariantInit | Fail::InvariantStep if p.span.start == p.span.end => {
             "what was found out about this loop could not be proved, so nothing can be said about its result".into()
         }

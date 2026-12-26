@@ -32,13 +32,13 @@ fn err<T>(span: Span, msg: impl Into<String>) -> Res<T> {
     Err(Diag { span, msg: msg.into() })
 }
 
-const CONTRACT: [&str; 6] = ["requires", "ensures", "draft", "assert", "invariant", "decreases"];
-const LIBRARY: [&str; 9] =
-    ["requires", "ensures", "draft", "assert", "invariant", "decreases", "isInt", "idiv", "int"];
+const CONTRACT: [&str; 7] = ["requires", "throws", "ensures", "draft", "assert", "invariant", "decreases"];
+const LIBRARY: [&str; 10] =
+    ["requires", "throws", "ensures", "draft", "assert", "invariant", "decreases", "isInt", "idiv", "int"];
 /// Names with a fixed meaning for the verifier; rebinding them would make the
 /// proof talk about different code than the one that runs.
-const RESERVED: [&str; 13] = [
-    "requires", "ensures", "draft", "assert", "invariant", "decreases", "isInt", "idiv", "int", "Math", "undefined", "NaN", "Infinity",
+const RESERVED: [&str; 14] = [
+    "requires", "throws", "ensures", "draft", "assert", "invariant", "decreases", "isInt", "idiv", "int", "Math", "undefined", "NaN", "Infinity",
 ];
 
 pub fn parse(src: &str) -> Result<Program, Vec<Diag>> {
@@ -94,6 +94,7 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         texts: link.texts.borrow().clone(),
         skipped: unit.skipped,
         runtime: unit.runtime,
+        throws: unit.throws,
         import: unit.import,
         files: files.clone(),
     };
@@ -140,6 +141,7 @@ struct Unit {
     index: HashMap<String, usize>,
     skipped: Vec<String>,
     runtime: Vec<(String, Span)>,
+    throws: bool,
     import: Option<(Vec<String>, u32)>,
 }
 
@@ -974,6 +976,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             fresh: HashMap::new(),
             unnamed: HashMap::new(),
             twice: false,
+            throws: false,
             shared: Default::default(),
             expected: None,
             gives: None,
@@ -996,7 +999,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             Err(d) => diags.push(d),
         }
     }
-    let unit = Unit { index: own, skipped, runtime: library.files, import };
+    let unit = Unit { index: own, skipped, runtime: library.files, throws: imports.contains("throws"), import };
     if diags.is_empty() { Ok(unit) } else { Err(diags) }
 }
 
@@ -1111,31 +1114,46 @@ const PACKAGE_FILES: [(&str, &str); 2] = [
 /// A file that merely has the right name could define `idiv` differently, so the
 /// imported file must be the one this verifier was built with.
 pub fn check_runtime(prog: &Program, file: &Path) -> Vec<Diag> {
+    let throws = prog.throws || prog.funcs.iter().any(|f| !f.throws.is_empty());
     prog.runtime
         .iter()
-        .filter_map(|(from, span)| check_library(file, from).err().map(|msg| Diag { span: *span, msg }))
+        .filter_map(|(from, span)| check_library(file, from, throws).err().map(|msg| Diag { span: *span, msg }))
         .collect()
 }
 
-/// Whether this import, written in `file`, leads to the real library.
-pub(crate) fn check_library(file: &Path, from: &str) -> Result<(), String> {
+/// The runtime as it was before `throws`, in one of its files. It still does for
+/// whoever does not use that.
+fn without_throws(text: &str) -> String {
+    let start = text.find("/** The function throws if").expect("in each of these files");
+    let end = start + 1 + text[start + 1..].find("/** ").expect("`ensures` comes next");
+    format!("{}{}", &text[..start], &text[end..])
+}
+const VERSION_WITHOUT_THROWS: &str = "0.2.0";
+
+/// Whether this import, written in `file`, leads to the real library, and to one
+/// that has `throws` if that is needed.
+pub(crate) fn check_library(file: &Path, from: &str, throws: bool) -> Result<(), String> {
     plain_library(from)?;
     // Node resolves imports from the real location of a file, not from a link.
     let file = &types::real(file);
-    if from == PACKAGE { check_package(file) } else { check_copy(file, from) }
+    if from == PACKAGE { check_package(file, throws) } else { check_copy(file, from, throws) }
 }
 
-fn check_copy(file: &Path, from: &str) -> Result<(), String> {
+fn check_copy(file: &Path, from: &str, throws: bool) -> Result<(), String> {
     let path = file.parent().unwrap_or(Path::new("")).join(from);
-    if same_lines(&read(&path)?, RUNTIME) {
+    let text = read(&path)?;
+    if same_lines(&text, RUNTIME) {
         return Ok(());
+    }
+    if same_lines(&text, &without_throws(RUNTIME)) {
+        return if throws { Err("this file has no `throws` yet; delete it and run `proofonce init`".into()) } else { Ok(()) };
     }
     Err("this file differs from the runtime of this verifier; delete it and run `proofonce init`".into())
 }
 
 /// Finds the installed package the way Node does: in the nearest `node_modules`,
 /// unless the project itself has the package's name.
-fn check_package(file: &Path) -> Result<(), String> {
+fn check_package(file: &Path, throws: bool) -> Result<(), String> {
     // Node may accept a file that this parser does not, so failing to read one
     // must never pass for a file without anything of interest.
     let manifest = |path: &Path| {
@@ -1164,12 +1182,19 @@ fn check_package(file: &Path) -> Result<(), String> {
     if let Some(fields) = theirs.as_object_mut() {
         fields.retain(|name, _| !name.starts_with('_'));
     }
-    let mut same = theirs == ours;
+    let mut old = ours.clone();
+    old["version"] = VERSION_WITHOUT_THROWS.into();
+    let (mut same, mut older) = (theirs == ours, theirs == old);
     for (name, text) in PACKAGE_FILES {
-        same &= same_lines(&read(&dir.join(name))?, text);
+        let theirs = read(&dir.join(name))?;
+        same &= same_lines(&theirs, text);
+        older &= same_lines(&theirs, &without_throws(text));
     }
-    if same {
+    if same || older && !throws {
         return Ok(());
+    }
+    if older {
+        return Err(format!("{} has no `throws` yet; run {install}", plain(&dir)));
     }
     Err(format!("{} differs from the runtime of this verifier; run {install}", plain(&dir)))
 }
@@ -1930,6 +1955,29 @@ fn lost<'e>(computed: &[(Failing, Span)], all: impl Iterator<Item = &'e Expr>) -
     Ok(())
 }
 
+/// Whether this only makes an error, without running anything else first.
+fn is_quiet(e: &js::Expression) -> bool {
+    match e.without_parentheses() {
+        js::Expression::NewExpression(n) => {
+            matches!(&n.callee, js::Expression::Identifier(_)) && n.arguments.iter().all(|a| a.as_expression().is_some_and(is_quiet))
+        }
+        js::Expression::TemplateLiteral(t) => t.expressions.iter().all(is_quiet),
+        js::Expression::BinaryExpression(b) => is_quiet(&b.left) && is_quiet(&b.right),
+        js::Expression::ConditionalExpression(c) => is_quiet(&c.test) && is_quiet(&c.consequent) && is_quiet(&c.alternate),
+        js::Expression::LogicalExpression(l) => is_quiet(&l.left) && is_quiet(&l.right),
+        js::Expression::UnaryExpression(u) => is_quiet(&u.argument),
+        js::Expression::StaticMemberExpression(m) => is_quiet(&m.object),
+        js::Expression::ComputedMemberExpression(m) => is_quiet(&m.object) && is_quiet(&m.expression),
+        js::Expression::ObjectExpression(o) => o.properties.iter().all(|p| matches!(p, js::ObjectPropertyKind::ObjectProperty(p) if !p.computed && !p.method && is_quiet(&p.value))),
+        js::Expression::Identifier(_)
+        | js::Expression::StringLiteral(_)
+        | js::Expression::NumericLiteral(_)
+        | js::Expression::BooleanLiteral(_)
+        | js::Expression::NullLiteral(_) => true,
+        _ => false,
+    }
+}
+
 /// Whether `e` computes this part whenever it is computed itself.
 fn always(e: &Expr, part: &str) -> bool {
     if format!("{:?}", e.kind) == part {
@@ -2374,6 +2422,8 @@ struct Lower<'c> {
     shared: std::cell::RefCell<HashSet<VarId>>,
     /// In a `do ... while`, whose body is there twice.
     twice: bool,
+    /// Whether the contract says when it throws.
+    throws: bool,
     /// The type that the next value is for, if that is written.
     expected: Option<Type>,
     /// The type of what the small function around this gives.
@@ -2432,10 +2482,10 @@ impl Lower<'_> {
         // Contracts are in the same scope as the body: a name that it declares
         // further down must not be taken for a constant of the file.
         self.open(&r.body.statements)?;
-        let (mut requires, mut ensures) = (vec![], vec![]);
+        let (mut requires, mut throws, mut ensures) = (vec![], vec![], vec![]);
         let mut contract_end = r.body.span.start + 1;
         let mut statements = r.body.statements.iter().peekable();
-        while let Some(call) = statements.peek().and_then(|s| annotation(s, &["requires", "ensures", "draft"])) {
+        while let Some(call) = statements.peek().and_then(|s| annotation(s, &["requires", "throws", "ensures", "draft"])) {
             self.imported(&call.1.callee)?;
             self.in_contract = true;
             match call.0 {
@@ -2444,17 +2494,27 @@ impl Lower<'_> {
                         requires.push(self.test(argument(a)?)?);
                     }
                 }
+                "throws" => {
+                    if call.1.arguments.is_empty() {
+                        return err(call.1.span, "say when it throws: `throws(n < 0)`");
+                    }
+                    for a in &call.1.arguments {
+                        throws.push(self.test(argument(a)?)?);
+                    }
+                }
                 name => ensures.push(self.ensures(call.1, name == "draft")?),
             }
             self.in_contract = false;
             contract_end = statements.next().expect("peeked").span().end;
         }
         let mut body = vec![];
+        self.throws = !throws.is_empty();
         self.changing_parameters(r, sig, &mut body)?;
         for s in statements {
             self.stmt(s, &mut body)?;
         }
-        self.nothing_is_lost(&requires, &ensures, &body)?;
+        let before: Vec<_> = requires.iter().chain(&throws).cloned().collect();
+        self.nothing_is_lost(&before, &ensures, &body)?;
         Ok(Func {
             name: r.name.name.to_string(),
             objects: self.scopes[0]
@@ -2487,6 +2547,7 @@ impl Lower<'_> {
                 all
             },
             requires,
+            throws,
             ensures,
             body,
             name_span: r.name.span,
@@ -4974,7 +5035,13 @@ impl Lower<'_> {
                 }
                 None => return err(r.span, "`return` needs a value"),
             },
-            js::Statement::ThrowStatement(t) => out.push(Stmt::Throw(t.span)),
+            js::Statement::ThrowStatement(t) => {
+                // One that never runs can say anything.
+                if self.throws && !is_quiet(&t.argument) {
+                    return err(t.argument.span(), "only a new error with a plain message is supported here, such as `new Error(`no ${id}`)`");
+                }
+                out.push(Stmt::Throw(t.span));
+            }
             js::Statement::IfStatement(i) => {
                 self.unnamed_lists(&i.test, out)?;
                 let c = self.test(&i.test)?;
@@ -5973,8 +6040,8 @@ impl Lower<'_> {
                 let (_, list, _) = self.on_list(c)?.expect("just seen");
                 out.push(self.for_each(&list, c)?);
             }
-            js::Expression::CallExpression(c) if matches!(callee(c), Some("requires" | "ensures" | "draft")) => {
-                return err(c.span, "`requires`, `ensures` and `draft` must come first in the function");
+            js::Expression::CallExpression(c) if matches!(callee(c), Some("requires" | "throws" | "ensures" | "draft")) => {
+                return err(c.span, "`requires`, `throws`, `ensures` and `draft` must come first in the function");
             }
             js::Expression::CallExpression(c)
                 if matches!(callee(c), Some("invariant" | "decreases")) =>

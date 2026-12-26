@@ -80,6 +80,7 @@ Exit codes: `0` everything with a contract is proved, `1` something is not, or i
 | Call | Meaning | At run time |
 |---|---|---|
 | `requires(cond)` | Must hold when the function is called | Checked, because unverified code may call in |
+| `throws(cond, ...)` | The function throws if one of these holds, and only then; needs `proofonce` 0.2.1 | Does nothing |
 | `ensures(r => cond)` | Holds for the returned value `r` | Does nothing |
 | `draft(r => cond)` | An `ensures` that nobody has confirmed yet; it is proved, but callers do not rely on it | Does nothing |
 | `assert(cond)` | Holds at this point | Does nothing |
@@ -88,9 +89,28 @@ Exit codes: `0` everything with a contract is proved, `1` something is not, or i
 | `isInt(x, ...)` | `x` is a safe integer; use it inside `requires` | Checked |
 | `idiv(a, b)` | Integer division, truncating toward zero | Computes the result |
 
-Without being asked, proofonce also proves that nothing divides by zero, that `Math.round(a / b)` is exact (it can be off by one beyond 2^52), that arithmetic stays within ±(2^53 - 1), that every `throw` is unreachable, and that every path returns.
+Without being asked, proofonce also proves that nothing divides by zero, that `Math.round(a / b)` is exact (it can be off by one beyond 2^52), that arithmetic stays within ±(2^53 - 1), that a `throw` only runs when [`throws`](#functions-that-throw) says so, and that every path returns.
 
 It warns about branches no input can reach, and about weak contracts: if a body of just `return 0` would pass too, the contract does not say much. With [`--strict`](#in-ci) weak contracts are errors.
+
+### Functions that throw
+
+A function that refuses some arguments says which ones with `throws`:
+
+```ts
+export function discount(price: int, percent: int): int {
+  requires(price >= 0 && price <= 1_000_000);
+  throws(percent < 0 || percent > 100);
+  ensures(r => r >= 0 && r <= price);
+
+  if (percent < 0 || percent > 100) throw new RangeError(`not a percentage: ${percent}`);
+  return price - Math.floor((price * percent) / 100);
+}
+```
+
+This is proved to be exact: the function throws for these arguments and for no others. `ensures` is about what it returns, so it can rely on none of them. Callers in verified code have to show that they never pass such arguments, just as with `requires`, since `try` is not supported.
+
+The difference to `requires` is who does the checking. `requires` is checked when the function is called, with an error of its own. `throws` describes the check that the code already has and changes nothing about it. Without `throws`, a `throw` has to be unreachable.
 
 ### Letting proofonce write them
 
@@ -114,6 +134,7 @@ export function remaining(total: int, used: int): int {
 ```
 
 - **`requires` is written for you.** It follows from the code: without it some step can fail. It never contains invented limits, and it is not written if it would forbid a sampled call that works today. Since `requires` runs, a call that used to return `NaN` now throws.
+- **`throws` keeps your errors.** A function that throws on purpose gets `throws(...)` with the exact condition, so it still throws what it did before. With an installed `proofonce` older than 0.2.1, or if no exact condition is found, it is a `requires` instead.
 - **`draft` waits for you.** The code only says what it does, not what it should do. If a draft is what you want, rename it to `ensures`. If it surprises you, you may have found a bug.
 - **Loop invariants** that the proof needs are added too.
 
@@ -235,17 +256,17 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 **Values**
 
 - `int` and `boolean`
-- [Texts](#texts-and-switch) that are only compared, such as `"gold" | "silver"`
-- [Objects](#objects) as parameters, results and locals
-- [Lists](#lists) as parameters: `items[i]`, `length`, `find`, `includes`, `every`, `some`, `filter(...)`, `forEach`, `at`, and sums with `reduce`
+- [Texts](#texts-and-switch) such as `"gold" | "silver"`, and `string`: compared, measured and put together
+- [Objects](#objects) as parameters, results and locals, [tuples](#tuples), [unions with a `kind`](#unions-with-a-kind), and [`Record`, `Partial` and the like](#record-partial-pick)
+- [Lists](#lists): `items[i]`, `length`, `find`, `includes`, `every`, `some`, `forEach`, `at`, sums with `reduce`, and new ones with `map`, `filter`, `push`, `slice`, `[...a, b]`, `toSorted` and `toReversed`
 - [Values that may be missing](#missing-values): optional fields and parameters, `int | null`, `User | undefined`, with `??` and `?.`
 - [Constants](#constants), and [constant objects and lists](#constant-objects-and-lists) such as `PRICES[plan]`, also from other files
 
-**Statements:** `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `return`, `throw`, and [loops](#loops) with `while`, `for (...; ...; ...)` and `for (const item of list)`, with `break` and `continue` but without labels. `do { ... } while (...)` works without `break` and `continue`; its `invariant` only has to hold once the body ran. `const [a, b] = list` needs a list that has these items.
+**Statements:** `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `return`, [`throw`](#functions-that-throw), and [loops](#loops) with `while`, `for (...; ...; ...)` and `for (const item of list)`, with `break` and `continue` but without labels. `do { ... } while (...)` works without `break` and `continue`; its `invariant` only has to hold once the body ran. `const [a, b] = list` needs a list that has these items.
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`.
 
-Not yet: `map` and making lists, changing objects, lists that may be missing, other uses of strings, fractions, and recursion.
+Not yet: `Map` and `Set`, lists in lists, lists that may be missing, parts of texts, bit operators, `try`, fractions, and recursion.
 
 ### Calls
 

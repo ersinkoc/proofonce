@@ -9,6 +9,9 @@ export function requires(...conditions: boolean[]): void {
   for (const ok of conditions) if (!ok) throw new Error("requires violated");
 }
 
+/** The function throws if one of these holds, and only then. Proved ahead of time; callers have to avoid it. */
+export function throws(..._conditions: boolean[]): void {}
+
 /** Postcondition. Proved ahead of time, so it costs nothing here. */
 export function ensures(_predicate: (result: any) => boolean): void {}
 

@@ -9,7 +9,7 @@ pub struct Need {
     pub fail: Fail,
     pub span: Span,
     /// Known conditions under which this step is reached.
-    guard: Vec<Expr>,
+    pub guard: Vec<Expr>,
     /// Must hold there; `None` if it depends on something unknown.
     goal: Option<Expr>,
 }
@@ -24,6 +24,8 @@ type Guard = Vec<Expr>;
 struct Walk<'a> {
     prog: &'a Program,
     out: Vec<Need>,
+    /// Whether the function says when it throws.
+    throws: bool,
 }
 
 pub fn needs(prog: &Program, index: usize) -> Vec<Need> {
@@ -33,7 +35,7 @@ pub fn needs(prog: &Program, index: usize) -> Vec<Need> {
         let span = Span::default();
         env[p] = Some(Expr { kind: Kind::Var(p), ty: f.vars[p].ty, span });
     }
-    let mut w = Walk { prog, out: vec![] };
+    let mut w = Walk { prog, out: vec![], throws: !f.throws.is_empty() };
     w.exec(&f.body, vec![(env, vec![])]);
     w.out
 }
@@ -184,6 +186,9 @@ impl Walk<'_> {
                 for (n, r) in callee.requires.iter().enumerate() {
                     self.need(Fail::CallRequires(*i, n), e.span, guard, substitute(r, &inner));
                 }
+                for (n, t) in callee.throws.iter().enumerate() {
+                    self.need(Fail::CallThrows(*i, n), e.span, guard, substitute(t, &inner).map(|t| negate(&t)));
+                }
             }
             _ => {}
         }
@@ -218,6 +223,8 @@ impl Walk<'_> {
                         next.push((env, guard));
                     }
                     Stmt::Return(all, _) => all.iter().for_each(|e| self.expr(e, &env, &guard)),
+                    // What its `throws` says is for whoever wrote it.
+                    Stmt::Throw(_) if self.throws => {}
                     Stmt::Throw(span) => {
                         self.need(Fail::Throw, *span, &guard, Some(boolean(Kind::Bool(false))));
                     }

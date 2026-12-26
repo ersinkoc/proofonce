@@ -1056,12 +1056,12 @@ fn texts_agree_with_node(file: &str, seed: u64, make: fn(&mut Rng, &str) -> Stri
 
 #[test]
 fn lengths_of_texts_agree_with_node() {
-    texts_agree_with_node("measured", 83, measured);
+    texts_agree_with_node("measured_texts", 83, measured);
 }
 
 #[test]
 fn joined_texts_agree_with_node() {
-    texts_agree_with_node("joined", 89, put_together);
+    texts_agree_with_node("joined_texts", 89, put_together);
 }
 
 #[test]

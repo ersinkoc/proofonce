@@ -6294,6 +6294,7 @@ impl Lower<'_> {
                 None => self.entry(e),
             },
             js::Expression::BooleanLiteral(b) => boolean(Kind::Bool(b.value)),
+            js::Expression::StringLiteral(s) if s.lone_surrogates => err(span, "a text with half of a character, such as `\"\\ud83d\"`, is not supported"),
             js::Expression::StringLiteral(s) => match text(s, self.types) {
                 Some(kind) => Ok(Expr { ty: literal(&kind), kind, span }),
                 None => err(span, types::TOO_MANY_TEXTS),

@@ -1,6 +1,6 @@
 ---
 name: proofonce
-description: Prove TypeScript functions against contracts with the proofonce command instead of writing unit tests. Use when a file imports from "proofonce" or "./proofonce.ts", when code contains requires, ensures, draft, invariant or decreases calls, when the user asks to prove, verify or add contracts to a function, and before saying that a function with a contract works.
+description: Prove TypeScript functions against contracts with the proofonce command instead of writing unit tests. Use when a file imports from "proofonce" or "./proofonce.ts", when code contains requires, throws, ensures, draft, invariant or decreases calls, when the user asks to prove, verify or add contracts to a function, and before saying that a function with a contract works.
 ---
 <!-- proofonce:start -->
 
@@ -10,7 +10,7 @@ proofonce proves that a TypeScript function meets the contract written inside it
 
 ## Rules
 
-1. **Never make a proof pass by changing what is promised.** In a function that has a contract, do not delete or loosen an `ensures`, do not add or tighten a `requires`, and do not remove an `assert` or the contract itself, unless the user asked for that. Each of these makes a counterexample disappear without fixing anything.
+1. **Never make a proof pass by changing what is promised.** In a function that has a contract, do not delete or loosen an `ensures`, do not add or tighten a `requires`, do not change a `throws`, and do not remove an `assert` or the contract itself, unless the user asked for that. Each of these makes a counterexample disappear without fixing anything.
 2. **Never rename `draft` to `ensures` yourself.** A draft describes what the code does now, which may be the bug. Show it to the user and let them decide.
 3. **If the contract looks wrong or leaves a choice, ask.** Show the function, the promise, the counterexample and the options. If the user cannot answer now, leave that function failing and say so. A failing check is better than a guess that looks proved.
 4. **Only `proved` is proved.** Report `not_proved` and `undecided` as they are, and say what the contract promises. A proof is worth as much as its contract.
@@ -23,7 +23,7 @@ proofonce proves that a TypeScript function meets the contract written inside it
 | `proofonce --json <file.ts>...` | Check. Start here and end here. |
 | `proofonce --strict --json <file.ts>` | For CI: weak contracts and unconfirmed drafts are errors too. |
 | `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched, and where several fixes behave differently none is written, so it is safe on any file. |
-| `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. `added.whole_numbers_unclear_in` lists other files with types that they need. |
+| `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, `throws` for errors that the function throws on purpose, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. `added.whole_numbers_unclear_in` lists other files with types that they need. |
 | `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in these files are whole.** Name the files from `whole_numbers_unclear_in` too, and ask about them; other files are never changed. `added.types_changed_in` lists the files whose types were changed; tell the user. |
 
 Exit code: `0` everything with a contract is proved, `1` something is not, `2` a file could not be verified or no file had a contract. The command usually comes from npm, so run it as `npx proofonce ...` in the project. If it is missing, tell the user how to get it: `npm install --save-dev @proofonce/cli`. Do not fall back to claiming that the code is correct.
@@ -118,11 +118,11 @@ export function sumTo(n: int): int {
 - New lists with `const rows = list.map(item => ...)`, `list.filter(...)`, `[a, ...list]`, `list.concat(more)` or `list.slice(1, 3)`. An empty one needs a type: `const xs: int[] = []`. `push` only for such a list in the same block, or as the last thing in a loop that does nothing else: `for (const x of xs) { if (x > 0) out.push(x); }`. Functions can return lists: say `ensures(r => r.length === list.length)` first, and then what holds for `r[0]` or, with the type for `tsc`, `ensures((r: Row[]) => r.every(x => x.cost >= 0))`
 - The same items in another order: `list.toSorted((a, b) => a.price - b.price)` (or `b.price - a.price`) and `list.toReversed()`. `sort(...)` and `reverse()` only for a list that the function makes: `[...list].sort((a, b) => a - b)`. Always with such a function, never `sort()`.
 - `for (const item of list) { ... }` over such a list, or `list.forEach((item, i) => { ... })` with only `return;` in it. Sums, counts, largest values, flags, searches and keeping the best item (`let best: Item | undefined; ... if (best === undefined || item.price > best.price) best = item;`) need no `invariant`. A sum needs limits in `requires`: for `list.length`, and with `every` for what each item adds
-- `list[i]` and `list[i].price`, if the place is proved to be in the list: guard with `if (list.length === 0) ...` or `requires(i >= 0 && i < list.length)`. `list[i]!` is fine as well. A loop with `let i = 0`, `i < ...` and `i++` that reads `list[i]` needs no `invariant` for the same things. In other loops, say what holds so far with `list.slice(0, i)`, as in `invariant(() => xs.slice(0, i).every(x => x <= max))`; no other `slice` is supported
+- `list[i]` and `list[i].price`, if the place is proved to be in the list: guard with `if (list.length === 0) ...` or `requires(i >= 0 && i < list.length)`. `list[i]!` is fine as well. A loop with `let i = 0`, `i < ...` and `i++` that reads `list[i]` needs no `invariant` for the same things. In other loops, say what holds so far with `list.slice(0, i)`, as in `invariant(() => xs.slice(0, i).every(x => x <= max))`; contracts can use no other `slice`
 - Constant objects and lists: `RATES.gold`, `RATES[tier]` if the type of `tier` lists the keys, `ORDER.indexOf(x)`, `ORDER.includes(x)`, `ORDER.length`, `ORDER[0]`. If something else in the file uses the object, or it is exported, wrap it in `Object.freeze({ ... })`
 - `Math.min`, `max`, `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`; default values of parameters that are constants
 - Calls to contracted functions, in the same file or imported by name from another file of the project; those are proved as well and listed under `called_in_other_files`
 
-Not supported: `number`, fractions, other uses of strings, `sort`, lists in lists, changing objects, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
+Not supported: `number`, fractions, parts of texts such as `s[0]` or `s.slice(1)`, `Map` and `Set`, lists in lists, changing a field of an object or an item of a list, `try`, bit operators, anything from packages, recursion. Keep such code outside, in functions without a contract. Changing `number` to `int` claims that the value is always whole, and the `requires(isInt(...))` that comes with it throws for `9.99`. Ask the user first, for example: "Are the amounts in this file in cents?"
 
 <!-- proofonce:end -->

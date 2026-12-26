@@ -53,7 +53,7 @@ npx proofonce src/pricing.ts        # verify
 npx proofonce --fix src/pricing.ts
 ```
 
-`proofonce` is tiny and makes contracts runnable. `@proofonce/cli` proves them and belongs to development only. The command only accepts the package it was built with, because a different `idiv` would make its proofs meaningless.
+`proofonce` is tiny and makes contracts runnable. `@proofonce/cli` proves them and belongs to development only. The command only accepts versions of the package that it knows, because a different `idiv` would make its proofs meaningless. It says which one to install if yours does not fit.
 
 Without the `proofonce` package, `proofonce init src` writes the same functions to `src/proofonce.ts`. Import that file by its plain path, `./proofonce.ts`. `tsconfig.json` then needs `rewriteRelativeImportExtensions`, or `allowImportingTsExtensions` if `tsc` only checks types.
 
@@ -79,7 +79,7 @@ Exit codes: `0` everything with a contract is proved, `1` something is not, or i
 
 | Call | Meaning | At run time |
 |---|---|---|
-| `requires(cond)` | Must hold when the function is called | Checked, because unverified code may call in |
+| `requires(cond, ...)` | Must hold when the function is called | Checked, because unverified code may call in |
 | `throws(cond, ...)` | The function throws if one of these holds, and only then; needs `proofonce` 0.2.1 | Does nothing |
 | `ensures(r => cond)` | Holds for the returned value `r` | Does nothing |
 | `draft(r => cond)` | An `ensures` that nobody has confirmed yet; it is proved, but callers do not rely on it | Does nothing |
@@ -294,7 +294,7 @@ export function fullDays(seconds: int): int {
 }
 ```
 
-- A top-level `const` can be used if its value is a text, a boolean or a whole number, written with literals, `+`, `-`, `*` and constants above it. Contracts can use it too.
+- A top-level `const` can be used if its value is a text, a boolean or a whole number, written with literals, `+`, `-`, `*`, templates such as `` `${PREFIX}-` `` and constants above it. Contracts can use it too.
 - The value is part of the proof: when it changes, the functions that use it are proved again.
 - `add` writes the value into the contracts it makes, not the name.
 - Constants of other files work too: `import { DAY } from "./time"`.
@@ -417,7 +417,7 @@ export function discount(tier: Tier, total: int): int {
 
 - The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
 - Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. Nothing else is supported, such as looking at a part of a text.
-- Texts are put together with `first + " " + last`, `` `item-${n}` `` or `out += line`, from texts and whole numbers. How long the result is follows from its parts, two results are equal if their parts are, and `` `k${a}` === `k${b}` `` is known to mean `a === b`. Whether two different ways to put a text together give the same one is not always found out. A boolean has to be written as a text first, `on ? "yes" : "no"`. Constants can be put together too: ``const KEY = `${PREFIX}-` ``.
+- Texts are put together with `first + " " + last`, `` `item-${n}` `` or `out += line`, from texts and whole numbers. How long the result is follows from its parts, two results are equal if their parts are, and `` `k${a}` === `k${b}` `` is known to mean `a === b`. Whether two different ways to put a text together give the same one is not always found out. A boolean has to be written as a text first, `on ? "yes" : "no"`.
 - A text can only go where all its possible values are allowed. Checking `if (tier !== "none")` first does not change that.
 - Every `case` with statements has to end with `break`, `return`, `throw` or `continue`, and `break` cannot be anywhere else in it. Going on with the next one is not supported. `default` comes last, and variables need braces: `case 1: { const x = ...; break; }`.
 - One file can mention 127 different texts, counting those of the functions that it calls.
@@ -536,8 +536,7 @@ export function remaining(ships: Ship[]): int {
 - `items.forEach(item => { ... })` and `items.forEach((item, i) => { ... })` are like `for (const item of items)`. `return;` goes on with the next item.
 - `items.map(item => ...)` makes a new list, with plain values or objects: `const rows = items.map(i => ({ id: i.id, cost: i.price }))`. `items.filter(...)` makes one with some of the items, in the same order. `[a, ...items, b]`, `items.concat(more)` and `items.slice(1, 3)` work as well. Give the new list a name with `const`, or return it.
 - Functions can take and return lists. Say what the caller needs to know, first the length: `ensures(rows => rows.length === items.length)`, and then `ensures((rows: Row[]) => rows.every(r => r.cost >= 0))`. The type is only needed for `tsc`, if there is another function inside. Each `ensures` can rely on those before it.
-- `push` works for a list that the function makes itself, as long as it has no other name: `const out: int[] = []; for (const x of xs) { if (x > 0) out.push(x); }`. The loop can only have `const`, `if (...) continue;` and one `push` at the end. Other changes, such as `sort` or `xs[0] = 1`, are not supported.
-- `items.toSorted((a, b) => a.price - b.price)` and `items.toReversed()` make a list with the same items in another order, and `b.price - a.price` puts the largest first. What follows from that is known: the first item is the cheapest one, and `includes` gives the same as before. `sort` and `reverse` change the list itself, so they are for a list that the function makes, as with `push`: `[...items].sort((a, b) => a.price - b.price)` or `return out.sort(...)`. If the number may be missing, as in `a.size!.width - b.size!.width`, it has to be proved to be there. Only whole numbers can be compared, and `sort()` without a function is refused because JavaScript then compares texts.
+- `push` works for a list that the function makes itself, as long as it has no other name: `const out: int[] = []; for (const x of xs) { if (x > 0) out.push(x); }`. The loop can only have `const`, `if (...) continue;` and one `push` at the end. It can be [sorted and reversed](#lists-in-another-order) too. Changing one item, as in `out[0] = 1`, is not supported.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
 - Not yet: lists in lists.
 
@@ -591,8 +590,29 @@ export function indexOf(xs: int[], a: int): int {
 
 - Projects with `noUncheckedIndexedAccess` write `xs[i]!`, which works too. TypeScript trusts the `!`; proofonce proves that the item exists.
 - A loop with `let i = 0`, `i < ...` and `i++` that reads `list[i]` needs no `invariant` for sums, counts, largest values and searches, like `for (const item of list)`.
-- For other loops, `list.slice(0, i)` says what holds so far, followed by `every`, `some`, `reduce` or `filter(...).length`: `invariant(() => xs.slice(0, i).every(x => x <= max))`. No other `slice` is supported.
+- For other loops, `list.slice(0, i)` in an `invariant` says what holds so far, followed by `every`, `some`, `reduce` or `filter(...).length`: `invariant(() => xs.slice(0, i).every(x => x <= max))`. Contracts can use no other `slice`.
 - In a condition about all items, the place cannot depend on the item: `xs.every(x => x >= xs[0])` works, `xs.every(x => xs[x] > 0)` does not.
+
+#### Lists in another order
+
+```ts
+interface Offer { price: int; days: int }
+
+export function cheapest(offers: Offer[]): int {
+  requires(offers.length > 0);
+  ensures(r => offers.every(o => o.price >= r));
+  ensures(r => offers.some(o => o.price === r));
+
+  return offers.toSorted((a, b) => a.price - b.price)[0].price;
+}
+```
+
+- `toSorted((a, b) => a.price - b.price)` makes a new list with the smallest first, and `b.price - a.price` one with the largest first. `toReversed()` turns the order around. The items stay the same ones, so `includes`, `every` and `length` give what they gave before.
+- `sort` and `reverse` change the list itself. They are for a list that the function makes: `[...offers].sort((a, b) => a.price - b.price)`, or `out.sort(...)` and `return out.sort(...)` after `const out: int[] = [];`. A list that was passed in belongs to the caller.
+- Items are compared by a whole number. If it may be missing, as in `a.size!.width - b.size!.width`, it is proved to be there.
+- `sort()` without a function is refused: JavaScript then compares texts, and `10` comes before `9`.
+
+#### Sums
 
 Add things up with a loop or with `reduce`:
 
@@ -620,7 +640,7 @@ export function total(items: Item[]): int {
 - `for (const item of list)` needs no `decreases`, and often no `invariant`. proofonce finds sums and counts, the largest or smallest value, flags such as `ok = ok && ...`, searches that leave the loop, and the item that was kept, as in `if (best === undefined || item.price > best.price) best = item;`. It proves what it finds like an invariant that you write, and says so in the output.
 - Other variables that change in the loop need an `invariant` for what you want to know about them afterwards.
 - A sum has to stay in the safe range, so it needs limits for the items: 1000 items of at most 10,000,000 are fine. Without any limit for the length, a list can have 4,294,967,295 items.
-- `reduce` is for sums, `(sum, item) => sum + ...`, and for the largest or smallest value, `(most, item) => Math.max(most, item.price)`, with a start value. Everything else is refused. `Math.max(...list)` is refused as well, because it throws for long lists.
+- `reduce` is for sums, `(sum, item) => sum + ...`, and for the largest or smallest value, `(most, item) => Math.max(most, item.price)`, with a start value. Everything else is refused, also putting texts together; use a loop with `out += x` for that. `Math.max(...list)` is refused as well, because it throws for long lists.
 
 ## What "proved" rests on
 

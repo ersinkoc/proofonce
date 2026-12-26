@@ -321,7 +321,7 @@ export function upgradeCost(from: Plan, to: Plan): int {
 If somebody makes `starter` more expensive than `pro`, this proof fails.
 
 - Of an object: `PRICES.pro`, `PRICES[plan]`, and `PLANS[plan].price` for objects in objects. The type of `plan` has to say which keys there are; a plain `string` is refused. `plan` can also choose a field of an object that is a parameter.
-- Of a list: `ORDER.indexOf(x)`, `ORDER.includes(x)`, `SCHEMES.some(s => url.startsWith(s))` and `every` for up to 64 items, `ORDER.length`, `ORDER[0]` and `DAYS[month - 1]`, where the place is proved to be in the list. Lists can also be written in the function itself, or right where they are used: `["gold", "silver"].includes(tier)`.
+- Of a list: `ORDER.indexOf(x)`, `ORDER.includes(x)`, `SCHEMES.some(s => url.startsWith(s))` and `every` for up to 64 items (128 combinations if one is in the other), `ORDER.length`, `ORDER[0]` and `DAYS[month - 1]`, where the place is proved to be in the list. Lists can also be written in the function itself, or right where they are used: `["gold", "silver"].includes(tier)`.
 - `const` does not protect what is inside. So every use in the file has to be one that only reads a value. Is it something else, such as `show(PRICES)`? Then write `Object.freeze({ ... })`, also around the objects and lists in it. A file that could replace a part of `Object` or `Array` themselves cannot use tables.
 - With `export`, `as const` or `Object.freeze` is needed. `as const` only counts if the variable has no written type, because `const PRICES: Record<Plan, number> = ...` allows changes again; use `satisfies` instead.
 - `const p = PLANS[plan]` gives the object with that key, for a table with `Object.freeze`, also inside.

@@ -1038,6 +1038,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             gives: None,
             unsure: vec![],
             given: vec![],
+            copies: 1,
             computed: vec![],
             marks: HashMap::new(),
             found: vec![],
@@ -1464,7 +1465,7 @@ fn literal_of(node: &Node, types: &Types) -> Result<Kind, &'static str> {
         Node::Bool(b) => Kind::Bool(*b),
         Node::Text(s) => Kind::Text(types.text(s).ok_or(types::TOO_MANY_TEXTS)?, s.clone()),
         Node::Object(_) => return Err("this gives an object; use one of its fields"),
-        Node::List(_) => return Err("this gives a list; only `indexOf`, `includes`, `length` and single items such as `LIST[0]` are supported"),
+        Node::List(_) => return Err("this gives a list; only `indexOf`, `includes`, `some`, `every`, `length` and single items such as `LIST[0]` are supported"),
         Node::Unknown => return Err("only values that are written there as a whole number, a boolean or a text can be used"),
     })
 }
@@ -2553,6 +2554,8 @@ struct Lower<'c> {
     unsure: Vec<(usize, usize, Span, String)>,
     /// The same for values that [`Self::fit`] gave last, by their place.
     given: Vec<(usize, Span, String)>,
+    /// How often the condition of a constant list is being written out, with those around it.
+    copies: usize,
     /// Everything that was translated and can fail.
     computed: Vec<(Failing, Span)>,
     /// The numbers of [`mark`], by the place of the call. The same call can be
@@ -2930,6 +2933,10 @@ impl Lower<'_> {
                 return err(c.span, SLICE);
             }
             return Ok(Some((name, b, upto)));
+        }
+        // `item.name.trim()`, where the item is one of a constant list.
+        if m.object.bare().as_member_expression().is_some() && self.table(&m.object)?.is_some() {
+            return Ok(None);
         }
         Ok(match self.place(&m.object)? {
             Some(b @ Bound::List(length, _)) => {
@@ -6847,20 +6854,40 @@ impl Lower<'_> {
         if all.len() > 64 {
             return err(c.span, "a constant list with more than 64 items cannot be looked through here");
         }
-        let end = Span::new(c.span.end, c.span.end);
+        let copies = self.copies * all.len().max(1);
+        if copies > MAX_COPIES {
+            return err(c.span, format!("constant lists in each other cannot be looked through here if that makes more than {MAX_COPIES} combinations"));
+        }
+        let before = std::mem::replace(&mut self.copies, copies);
+        let out = self.written_out(&all, some, names, body, c.span);
+        self.copies = before;
+        out
+    }
+
+    fn written_out(&mut self, all: &[Node], some: bool, names: &[js::FormalParameter], body: &js::Expression, span: Span) -> Res<Expr> {
+        const FORM: &str = "only plain names without a default value are supported here";
+        let end = Span::new(span.end, span.end);
         let mut tests = vec![];
         for (i, node) in all.iter().enumerate() {
+            // Names may hide others that are further out.
+            self.scopes.push(Scope::new());
             let mut scope = Scope::new();
             for (p, n) in names.iter().zip(0..) {
-                let js::BindingPattern::BindingIdentifier(id) = &p.pattern else { return err(p.span, FORM) };
-                if p.initializer.is_some() {
-                    return err(p.span, FORM);
+                let id = match &p.pattern {
+                    js::BindingPattern::BindingIdentifier(id) if p.initializer.is_none() => id,
+                    _ => {
+                        self.scopes.pop();
+                        return err(p.span, FORM);
+                    }
+                };
+                if let Err(e) = self.can_bind(id.name.as_str(), id.span) {
+                    self.scopes.pop();
+                    return Err(e);
                 }
-                self.can_bind(id.name.as_str(), id.span)?;
                 let node = if n == 0 { node.clone() } else { Node::Int(i as i64) };
                 scope.insert(id.name.to_string(), Some(Bound::Table(Rc::new(Table::of(node)))));
             }
-            self.scopes.push(scope);
+            *self.scopes.last_mut().expect("just added") = scope;
             let test = self.test(body);
             self.scopes.pop();
             tests.push(test?);
@@ -6870,7 +6897,7 @@ impl Lower<'_> {
             let kind = if some { Kind::Or(Box::new(test), Box::new(rest)) } else { Kind::And(Box::new(test), Box::new(rest)) };
             Expr { kind, ty: Ty::Bool, span: end }
         });
-        Ok(Expr { span: c.span, ..all })
+        Ok(Expr { span, ..all })
     }
 
     /// `LIST.indexOf(x)` and `LIST.includes(x)`.
@@ -7416,7 +7443,9 @@ const ITEMS: &str = "only the form `list.every(item => condition)` is supported 
 const SUMS: &str = "only sums such as `list.reduce((sum, item) => sum + item.price, 0)` are supported here";
 const SLICE: &str = "only `list.slice(0, n)`, followed by `every`, `some`, `find`, `includes`, `reduce` or `filter(...).length`, is supported here";
 const LIST: &str = "a list can only be used with `every`, `some`, `find`, `findIndex`, `indexOf`, `includes`, `reduce`, `filter(...).length` and `length` here, or passed on to a contracted function";
-const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.includes(x)`, `LIST.length` or `LIST[0]`";
+/// More than that takes the solver too long.
+const MAX_COPIES: usize = 128;
+const TABLE: &str = "this list can only be used as `LIST.indexOf(x)`, `LIST.includes(x)`, `LIST.some(...)`, `LIST.every(...)`, `LIST.length` or `LIST[0]`";
 const PATCHED: &str = "this file may replace a part of `Object` or `Array`; they can only be used here to call their methods, and `eval` not at all";
 /// Longer expressions are not copied into each part of a value that may be missing.
 const MOST_COPIED: usize = 2000;

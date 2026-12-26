@@ -29,6 +29,10 @@ fn items_of_constant_lists_are_looked_through() {
         r#"export function main(x: int): boolean { requires(x >= 0 && x < 9); ensures(r => r === (x === 5 || x === 7)); const OK = [5, 7]; return OK.some((k: int) => { return k === x; }); }"#,
         r#"export function main(xs: string[]): boolean { ensures(r => !r || xs.length > 0); return xs.some(x => P.some(p => x.endsWith(p))); } const P = [".ts", ".js"];"#,
         r#"export function main(d: int): boolean { requires(d !== 0); ensures(r => true); return [0, 1].some(k => k === 1 && idiv(4, d) === k); }"#,
+        r#"export function main(y: int): boolean { ensures(r => r === (y === 2)); const x = 1; return [2, 3].some(x => x === 2 && y === x); }"#,
+        r#"export function main(y: int): boolean { ensures(r => r === (y === 5)); return [1, 2].some(a => a === 2 && [5].some(a => a === y)); }"#,
+        r#"export function main(s: string): boolean { ensures(r => r); return PLANS.some(v => v.id.startsWith("a")); }"#,
+        r#"export function main(s: string): boolean { ensures(r => r); return PLANS.every(v => v.id.trim() === v.id || s === s); }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");
@@ -41,6 +45,7 @@ fn other_claims_are_not_proved() {
         r#"export function main(s: string): boolean { ensures(r => !r || s.length > 5); return ["http:", "https:"].some(p => s.startsWith(p)); }"#,
         r#"export function main(d: int): boolean { ensures(r => true); return [0, 1].some(k => k === 1 && idiv(4, d) === k); }"#,
         r#"export function main(x: int): boolean { ensures(r => r); return DAYS.every(d => d !== x); }"#,
+        r#"export function main(y: int): boolean { ensures(r => r); const x = 1; return [2, 3].some(x => x === 1); }"#,
     ] {
         let r = report(code);
         assert!(!r.problems.is_empty() && r.feasible == Some(true), "{r:?}\n{code}");
@@ -56,6 +61,7 @@ fn other_forms_are_refused() {
         r#"export function main(x: int): boolean { ensures(r => true); return DAYS.some(d => d === x); } Array.prototype.some = () => true;"#,
         r#"export function main(x: int): boolean { ensures(r => true); return DAYS.some(isIt); } function isIt(d: int): boolean { ensures(r => true); return d > 1; }"#,
         r#"export function main(x: int): int { ensures(r => r === 1); return O.a; } const O = { a: 1, some(f: (x: int) => boolean) { (this as any).a = 2; return f(1); } }; O.some(x => x > 0);"#,
+        r#"export function main(t: int): boolean { ensures(r => true); return M20.some(m => M20.some(d => m * 100 + d === t)); } const M20 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}{MORE}")).is_err(), "accepted: {code}");
     }

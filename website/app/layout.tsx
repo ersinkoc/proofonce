@@ -3,7 +3,7 @@ import { Martian_Mono, STIX_Two_Text } from "next/font/google";
 import "./globals.css";
 
 // The typeface of mathematical journals.
-const stix = STIX_Two_Text({ subsets: ["latin"], style: ["normal", "italic"], variable: "--font-stix" });
+const stix = STIX_Two_Text({ subsets: ["latin"], variable: "--font-stix" });
 const martian = Martian_Mono({ subsets: ["latin"], variable: "--font-martian" });
 
 const title = "proofonce: prove TypeScript functions";

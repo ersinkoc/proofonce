@@ -16,7 +16,7 @@ export function coloured(text: string) {
   for (const m of text.matchAll(WORDS)) {
     const kind = m.slice(1).findIndex(Boolean);
     out.push(text.slice(end, m.index));
-    const look = ["text-quiet italic", "text-[#8a4b00]", "font-bold text-proof", "text-[#5a3d9a]", "text-[#8a4b00]"][kind];
+    const look = ["text-quiet", "text-[#8a4b00]", "font-bold text-proof", "text-[#5a3d9a]", "text-[#8a4b00]"][kind];
     out.push(<span key={m.index} className={look}>{m[0]}</span>);
     end = m.index + m[0].length;
   }

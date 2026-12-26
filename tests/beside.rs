@@ -70,3 +70,19 @@ fn another_thing_with_the_name_of_the_list() {
         assert!(front::parse(&format!("{HEAD}{code}")).is_err(), "accepted: {code}");
     }
 }
+
+/// Two neighbours led to ever more places, until there was no memory left.
+#[test]
+fn both_neighbours_of_an_item() {
+    for code in [
+        r#"function peaks(xs: int[]): int { ensures(r => r <= xs.length); const all = xs.filter((x, i) => i > 0 && i + 1 < xs.length && xs[i - 1] < x && x > xs[i + 1]); return all.length; }"#,
+        r#"function f(xs: int[]): boolean { requires(xs.every((x, i) => i === 0 || i + 1 >= xs.length || (xs[i - 1] < x && x < xs[i + 1]) || x === 0)); requires(xs.every((x, i) => i === 0 || i + 1 >= xs.length || (xs[i - 1] < x && x < xs[i + 1]) || x === 1)); requires(xs.every((x, i) => i === 0 || i + 1 >= xs.length || (xs[i - 1] < x && x < xs[i + 1]) || x === 2)); ensures(r => r); return true; }"#,
+        r#"function f(xs: int[]): boolean { requires(xs.every((x, i) => i === 0 || xs[i - 1] <= x)); requires(xs.every((x, i) => i < 2 || xs[i - 2] <= x)); ensures(r => r === xs.every((x, i) => i + 1 >= xs.length || xs[i + 1] >= x)); return xs.every((x, i) => i + 2 >= xs.length || xs[i + 2] >= xs[i + 1]); }"#,
+        // Two questions that led back to each other.
+        r#"function f(xs: int[]): boolean { ensures(r => r || xs.length < 1 || xs[0] === xs[0]); return xs.some((x, i) => xs.some(y => i === 0 || xs[i - 1] > x)); }"#,
+        r#"function f(xs: int[]): boolean { ensures(r => !r || xs.length < 2 || xs[0] < xs[1] || xs[1] !== 3); return xs.every((x, i) => xs.every(y => i === 0 || xs[i - 1] < x)); }"#,
+    ] {
+        let r = report(code);
+        assert!(r.ok(), "{r:?}\n{code}");
+    }
+}

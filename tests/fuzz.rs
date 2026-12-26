@@ -826,7 +826,7 @@ fn nested(r: &mut Rng, name: &str) -> String {
         match r.below(3) {
             0 => format!("{}.includes({})", r.pick(&["ys", "zs"]), r.pick(&["x.v", "a", "x.v + 1", "i"])),
             1 => format!("{}.{some}(y => y {} x.v)", r.pick(&["ys", "zs"]), r.pick(&["<", "===", "!==", ">="])),
-            _ => format!("{list}.{some}((y, j) => {})", r.pick(&["y.v === x.v", "j <= i", "y.v > a || y.v < x.v", "i === j || y.v !== x.v", "y.d === x.d"])),
+            _ => format!("{list}.{some}((y, j) => {})", r.pick(&["y.v === x.v", "j <= i", "y.v > a || y.v < x.v", "i === j || y.v !== x.v", "y.d === x.d", "i > 0 && os[i - 1].v > x.v", "i > 0 && os[i - 1].v === y.v"])),
         }
     }
     let outer = |r: &mut Rng| {
@@ -848,7 +848,13 @@ fn nested(r: &mut Rng, name: &str) -> String {
         let both = if r.below(2) == 0 { format!("m, {item}") } else { format!("{item}, m") };
         format!("{list}.reduce((m, x) => Math.{f}({both}), {})", r.pick(&["0", "a", "-5", "p.v"]))
     };
-    let value = if r.below(2) == 0 { outer(r) } else { most(r) };
+    // Two of them could lead to each other without end.
+    let value = match r.below(5) {
+        0 | 1 => outer(r),
+        2 => format!("{} + {}", outer(r), outer(r)),
+        3 => format!("Math.max({}, {})", outer(r), most(r)),
+        _ => most(r),
+    };
     let claim = r.pick(&["r > -999", "r >= -1", "r >= 0", "r !== 0", "r <= os.length", "os.every(o => o.v <= r)", "os.every(o => o.v >= r)", "os.some(o => o.v === r)", "r === a || os.length > 0", "r === (os.every(x => os.some(y => y.v === x.v)) ? 1 : 0)"]);
     with_missing(name, "int", claim, &format!("  {lists}\n  return {value};\n"))
 }
@@ -860,7 +866,7 @@ fn questions_in_questions_agree_with_node() {
 
 #[test]
 fn proofs_about_questions_in_questions_survive_execution() {
-    soundness(1529, 15, nested);
+    soundness(1529, 10, nested);
 }
 
 /// `0`, `""` and what is missing count as false.

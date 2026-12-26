@@ -435,7 +435,7 @@ export function remaining(ships: Ship[]): int {
 ```
 
 - `length`, `every`, `some` and `filter(...).length` of a parameter, or of a field of one, in code and in contracts. The items are `int`, `boolean`, texts, or objects with such fields.
-- The condition is written in place, as `item => condition`, `({ size }) => condition`, `(item, i) => condition` or `item => { return condition; }`. It can use parameters and local variables, but not look through a second list.
+- The condition is written in place, as `item => condition`, `({ size }) => condition`, `(item, i) => condition` or `item => { return condition; }`. It can use parameters and local variables.
 - In code, the condition can call contracted functions: `ships.some(s => sameShip(s, ship))`, or `ships.every(isValid)` if `isValid` takes one item. What such a function promises with `ensures` is all that is known about it.
 - `filter(...)` can come before `every`, `some`, `find`, `reduce` and another `filter`: `items.filter(i => i.on).reduce((sum, i) => sum + i.price, 0)`.
 - `items.at(-1)` is the last item, or `undefined`.
@@ -444,7 +444,7 @@ export function remaining(ships: Ship[]): int {
 - Functions can take and return lists. Say what the caller needs to know, first the length: `ensures(rows => rows.length === items.length)`, and then `ensures((rows: Row[]) => rows.every(r => r.cost >= 0))`. The type is only needed for `tsc`, if there is another function inside. Each `ensures` can rely on those before it.
 - `push` works for a list that the function makes itself, as long as it has no other name: `const out: int[] = []; for (const x of xs) { if (x > 0) out.push(x); }`. The loop can only have `const`, `if (...) continue;` and one `push` at the end. Other changes, such as `sort` or `xs[0] = 1`, are not supported.
 - `requires(ships.every(...))` looks at every item in each call when the code runs. Leave it out where that is too slow, or check it once at the border.
-- Not yet: lists in lists, and looking through one list for each item of another.
+- Not yet: lists in lists.
 
 `find`, `findIndex`, `indexOf` and `includes` work too. What `find` gives [may be missing](#missing-values), and is the first item that fits:
 

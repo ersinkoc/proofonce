@@ -111,6 +111,12 @@ struct Lists {
     compared: Vec<Rc<Compared>>,
     /// How many places led to the current one, each through a question about all items.
     depth: usize,
+    /// The same for every place, so that what is asked later does not start again
+    /// from the last one.
+    depths: HashMap<(String, String), usize>,
+    /// What is a fixed distance from something else: `i - 1 + 1` is `i` again, and
+    /// not another place.
+    offsets: HashMap<String, (String, i128)>,
     /// The name for what was asked before.
     known: HashMap<String, String>,
     /// Functions that are called, as they were declared.
@@ -540,7 +546,7 @@ impl Gen<'_> {
         self.lists.all.push(q.clone());
         for p in self.lists.places.clone() {
             if p.0 == list {
-                self.tell(&q, &p.1);
+                self.at_place(&p, |g| g.tell(&q, &p.1));
             }
         }
         // If it is not so for all of them, there is one that shows it.
@@ -574,12 +580,23 @@ impl Gen<'_> {
         t
     }
 
+    /// Tells something new about a place that was there before.
+    fn at_place(&mut self, p: &(String, String), tell: impl FnOnce(&mut Self)) {
+        let depth = self.lists.depths.get(p).copied().unwrap_or(0);
+        // Never less than now, or two questions could call each other without end.
+        let outside = self.lists.depth;
+        self.lists.depth = outside.max(depth);
+        tell(self);
+        self.lists.depth = outside;
+    }
+
     /// Whatever is known about a list is told for this place too.
     fn add_example(&mut self, list: &str, place: &str) {
         let new = (list.to_string(), place.to_string());
         if self.lists.places.contains(&new) {
             return;
         }
+        self.lists.depths.insert(new.clone(), self.lists.depth);
         self.lists.places.push(new);
         for q in self.lists.all.clone() {
             if q.list == list {
@@ -668,7 +685,7 @@ impl Gen<'_> {
                 Part::Of { list, .. } => {
                     for p in self.lists.places.clone() {
                         if p.0 == *list {
-                            self.tell_joined(&parts, list, &p.1);
+                            self.at_place(&p, |g| g.tell_joined(&parts, list, &p.1));
                         }
                     }
                 }
@@ -795,7 +812,7 @@ impl Gen<'_> {
         self.list(&to, &columns, pc);
         for p in self.lists.places.clone() {
             if p.0 == from {
-                self.tell_made(&made, &from, &p.1);
+                self.at_place(&p, |g| g.tell_made(&made, &from, &p.1));
             }
         }
         store(env, &m.new, &[vec![to], columns].concat());
@@ -849,7 +866,7 @@ impl Gen<'_> {
         self.lists.sums.push(s.clone());
         for p in self.lists.steps.clone() {
             if p.0 == list {
-                self.next_sum(&s, &p.1);
+                self.at_place(&p, |g| g.next_sum(&s, &p.1));
             }
         }
         // No item adds less than `low`, or there is one that does. The second is
@@ -921,6 +938,18 @@ impl Gen<'_> {
     }
 
     /// Names a term, so that later uses do not copy it.
+    /// What is this far from something.
+    fn away(&mut self, from: String, far: i128) -> String {
+        let (from, before) = self.lists.offsets.get(&from).cloned().unwrap_or((from, 0));
+        let far = before + far;
+        if far == 0 {
+            return from;
+        }
+        let name = self.define(Ty::Int, format!("(+ {from} {})", big(far)));
+        self.lists.offsets.insert(name.clone(), (from, far));
+        name
+    }
+
     fn define(&mut self, ty: Ty, term: String) -> String {
         if !term.starts_with('(') {
             return term;
@@ -977,14 +1006,25 @@ impl Gen<'_> {
                 self.define(Ty::Bool, format!("(not {a})"))
             }
             Kind::Arith(op, a, b) => {
-                let a = self.eval(a, env, pc, mode);
-                let b = self.eval(b, env, pc, mode);
-                let op = match op {
-                    Arith::Add => "+",
-                    Arith::Sub => "-",
-                    Arith::Mul => "*",
+                let far = match (op, &a.kind, &b.kind) {
+                    (Arith::Add, _, Kind::Int(n)) => Some((a, *n as i128)),
+                    (Arith::Sub, _, Kind::Int(n)) => Some((a, -(*n as i128))),
+                    (Arith::Add, Kind::Int(n), _) => Some((b, *n as i128)),
+                    _ => None,
                 };
-                let r = self.define(Ty::Int, format!("({op} {a} {b})"));
+                let r = if let Some((from, far)) = far {
+                    let from = self.eval(from, env, pc, mode);
+                    self.away(from, far)
+                } else {
+                    let a = self.eval(a, env, pc, mode);
+                    let b = self.eval(b, env, pc, mode);
+                    let op = match op {
+                        Arith::Add => "+",
+                        Arith::Sub => "-",
+                        Arith::Mul => "*",
+                    };
+                    self.define(Ty::Int, format!("({op} {a} {b})"))
+                };
                 if mode == Mode::Code {
                     self.oblige(Fail::Overflow, e.span, pc, &safe(&r));
                 }

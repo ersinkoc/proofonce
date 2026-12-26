@@ -164,7 +164,7 @@ fn what_is_not_a_constant_is_refused() {
         (format!("{RATES}function f(t: Tier): int {{ ensures(r => true); RATES.gold = 5; return 1; }}"), ""),
         (format!("{RATES}function f(t: Tier): int {{ ensures(r => true); const r = RATES; return 1; }}"), "cannot be used"),
         (format!("{RATES}function f(t: Tier): int {{ ensures(r => true); return RATES[t]; const RATES = 1; }}"), "before its declaration"),
-        ("const L = [1, 2]; function f(i: int): int { requires(i === 0); return L[i]; }".into(), "literal"),
+        ("const L = [1, 2]; function f(i: int, a: int): int { requires(i === 0); return [a, 2][i]; }".into(), "outside the verified subset"),
         ("const L = [1, 2]; function f(i: int): int { requires(i === 0); return L[2]; }".into(), "no `2`"),
         ("const L = [1, 2]; function f(i: int): int { requires(i === 0); return L.indexOf(i, 1); }".into(), "one value"),
         ("const L = [1, , 2]; function f(i: int): int { requires(i === 0); return L.indexOf(i); }".into(), ""),
@@ -317,4 +317,37 @@ fn getters_of_other_files_are_noticed() {
         let p = front::parse_at(main, &Files::around(&dir.join("main.ts")));
         assert_eq!(p.is_ok(), ok, "{name}: {:?}", p.err());
     }
+}
+
+/// `String(n)` and the like are only what they seem to be if nobody replaced them.
+#[test]
+fn text_and_number_functions_can_be_replaced() {
+    let head = "import { type int, requires, ensures } from \"./proofonce.ts\"; import { one } from \"./lib.ts\";";
+    let lib = "import { type int, ensures } from \"./proofonce.ts\"; export function one(a: int): int { ensures(r => r === a); return a; }";
+    let uses = ["String(one(n)) === `${n}`", "one(n).toString() === `${n}`", "Number(one(n) === n) === 1"];
+    let patches = [
+        "Number.prototype.toString = () => \"x\";", "(Number as any).prototype.toString = 1;", "Object.assign(Number.prototype, { toString: () => \"x\" });",
+        "(globalThis as any).String = () => \"x\";", "(globalThis as any)[\"Number\"] = () => 1;", "declare const window: any; window.String = 1;",
+        "const N = Number; (N as any).prototype.toString = 1;", "[Number].forEach(N => { (N as any).prototype.toString = 1; });", "patch(String); function patch(s: any) { s.prototype.toString = 1; }",
+    ];
+    let fine = ["const xs = [\"1\"].map(Number).filter(Boolean);", "const m = Number.MAX_SAFE_INTEGER;", "const t = typeof String;", "const p = Number.parseInt(\"7\") + Number(\"8\");"];
+    let dir = |n: usize, main: &str, lib: &str| {
+        let dir = project(&format!("replaced-{n}"), &[("main.ts", main), ("lib.ts", lib)]);
+        front::parse_at(main, &Files::around(&dir.join("main.ts"))).map(|_| ())
+    };
+    let mut n = 0;
+    for u in uses {
+        let main = format!("{head} export function f(n: int): boolean {{ ensures(r => r); return {u}; }}");
+        for (patch, ok) in patches.iter().map(|p| (p, false)).chain(fine.iter().map(|p| (p, true))) {
+            n += 1;
+            let same = dir(n, &format!("{main} {patch}"), lib);
+            assert_eq!(same.is_ok(), ok, "{u} {patch} {same:?}");
+            let other = dir(n, &main, &format!("{lib} {patch}"));
+            assert_eq!(other.is_ok(), ok, "{u}, other file: {patch} {other:?}");
+        }
+    }
+    // A list that is written in place is one too.
+    let main = format!("{head} export function f(n: int): boolean {{ ensures(r => true); return [1, 2].includes(one(n)); }}");
+    assert!(dir(n + 1, &main, lib).is_ok());
+    assert!(dir(n + 2, &main, &format!("{lib} Array.prototype.includes = () => true;")).is_err());
 }

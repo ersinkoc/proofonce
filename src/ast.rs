@@ -447,6 +447,8 @@ pub struct Func {
     pub unsure: Vec<(usize, usize, Span, String)>,
     /// Whether it relies on `Object` and `Array` being as they always are.
     pub relies: bool,
+    /// The same for `String` and `Number`.
+    pub converts: bool,
     /// Fields that `...` copies.
     pub copied: Vec<(String, Span)>,
     /// Invariants that nobody wrote.

@@ -103,6 +103,7 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         units: HashMap::new(),
         constants: HashMap::new(),
         patched: vec![],
+        converts: vec![],
     };
     let unit = lower_program(&ret.program, &root, &mut link)?;
     let out = Program {
@@ -126,6 +127,13 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
                 diags.push(Diag { span: if f.source.is_none() { f.name_span } else { Span::default() }, msg });
             }
         }
+        for f in out.funcs.iter().filter(|f| f.converts) {
+            let own = f.source.as_ref().map_or_else(|| root.name(), |s| s.path.clone());
+            if let Some(other) = link.converts.iter().find(|p| **p != own) {
+                let msg = format!("`{}` relies on `String` and `Number`, and {other} may replace a part of them", f.name);
+                diags.push(Diag { span: if f.source.is_none() { f.name_span } else { Span::default() }, msg });
+            }
+        }
     }
     for f in &out.funcs {
         if let Some((name, span)) = f.copied.iter().find(|c| root.has_getter(&c.0) || files.has_getter(&c.0)) {
@@ -140,6 +148,8 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
 struct Link<'f> {
     /// Files that may replace the methods of lists.
     patched: Vec<String>,
+    /// The same for `String` and `Number`.
+    converts: Vec<String>,
     files: &'f Files,
     texts: Texts,
     root: Rc<Module>,
@@ -241,6 +251,9 @@ impl Link<'_> {
         let out = Rc::new(self.constants(&ret.program, &types, &scan, &[]));
         if out.patched {
             self.patched.push(m.name());
+        }
+        if scan.tables.converts {
+            self.converts.push(m.name());
         }
         self.constants.insert(path, out.clone());
         out
@@ -934,6 +947,9 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
     if constants.patched {
         link.patched.push(m.name());
     }
+    if scan.tables.converts {
+        link.converts.push(m.name());
+    }
     let mut sigs = vec![];
     for r in &contracted {
         match signature(r, &types, &constants) {
@@ -992,6 +1008,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             lists: vec![],
             maybes: vec![],
             relies: Cell::new(false),
+            converts: Cell::new(false),
             copied: vec![],
             fresh: HashMap::new(),
             unnamed: HashMap::new(),
@@ -1306,7 +1323,7 @@ fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constan
     let object = scan.has_object();
     out.patched = scan.patched();
     let global = |name: &String| matches!(name.as_str(), "String" | "Number");
-    out.globals = scan.bound.iter().any(|b| global(&b.0)) || scan.assigned.iter().any(|b| global(&b.0));
+    out.globals = scan.tables.converts || scan.bound.iter().any(|b| global(&b.0)) || scan.assigned.iter().any(|b| global(&b.0));
     for s in &program.body {
         let (v, exported) = match s {
             js::Statement::VariableDeclaration(v) => (v, false),
@@ -2488,6 +2505,8 @@ struct Lower<'c> {
     maybes: Vec<Maybe>,
     /// See [`Func::relies`].
     relies: Cell<bool>,
+    /// See [`Func::converts`].
+    converts: Cell<bool>,
     /// See [`Func::copied`].
     copied: Vec<(String, Span)>,
     /// Lists that the function made and gave one name, by their length: only these
@@ -2607,6 +2626,7 @@ impl Lower<'_> {
             found: self.found,
             maybes: self.maybes,
             relies: self.relies.get(),
+            converts: self.converts.get(),
             copied: self.copied,
             unsure: self.unsure,
             lists: self.lists.into_iter().filter(|l| params.contains(&l.length)).collect(),
@@ -6619,7 +6639,11 @@ impl Lower<'_> {
             return None;
         }
         let table = Table::new(e, false, false, &|e| constant(e, &known, self.types));
-        table.filter(Table::is_known).map(Rc::new)
+        let table = table.filter(Table::is_known).map(Rc::new);
+        if table.is_some() {
+            self.relies.set(true);
+        }
+        table
     }
 
     /// The constant table that `e` is, or is a part of.
@@ -6822,6 +6846,16 @@ impl Lower<'_> {
         }
     }
 
+    /// Nobody may have replaced what makes texts and numbers of values.
+    fn converting(&self, span: Span) -> Res<()> {
+        self.converts.set(true);
+        self.relies.set(true);
+        if self.constants.globals || self.constants.patched {
+            return err(span, "this file may replace a part of `String`, `Number` or `Object`, so they cannot be used here");
+        }
+        Ok(())
+    }
+
     /// `String(n)`
     fn whole_text(&self, e: Expr, span: Span) -> Res<Expr> {
         // Others are never empty.
@@ -7006,7 +7040,7 @@ impl Lower<'_> {
                 });
             }
             if m.property.name == "toString" && c.arguments.is_empty() && !m.optional && self.table(&m.object)?.is_none() {
-                self.unpatched(c.span)?;
+                self.converting(c.span)?;
                 let e = self.expr(&m.object)?;
                 return self.whole_text(e, c.span);
             }
@@ -7017,8 +7051,9 @@ impl Lower<'_> {
         }
         let Some(name) = callee(c) else { return err(c.span, "this form of call is not supported") };
         if let ("String" | "Number", [a]) = (name, c.arguments.as_slice())
-            && !self.constants.globals
+            && !self.skipped.iter().any(|s| s == name)
         {
+            self.converting(c.span)?;
             let e = self.expr(argument(a)?)?;
             let end = Span::new(c.span.end, c.span.end);
             return match (name, e.ty) {

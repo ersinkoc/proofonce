@@ -199,6 +199,11 @@ fn leads_on(name: &str) -> bool {
     is_builtin(name) || GLOBAL.contains(&name) || ["eval", "Function", "Reflect"].contains(&name)
 }
 
+/// What turns values into texts and numbers.
+fn converts(name: &str) -> bool {
+    matches!(name, "String" | "Number" | "Boolean")
+}
+
 fn is_builtin(name: &str) -> bool {
     name == "Object" || name == "Array"
 }
@@ -231,6 +236,8 @@ pub(crate) struct Uses {
     plain: HashSet<Span>,
     /// Something in `Object` or `Array` may be replaced.
     pub patched: bool,
+    /// The same for `String`, `Number` and `Boolean`.
+    pub converts: bool,
     /// The same, if these names are not variables of the file.
     pub global: Vec<(String, Span)>,
     /// `X.prototype`, which is fine if `X` is a class or function of the file, or
@@ -320,6 +327,7 @@ impl Uses {
         // What `eval` runs can use every name.
         let given = is_builtin(&id.name) || id.name == "globalThis";
         self.patched |= given && !self.plain.contains(&id.span) || ["eval", "Function", "Reflect"].contains(&&*id.name);
+        self.converts |= converts(&id.name) && !self.plain.contains(&id.span);
         // Whoever gets the global object can replace everything in it.
         self.global(id, GLOBAL[1..].contains(&&*id.name) && !self.plain.contains(&id.span));
     }
@@ -356,8 +364,16 @@ impl Uses {
             }
         }
         if let js::Expression::Identifier(id) = &m.object
+            && converts(&id.name)
+            && m.property.name != "prototype"
+        {
+            // `Number.MAX_SAFE_INTEGER`
+            self.plain(&m.object);
+        }
+        if let js::Expression::Identifier(id) = &m.object
             && GLOBAL.contains(&&*id.name)
         {
+            self.converts |= converts(&m.property.name);
             self.global(id, leads_on(&m.property.name));
             if id.name != "globalThis" {
                 self.plain(&m.object);
@@ -377,6 +393,7 @@ impl Uses {
         if let js::Expression::Identifier(id) = &m.object
             && GLOBAL.contains(&&*id.name)
         {
+            self.converts |= !matches!(&m.expression, js::Expression::StringLiteral(s) if !converts(&s.value));
             self.global(id, !matches!(&m.expression, js::Expression::StringLiteral(s) if !leads_on(&s.value)));
             if id.name != "globalThis" {
                 self.plain(&m.object);
@@ -418,6 +435,12 @@ impl Uses {
         self.plain(&c.callee);
         if let js::Expression::StaticMemberExpression(m) = &c.callee {
             self.plain(&m.object);
+            // `list.map(Number)`
+            for a in c.arguments.iter().filter_map(|a| a.as_expression()) {
+                if matches!(a, js::Expression::Identifier(id) if converts(&id.name)) {
+                    self.plain(a);
+                }
+            }
             // `Array.prototype.slice.call(x)`
             if ["call", "apply"].contains(&m.property.name.as_str())
                 && let js::Expression::StaticMemberExpression(m) = &m.object
@@ -468,6 +491,7 @@ impl Uses {
         let inner = t.get_expression().and_then(|e| e.get_inner_expression().as_member_expression());
         if let Some(name) = t.as_member_expression().or(inner).and_then(|m| m.static_property_name()) {
             self.patched |= ["Object", "freeze"].contains(&name);
+            self.converts |= converts(name) || name == "toString";
         }
     }
 

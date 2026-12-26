@@ -847,6 +847,12 @@ impl Gen<'_> {
         for e in &m.values {
             self.eval(e, &one, &here, Mode::Code);
         }
+        if let Some(Order::By(key, _)) = &m.by {
+            // A single item is not compared with anything.
+            let two = self.define(Ty::Bool, format!("(<= 2 {from})"));
+            let here = self.and(&here, &two);
+            self.eval(key, &one, &here, Mode::Code);
+        }
         self.about_item = outside;
         let to = self.declare(Ty::Int);
         let length = match &m.only {

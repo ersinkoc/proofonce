@@ -3195,7 +3195,7 @@ impl Lower<'_> {
                 return err(c.span, CHANGES);
             }
             let Some(out) = out else { return err(c.span, NAME_LIST) };
-            let Tree::List(length, item) = self.tree(list, Some(&mut *out))? else { return err(list.span(), "only a list can be sorted or reversed") };
+            let Tree::List(length, item) = self.copied_list(list, out)? else { return err(list.span(), "only a list can be sorted or reversed") };
             return self.reordered(length, &item, c, out);
         }
         if let js::Expression::ChainExpression(_) | js::Expression::TSNonNullExpression(_) = e
@@ -3410,7 +3410,7 @@ impl Lower<'_> {
         let mut parts = vec![];
         for e in &a.elements {
             match e {
-                js::ArrayExpressionElement::SpreadElement(s) => match self.tree(&s.argument, Some(&mut *out))? {
+                js::ArrayExpressionElement::SpreadElement(s) => match self.copied_list(&s.argument, out)? {
                     list @ Tree::List(..) => parts.push((list, s.span)),
                     _ => return err(s.span, "only a list can be copied with `...` here"),
                 },
@@ -3541,6 +3541,9 @@ impl Lower<'_> {
     /// it always gets them.
     fn growing(&self, name: &str, scope: usize, at: Span) -> Res<(Bound, bool)> {
         const HERE: &str = "`push`, `sort` and `reverse` are only supported for a list that is made in the same block, as in `const out: int[] = []`, and has no other name";
+        if let Some(Some(Bound::Table(_))) = self.scopes[scope].get(name) {
+            return err(at, "write the type of the list, as in `const out: int[] = [3, 1, 2]`; without it, its items are taken for constants");
+        }
         let Some(Some(b @ Bound::List(length, _))) = self.scopes[scope].get(name) else { return err(at, HERE) };
         match self.fresh.get(length) {
             Some(empty) if !self.shared.borrow().contains(length) => Ok((b.clone(), *empty)),
@@ -3597,6 +3600,16 @@ impl Lower<'_> {
         self.unnamed_lists(of, out)
     }
 
+    /// A list whose items are copied, so nothing else knows it afterwards.
+    fn copied_list(&mut self, e: &js::Expression, out: &mut Vec<Stmt>) -> Res<Tree> {
+        let before = self.shared.borrow().clone();
+        let tree = self.tree(e, Some(out))?;
+        if let js::Expression::Identifier(_) = e.without_parentheses() {
+            *self.shared.borrow_mut() = before;
+        }
+        Ok(tree)
+    }
+
     /// The items of this list in another order: `toSorted(...)` and `toReversed()`.
     fn reordered(&mut self, list: VarId, item: &Bound, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
         const FORM: &str = "only `(a, b) => a - b` and `(a, b) => b - a` are supported here, also with fields: `(a, b) => a.price - b.price`";
@@ -3625,7 +3638,7 @@ impl Lower<'_> {
                     return err(f.span, FORM);
                 }
                 // The same fields of both, and nothing else.
-                let (Some(left), Some(right)) = (path(&e.left), path(&e.right)) else { return err(e.span, FORM) };
+                let (Some(left), Some(right)) = (key_path(&e.left), key_path(&e.right)) else { return err(e.span, FORM) };
                 let split = |p: &str| p.split_once('.').map_or((p.to_string(), String::new()), |(n, f)| (n.to_string(), f.to_string()));
                 let ((x, field), (y, other)) = (split(&left), split(&right));
                 let down = match (x == *a.name && y == *b.name, x == *b.name && y == *a.name) {
@@ -3641,10 +3654,17 @@ impl Lower<'_> {
                 for f in field.split('.').filter(|f| !f.is_empty()) {
                     key = self.field(&key, f, e.span)?;
                 }
-                match self.copy(&key, end) {
+                let key = match self.copy(&key, end) {
+                    Tree::Maybe(_, there, value) => match *value {
+                        Tree::One(key) => Tree::One(needs(there, key, e.span)),
+                        value => value,
+                    },
+                    key => key,
+                };
+                match key {
                     Tree::One(key) if key.ty == Ty::Int => (one, Order::By(key, down)),
                     Tree::Unsupported(why) => return err(e.span, why),
-                    _ => return err(e.span, "items can only be sorted by a whole number that is always there"),
+                    _ => return err(e.span, "items can only be sorted by a whole number"),
                 }
             }
             _ => return err(c.span, "this takes no arguments here"),
@@ -5024,6 +5044,15 @@ impl Lower<'_> {
             }
             js::Statement::ReturnStatement(r) => match &r.argument {
                 Some(e) => {
+                    // `return out.sort(...)`
+                    if let js::Expression::CallExpression(c) = e.without_parentheses()
+                        && let Some((list @ js::Expression::Identifier(id), true)) = reorders(c)
+                        && self.growing(id.name.as_str(), self.scopes.len() - 1, c.span).is_ok()
+                    {
+                        self.reorder(id.name.as_str(), c, out)?;
+                        self.give_back(list, out)?;
+                        return Ok(());
+                    }
                     self.unnamed_lists(e, out)?;
                     self.give_back(e, out)?;
                 }
@@ -7107,6 +7136,15 @@ fn path(e: &js::Expression) -> Option<String> {
         js::Expression::Identifier(id) => Some(id.name.to_string()),
         js::Expression::StaticMemberExpression(m) => Some(format!("{}.{}", path(&m.object)?, m.property.name)),
         _ => None,
+    }
+}
+
+/// The same, also with `!` after what may be missing.
+fn key_path(e: &js::Expression) -> Option<String> {
+    match e.without_parentheses() {
+        js::Expression::TSNonNullExpression(e) => key_path(&e.expression),
+        js::Expression::StaticMemberExpression(m) if !m.optional => Some(format!("{}.{}", key_path(&m.object)?, m.property.name)),
+        e => path(e),
     }
 }
 

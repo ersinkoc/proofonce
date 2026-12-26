@@ -1136,7 +1136,7 @@ fn proofs_about_throwing_survive_execution() {
 
 /// Lists that are sorted and reversed. Items with the same number keep their order.
 fn in_order(r: &mut Rng, name: &str) -> String {
-    let by = |r: &mut Rng| r.pick(&["(x, y) => x.k - y.k", "(x, y) => y.k - x.k", "(x, y) => x.q.v - y.q.v", "(x, y) => y.n - x.n"]);
+    let by = |r: &mut Rng| r.pick(&["(x, y) => x.k - y.k", "(x, y) => y.k - x.k", "(x, y) => x.q.v - y.q.v", "(x, y) => y.n - x.n", "(x, y) => x.q.d! - y.q.d!", "(x, y) => y.q.i!.v - x.q.i!.v"]);
     let numbers = |r: &mut Rng| r.pick(&["(x, y) => x - y", "(x, y) => y - x"]);
     let list = r.pick(&["os.map((o, i) => ({ k: o.v, q: o, n: i }))", "os.map((o, i) => ({ k: i > 1 ? a : o.v, q: o, n: i }))", "os.filter(o => o.v !== a).map(o => ({ k: 0, q: o, n: o.v }))", "[{ k: a, q: p, n: 1 }, { k: p.v, q: p, n: 2 }, { k: 1, q: p, n: 0 }]"]);
     let (first, second) = (by(r), by(r));

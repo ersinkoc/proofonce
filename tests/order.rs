@@ -43,6 +43,12 @@ fn orders_are_proved() {
         r#"export function main(xs: int[]): boolean { requires(xs.length > 0); ensures(r => r === xs.every(x => x > 3)); if (xs.toSorted((a, b) => a - b)[0] > 3) return true; return false; }"#,
         r#"export function main(xs: int[], c: boolean): int { ensures(r => r >= 0); let n = 0; if (c) { n = xs.toReversed().length; } return n; }"#,
         r#"export function main(xs: int[]): int { requires(xs.length > 1); ensures(r => r === 0); const [a, b] = xs.toSorted((a, b) => a - b); return a <= b ? 0 : 1; }"#,
+        r#"export function main(xs: { o?: { p: int } }[]): int { requires(xs.every(x => x.o !== undefined)); ensures(r => r === xs.length); return xs.toSorted((a, b) => a.o!.p - b.o!.p).length; }"#,
+        r#"export function main(xs: int[]): int[] { ensures(r => r.length <= xs.length); const out: int[] = []; for (const x of xs) { if (x > 0) out.push(x); } return out.sort((a, b) => a - b); }"#,
+        r#"export function main(xs: int[]): int { requires(xs.length > 1); ensures(r => r === xs[0]); const ys = [...xs]; const s = ys.toSorted((a, b) => a - b); const t = [...ys]; ys.reverse(); ys.push(s[0]); return t[0]; }"#,
+        r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => r === xs[xs.length - 1]); const ys = [...xs]; const zs = ys.toReversed(); ys.reverse(); return zs[0] === ys[0] ? ys[0] : 7; }"#,
+        r#"export function main(xs: { o?: { p: int } }[]): int { requires(xs.length === 1); ensures(r => r === 1); return xs.toSorted((a, b) => a.o!.p - b.o!.p).length; }"#,
+        r#"export function main(xs: { n?: int }[]): int { requires(xs.every(x => x.n !== undefined)); ensures(r => true); return xs.toSorted((a, b) => a.n! - b.n!).length; }"#,
     ] {
         let r = report(code);
         assert!(r.ok(), "{r:?}\n{code}");
@@ -61,8 +67,13 @@ fn other_claims_are_not_proved() {
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => r === xs[0]); return xs.toSorted((a, b) => a - b)[0]; }"#,
         r#"export function main(a: int): int { ensures(r => r === a); const ys = [a, 1, 2]; ys.sort((a, b) => a - b); return ys[0]; }"#,
         r#"export function main(xs: int[]): int { requires(xs.length > 1); ensures(r => false); const ys = xs.toSorted((a, b) => a - b); const zs = ys.toReversed(); return ys[0] + 0 * zs[0]; }"#,
+        r#"export function main(xs: { n?: int }[]): int { ensures(r => true); const ys = xs.toSorted((a, b) => a.n - b.n); return ys.length; }"#,
         r#"export function main(xs: int[]): int { ensures(r => r === 0); let n = 1; while (n > 0) { decreases(() => n); invariant(() => n >= 0); n -= 1; } return xs.toReversed().length; }"#,
         r#"export function main(xs: int[]): int { ensures(r => true); const [a] = xs.toSorted((a, b) => a - b); return a; }"#,
+        r#"export function main(xs: { o?: { p: int } }[]): int { ensures(r => r === xs.length); return xs.toSorted((a, b) => a.o.p - b.o.p).length; }"#,
+        r#"export function main(xs: { o: { p: int } | null }[]): int { ensures(r => r === xs.length); const ys = [...xs]; ys.sort((a, b) => b.o.p - a.o.p); return ys.length; }"#,
+        r#"export function main(xs: ({ k: "a"; o: { p: int } } | { k: "b" })[]): int { ensures(r => r === xs.length); return xs.toSorted((a, b) => a.o.p - b.o.p).length; }"#,
+        r#"export function main(xs: { t?: [int, int] }[]): int { ensures(r => r === xs.length); return xs.toSorted((a, b) => a.t.length - b.t.length).length; }"#,
     ] {
         let r = report(code);
         assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
@@ -82,7 +93,6 @@ fn other_orders_are_refused() {
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => r === xs[0]); const ys = [...xs]; if (xs.length > 1) { ys.sort((a, b) => a - b); } return ys[0]; }"#,
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => r === xs[0]); const ys = [...xs]; const f = (): int => ys[0]; ys.sort((a, b) => a - b); return f(); }"#,
         r#"export function main(xs: int[]): int { requires(xs.length > 0); ensures(r => r === xs[0]); const ys = [...xs]; for (let i = 0; i < 3; i++) { ys.reverse(); } return ys[0]; }"#,
-        r#"export function main(xs: { n?: int }[]): int { ensures(r => true); const ys = xs.toSorted((a, b) => a.n - b.n); return ys.length; }"#,
         r#"export function main(xs: { s: string }[]): int { ensures(r => true); return xs.toSorted((a, b) => a.s - b.s).length; }"#,
         r#"export function main(xs: int[], a: int): int { ensures(r => true); return xs.toSorted((a, b) => a - a).length; }"#,
         r#"export function main(xs: int[], c: int): int { ensures(r => true); return xs.toSorted((a, b) => c - b).length; }"#,
@@ -94,6 +104,8 @@ fn other_orders_are_refused() {
         r#"export function main(xs: int[]): int { ensures(r => true); const f = (n: int): int => xs.toReversed().length + n; return f(1); }"#,
         r#"export function main(xs: int[] | undefined): int { ensures(r => true); return xs === undefined ? 0 : 1 + xs.toReversed().length; }"#,
         r#"export function main(xs: Item[]): int { ensures(r => r <= xs.length); const { length } = xs.toReversed(); return length; }"#,
+        r#"export function main(xs: int[]): int { ensures(r => true); const ys = [...xs]; const zs = ys; const s = ys.toSorted((a, b) => a - b); ys.reverse(); return zs.length + s.length; }"#,
+        r#"export function main(): int { ensures(r => r === 1); const ys = [3, 1, 2]; ys.sort((a, b) => a - b); return ys[0]; }"#,
     ] {
         assert!(front::parse(&format!("{HEAD}{code}{MORE}")).is_err(), "accepted: {code}");
     }

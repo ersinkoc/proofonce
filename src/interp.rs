@@ -210,7 +210,8 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                     for (c, e) in columns.iter_mut().zip(&map.values) {
                         c.push(eval(m, e, &inside, Mode::Code)?);
                     }
-                    if let Some(Order::By(key, down)) = &map.by {
+                    // A single item is not compared with anything.
+                    if let Some(Order::By(key, down)) = map.by.as_ref().filter(|_| length > 1) {
                         let key = eval(m, key, &inside, Mode::Code)?;
                         keys.push(if *down { -key } else { key });
                     }
@@ -219,7 +220,8 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                     let mut order: Vec<usize> = (0..taken as usize).collect();
                     match by {
                         // Items with the same number keep their order, as in JavaScript.
-                        Order::By(..) => order.sort_by_key(|&i| keys[i]),
+                        Order::By(..) if length > 1 => order.sort_by_key(|&i| keys[i]),
+                        Order::By(..) => {}
                         Order::Reversed => order.reverse(),
                     }
                     columns.iter_mut().for_each(|c| *c = order.iter().map(|&i| c[i]).collect());

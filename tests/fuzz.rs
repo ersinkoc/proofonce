@@ -1073,7 +1073,7 @@ fn proofs_about_joined_texts_survive_execution() {
 fn put_together(r: &mut Rng, name: &str) -> String {
     fn text(r: &mut Rng, depth: usize) -> String {
         if depth == 0 || r.below(4) == 0 {
-            return r.pick(&["s", "t", "k", "\"a\"", "\"b\"", "\"\"", "`${a}`", "(xs.at(0) ?? \"b\")", "K", "\"5\""]).to_string();
+            return r.pick(&["s", "t", "k", "\"a\"", "\"b\"", "\"\"", "`${a}`", "(xs.at(0) ?? \"b\")", "K", "\"5\"", "String(a)", "`${a > 0}`", "String(s === t)", "(a + 1).toString()", "[\"a\", \"ab\", \"5\"][Math.abs(a) % 3]", "([\"a\", \"ab\"].includes(s) ? \"b\" : t)"]).to_string();
         }
         let d = depth - 1;
         match r.below(7) {

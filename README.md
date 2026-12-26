@@ -264,7 +264,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Statements:** `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `return`, [`throw`](#functions-that-throw), and [loops](#loops) with `while`, `for (...; ...; ...)` and `for (const item of list)`, with `break` and `continue` but without labels. `do { ... } while (...)` works without `break` and `continue`; its `invariant` only has to hold once the body ran. `const [a, b] = list` needs a list that has these items.
 
-**Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`.
+**Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`. `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
 
 Not yet: `Map` and `Set`, lists in lists, lists that may be missing, parts of texts, bit operators, `try`, fractions, and recursion.
 
@@ -319,12 +319,12 @@ export function upgradeCost(from: Plan, to: Plan): int {
 If somebody makes `starter` more expensive than `pro`, this proof fails.
 
 - Of an object: `PRICES.pro`, `PRICES[plan]`, and `PLANS[plan].price` for objects in objects. The type of `plan` has to say which keys there are; a plain `string` is refused. `plan` can also choose a field of an object that is a parameter.
-- Of a list: `ORDER.indexOf(x)`, `ORDER.includes(x)`, `ORDER.length` and `ORDER[0]`. Lists can also be written in the function itself.
+- Of a list: `ORDER.indexOf(x)`, `ORDER.includes(x)`, `ORDER.length`, `ORDER[0]` and `DAYS[month - 1]`, where the place is proved to be in the list. Lists can also be written in the function itself, or right where they are used: `["gold", "silver"].includes(tier)`.
 - `const` does not protect what is inside. So every use in the file has to be one that only reads a value. Is it something else, such as `show(PRICES)`? Then write `Object.freeze({ ... })`, also around the objects and lists in it. A file that could replace a part of `Object` or `Array` themselves cannot use tables.
 - With `export`, `as const` or `Object.freeze` is needed. `as const` only counts if the variable has no written type, because `const PRICES: Record<Plan, number> = ...` allows changes again; use `satisfies` instead.
 - `const p = PLANS[plan]` gives the object with that key, for a table with `Object.freeze`, also inside.
 - A list in the function itself can only have constants in it.
-- Not yet: `ORDER[i]` with a variable, and entries that are missing in some of the objects.
+- Not yet: entries that are missing in some of the objects.
 
 ### Functions in a function
 
@@ -393,7 +393,7 @@ export function minMax(a: int, b: int): [int, int] {
 }
 ```
 
-- `[int, string]` has a fixed number of items, each with its own type. Read them with `pair[0]`, or take them apart: `const [low, high] = minMax(a, b)`, and in lists of them `pairs.filter(([key, count]) => count > 0)`.
+- `[int, string]` has a fixed number of items, each with its own type. Read them with `pair[0]`, or take them apart: `const [low, high] = minMax(a, b)`, in a parameter, `([low, high]: [int, int])`, and in lists of them, `pairs.filter(([key, count]) => count > 0)`.
 - What is written as `[a, b]` is a tuple only where a type says so, as in TypeScript: `const p: [int, int] = [a, b]`.
 - Not yet: `[int, int?]`, `[int, ...int[]]`, and methods of lists such as `pair.map(...)`.
 
@@ -417,7 +417,7 @@ export function discount(tier: Tier, total: int): int {
 
 - The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
 - Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. Nothing else is supported, such as looking at a part of a text.
-- Texts are put together with `first + " " + last`, `` `item-${n}` `` or `out += line`, from texts and whole numbers. How long the result is follows from its parts, two results are equal if their parts are, and `` `k${a}` === `k${b}` `` is known to mean `a === b`. Whether two different ways to put a text together give the same one is not always found out. A boolean has to be written as a text first, `on ? "yes" : "no"`.
+- Texts are put together with `first + " " + last`, `` `item-${n}` `` or `out += line`, from texts, whole numbers and booleans. `String(n)` and `n.toString()` make a text of one value. How long the result is follows from its parts, two results are equal if their parts are, and `` `k${a}` === `k${b}` `` is known to mean `a === b`. Whether two different ways to put a text together give the same one is not always found out.
 - A text can only go where all its possible values are allowed. Checking `if (tier !== "none")` first does not change that.
 - Every `case` with statements has to end with `break`, `return`, `throw` or `continue`, and `break` cannot be anywhere else in it. Going on with the next one is not supported. `default` comes last, and variables need braces: `case 1: { const x = ...; break; }`.
 - One file can mention 127 different texts, counting those of the functions that it calls.

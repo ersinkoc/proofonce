@@ -28,6 +28,23 @@ pub struct Diag {
 
 type Res<T> = Result<T, Diag>;
 
+trait Bare {
+    /// Without what changes nothing when the code runs: parentheses, `as const`
+    /// and `satisfies T`.
+    fn bare(&self) -> &Self;
+}
+
+impl Bare for js::Expression<'_> {
+    fn bare(&self) -> &Self {
+        match self {
+            js::Expression::ParenthesizedExpression(e) => e.expression.bare(),
+            js::Expression::TSSatisfiesExpression(e) => e.expression.bare(),
+            js::Expression::TSAsExpression(e) if e.type_annotation.is_const_type_reference() => e.expression.bare(),
+            e => e,
+        }
+    }
+}
+
 fn err<T>(span: Span, msg: impl Into<String>) -> Res<T> {
     Err(Diag { span, msg: msg.into() })
 }
@@ -1273,6 +1290,8 @@ struct Constants {
     tables: HashMap<String, Result<Rc<Table>, String>>,
     /// The file may replace `indexOf` and the like.
     patched: bool,
+    /// `String` or `Number` is something else somewhere in the file.
+    globals: bool,
 }
 
 impl Constants {
@@ -1286,6 +1305,8 @@ impl Constants {
 fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constants) -> Constants {
     let object = scan.has_object();
     out.patched = scan.patched();
+    let global = |name: &String| matches!(name.as_str(), "String" | "Number");
+    out.globals = scan.bound.iter().any(|b| global(&b.0)) || scan.assigned.iter().any(|b| global(&b.0));
     for s in &program.body {
         let (v, exported) = match s {
             js::Statement::VariableDeclaration(v) => (v, false),
@@ -1582,13 +1603,14 @@ fn signature(r: &Raw, types: &Types, constants: &Constants) -> Res<Sig> {
         let ty = match (types.resolve(&t.type_annotation), &p.pattern) {
             (Type::Unsupported(why), _) => return err(t.type_annotation.span(), why),
             (ty @ Type::Object(_), js::BindingPattern::ObjectPattern(_)) if !p.optional => ty,
+            (Type::Object(all), js::BindingPattern::ArrayPattern(_)) if !p.optional && types::is_tuple(&all) => Type::Object(all),
             (ty, _) if p.optional && has_list(&ty) => return err(p.span, types::maybe_list(Absent::Undefined)),
             (ty @ (Type::Plain(_) | Type::Object(_)), js::BindingPattern::BindingIdentifier(_)) if p.optional => {
                 Type::Maybe(Absent::Undefined, Box::new(ty))
             }
             (Type::Maybe(Absent::Null, _), _) if p.optional => return err(p.span, types::BOTH),
             (ty, js::BindingPattern::BindingIdentifier(_)) => ty,
-            _ => return err(p.span, "a parameter must be a plain name, or take apart an object"),
+            _ => return err(p.span, "a parameter must be a plain name, or take apart an object or a tuple"),
         };
         let default = match &p.initializer {
             None => None,
@@ -1819,7 +1841,7 @@ fn goes_on(s: &js::Statement, each: bool) -> bool {
 /// Whether this always gives a list that nothing else knows, and if so, whether
 /// there is nothing in it.
 fn makes_list(e: &js::Expression) -> Option<bool> {
-    match e.without_parentheses() {
+    match e.bare() {
         js::Expression::ArrayExpression(a) => Some(a.elements.is_empty()),
         js::Expression::CallExpression(c) => match &c.callee {
             js::Expression::StaticMemberExpression(m) => {
@@ -1859,7 +1881,7 @@ fn pushed<'e, 'a>(s: &'e js::Statement<'a>) -> Option<(&'e str, &'e js::CallExpr
 }
 
 fn push_call<'e, 'a>(e: &'e js::Expression<'a>) -> Option<(&'e str, &'e js::CallExpression<'a>)> {
-    let js::Expression::CallExpression(c) = e.without_parentheses() else { return None };
+    let js::Expression::CallExpression(c) = e.bare() else { return None };
     let js::Expression::StaticMemberExpression(m) = &c.callee else { return None };
     let js::Expression::Identifier(id) = &m.object else { return None };
     (m.property.name == "push" && !m.optional && !c.optional && c.type_arguments.is_none()).then(|| (id.name.as_str(), &**c))
@@ -1913,13 +1935,13 @@ fn value_of<'e, 'a>(f: &'e js::ArrowFunctionExpression<'a>) -> Option<&'e js::Ex
 /// Whether a method is called on something with a name, and not on another call.
 fn on_name(c: &js::CallExpression) -> bool {
     // The list from `toSorted(...)` is made before, see [`Lower::unnamed_lists`].
-    !matches!(&c.callee, js::Expression::StaticMemberExpression(m) if matches!(m.object.without_parentheses(), js::Expression::CallExpression(c) if reorders(c).is_none()))
+    !matches!(&c.callee, js::Expression::StaticMemberExpression(m) if matches!(m.object.bare(), js::Expression::CallExpression(c) if reorders(c).is_none()))
 }
 
 /// Whether a call has `map(...)` in the chain before it, or is one.
 fn has_map(c: &js::CallExpression) -> bool {
     let js::Expression::StaticMemberExpression(m) = &c.callee else { return false };
-    m.property.name == "map" || matches!(m.object.without_parentheses(), js::Expression::CallExpression(c) if has_map(c))
+    m.property.name == "map" || matches!(m.object.bare(), js::Expression::CallExpression(c) if has_map(c))
 }
 
 /// The condition, which also computes what `map(...)` does before it. A step that
@@ -1988,7 +2010,7 @@ fn lost<'e>(computed: &[(Failing, Span)], all: impl Iterator<Item = &'e Expr>) -
 
 /// Whether this only makes an error, without running anything else first.
 fn is_quiet(e: &js::Expression) -> bool {
-    match e.without_parentheses() {
+    match e.bare() {
         js::Expression::NewExpression(n) => {
             matches!(&n.callee, js::Expression::Identifier(_)) && n.arguments.iter().all(|a| a.as_expression().is_some_and(is_quiet))
         }
@@ -2299,8 +2321,8 @@ fn at(item: &Bound, place: VarId) -> Bound {
 /// `list[i]` in `list[i]!`. The mark only tells TypeScript that there is an item,
 /// which is proved here anyway.
 fn of_place<'e, 'a>(e: &'e js::Expression<'a>) -> Option<&'e js::Expression<'a>> {
-    let js::Expression::TSNonNullExpression(e) = e.without_parentheses() else { return None };
-    let e = e.expression.without_parentheses();
+    let js::Expression::TSNonNullExpression(e) = e.bare() else { return None };
+    let e = e.expression.bare();
     matches!(e, js::Expression::ComputedMemberExpression(_)).then_some(e)
 }
 
@@ -2401,6 +2423,19 @@ enum Row {
 /// The value that is there, if `there` says so.
 fn needs(there: Expr, value: Expr, span: Span) -> Expr {
     Expr { ty: value.ty, kind: Kind::Needs(Box::new(there), Box::new(value)), span }
+}
+
+/// What is written with `as const` keeps the types of its texts.
+fn as_const(t: Tree) -> Tree {
+    match t {
+        // Only a text by itself is taken for any other, see [`widens`].
+        Tree::One(e) if widens(&e) => {
+            let there = Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: Span::new(e.span.end, e.span.end) };
+            Tree::One(needs(there, e.clone(), e.span))
+        }
+        Tree::Fields(all, written, exact) => Tree::Fields(all.into_iter().map(|(n, t)| (n, as_const(t))).collect(), written, exact),
+        t => t,
+    }
 }
 
 /// The same for every part of an object.
@@ -2506,14 +2541,19 @@ impl Lower<'_> {
                     self.scopes[0].insert(id.name.to_string(), Some(bound));
                     shown.extend(params[shown.len()..].iter().map(|&p| self.vars[p].name.clone()));
                 }
-                js::BindingPattern::ObjectPattern(p) => {
+                p @ (js::BindingPattern::ObjectPattern(_) | js::BindingPattern::ArrayPattern(_)) => {
                     // A name with a space cannot be meant by anything in the
                     // source. Fields that are taken out get a better one.
                     let bound = self.parameter(" ", ty, &mut params);
                     let place = format!("argument {}", item_number);
                     let new = &params[shown.len()..];
                     shown.extend(new.iter().map(|&p| self.vars[p].name.replacen(' ', &place, 1)));
-                    for (id, bound) in self.take_apart(p, &bound)? {
+                    let names = match p {
+                        js::BindingPattern::ObjectPattern(p) => self.take_apart(p, &bound)?,
+                        js::BindingPattern::ArrayPattern(p) => self.tuple_items(p, &bound)?,
+                        _ => unreachable!("just seen"),
+                    };
+                    for (id, bound) in names {
                         self.rename(&bound, id.name.as_str());
                         self.scopes[0].insert(id.name.to_string(), Some(bound));
                     }
@@ -2815,7 +2855,7 @@ impl Lower<'_> {
         }
         let name = m.property.name.as_str();
         // `list.filter(...).reduce(...)`: see [`Self::callback`] for the conditions.
-        if let js::Expression::CallExpression(part) = m.object.without_parentheses()
+        if let js::Expression::CallExpression(part) = m.object.bare()
             && let Some((before @ ("filter" | "map"), list, upto)) = self.on_list(part)?
         {
             return match name {
@@ -2825,7 +2865,7 @@ impl Lower<'_> {
             };
         }
         // `list.slice(0, n)`, which is only a part of it.
-        if let js::Expression::CallExpression(part) = m.object.without_parentheses()
+        if let js::Expression::CallExpression(part) = m.object.bare()
             && let js::Expression::StaticMemberExpression(s) = &part.callee
             && s.property.name == "slice"
             && let Some(b @ Bound::List(length, _)) = self.place(&s.object)?
@@ -3112,7 +3152,7 @@ impl Lower<'_> {
         let mut before = vec![];
         let mut last = c;
         while let js::Expression::StaticMemberExpression(m) = &last.callee
-            && let js::Expression::CallExpression(part) = m.object.without_parentheses()
+            && let js::Expression::CallExpression(part) = m.object.bare()
             && let js::Expression::StaticMemberExpression(m) = &part.callee
             && matches!(m.property.name.as_str(), "filter" | "map")
         {
@@ -3159,7 +3199,7 @@ impl Lower<'_> {
     ) -> Res<(Option<VarId>, Expr)> {
         let form = if sum { SUMS } else { ITEMS };
         let optional = matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
-        let f = match f.without_parentheses() {
+        let f = match f.bare() {
             js::Expression::Identifier(id) if !sum && !c.optional && !optional && c.type_arguments.is_none() => {
                 return self.named_callback(item, id).map(|e| (None, e));
             }
@@ -3224,7 +3264,10 @@ impl Lower<'_> {
     /// gives an object goes to `out`, which is missing where not every value is
     /// computed each time.
     fn tree(&mut self, e: &js::Expression, mut out: Option<&mut Vec<Stmt>>) -> Res<Tree> {
-        let e = of_place(e).unwrap_or(e).without_parentheses();
+        if table::is_const(e) {
+            return self.tree(e.bare(), out).map(|t| as_const(t));
+        }
+        let e = of_place(e).unwrap_or(e).bare();
         if let js::Expression::CallExpression(c) = e
             && let Some(f) = self.local_callee(c)?
         {
@@ -3250,7 +3293,7 @@ impl Lower<'_> {
         {
             return Ok(self.copy(&bound, e.span()));
         }
-        if self.table(e)?.is_some() {
+        if !matches!(e, js::Expression::ArrayExpression(_) | js::Expression::ObjectExpression(_)) && self.table(e)?.is_some() {
             // `PRICES[plan]` can be an object.
             if let js::Expression::ComputedMemberExpression(_) = e
                 && let Some(bound) = self.place(e)?
@@ -3412,7 +3455,7 @@ impl Lower<'_> {
 
     /// Whether this is an object, as far as can be seen.
     fn gives_fields(&mut self, e: &js::Expression) -> Res<bool> {
-        Ok(match e.without_parentheses() {
+        Ok(match e.bare() {
             js::Expression::ObjectExpression(_) => true,
             js::Expression::ArrayExpression(_) => matches!(&self.expected, Some(Type::Object(all)) if types::is_tuple(all)),
             js::Expression::ConditionalExpression(c) => self.gives_fields(&c.consequent)? || self.gives_fields(&c.alternate)?,
@@ -3603,7 +3646,7 @@ impl Lower<'_> {
     /// The list in `list.toSorted(...).slice(0, 3)` is made before the rest is
     /// computed, as if it had a name. Only where the code always gets to it.
     fn unnamed_lists(&mut self, e: &js::Expression, out: &mut Vec<Stmt>) -> Res<()> {
-        let e = e.without_parentheses();
+        let e = e.bare();
         match e {
             js::Expression::StaticMemberExpression(m) => self.unnamed_list(&m.object, out),
             js::Expression::ComputedMemberExpression(m) => {
@@ -3629,7 +3672,7 @@ impl Lower<'_> {
     }
 
     fn unnamed_list(&mut self, of: &js::Expression, out: &mut Vec<Stmt>) -> Res<()> {
-        let of = of.without_parentheses();
+        let of = of.bare();
         if let js::Expression::CallExpression(c) = of
             && reorders(c).is_some()
         {
@@ -3646,7 +3689,7 @@ impl Lower<'_> {
     fn copied_list(&mut self, e: &js::Expression, out: &mut Vec<Stmt>) -> Res<Tree> {
         let before = self.shared.borrow().clone();
         let tree = self.tree(e, Some(out))?;
-        if let js::Expression::Identifier(_) = e.without_parentheses() {
+        if let js::Expression::Identifier(_) = e.bare() {
             *self.shared.borrow_mut() = before;
         }
         Ok(tree)
@@ -3672,10 +3715,10 @@ impl Lower<'_> {
             }
             (true, []) => return err(c.span, "without a function, the items are sorted as texts, so `10` comes before `9`; write `(a, b) => a - b`"),
             (true, [f]) => {
-                let js::Expression::ArrowFunctionExpression(f) = argument(f)?.without_parentheses() else { return err(c.span, FORM) };
+                let js::Expression::ArrowFunctionExpression(f) = argument(f)?.bare() else { return err(c.span, FORM) };
                 let ([a, b], None, false, None) = (f.params.items.as_slice(), &f.params.rest, f.r#async, &f.type_parameters) else { return err(f.span, FORM) };
                 let (js::BindingPattern::BindingIdentifier(a), js::BindingPattern::BindingIdentifier(b)) = (&a.pattern, &b.pattern) else { return err(f.span, FORM) };
-                let Some(js::Expression::BinaryExpression(e)) = value_of(f).map(|e| e.without_parentheses()) else { return err(f.span, FORM) };
+                let Some(js::Expression::BinaryExpression(e)) = value_of(f).map(|e| e.bare()) else { return err(f.span, FORM) };
                 if e.operator != BinaryOperator::Subtraction || a.name == b.name {
                     return err(f.span, FORM);
                 }
@@ -3938,11 +3981,11 @@ impl Lower<'_> {
         const FORM: &str = "only the form `list.map(item => value)` or `list.map((item, i) => value)` is supported";
         let optional = c.optional || matches!(&c.callee, js::Expression::StaticMemberExpression(m) if m.optional);
         let ([f], false, None) = (c.arguments.as_slice(), optional, &c.type_arguments) else { return err(c.span, FORM) };
-        if let js::Expression::Identifier(id) = argument(f)?.without_parentheses() {
+        if let js::Expression::Identifier(id) = argument(f)?.bare() {
             let value = self.called_for(item, id)?;
             return self.for_new_list(value, id.span);
         }
-        let js::Expression::ArrowFunctionExpression(f) = argument(f)?.without_parentheses() else { return err(c.span, FORM) };
+        let js::Expression::ArrowFunctionExpression(f) = argument(f)?.bare() else { return err(c.span, FORM) };
         let (p, i) = match f.params.items.as_slice() {
             [p] => (p, None),
             [p, i] => (p, Some(i)),
@@ -4342,9 +4385,9 @@ impl Lower<'_> {
 
     /// `f(x).a.b`: the call, and the path of the field.
     fn field_of_call<'e, 'a>(&self, e: &'e js::Expression<'a>) -> Option<(&'e js::CallExpression<'a>, String)> {
-        let js::Expression::StaticMemberExpression(m) = e.without_parentheses() else { return None };
+        let js::Expression::StaticMemberExpression(m) = e.bare() else { return None };
         let name = m.property.name.as_str();
-        match m.object.without_parentheses() {
+        match m.object.bare() {
             js::Expression::CallExpression(c) => self.gives_object(c).map(|_| (&**c, name.to_string())),
             inner => self.field_of_call(inner).map(|(c, path)| (c, format!("{path}.{name}"))),
         }
@@ -4359,7 +4402,7 @@ impl Lower<'_> {
             out.push(Stmt::Return(vec![e], span));
             return Ok(());
         }
-        if let js::Expression::ConditionalExpression(c) = e.without_parentheses() {
+        if let js::Expression::ConditionalExpression(c) = e.bare() {
             let test = self.test(&c.test)?;
             let (mut a, mut b) = (vec![], vec![]);
             self.give_back(&c.consequent, &mut a)?;
@@ -4612,7 +4655,7 @@ impl Lower<'_> {
     /// What `e` stands for, if it is a name or a field such as `a.b.c`.
     fn place(&mut self, e: &js::Expression) -> Res<Option<Bound>> {
         let e = of_place(e).unwrap_or(e);
-        match e.without_parentheses() {
+        match e.bare() {
             js::Expression::ComputedMemberExpression(m) if !m.optional => match self.place(&m.object)? {
                 Some(Bound::List(list, item)) => {
                     let i = self.typed(&m.expression, Ty::Int)?;
@@ -4630,7 +4673,7 @@ impl Lower<'_> {
                 }
                 Some(of) => {
                     let of = self.present(of, m.object.span());
-                    match (&of, m.expression.without_parentheses()) {
+                    match (&of, m.expression.bare()) {
                         (Bound::Object(all), js::Expression::NumericLiteral(n)) if types::is_tuple(all) => {
                             self.field(&of, &n.value.to_string(), m.span).map(Some)
                         }
@@ -4800,7 +4843,7 @@ impl Lower<'_> {
         let mut all = vec![];
         for (text, b) in rows {
             let Tree::One(value) = self.copy(&b, end) else { unreachable!("a single value") };
-            let kind = literal_of(&Node::Text(text), self.types).or_else(|why| err(end, why))?;
+            let kind = self.key_literal(key, text, end)?;
             all.push((Expr { ty: literal(&kind), kind, span: end }, Expr { span: end, ..value }));
         }
         let Some(first) = all.first().map(|r| r.1.ty) else { return no("there is no such entry") };
@@ -4853,7 +4896,7 @@ impl Lower<'_> {
     }
 
     fn any_optional(&mut self, e: &js::Expression) -> Res<Option<Optional>> {
-        let e = e.without_parentheses();
+        let e = e.bare();
         match e {
             js::Expression::NullLiteral(_) => return Ok(Some(Optional::Absent(Absent::Null))),
             js::Expression::Identifier(id) if id.name == "undefined" => {
@@ -5087,7 +5130,7 @@ impl Lower<'_> {
             js::Statement::ReturnStatement(r) => match &r.argument {
                 Some(e) => {
                     // `return out.sort(...)`
-                    if let js::Expression::CallExpression(c) = e.without_parentheses()
+                    if let js::Expression::CallExpression(c) = e.bare()
                         && let Some((list @ js::Expression::Identifier(id), true)) = reorders(c)
                         && self.growing(id.name.as_str(), self.scopes.len() - 1, c.span).is_ok()
                     {
@@ -5428,7 +5471,7 @@ impl Lower<'_> {
         const FORM: &str = "only the form `list.forEach(item => { ... })` or `list.forEach((item, i) => { ... })` is supported";
         let Bound::List(length, item) = list else { unreachable!("asked before") };
         let ([f], false, None) = (c.arguments.as_slice(), c.optional, &c.type_arguments) else { return err(c.span, FORM) };
-        let js::Expression::ArrowFunctionExpression(f) = argument(f)?.without_parentheses() else { return err(c.span, FORM) };
+        let js::Expression::ArrowFunctionExpression(f) = argument(f)?.bare() else { return err(c.span, FORM) };
         let (p, i) = match f.params.items.as_slice() {
             [p] => (p, None),
             [p, i] => (p, Some(i)),
@@ -5618,7 +5661,7 @@ impl Lower<'_> {
                 self.declare_empty(d, out)?;
                 continue;
             };
-            if let js::Expression::ArrowFunctionExpression(f) = init.without_parentheses() {
+            if let js::Expression::ArrowFunctionExpression(f) = init.bare() {
                 let js::BindingPattern::BindingIdentifier(id) = &d.id else { return err(d.span, INNER) };
                 if mutable || d.type_annotation.is_some() || f.r#async || f.type_parameters.is_some() {
                     return err(id.span, INNER);
@@ -5626,13 +5669,13 @@ impl Lower<'_> {
                 self.local(id, &f.params, f.return_type.as_deref(), value_of(f), &f.body)?;
                 continue;
             }
-            let new = matches!(init.without_parentheses(), js::Expression::CallExpression(c) if reorders(c).is_some());
+            let new = matches!(init.bare(), js::Expression::CallExpression(c) if reorders(c).is_some());
             match &d.id {
                 js::BindingPattern::ArrayPattern(_) => self.unnamed_list(init, out)?,
                 _ => self.unnamed_lists(init, out)?,
             }
             // All of it gets a name, so no part has to stand for the rest.
-            let here = match init.without_parentheses() {
+            let here = match init.bare() {
                 js::Expression::CallExpression(c) => self.local_callee(c)?.is_some(),
                 _ => false,
             };
@@ -5935,7 +5978,7 @@ impl Lower<'_> {
                 let mut computed = vec![];
                 for d in &v.declarations {
                     let (js::BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) else { return err(d.span, FORM) };
-                    if matches!(init.without_parentheses(), js::Expression::ArrowFunctionExpression(_)) {
+                    if matches!(init.bare(), js::Expression::ArrowFunctionExpression(_)) {
                         return err(d.span, FORM);
                     }
                     let mut value = self.tree(init, None)?;
@@ -6198,7 +6241,7 @@ impl Lower<'_> {
     }
 
     fn assign_object(&mut self, vars: &[VarId], ty: &Type, e: &js::Expression, out: &mut Vec<Stmt>) -> Res<()> {
-        if let js::Expression::ConditionalExpression(c) = e.without_parentheses() {
+        if let js::Expression::ConditionalExpression(c) = e.bare() {
             let test = self.test(&c.test)?;
             let (mut a, mut b) = (vec![], vec![]);
             self.assign_object(vars, ty, &c.consequent, &mut a)?;
@@ -6304,7 +6347,7 @@ impl Lower<'_> {
     /// does if it is there.
     fn test(&mut self, e: &js::Expression) -> Res<Expr> {
         let span = e.span();
-        match e.without_parentheses() {
+        match e.bare() {
             js::Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce => {
                 let (a, b) = (Box::new(self.test(&l.left)?), Box::new(self.test(&l.right)?));
                 let kind = if l.operator == LogicalOperator::And { Kind::And(a, b) } else { Kind::Or(a, b) };
@@ -6467,10 +6510,10 @@ impl Lower<'_> {
             }
             js::Expression::StaticMemberExpression(m)
                 if m.property.name == "length"
-                    && matches!(m.object.without_parentheses(), js::Expression::CallExpression(c)
+                    && matches!(m.object.bare(), js::Expression::CallExpression(c)
                         if matches!(self.on_list(c)?, Some(("filter", ..)))) =>
             {
-                let js::Expression::CallExpression(c) = m.object.without_parentheses() else {
+                let js::Expression::CallExpression(c) = m.object.bare() else {
                     unreachable!("just seen")
                 };
                 let (_, list, upto) = self.on_list(c)?.expect("just seen");
@@ -6567,11 +6610,26 @@ impl Lower<'_> {
         }
     }
 
+    /// `["a", "b"]`, if only constants are in it.
+    fn written_table(&self, e: &js::Expression) -> Option<Rc<Table>> {
+        // Verified code cannot change it, and cannot give it away.
+        let mut known = self.constants.clone();
+        self.scopes.iter().flat_map(|s| s.keys()).for_each(|name| known.remove(name));
+        if known.patched {
+            return None;
+        }
+        let table = Table::new(e, false, false, &|e| constant(e, &known, self.types));
+        table.filter(Table::is_known).map(Rc::new)
+    }
+
     /// The constant table that `e` is, or is a part of.
     fn table(&self, e: &js::Expression) -> Res<Option<Rc<Table>>> {
-        let mut at = e.without_parentheses();
+        let mut at = e.bare();
         while let Some(m) = at.as_member_expression() {
-            at = m.object().without_parentheses();
+            at = m.object().bare();
+        }
+        if let js::Expression::ArrayExpression(_) | js::Expression::ObjectExpression(_) = at {
+            return Ok(self.written_table(at));
         }
         let js::Expression::Identifier(id) = at else { return Ok(None) };
         let name = id.name.as_str();
@@ -6603,7 +6661,7 @@ impl Lower<'_> {
         };
         let mut all = vec![];
         for (text, row) in rows {
-            let kind = literal_of(&Node::Text(text), self.types).or_else(|why| err(span, why))?;
+            let kind = self.key_literal(&key, text, span)?;
             let value = self.leaf(row, span)?;
             all.push((Expr { ty: literal(&kind), kind, span: end }, Expr { span: end, ..value }));
         }
@@ -6613,6 +6671,14 @@ impl Lower<'_> {
         };
         let last = Box::new(all.pop().expect("not empty").1);
         Ok(Expr { kind: Kind::Pick(Box::new(key), all, last), ty, span })
+    }
+
+    /// One of the values that a key can have.
+    fn key_literal(&self, key: &Expr, text: Rc<str>, span: Span) -> Res<Kind> {
+        match key.ty {
+            Ty::Int => Ok(Kind::Int(text.parse().expect("a place in a list"))),
+            _ => literal_of(&Node::Text(text), self.types).or_else(|why| err(span, why)),
+        }
     }
 
     fn leaf(&self, row: Row, span: Span) -> Res<Expr> {
@@ -6637,16 +6703,16 @@ impl Lower<'_> {
 
     /// Everything that `e` can be: one row for each text that the key can have.
     fn rows(&mut self, e: &js::Expression) -> Res<(Option<Expr>, Vec<(Rc<str>, Row)>)> {
-        let e = e.without_parentheses();
+        let e = e.bare();
         let span = e.span();
         let (object, step) = match e {
             js::Expression::StaticMemberExpression(m) if !m.optional => {
                 (&m.object, Step::Entry(m.property.name.to_string()))
             }
             js::Expression::ComputedMemberExpression(m) if !m.optional => {
-                (&m.object, table::index(m.expression.without_parentheses()))
+                (&m.object, table::index(m.expression.bare()))
             }
-            js::Expression::Identifier(_) => {
+            js::Expression::Identifier(_) | js::Expression::ArrayExpression(_) | js::Expression::ObjectExpression(_) => {
                 let row = match (self.table(e)?, self.place(e)?) {
                     (Some(t), _) => Row::Node(t.node.clone()),
                     (None, Some(b)) => Row::Bound(b),
@@ -6667,8 +6733,21 @@ impl Lower<'_> {
         }
         let of = rows.into_iter().next().expect("one row without a key").1;
         let key = self.expr(&m.expression)?;
+        if let (Ty::Int, Row::Node(Node::List(all))) = (key.ty, &of) {
+            if all.is_empty() {
+                return err(span, "there is nothing in this list");
+            }
+            // The place is proved to be in the list.
+            let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: key.span });
+            let boolean = |kind| Expr { kind, ty: Ty::Bool, span: key.span };
+            let first = boolean(Kind::Cmp(Cmp::Ge, Box::new(key.clone()), int(Kind::Int(0))));
+            let last = boolean(Kind::Cmp(Cmp::Lt, Box::new(key.clone()), int(Kind::Int(all.len() as i64))));
+            let key = needs(both(first, last), key, span);
+            self.computed.extend(can_fail(&key.kind).map(|what| (what, key.span)));
+            return Ok((Some(key), all.iter().enumerate().map(|(i, n)| (i.to_string().into(), Row::Node(n.clone()))).collect()));
+        }
         let Ty::Text(_) = key.ty else {
-            return err(key.span, "a place in a list, or a number as a key, has to be a literal here");
+            return err(key.span, "a number as a key has to be a literal here");
         };
         if key.ty == ANY_TEXT {
             return err(key.span, "this can be any `string`; give it a type with the texts that are keys here, such as `\"a\" | \"b\"`");
@@ -6733,8 +6812,23 @@ impl Lower<'_> {
                 Ok(Expr { kind: Kind::Text(i, self.types.known(i)), ty: Ty::Text(1 << i), span: end })
             }
             (_, Ty::Int) => Ok(Expr { span: e.span, ty: ANY_TEXT, kind: Kind::Digits(Box::new(e)) }),
-            _ => err(e.span, "only texts and whole numbers can be put into a text; write `on ? \"yes\" : \"no\"` for a boolean"),
+            (_, Ty::Bool) => {
+                let [yes, no] = ["true", "false"].map(|s| self.types.text(s));
+                let (Some(yes), Some(no)) = (yes, no) else { return err(e.span, types::TOO_MANY_TEXTS) };
+                let text = |i| Box::new(Expr { kind: Kind::Text(i, self.types.known(i)), ty: Ty::Text(1 << i), span: end });
+                Ok(Expr { span: e.span, ty: Ty::Text(1 << yes | 1 << no), kind: Kind::Ite(Box::new(e), text(yes), text(no)) })
+            }
+            _ => err(e.span, "this cannot be put into a text here"),
         }
+    }
+
+    /// `String(n)`
+    fn whole_text(&self, e: Expr, span: Span) -> Res<Expr> {
+        // Others are never empty.
+        if self.types.text("").is_none() {
+            return err(span, types::TOO_MANY_TEXTS);
+        }
+        self.in_text(e)
     }
 
     /// `a + b` where at least one is a text, which makes a text of the other.
@@ -6754,7 +6848,7 @@ impl Lower<'_> {
 
     /// A part of a text. `m < 10 ? "0" + m : m` can be a text or a number.
     fn part(&mut self, e: &js::Expression) -> Res<Expr> {
-        let js::Expression::ConditionalExpression(c) = e.without_parentheses() else { return self.expr(e) };
+        let js::Expression::ConditionalExpression(c) = e.bare() else { return self.expr(e) };
         let (test, a, b) = (self.test(&c.test)?, self.part(&c.consequent)?, self.part(&c.alternate)?);
         let (a, b) = match (a.ty, b.ty) {
             (Ty::Text(_), Ty::Int) => (a, self.in_text(b)?),
@@ -6911,12 +7005,32 @@ impl Lower<'_> {
                     }
                 });
             }
+            if m.property.name == "toString" && c.arguments.is_empty() && !m.optional && self.table(&m.object)?.is_none() {
+                self.unpatched(c.span)?;
+                let e = self.expr(&m.object)?;
+                return self.whole_text(e, c.span);
+            }
             if self.table(&m.object)?.is_some() && !m.optional {
                 return self.search(&m.object, m.property.name.as_str(), c);
             }
             return err(c.span, "only methods of `Math`, and `indexOf` and `includes` of constant lists, can be called");
         }
         let Some(name) = callee(c) else { return err(c.span, "this form of call is not supported") };
+        if let ("String" | "Number", [a]) = (name, c.arguments.as_slice())
+            && !self.constants.globals
+        {
+            let e = self.expr(argument(a)?)?;
+            let end = Span::new(c.span.end, c.span.end);
+            return match (name, e.ty) {
+                ("String", _) => self.whole_text(e, c.span),
+                ("Number", Ty::Int) => Ok(e),
+                ("Number", Ty::Bool) => {
+                    let int = |n| Box::new(Expr { kind: Kind::Int(n), ty: Ty::Int, span: end });
+                    Ok(Expr { kind: Kind::Ite(Box::new(e), int(1), int(0)), ty: Ty::Int, span: c.span })
+                }
+                _ => err(c.span, "a text cannot be made a number here"),
+            };
+        }
         match name {
             "idiv" => {
                 self.imported(&c.callee)?;
@@ -7019,7 +7133,7 @@ impl Lower<'_> {
         for a in &c.arguments {
             // `Math.max(...[a, b])`
             if let js::Argument::SpreadElement(s) = a
-                && let js::Expression::ArrayExpression(list) = s.argument.without_parentheses()
+                && let js::Expression::ArrayExpression(list) = s.argument.bare()
             {
                 self.unpatched(s.span)?;
                 for e in &list.elements {
@@ -7054,7 +7168,7 @@ impl Lower<'_> {
                 // integers the double quotient never crosses an integer boundary, and
                 // for dividends up to 2^52 it never gets to a half either.
                 let [a] = c.arguments.as_slice() else { return err(c.span, "exactly one value is required") };
-                let js::Expression::BinaryExpression(b) = argument(a)?.without_parentheses() else {
+                let js::Expression::BinaryExpression(b) = argument(a)?.bare() else {
                     return err(c.span, format!("`Math.{name}` is only supported as `Math.{name}(a / b)`"));
                 };
                 if b.operator != BinaryOperator::Division {
@@ -7185,7 +7299,7 @@ const READ_ONLY: &str = "fields cannot be changed: the same object may have anot
 
 /// The call in `f(x).a.b`.
 fn first_call<'e, 'a>(e: &'e js::Expression<'a>) -> Option<&'e js::CallExpression<'a>> {
-    match e.without_parentheses() {
+    match e.bare() {
         js::Expression::StaticMemberExpression(m) => first_call(&m.object),
         js::Expression::CallExpression(c) => Some(c),
         _ => None,
@@ -7194,7 +7308,7 @@ fn first_call<'e, 'a>(e: &'e js::Expression<'a>) -> Option<&'e js::CallExpressio
 
 /// The text of a name or field, such as `a.b.c`.
 fn path(e: &js::Expression) -> Option<String> {
-    match e.without_parentheses() {
+    match e.bare() {
         js::Expression::Identifier(id) => Some(id.name.to_string()),
         js::Expression::StaticMemberExpression(m) => Some(format!("{}.{}", path(&m.object)?, m.property.name)),
         _ => None,
@@ -7203,7 +7317,7 @@ fn path(e: &js::Expression) -> Option<String> {
 
 /// The same, also with `!` after what may be missing.
 fn key_path(e: &js::Expression) -> Option<String> {
-    match e.without_parentheses() {
+    match e.bare() {
         js::Expression::TSNonNullExpression(e) => key_path(&e.expression),
         js::Expression::StaticMemberExpression(m) if !m.optional => Some(format!("{}.{}", key_path(&m.object)?, m.property.name)),
         e => path(e),

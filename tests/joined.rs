@@ -38,6 +38,7 @@ fn joined_texts_are_proved() {
         r#"export function main(a: int): string { requires(a < 100); ensures(r => r === "" + (a + 1)); return a + 1 + ""; }"#,
         r#"export function main(s: "a" | "b"): string { ensures(r => r.length === 2); return s + "!"; }"#,
         r#"export function main(): string { ensures(r => r === "a`$\n{}"); return `a\`$\n{}`; }"#,
+        r#"export function main(on: boolean): string { ensures(r => r === "true" || r === "false"); return `${on}`; }"#,
         r#"export function main(h: int, m: int): string { requires(h >= 0 && h < 24 && m >= 0 && m < 60); ensures(r => r.length >= 3); return `${h}:${m < 10 ? "0" + m : m}`; }"#,
         r#"export function main(m: int): string { ensures(r => r === (m < 0 ? "none!" : `${m}!`)); return (m < 0 ? "none" : m) + "!"; }"#,
         r#"export function main(): string { ensures(r => r === "user-7" && r.length === 6); return KEY + 7; } const PRE = `us${"er"}`; const KEY = PRE + "-""#,
@@ -75,7 +76,6 @@ fn other_claims_are_not_proved() {
 #[test]
 fn other_parts_are_refused() {
     for code in [
-        r#"export function main(on: boolean): string { ensures(r => true); return `${on}`; }"#,
         r#"export function main(xs: int[]): string { ensures(r => true); return `${xs}`; }"#,
         r#"export function main(u: User): string { ensures(r => true); return `${u}`; }"#,
         r#"export function main(a: int): string { ensures(r => true); return a - "1"; }"#,

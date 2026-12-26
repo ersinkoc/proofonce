@@ -162,7 +162,7 @@ fn build(e: &js::Expression, object: bool, value: &dyn Fn(&js::Expression) -> Op
 }
 
 /// Whether it ends in `as const`.
-fn is_const(e: &js::Expression) -> bool {
+pub fn is_const(e: &js::Expression) -> bool {
     match e {
         js::Expression::ParenthesizedExpression(e) => is_const(&e.expression),
         js::Expression::TSSatisfiesExpression(e) => is_const(&e.expression),

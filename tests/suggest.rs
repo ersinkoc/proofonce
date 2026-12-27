@@ -101,6 +101,17 @@ fn finds_what_the_contract_says() {
     };
     let step = "if (s !== \"broken\") { s = e === \"hit\" ? \"broken\" : s === \"on\" ? \"off\" : \"on\"; }";
     assert_eq!(states("start !== \"broken\" || r === \"broken\"", step), ["invariant(() => start !== \"broken\" || s === \"broken\");"]);
+    // Without braces, these are written as well.
+    let bare = suggested(
+        "type int, requires, ensures, invariant",
+        "function f(n: int): int { requires(n >= 1 && n <= 9); ensures(r => r <= n); let x = 0; for (let i = 0; i < n; i++) x++; return x; }",
+    );
+    assert_eq!(bare, ["{ invariant(() => x === i);", "}"]);
+    let nested = suggested(
+        "type int, requires, ensures, invariant",
+        "function f(n: int): int { requires(n >= 1 && n <= 9); ensures(r => r >= 0); let x = 0; for (let i = 0; i < n; i++) for (let k = 0; k < i; k++) if (x < 5) x++; return x; }",
+    );
+    assert_eq!(nested, ["{ invariant(() => x >= 0);", "{ invariant(() => x >= 0);", "}", "}"]);
     // This is wrong for a loop that repairs.
     assert!(states("start !== \"broken\" || r === \"broken\"", "s = e === \"hit\" ? \"broken\" : \"on\";").is_empty());
 }

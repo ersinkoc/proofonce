@@ -123,15 +123,27 @@ fn edits(src: &str, prog: &Program, index: usize, found: &[Candidate]) -> Vec<Ed
         let at = start + brace as u32 + 1;
         out.push(Edit { span: Span::new(at, at), text: " invariant,".into() });
     }
+    let mut closing = vec![];
     let mut place = 0;
     each_loop(&mut prog.funcs[index].body.clone(), &mut vec![], &mut |w, _| {
+        let mut open = false;
         for c in found.iter().filter(|c| c.place == place) {
-            let end = w.annotations_end.expect("no others are looked at");
-            let at = Span::new(end, end);
-            out.push(Edit { span: at, text: format!("\n    invariant(() => {});", c.text) });
+            let (at, first) = match (w.annotations_end, w.bare) {
+                (Some(end), _) => (end, "\n    "),
+                (None, body) => (body.expect("no others are looked at").start, if open { "" } else { "{ " }),
+            };
+            open = true;
+            let last = if w.annotations_end.is_some() { "" } else { " " };
+            out.push(Edit { span: Span::new(at, at), text: format!("{first}invariant(() => {});{last}", c.text) });
+        }
+        if let (true, None, Some(body)) = (open, w.annotations_end, w.bare) {
+            closing.push(Edit { span: Span::new(body.end, body.end), text: " }".into() });
         }
         place += 1;
     });
+    out.extend(closing);
+    // Those at one place stay in this order.
+    out.sort_by_key(|e| e.span.start);
     out
 }
 
@@ -267,8 +279,7 @@ fn candidates(func: &Func) -> Vec<Candidate> {
             })
             .map(|(_, v)| *v)
             .collect();
-        // Without braces there is no place to write one.
-        if w.annotations_end.is_none() {
+        if w.annotations_end.is_none() && w.bare.is_none() {
             place += 1;
             return;
         }

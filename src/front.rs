@@ -5853,7 +5853,7 @@ impl Lower<'_> {
     fn repeat(&mut self, test: &js::Expression, body: &js::Statement, head: Span, span: Span) -> Res<Stmt> {
         let cond = self.test(test)?;
         let at = body.span();
-        let LoopBody { invariants, decreases, body, annotations_end } = self.loop_body(body)?;
+        let LoopBody { invariants, decreases, body, annotations_end, bare } = self.loop_body(body)?;
         let Some(decreases) = decreases else {
             if annotations_end.is_none() {
                 return err(at, "the loop body needs braces");
@@ -5870,6 +5870,7 @@ impl Lower<'_> {
             body,
             update: vec![],
             annotations_end,
+            bare,
             span,
         })))
     }
@@ -5901,7 +5902,7 @@ impl Lower<'_> {
             Some(c) => self.test(c)?,
             None => Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: Span::new(head.end, head.end) },
         };
-        let LoopBody { invariants: written, mut decreases, body, annotations_end } =
+        let LoopBody { invariants: written, mut decreases, body, annotations_end, bare } =
             self.loop_body(&f.body)?;
         let mut update = vec![];
         if let Some(u) = &f.update {
@@ -5954,6 +5955,7 @@ impl Lower<'_> {
             body,
             update,
             annotations_end,
+            bare,
             span: f.span,
         })));
         Ok(Stmt::Block(out))
@@ -6070,7 +6072,7 @@ impl Lower<'_> {
     }
 
     fn each_item(&mut self, list: VarId, index: VarId, outside: usize, body: LoopBody, at_head: Span, span: Span) -> Res<Stmt> {
-        let LoopBody { invariants: written, decreases, body, annotations_end } = body;
+        let LoopBody { invariants: written, decreases, body, annotations_end, bare } = body;
         if let Some(d) = decreases {
             return err(d.span, "this loop ends with the list; `decreases` is not needed");
         }
@@ -6097,6 +6099,7 @@ impl Lower<'_> {
             body,
             update: vec![Stmt::Set(index, int(Kind::Arith(Arith::Add, i(), number(1))))],
             annotations_end,
+            bare,
             span,
         })));
         Ok(Stmt::Block(out))
@@ -6149,7 +6152,7 @@ impl Lower<'_> {
     fn loop_body(&mut self, s: &js::Statement) -> Res<LoopBody> {
         match s {
             js::Statement::BlockStatement(b) => self.loop_statements(&b.body, Some(b.span.start + 1)),
-            s => self.loop_statements(std::slice::from_ref(s), None),
+            s => Ok(LoopBody { bare: Some(s.span()), ..self.loop_statements(std::slice::from_ref(s), None)? }),
         }
     }
 
@@ -6176,7 +6179,7 @@ impl Lower<'_> {
         }
         self.around.pop();
         self.scopes.pop();
-        Ok(LoopBody { invariants, decreases, body, annotations_end })
+        Ok(LoopBody { invariants, decreases, body, annotations_end, bare: None })
     }
 
     /// The single argument `() => expression` of an annotation.
@@ -8158,7 +8161,7 @@ fn leaves(s: &js::Statement) -> bool {
 }
 
 const ITEMS: &str = "only the form `list.every(item => condition)` is supported here";
-const SUMS: &str = "only sums such as `list.reduce((sum, item) => sum + item.price, 0)` are supported here";
+const SUMS: &str = "only sums such as `list.reduce((sum, item) => sum + item.price, 0)` are supported here; write other kinds as `for (const item of list) { ... }`";
 const SLICE: &str = "only `list.slice(0, n)`, followed by `every`, `some`, `find`, `includes`, `reduce` or `filter(...).length`, is supported here";
 const LIST: &str = "a list can only be used with `every`, `some`, `find`, `findIndex`, `indexOf`, `includes`, `reduce`, `filter(...).length` and `length` here, or passed on to a contracted function";
 /// More than that takes the solver too long.
@@ -8282,6 +8285,7 @@ struct LoopBody {
     decreases: Option<Expr>,
     body: Vec<Stmt>,
     annotations_end: Option<u32>,
+    bare: Option<Span>,
 }
 
 /// A loop variable that moves by one towards a bound the loop does not change.

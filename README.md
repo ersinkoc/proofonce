@@ -317,7 +317,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 ## What it can verify
 
-**Functions:** top-level `function` declarations and `const f = (...) => { ... }`, with default values such as `size: int = 20`, and [calls](#calls) to other contracted functions, also in other files. The body can assign to a parameter; the contract is always about the value that was passed.
+**Functions:** top-level `function` declarations and `const f = (...) => { ... }`, with default values such as `size: int = 20` (which also take the place of an argument that is `undefined`), and [calls](#calls) to other contracted functions, also in other files. The body can assign to a parameter; the contract is always about the value that was passed.
 
 **Values**
 

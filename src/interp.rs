@@ -177,6 +177,13 @@ fn repeats(f: &Func, env: &[Value]) -> bool {
     })
 }
 
+/// The same for the arguments of a function.
+pub fn impossible(f: &Func, args: &[Value]) -> bool {
+    let mut env = vec![0; f.vars.len()];
+    f.params.iter().zip(args).for_each(|(&p, &a)| env[p] = a);
+    repeats(f, &env)
+}
+
 /// How a list of statements ends.
 enum Flow {
     /// It goes on with what follows.
@@ -808,10 +815,8 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
                 c[pick]
             })
             .collect();
-        let mut env = vec![0; f.vars.len()];
-        f.params.iter().zip(&args).for_each(|(&p, &a)| env[p] = a);
         // Throwing on purpose is one of the things that it does.
-        if !repeats(f, &env) && matches!(first_broken_requires(&Machine::new(prog, 0), func, &args), Ok(None | Some(Fail::CallThrows(..)))) {
+        if !impossible(f, &args) && matches!(first_broken_requires(&Machine::new(prog, 0), func, &args), Ok(None | Some(Fail::CallThrows(..)))) {
             out.push(args);
             if out.len() == limit {
                 break;

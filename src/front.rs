@@ -1631,10 +1631,16 @@ fn values(ty: &Type, path: &str, out: &mut Vec<(String, Ty)>) {
             values(item, &format!("{path}[]"), out);
             out[first..].iter_mut().for_each(|v| v.1 = column(v.1));
         }
+        // Not as a result, but `same` compares the parameters by this.
+        Type::Keyed(of, item) => {
+            let first = out.len();
+            values(&Type::List(item.clone()), path, out);
+            out[first].0 = format!("{path}.size of a {of:?}");
+        }
         Type::Only(_, ty) => values(ty, path, out),
         Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
         // Refused as results, see [`incomplete`].
-        Type::Keyed(..) | Type::Unsupported(_) => {}
+        Type::Unsupported(_) => {}
     }
 }
 
@@ -3073,7 +3079,9 @@ impl Lower<'_> {
             }
             Type::Keyed(of, item) => {
                 let list = self.parameter(name, &Type::List(item.clone()), params);
-                self.lists.last_mut().expect("just added").keyed = Some(*of);
+                let made = self.lists.last_mut().expect("just added");
+                made.keyed = Some(*of);
+                self.vars[made.length].name = format!("{name}.size");
                 Bound::Keyed(*of, Box::new(list))
             }
             Type::Maybe(a, ty) => {
@@ -5122,7 +5130,11 @@ impl Lower<'_> {
                 self.rename(&Bound::Var(*length), &format!("{name}.length"));
                 self.rename(item, &format!("{name}[]"));
             }
-            Bound::Keyed(_, list) => self.rename(list, name),
+            Bound::Keyed(_, list) => {
+                self.rename(list, name);
+                let Bound::List(length, _) = **list else { unreachable!("made as a list") };
+                self.vars[length].name = format!("{name}.size");
+            }
             Bound::Maybe(_, there, value) if matches!(**there, Bound::Is(..)) => self.rename(value, name),
             Bound::Maybe(a, there, value) => {
                 if let Bound::Var(there) = **there

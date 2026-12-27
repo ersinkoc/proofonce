@@ -396,3 +396,16 @@ fn odd_letters_are_written_so_that_they_can_be_read() {
         assert!(all.iter().any(|l| l.contains(r"\u0000")) && !all.iter().any(|l| l.contains(r"\0")), "{all:?}");
     }
 }
+
+#[test]
+fn sizes_of_sets_are_written_as_such() {
+    for (code, want) in [
+        ("function f(s: Set<int>): int { return 100 % s.size; }", "s.size"),
+        ("function f(o: { s: Set<int> }): int { return 100 % o.s.size; }", "o.s.size"),
+        ("function f({ s }: { s: Map<string, int> }): int { return 100 % s.size; }", "s.size"),
+    ] {
+        let all = lines(code);
+        assert!(all.iter().any(|l| l.contains(want)) && !all.iter().any(|l| l.contains("length")), "{all:?}");
+    }
+    run("import { type int } from \"proofonce\"; function f(s: Set<int>): int { return s.size; } function g(s: Set<int>): int { return s.size > 0 ? 1 : 0; } function h(m: Map<int, int>): int { let i = 0; while (i < m.size) { i++; } return i; }");
+}

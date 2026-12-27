@@ -269,22 +269,33 @@ pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(S
             out.extend(present(&f.maybes, p, &f.shown[i], shown(prog, f.vars[p].ty, args[i]), &get));
             continue;
         };
-        let name = f.shown[of(l.length)].trim_end_matches(".length").to_string();
+        let name = f.shown[of(l.length)].trim_end_matches(".length").trim_end_matches(".size").to_string();
         if out.iter().any(|o| o.0 == name) {
             continue;
         }
         let length = args[of(l.length)];
         if length > MOST_SHOWN {
-            out.push((name, Shown::Source(format!("a list with {length} items"))));
+            let what = match l.keyed {
+                None => "list",
+                Some(Keyed::Map) => "map",
+                Some(Keyed::Set) => "set",
+            };
+            out.push((name, Shown::Source(format!("a {what} with {length} items"))));
             continue;
         }
-        let columns: Vec<_> = l.columns.iter().map(|&c| (of(c), f.vars[c].ty)).filter(|c| relevant[c.0]).collect();
+        let columns: Vec<_> = l.columns.iter().map(|&c| (of(c), f.vars[c].ty)).filter(|c| relevant[c.0] || l.keyed.is_some()).collect();
         let items = (0..length as usize).map(|n| {
             let mut fields = gather(columns.iter().filter_map(|&(i, ty)| {
                 let Ty::Column(item) = ty else { unreachable!("a column") };
                 // `items[].price` or `items[]`
                 let (_, field) = f.shown[i].rsplit_once("[].").or_else(|| f.shown[i].rsplit_once("[]")).expect("the name of a column");
-                let x = shown(prog, item.ty(), interp::item(args[i], n));
+                // A `Map` cannot leave out what makes no difference.
+                let x = match item.ty() {
+                    _ if relevant[i] || f.params[i] == l.columns[0] => interp::item(args[i], n),
+                    Ty::Text(set) => set.trailing_zeros() as interp::Value,
+                    _ => 0,
+                };
+                let x = shown(prog, item.ty(), x);
                 present(&f.maybes, f.params[i], field, x, &|v| Some(interp::item(args[of(v)], n)))
             }));
             match fields.as_slice() {

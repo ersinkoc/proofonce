@@ -158,7 +158,18 @@ pub fn value(x: Shown) -> Value {
         Shown::Object(fields) => values(fields),
         Shown::List(items) => items.into_iter().map(value).collect(),
         // JSON has nothing for these.
-        x @ Shown::Keyed(..) => json!({ "code": crate::explain::written(&x) }),
+        x @ Shown::Keyed(..) => {
+            fn known(x: &Shown) -> bool {
+                match x {
+                    Shown::Source(_) => false,
+                    Shown::Object(all) => all.iter().all(|f| known(&f.1)),
+                    Shown::List(all) | Shown::Keyed(_, all) => all.iter().all(known),
+                    _ => true,
+                }
+            }
+            let name = if known(&x) { "code" } else { "only_described" };
+            json!({ name: crate::explain::written(&x) })
+        }
         // A string would look like a text.
         Shown::Int(x) => match i64::try_from(x) {
             Ok(x) => json!(x),

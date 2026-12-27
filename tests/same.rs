@@ -354,3 +354,22 @@ fn what_cannot_be_compared_is_refused() {
     let c = compared("function a(): number { return 1; }", "function b(): number { return 1; }");
     assert!(c.functions.is_empty() && c.gone == ["a"] && c.added == ["b"]);
 }
+
+/// Parameters that are a `Map` or `Set` belong together with those of the other version.
+#[test]
+fn maps_and_sets_are_compared() {
+    is_same("(m: Set<number>): number { return m.size; }", "(m: Set<number>): number { return m.size > 0 ? m.size : 0; }");
+    is_same("(m: Map<string, number>, k: number): number { return k; }", "(m: Map<string, number>, k: number): number { return k + 0; }");
+    is_same("(m: Map<string, number>, k: string): number { return m.get(k) ?? 0; }", "(n: Map<string, number>, k: string): number { const x = n.get(k); return x === undefined ? 0 : x; }");
+    is_different("(s: Set<number>, k: boolean): number { return s.size > 1 ? 1 : 0; }", "(s: Set<number>, k: boolean): number { return 0; }");
+    is_different("(m: Map<string, number>, k: string): number { return m.get(k)!; }", "(m: Map<string, number>, k: string): number { return (m.get(k) ?? 0) + 1; }");
+    outcome("(m: Map<string, number>, k: string): number { return m.get(k)!; }", "(m: Map<string, number>, k: string): number { return m.get(k) ?? 0; }");
+    for (old, new) in [
+        ("(s: Set<number>): number { return s.size; }", "(s: Set<string>): number { return s.size + 0; }"),
+        ("(s: Map<string, number>): number { return s.size; }", "(s: Map<string, string>): number { return s.size + 0; }"),
+        ("(s: Set<number>): number { return 1; }", "(s: number[]): number { return 1 + 0; }"),
+        ("(s: Set<string>): number { return s.size; }", "(s: Map<string, string>): number { return s.size + 0; }"),
+    ] {
+        assert!(matches!(outcome(old, new), Outcome::Refused(_)), "{new}");
+    }
+}

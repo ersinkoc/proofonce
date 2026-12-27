@@ -135,6 +135,8 @@ fn replay(prog: &Program, index: usize, mut values: Vec<Value>, o: &Obligation) 
         };
     }
     match search(prog, index, o) {
+        // Nobody can call it like that.
+        Verdict::Unknown if interp::impossible(&prog.funcs[index], &args) => Verdict::Unknown,
         Verdict::Unknown => Verdict::Suspect {
             args,
             state: o.state.iter().map(|s| s.0).zip(state).collect(),

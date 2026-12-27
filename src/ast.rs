@@ -682,6 +682,8 @@ pub struct Func {
     pub unsure: Vec<(usize, usize, Span, String)>,
     /// Whether it relies on `Object` and `Array` being as they always are.
     pub relies: bool,
+    /// Whether it asks a constant `Set`.
+    pub sets: bool,
     /// The same for `String` and `Number`.
     pub converts: bool,
     /// The same for `toString`.

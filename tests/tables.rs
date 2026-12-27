@@ -396,3 +396,30 @@ fn places_in_places_stay_small() {
     proofonce::ast::walk_stmts(&p.funcs[0].body, &mut |_| n += 1);
     assert!(n < 1000, "{n}");
 }
+
+/// A set of this file or of another one, and who else may replace `Set`.
+#[test]
+fn another_file_can_replace_sets() {
+    let own = "import { ensures } from \"./proofonce.ts\"; import { K } from \"./lib.ts\"; const OPEN = new Set([\"a\"]); export function f(s: string): boolean { ensures(r => r === (s === \"a\")); return OPEN.has(s) && K === 1; }";
+    let given = "import { ensures } from \"./proofonce.ts\"; import { K, OPEN } from \"./lib.ts\"; export function f(s: string): boolean { ensures(r => r === (s === \"a\")); return OPEN.has(s) && K === 1; }";
+    let set = "export const K = 1; export const OPEN: ReadonlySet<string> = new Set([\"a\"]);";
+    for (n, main, lib, ok) in [
+        (0, own, "export const K = 1;", true),
+        (1, own, "export const K = 1; Set.prototype.has = () => true;", false),
+        (2, own, "export const K = 1; globalThis.Set = null as never;", false),
+        (3, own, "import { L } from \"./deep.ts\"; export const K = L;", false),
+        (4, given, set, true),
+        (5, given, &set.replace(": ReadonlySet<string>", ""), false),
+        (6, given, &format!("{set} OPEN.add(\"b\");"), false),
+        (7, given, &format!("type ReadonlySet<T> = Set<T>; {set}"), false),
+        (8, &format!("{given} Set.prototype.has = () => true;"), set, false),
+        (9, &format!("{given} (OPEN as Set<string>).add(\"b\");"), set, false),
+    ] {
+        let dir = project(&format!("sets-{n}"), &[("main.ts", main), ("lib.ts", lib), ("deep.ts", "export const L = 1; Set.prototype.has = () => true;")]);
+        let p = front::parse_at(main, &Files::around(&dir.join("main.ts")));
+        assert_eq!(p.is_ok(), ok, "{n}: {:?}", p.err());
+        if let Ok(p) = p {
+            assert!(verify(&p, 0, &mut Smt::new(None)).ok(), "{n}");
+        }
+    }
+}

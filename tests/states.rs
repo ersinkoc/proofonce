@@ -91,6 +91,11 @@ fn sets_that_may_change_are_refused() {
         "const SET = new Set(\"abc\");",
         "const SET = new Set([...[\"a\"]]);",
         "const SET = new WeakSet([]);",
+        "export const SET = new Set([\"a\"]) as const;",
+        "type ReadonlySet<T> = Set<T>; export const SET: ReadonlySet<string> = new Set([\"a\"]);",
+        "import type { ReadonlySet } from \"./other.ts\"; export const SET: ReadonlySet<string> = new Set([\"a\"]);",
+        "const SET = new Set([\"a\"]); Object.defineProperty(globalThis, \"Set\", { value: null });",
+        "const SET = new Set([\"a\"]); (globalThis as any)[\"Set\"] = null;",
     ] {
         let code = format!("import {{ type int, requires, ensures }} from \"./proofonce.ts\"; {before} {has}");
         assert!(front::parse(&code).is_err(), "{code}");
@@ -104,6 +109,19 @@ fn sets_that_may_change_are_refused() {
         let code = format!("import {{ type int, requires, ensures }} from \"./proofonce.ts\"; {before} {has}");
         let p = front::parse(&code).unwrap_or_else(|d| panic!("{d:?}\n{code}"));
         assert!(verify(&p, 0, &mut Smt::new(None)).ok());
+    }
+}
+
+#[test]
+fn sets_in_exported_objects_are_refused() {
+    for table in [
+        "export const MAY = { a: new Set([\"x\"]) } as const;",
+        "export const MAY = Object.freeze({ a: new Set([\"x\"]) });",
+        "const MAY = { a: new Set([\"x\"]) }; MAY.a.add(\"y\");",
+        "const MAY = Object.freeze({ a: new Set([\"x\"]) }); const s = MAY.a; s.add(\"y\");",
+    ] {
+        let code = format!("import {{ ensures }} from \"./proofonce.ts\"; {table} export function f(s: string): boolean {{ ensures(r => r || !r); return MAY.a.has(s); }}");
+        assert!(front::parse(&code).is_err(), "{code}");
     }
 }
 

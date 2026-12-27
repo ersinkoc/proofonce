@@ -108,6 +108,7 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         units: HashMap::new(),
         constants: HashMap::new(),
         patched: vec![],
+        sets: vec![],
         converts: vec![],
         given: vec![],
     };
@@ -142,6 +143,13 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
                 diags.push(Diag { span: if f.source.is_none() { f.name_span } else { Span::default() }, msg });
             }
         }
+        for f in out.funcs.iter().filter(|f| f.sets) {
+            let own = f.source.as_ref().map_or_else(|| root.name(), |s| s.path.clone());
+            if let Some(other) = link.sets.iter().find(|p| **p != own) {
+                let msg = format!("`{}` relies on `Set`, and {other} may replace a part of it", f.name);
+                diags.push(Diag { span: if f.source.is_none() { f.name_span } else { Span::default() }, msg });
+            }
+        }
         for f in out.funcs.iter().filter(|f| f.converts) {
             let own = f.source.as_ref().map_or_else(|| root.name(), |s| s.path.clone());
             let given = link.given.iter().filter(|_| f.methods);
@@ -164,6 +172,8 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
 struct Link<'f> {
     /// Files that may replace the methods of lists.
     patched: Vec<String>,
+    /// The same for `Set`.
+    sets: Vec<String>,
     /// The same for `String` and `Number`.
     converts: Vec<String>,
     /// The same for their methods.
@@ -269,6 +279,9 @@ impl Link<'_> {
         let out = Rc::new(self.constants(&ret.program, &types, &scan, &[]));
         if out.patched {
             self.patched.push(m.name());
+        }
+        if scan.changes_set() {
+            self.sets.push(m.name());
         }
         if scan.tables.converts {
             self.converts.push(m.name());
@@ -582,13 +595,7 @@ impl Scan {
         if self.patched() {
             return Err(PATCHED.into());
         }
-        let is_set = |name: &String| name == "Set";
-        if t.has_set()
-            && (self.tables.sets
-                || self.bound.iter().any(|b| is_set(&b.0))
-                || self.assigned.iter().any(|b| is_set(&b.0))
-                || self.uses.iter().any(|u| is_set(&u.0) && !self.tables.is_plain(u.1)))
-        {
+        if t.has_set() && (self.changes_set() || self.bound.iter().any(|b| b.0 == "Set")) {
             return Err("this file may use another `Set`, or replace a part of it; it can only be used here as `new Set([...])`".into());
         }
         let exported = exported || self.tables.exported.contains(name);
@@ -597,6 +604,13 @@ impl Scan {
             None => Ok(t),
             Some(why) => Err(why),
         }
+    }
+
+    /// Whether the file may replace `Set` or a part of it.
+    fn changes_set(&self) -> bool {
+        self.tables.sets
+            || self.assigned.iter().any(|b| b.0 == "Set")
+            || self.uses.iter().any(|u| u.0 == "Set" && !self.tables.is_plain(u.1))
     }
 
     fn within(&mut self, span: Span, function: bool, visit: impl FnOnce(&mut Self)) {
@@ -996,6 +1010,9 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
     if constants.patched {
         link.patched.push(m.name());
     }
+    if scan.changes_set() {
+        link.sets.push(m.name());
+    }
     if scan.tables.converts {
         link.converts.push(m.name());
     }
@@ -1060,6 +1077,7 @@ fn lower_program(program: &js::Program, m: &Rc<Module>, link: &mut Link) -> Resu
             lists: vec![],
             maybes: vec![],
             relies: Cell::new(false),
+            sets: Cell::new(false),
             converts: Cell::new(false),
             methods: Cell::new(false),
             copied: vec![],
@@ -1421,7 +1439,11 @@ fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constan
             };
             let table = match (&d.id, &d.init) {
                 (js::BindingPattern::BindingIdentifier(id), Some(e)) if fixed => {
-                    Table::new(e, object, d.type_annotation.is_some(), &|e| constant(e, &out, types)).map(|t| (id.name.to_string(), t.read_only_set(d.type_annotation.as_ref().map(|t| &t.type_annotation))))
+                    Table::new(e, object, d.type_annotation.is_some(), &|e| constant(e, &out, types)).map(|t| {
+                        // The type of TypeScript, and not another one with this name.
+                        let typed = d.type_annotation.as_ref().map(|t| &t.type_annotation).filter(|_| !scan.bound.iter().any(|b| b.0 == "ReadonlySet"));
+                        (id.name.to_string(), t.read_only_set(typed))
+                    })
                 }
                 _ => None,
             };
@@ -2652,6 +2674,8 @@ struct Lower<'c> {
     maybes: Vec<Maybe>,
     /// See [`Func::relies`].
     relies: Cell<bool>,
+    /// See [`Func::sets`].
+    sets: Cell<bool>,
     /// See [`Func::converts`].
     converts: Cell<bool>,
     methods: Cell<bool>,
@@ -2810,6 +2834,7 @@ impl Lower<'_> {
             found: self.found,
             maybes: self.maybes,
             relies: self.relies.get(),
+            sets: self.sets.get(),
             converts: self.converts.get(),
             methods: self.methods.get(),
             copied: self.copied,
@@ -7378,7 +7403,10 @@ impl Lower<'_> {
             _ => None,
         }).collect();
         match lists.filter(|l| !l.is_empty()) {
-            Some(lists) => Ok((key, lists)),
+            Some(lists) => {
+                self.sets.set(self.sets.get() || set);
+                Ok((key, lists))
+            }
             None => err(list.span(), if set { "only a constant `new Set([...])` can be asked with `has`" } else { "only a constant list can be searched" }),
         }
     }

@@ -89,3 +89,18 @@ fn stays_silent_when_simple_ones_do_not_do() {
     let body = "let t = 0; for (let i = 1; i <= n; i++) { t += i; } return t;";
     assert!(f("2 * r === n * (n + 1)", body).is_empty());
 }
+
+/// What is promised about the result may already hold in every round.
+#[test]
+fn finds_what_the_contract_says() {
+    let states = |claim: &str, body: &str| {
+        suggested(
+            "type int, requires, ensures, invariant",
+            &format!("type State = \"off\" | \"on\" | \"broken\"; function run(start: State, events: (\"press\" | \"hit\")[]): State {{ ensures(r => {claim}); let s = start; for (const e of events) {{ {body} }} return s; }}"),
+        )
+    };
+    let step = "if (s !== \"broken\") { s = e === \"hit\" ? \"broken\" : s === \"on\" ? \"off\" : \"on\"; }";
+    assert_eq!(states("start !== \"broken\" || r === \"broken\"", step), ["invariant(() => start !== \"broken\" || s === \"broken\");"]);
+    // This is wrong for a loop that repairs.
+    assert!(states("start !== \"broken\" || r === \"broken\"", "s = e === \"hit\" ? \"broken\" : \"on\";").is_empty());
+}

@@ -83,7 +83,12 @@ impl Table {
     /// is `typed` can allow changes that `as const` does not.
     pub fn new(e: &js::Expression, object: bool, typed: bool, value: &dyn Fn(&js::Expression) -> Option<Kind>) -> Option<Table> {
         let (node, frozen) = build(e, object, value);
-        node.is_group().then(|| Table { node, frozen, readonly: is_const(e) && !typed, named: false })
+        node.is_group().then(|| {
+            let mut table = Table { node, frozen, readonly: false, named: false };
+            // `as const` does not keep anybody from adding to a set.
+            table.readonly = is_const(e) && !typed && !table.has_set();
+            table
+        })
     }
 
     pub fn has_set(&self) -> bool {

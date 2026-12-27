@@ -289,7 +289,7 @@ while (y !== 0) {
 
 `break` leaves the loop with the values of that place, where the loop condition may still be true. `continue` ends an iteration, so the invariants have to hold there too.
 
-Often you do not have to write invariants either. When the proof only lacks simple ones, proofonce finds them, and `--fix` adds them to the loop:
+Often you do not have to write invariants either. When the proof only lacks simple ones, or what `ensures` says about the result already holds for the variable in every iteration, proofonce finds them, and `--fix` adds them to the loop:
 
 ```text
     suggestion (proved): say what stays true in the loop

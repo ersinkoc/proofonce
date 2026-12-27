@@ -7,11 +7,14 @@
 //! failure impossible to understand.
 
 use crate::ast::*;
+use crate::found;
+use crate::needs;
 use crate::interp::{self, QUICK, Stop};
 use crate::repair::Edit;
 use crate::smt::{self, Answer, Smt};
 use crate::vc;
 use crate::verify;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Safety net; the limits on candidates and solver work are what normally ends
@@ -197,6 +200,38 @@ fn each_loop(
     visible.truncate(outside);
 }
 
+/// Variables that are the whole result somewhere.
+fn returned_variables(stmts: &[Stmt], out: &mut Vec<VarId>) {
+    for s in stmts {
+        match s {
+            Stmt::Return(all, _) => {
+                if let [Expr { kind: Kind::Var(v), .. }] = all.as_slice()
+                    && !out.contains(v)
+                {
+                    out.push(*v);
+                }
+            }
+            Stmt::Block(b) => returned_variables(b, out),
+            Stmt::If(_, then, other, _) => {
+                returned_variables(then, out);
+                returned_variables(other.as_deref().unwrap_or_default(), out);
+            }
+            Stmt::While(w) => returned_variables(&w.body, out),
+            _ => {}
+        }
+    }
+}
+
+/// See [`needs::show`], which cannot write questions about lists.
+fn can_be_written(e: &Expr) -> bool {
+    let mut ok = true;
+    e.walk(&mut |e| {
+        let no = matches!(e.kind, Kind::At(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Letter(Outside::Fails, ..) | Kind::Call(..));
+        ok &= !no && e.kind.goes_through().is_none();
+    });
+    ok
+}
+
 fn candidates(func: &Func) -> Vec<Candidate> {
     let mut constants = vec![];
     let mut note = |e: &Expr| {
@@ -211,6 +246,9 @@ fn candidates(func: &Func) -> Vec<Candidate> {
     func.ensures.iter().for_each(|e| e.pred.walk(&mut note));
     func.requires.iter().chain(&func.throws).for_each(|r| r.walk(&mut note));
     walk_stmts(&func.body, &mut note);
+
+    let mut returned = vec![];
+    returned_variables(&func.body, &mut returned);
 
     let mut out: Vec<Candidate> = vec![];
     let mut place = 0;
@@ -272,6 +310,23 @@ fn candidates(func: &Func) -> Vec<Candidate> {
             for &n in &constants {
                 add(Cmp::Le, v, Kind::Int(n), n.to_string());
                 add(Cmp::Ge, v, Kind::Int(n), n.to_string());
+            }
+        }
+        // Last, so that they are only kept if the simple ones do not do.
+        for v in &returned {
+            let name = &func.vars[*v].name;
+            let hidden = visible.iter().rev().find(|u| func.vars[**u].name == *name) != Some(v);
+            if !changed.contains(v) || !visible.contains(v) || hidden || name.contains(' ') {
+                continue;
+            }
+            // What is promised about the result may hold in every round already.
+            for e in func.ensures.iter().filter(|e| e.result.len() == 1 && can_be_written(&e.pred)) {
+                let at = u32::MAX - out.len() as u32;
+                let mut expr = found::placed(&e.pred, Span::new(at, at));
+                let now = Expr { kind: Kind::Var(*v), ty: func.vars[*v].ty, span: expr.span };
+                found::put_in(&mut expr, &HashMap::from([(e.result[0], now)]), &mut HashMap::new(), &mut |v| v);
+                let text = needs::show(func, &expr);
+                out.push(Candidate { place, expr, text });
             }
         }
         place += 1;

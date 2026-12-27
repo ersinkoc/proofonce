@@ -1,4 +1,4 @@
-/** Real functions with what `@proofonce/cli` 0.5.11 prints about them. */
+/** Real functions with what `@proofonce/cli` 0.5.20 prints about them. */
 export const examples = [
   {
     id: "percent",
@@ -18,6 +18,71 @@ export const examples = [
     1. same result on 77 of 77 inputs
        that already worked
       + if (used === 0) return 0;`,
+  },
+  {
+    id: "progress",
+    name: "29 percent is 28",
+    about: "JavaScript computes 29 / 100 * 100 as 28.999999999999996. Up to 100 this goes wrong for three numbers: 29, 57 and 58. A test with 25, 50 and 100 passes.",
+    code: `export function progress(done: int): int {
+  requires(done >= 0 && done <= 100);
+  ensures(r => r === done);
+
+  return Math.floor((done / 100) * 100);
+}`,
+    output: `✗ progress: 2 proved, 1 not proved
+  6:10  \`ensures r === done\` does not hold
+    | return Math.floor((done / 100) * 100);
+    counterexample (executed): done = 29
+      ->  returns 28
+  fix (proved):
+    1. same result on 8 of 8 inputs
+       that already worked
+      + return done;`,
+  },
+  {
+    id: "order",
+    name: "States",
+    about: "One wrong line in the table lets a finished order be paid again. The rule is checked for every state and every event.",
+    code: `const NEXT: Record<State, Partial<Record<Event, State>>> = {
+  draft: { pay: "paid" },
+  paid: { ship: "shipped" },
+  shipped: { deliver: "done" },
+  done: { pay: "paid" },
+};
+
+export function next(state: State, event: Event): State {
+  ensures(r => state !== "done" || r === "done");
+
+  return NEXT[state][event] ?? state;
+}`,
+    output: `✗ next: 0 proved, 1 not proved
+  15:10  \`ensures state !== "done" || r === "done"\`
+         does not hold
+    | return NEXT[state][event] ?? state;
+    counterexample (executed):
+      state = "done", event = "pay"
+      ->  returns "paid"
+  no single edit was found that can be proved`,
+  },
+  {
+    id: "may",
+    name: "Permissions",
+    about: "Only an admin can delete, nothing changes while the document is locked, and an admin can do everything else. Those are the rules, and they hold for every role.",
+    code: `const ALLOWED: Record<Role, readonly Action[]> = {
+  viewer: ["read"],
+  editor: ["read", "write"],
+  admin: ["read", "write", "delete"],
+};
+
+export function may(role: Role, action: Action, locked: boolean): boolean {
+  ensures(r => action !== "delete" || !r || role === "admin");
+  ensures(r => !locked || !r || action === "read");
+  ensures(r => role !== "admin" || locked || r);
+
+  if (locked && action !== "read") return false;
+  return ALLOWED[role].includes(action);
+}`,
+    output: `✓ may: 6 obligations proved`,
   },
   {
     id: "highest",
@@ -86,3 +151,32 @@ export const examples = [
          if it is what you want, or delete it`,
   },
 ];
+
+/** What `proofonce same` prints about two versions of a function without a contract. */
+export const rewrite = {
+  code: `// before
+if (total >= 5000) {
+  if (express) { return 500; } else { return 0; }
+}
+if (express) { return 1200; }
+return 700;
+
+// now
+const free = total > 5000;
+if (express) return free ? 500 : 1200;
+return free ? 0 : 700;`,
+  output: `✗ shipping: not the same
+    total = 5000, express = false
+    ->  before: 0, now: 700`,
+};
+
+/** What `proofonce split` finds in a component. */
+export const inside = {
+  code: `const left = Math.max(
+  0,
+  limit - Math.floor((now - startedAt) / 1000),
+);
+return <p>{left}</p>;`,
+  output: `4  in \`Timer\`
+   could be  computeLeft(limit, now, startedAt)`,
+};

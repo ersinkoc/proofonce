@@ -1,7 +1,9 @@
+import { Code, Output } from "@/components/code";
 import { Command } from "@/components/command";
 import { Examples } from "@/components/examples";
 import { Hero } from "@/components/hero";
 import { Limits } from "@/components/limits";
+import { inside, rewrite } from "@/lib/examples";
 
 const words = [
   ["requires", "What has to be true when the function is called. Verified callers prove it. For everyone else it is checked when the code runs."],
@@ -16,6 +18,26 @@ const steps = [
   { title: "Prove them", command: "npx proofonce src/pricing.ts", text: "In CI, add --strict and it also refuses contracts that say too little." },
 ];
 
+const without = [
+  {
+    title: "Is the rewrite still the same?",
+    command: "npx proofonce same old.ts new.ts",
+    text: "Compares two versions of a file for every input. Here somebody tidied up and wrote > instead of >=. Good for checking what an AI refactored.",
+    ...rewrite,
+  },
+  {
+    title: "Which rules hide in there?",
+    command: "npx proofonce split src/timer.tsx",
+    text: "Finds rules in large functions and components, and shows the small function that each of them could be. It changes nothing.",
+    ...inside,
+  },
+];
+
+const tests = [
+  ["Tests that can go", "Those that try inputs of a pure function whose contract says all that you want from it: prices, discounts, limits, permissions, which state may follow which."],
+  ["Tests that stay", "Everything that talks to a database, a network or a screen, and how the parts work together. Keep a test as well where the contract says less than the test does."],
+];
+
 export default function Page() {
   return (
     <>
@@ -28,6 +50,24 @@ export default function Page() {
             command prints.
           </p>
           <Examples />
+        </section>
+
+        <section id="without-contracts" className="scroll-mt-10 pt-28 lg:pt-36">
+          <h2 className="max-w-[44rem] text-title">Two commands that need no contract</h2>
+          <p className="mt-4 max-w-[38rem]">
+            You can try these on the code you have today. Neither of them changes a file.
+          </p>
+          <div className="mt-10 grid gap-x-12 gap-y-16 lg:grid-cols-2">
+            {without.map((w) => (
+              <div key={w.title} className="min-w-0">
+                <h3 className="text-2xl">{w.title}</h3>
+                <p className="mt-1.5 mb-5 max-w-[34rem]">{w.text}</p>
+                <Command text={w.command} />
+                <Code text={w.code} className="mt-3 rounded-t-lg bg-air/60 p-6" />
+                <div className="rounded-b-lg bg-ink p-6 text-air"><Output text={w.output} /></div>
+              </div>
+            ))}
+          </div>
         </section>
 
         <section className="grid gap-12 pt-28 lg:grid-cols-[1fr_1.35fr] lg:gap-20 lg:pt-36">
@@ -64,6 +104,24 @@ export default function Page() {
               proof.
             </p>
           </div>
+        </section>
+
+        <section id="tests" className="scroll-mt-10 pt-28 lg:pt-36">
+          <h2 className="max-w-[44rem] text-title">Which tests can I delete?</h2>
+          <dl className="mt-10 grid gap-12 lg:grid-cols-2 lg:gap-20">
+            {tests.map(([name, text]) => (
+              <div key={name}>
+                <dt className="text-2xl">{name}</dt>
+                <dd className="mt-1.5 max-w-[34rem]">{text}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="mt-10 max-w-[44rem]">
+            How much that is depends on how the code is written. Of 128 small everyday functions that we wrote to
+            measure it, 102 are proved. In 15 existing projects it could write a contract for only 31 of 1,111
+            functions, because their rules are mixed with loading, saving and drawing. Move a rule into a small
+            function of its own, and it can be proved.
+          </p>
         </section>
 
         <section id="start" className="scroll-mt-10 pt-28 lg:pt-36">

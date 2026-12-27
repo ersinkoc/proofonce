@@ -242,7 +242,7 @@ impl<'a> View<'a> {
                 _ => None,
             })
             .ok_or("it is not a plain function")?;
-        let kinds = Kinds { view: self, steps: Cell::new(0) };
+        let kinds = Kinds { view: self, steps: Cell::new(0), copied: Cell::new(0) };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
         let mut out = vec![];
         for (n, p) in parameters.items.iter().enumerate() {
@@ -496,6 +496,8 @@ pub fn harmless(text: &str) -> String {
 struct Kinds<'v, 'a> {
     view: &'v View<'a>,
     steps: Cell<u32>,
+    /// Parts that were written again for a type parameter.
+    copied: Cell<usize>,
 }
 
 /// The fields of an object: name, kind, and whether it may be missing.
@@ -693,6 +695,10 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
 
     fn reference(&self, at: usize, name: &str, given: &[&TSType<'a>], env: &Env, deep: u32) -> Result<Value, Why> {
         if let Some(v) = env.get(name) {
+            self.copied.set(self.copied.get() + parts(v, PARTS));
+            if self.copied.get() > 10 * PARTS {
+                return Err("the type of a parameter is too large".into());
+            }
             return Ok(v.clone());
         }
         let of = |n: usize| given.get(n).map_or_else(|| Ok(any()), |t| self.of(at, t, env, deep + 1));

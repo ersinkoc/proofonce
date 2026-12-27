@@ -284,6 +284,10 @@ fn nothing_leads_out_of_the_runs() {
     let trace = "export function f(s: string) { const E: any = Error; E.prepareStackTrace = (_: any, t: any) => t; E.stackTraceLimit = 50; const t: any = new Error().stack; return s + (Array.isArray(t) ? t.length : typeof t); }\n";
     let all = tried("trace", trace, &trace.replace("return s +", "return \"!\" + s +"));
     assert!(all[0].starts_with("f different") && all[0].contains("string"), "{all:?}");
+    // An error of the other side can be had, but nothing can be done with it.
+    let foreign = "export function f(s: string) { const e: any = new Error(); e.name = Symbol(); let r = \"\"; try { e.stack; } catch (x: any) { try { x.constructor.prototype.odd = 1; } catch {} r = \"odd\" in x ? \"changed\" : \"kept\"; try { r += x.constructor.constructor(\"return 1\")(); } catch { r += \" closed\"; } } return \"a\" + r; }\n";
+    let all = tried("foreign", foreign, &foreign.replace("\"a\" +", "\"b\" +"));
+    assert!(all[0].starts_with("f different") && !all[0].contains("changed") && !all[0].contains("kept1"), "{all:?}");
     let double = |n: u32| format!("type D<T> = [T, T, T, T, T, T, T, T, T, T];\nexport function f(x: {}number{}) {{ return [x].length + {n}; }}\n", "D<".repeat(7), ">".repeat(7));
     assert_eq!(tried("double", &double(1), &double(2)), ["f not_compared the type of a parameter is too large"]);
     let odd = "export function f(s: string) { return s === \"\\u001b[2J\" ? 1 : 0; }\n";

@@ -6,6 +6,12 @@ for (const name of ["binding", "_linkedBinding", "getBuiltinModule", "dlopen", "
   try { Object.defineProperty(process, name, { value: undefined, configurable: false, writable: false }); } catch { delete process[name]; }
 }
 for (const name of ["require", "module", "exports", "fetch", "WebSocket", "EventSource"]) delete globalThis[name];
+// Errors of this side can get inside, but nothing can be changed through them.
+stripTypeScriptTypes("");
+for (const C of [Object, Function, Array, String, Number, Boolean, RegExp, Date, Promise, Map, Set, Error, TypeError, RangeError, SyntaxError, ReferenceError, JSON, Math, Reflect]) {
+  Object.freeze(C);
+  if (C.prototype) Object.freeze(C.prototype);
+}
 const RUNS = 1000, AT_ONCE = 50, PATIENCE = 1500, TOTAL = 4000;
 let input = "";
 stdin.on("data", d => input += d).on("end", () => {

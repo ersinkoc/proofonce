@@ -226,7 +226,7 @@ pub fn written(x: &Shown) -> String {
             let one = |x: &Shown| match (of, x) {
                 (Keyed::Map, Shown::Object(all)) => {
                     let part = |name: &str| all.iter().find(|f| f.0 == name).map_or_else(|| "undefined".into(), |f| written(&f.1));
-                    format!("[{}, {}]", part("key"), part("value"))
+                    format!("[{}, {}]", part("key"), if all.iter().any(|f| f.0 == "value") { part("value") } else { "{}".into() })
                 }
                 _ => written(x),
             };
@@ -269,7 +269,9 @@ pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(S
             out.extend(present(&f.maybes, p, &f.shown[i], shown(prog, f.vars[p].ty, args[i]), &get));
             continue;
         };
-        let name = f.shown[of(l.length)].trim_end_matches(".length").trim_end_matches(".size").to_string();
+        let name = f.shown[of(l.length)].as_str();
+        // Only once: a field can have this name as well.
+        let name = name.strip_suffix(if l.keyed.is_some() { ".size" } else { ".length" }).unwrap_or(name).to_string();
         if out.iter().any(|o| o.0 == name) {
             continue;
         }

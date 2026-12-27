@@ -1296,18 +1296,20 @@ impl Program {
     /// together could be one of them.
     pub fn whole_texts(&self) -> Vec<usize> {
         let (mut all, mut parts) = (vec![0usize; self.texts.len()], vec![0usize; self.texts.len()]);
+        // What stands in for a missing value is text 0, also if there are no texts.
+        let count = |of: &mut Vec<usize>, i: usize| if let Some(n) = of.get_mut(i) { *n += 1 };
         self.each(&mut |e| match &e.kind {
-            Kind::Text(i, _) => all[*i] += 1,
+            Kind::Text(i, _) => count(&mut all, *i),
             Kind::Concat(a, b) => {
                 for e in [a, b] {
                     if let Kind::Text(i, _) = e.kind {
-                        parts[i] += 1;
+                        count(&mut parts, i);
                     }
                 }
             }
             Kind::Within(_, _, part) | Kind::IndexOf(_, part) => {
                 if let Kind::Text(i, _) = part.kind {
-                    parts[i] += 1;
+                    count(&mut parts, i);
                 }
             }
             _ => {}

@@ -373,3 +373,11 @@ fn maps_and_sets_are_compared() {
         assert!(matches!(outcome(old, new), Outcome::Refused(_)), "{new}");
     }
 }
+
+/// What stands in for a missing text is not one of the texts of the program.
+#[test]
+fn missing_objects_without_any_text_are_compared() {
+    is_same("(m: Map<number, { p: number; b: string }>, k: number): number { return m.get(k)?.p ?? 0; }", "(m: Map<number, { p: number; b: string }>, k: number): number { const v = m.get(k); return v === undefined ? 0 : v.p; }");
+    is_same("(xs: { p: number; b: string }[], k: number): number { return xs.find(x => x.p === k)?.p ?? 0; }", "(xs: { p: number; b: string }[], k: number): number { const v = xs.find(x => x.p === k); return v === undefined ? 0 : v.p; }");
+    is_different("(xs: { p: number; b: string }[]): number { return xs.at(0)?.p ?? 0; }", "(xs: { p: number; b: string }[]): number { const v = xs.at(0); return v === undefined ? 1 : v.p; }");
+}

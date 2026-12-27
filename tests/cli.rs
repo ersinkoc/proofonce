@@ -365,3 +365,24 @@ fn two_versions_are_compared() {
     // The files stay as they are.
     assert_eq!(std::fs::read_to_string(dir.join("c.ts")).unwrap(), load);
 }
+
+/// Fields can be called `size` and `length` themselves, and a `Map` is written out whole.
+#[test]
+fn maps_and_sets_are_shown_as_code() {
+    for (takes, body, want) in [
+        ("(o: { size: int[]; n: int }): int", "ensures(r => r < 1); return o.size.length + o.n;", json!({ "o": { "size": [], "n": 1 } })),
+        ("(o: { length: int[]; n: int }): int", "ensures(r => r < 1); return o.length.length + o.n;", json!({ "o": { "length": [], "n": 1 } })),
+        ("(o: { size: Set<int>; n: int }): int", "ensures(r => r < 1); return o.size.size + o.n;", json!({ "o": { "size": { "code": "new Set([])" }, "n": 1 } })),
+    ] {
+        let (file, _) = check("sizes", &["--no-repair"], &format!("function f{takes} {{ {body} }}"));
+        let all = file["functions"][0]["problems"].as_array().unwrap();
+        assert!(all.iter().any(|p| p["evidence"]["arguments"] == want), "{all:?}");
+    }
+    let (file, _) = check("maps", &["--no-repair"], "function f(m: Map<string, {}>, k: string): int { ensures(r => r === 0); return m.get(k) === undefined ? 0 : 1; }
+function g(m: Map<string, int>): int { ensures(r => r <= 1); return m.size; }");
+    for i in 0..2 {
+        let map = &file["functions"][i]["problems"][0]["evidence"]["arguments"]["m"]["code"];
+        let map = map.as_str().unwrap_or_else(|| panic!("{file}"));
+        assert!(map.starts_with("new Map([[") && !map.contains("undefined"), "{map}");
+    }
+}

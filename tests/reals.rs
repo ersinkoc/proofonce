@@ -79,3 +79,36 @@ fn other_fractions_are_refused() {
         assert!(front::parse(&code).is_err(), "{code}");
     }
 }
+
+/// `const VAT = 0.2`
+#[test]
+fn constants_can_be_fractions() {
+    let head = "import { type int, requires, ensures } from \"./proofonce.ts\"; const VAT = 0.2; const LIMIT = 100; ";
+    let parse = |code: &str| front::parse(&format!("{head}{code}"));
+    for (claim, value, ok) in [
+        ("r >= a && 5 * r <= 6 * a + 3", "Math.round(a * (1 + VAT))", true),
+        ("r === Math.round(a * 0.2)", "Math.round(a * VAT)", true),
+        ("r <= a", "Math.round(a * (1 + VAT))", false),
+        ("r === 0", "Math.round(VAT)", true),
+    ] {
+        let p = parse(&format!("export function f(a: int): int {{ requires(a >= 0 && a <= LIMIT); ensures(r => {claim}); return {value}; }}")).unwrap_or_else(|d| panic!("{d:?}"));
+        assert_eq!(verify(&p, 0, &mut Smt::new(None)).ok(), ok, "{value}");
+    }
+    // Another variable with this name, and uses that are not rounded.
+    for code in [
+        "export function f(a: int): int { requires(a > 0 && a < 9); return a * VAT; }",
+        "export function f(VAT: number): int { requires(VAT > 0); return Math.round(VAT * 0.5); }",
+        "let RATE = 0.2; export function f(a: int): int { requires(a > 0 && a < 9); return Math.round(a * RATE); }",
+    ] {
+        assert!(parse(code).is_err(), "{code}");
+    }
+    let p = parse("export function f(VAT: int): int { requires(VAT > 0 && VAT < 9); ensures(r => r === VAT); return Math.round(VAT * 1.0); }").unwrap_or_else(|d| panic!("{d:?}"));
+    assert!(verify(&p, 0, &mut Smt::new(None)).ok());
+}
+
+/// Only the result has to be small, not what is divided by.
+#[test]
+fn small_results_are_computed() {
+    let r = report("export function f(x: int): int { requires(x >= 1000000000000); ensures(r => r === 1); return Math.floor(1 / x / x / x / x); }");
+    assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}");
+}

@@ -266,7 +266,7 @@ pub(crate) const OF_ALL: [&str; 12] = [
     "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
 ];
 
-/// Functions of `Object`, `Array`, `String`, `Number` and `Boolean` that neither give
+/// Functions of `Object`, `Array`, `Set`, `String`, `Number` and `Boolean` that neither give
 /// these out nor change them, as `Object.valueOf()` does.
 fn keeps(name: &str) -> bool {
     [
@@ -524,7 +524,7 @@ impl Uses {
         self.patched |= matches!(of_object(&c.callee), Some("getPrototypeOf" | "setPrototypeOf"));
         self.plain(&c.callee);
         if let js::Expression::StaticMemberExpression(m) = &c.callee {
-            let builtin = matches!(&m.object, js::Expression::Identifier(id) if is_builtin(&id.name) || converts(&id.name));
+            let builtin = matches!(&m.object, js::Expression::Identifier(id) if is_builtin(&id.name) || converts(&id.name) || id.name == "Set");
             if !builtin || !m.optional && keeps(&m.property.name) {
                 self.plain(&m.object);
             }

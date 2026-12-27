@@ -196,6 +196,12 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
         }
     }
     if !all {
+        if before.funcs[i].has_real() || now.funcs[j].has_real() {
+            let samples = interp::samples(&now, j, SAMPLES);
+            if let Some(args) = interp::nearby(&now, j, &samples, &mut |a| matches!(pair.run(a, interp::QUICK), Ran::Different(..))) {
+                f.outcome = pair.different(args);
+            }
+        }
         return;
     }
     f.outcome = Outcome::Same;

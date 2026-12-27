@@ -342,21 +342,19 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
         }
         Kind::Real(op, how, v) => {
             let whole = v.iter().map(&ev).collect::<Result<Vec<_>, _>>()?;
-            let (mut zero, mut big) = (false, false);
-            let mut step = |op: Calc, a: &Value, b: &Value| {
-                let r = match op {
-                    Calc::Add => a.checked_add(*b),
-                    Calc::Sub => a.checked_sub(*b),
-                    _ => a.checked_mul(*b),
-                };
-                big |= r.is_none();
-                r.unwrap_or(0)
+            let mut zero = false;
+            // What is too large for `i128` is too large for the result as well, or only
+            // divided by.
+            let mut step = |op: Calc, a: &Value, b: &Value| match op {
+                Calc::Add => a.saturating_add(*b),
+                Calc::Sub => a.saturating_sub(*b),
+                _ => a.saturating_mul(*b),
             };
-            let [_, most, _] = how.exact(&whole, &|n| n as Value, &mut step, &mut |n| n.abs(), &mut |n| zero |= *n == 0);
-            if zero && !big {
+            let [_, most, _] = how.exact(&whole, &|n| n as Value, &mut step, &mut |n| n.saturating_abs(), &mut |n| zero |= *n == 0);
+            if zero {
                 return Err(Stop::Fail(Fail::DivByZero, e.span));
             }
-            if big || most > largest_exact(how.steps()) as Value {
+            if most > largest_exact(how.steps()) as Value {
                 return Err(Stop::Fail(Fail::Round, e.span));
             }
             let floats: Vec<f64> = whole.iter().map(|n| *n as f64).collect();
@@ -697,6 +695,28 @@ fn columns(values: &[Value]) -> Vec<Value> {
         out.push(column(&(0..12).map(|_| any(most)).collect::<Vec<_>>()));
     }
     out
+}
+
+/// Calls `f` with arguments where fractions go wrong for a few numbers in between, such
+/// as 29 of 100, until it says that this is one.
+pub fn nearby(prog: &Program, func: usize, from: &[Vec<Value>], f: &mut dyn FnMut(&[Value]) -> bool) -> Option<Vec<Value>> {
+    let of = &prog.funcs[func];
+    let ok = |a: &&Vec<Value>| run(prog, func, a, QUICK) != Err(Stop::Precondition);
+    for from in from.iter().filter(ok).take(12) {
+        for (i, p) in of.params.iter().enumerate() {
+            if of.vars[*p].ty != Ty::Int || of.lists.iter().any(|l| l.length == *p) {
+                continue;
+            }
+            let mut args = from.clone();
+            for n in (0..1500).flat_map(|n| [n, -n]) {
+                args[i] = n;
+                if f(&args) {
+                    return Some(args);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Deterministic inputs that satisfy `requires`: boundary values, the constants

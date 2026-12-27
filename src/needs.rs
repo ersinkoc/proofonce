@@ -466,7 +466,9 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
                 _ => "trunc",
             };
             let whole: Vec<_> = v.iter().map(|e| text(f, e, 8)).collect();
-            (9, format!("Math.{name}{}", how.text(&whole)))
+            let inside = how.text(&whole);
+            // Every step has brackets already.
+            (9, if let Real::Step(..) = **how { format!("Math.{name}{inside}") } else { format!("Math.{name}({inside})") })
         }
         Kind::Min(v) => (9, format!("Math.min({})", list(v))),
         Kind::Max(v) => (9, format!("Math.max({})", list(v))),

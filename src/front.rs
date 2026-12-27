@@ -254,6 +254,9 @@ impl Link<'_> {
             {
                 let all = self.constants_of(&m);
                 known.plain.insert(i.local.clone(), all.plain.get(&name).cloned().flatten());
+                if let Some(n) = all.fractions.get(&name) {
+                    known.fractions.insert(i.local.clone(), n.clone());
+                }
                 if let Some(t) = all.tables.get(&name) {
                     let t = t.clone().and_then(|t| scan.check(&i.local, t, false));
                     known.tables.insert(i.local, t);
@@ -1376,6 +1379,8 @@ fn variables<'b, 'a>(v: &'b js::VariableDeclaration<'a>, raws: &mut Vec<Raw<'b, 
 #[derive(Clone, Default)]
 struct Constants {
     plain: HashMap<String, Option<Kind>>,
+    /// `const VAT = 0.2`, which can only be used where it is rounded.
+    fractions: HashMap<String, ast::Real>,
     /// Those of them that are objects or lists, or why they cannot be used.
     tables: HashMap<String, Result<Rc<Table>, String>>,
     /// The file may replace `indexOf` and the like.
@@ -1389,6 +1394,7 @@ struct Constants {
 impl Constants {
     fn remove(&mut self, name: &str) {
         self.plain.remove(name);
+        self.fractions.remove(name);
         self.tables.remove(name);
     }
 }
@@ -1447,8 +1453,16 @@ fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constan
                 }
                 _ => None,
             };
+            let part = match (&d.id, d.init.as_ref().map(|e| e.get_inner_expression())) {
+                (js::BindingPattern::BindingIdentifier(_), Some(js::Expression::NumericLiteral(n))) if fixed && n.value.fract() != 0.0 => fraction(n),
+                _ => None,
+            };
             for id in d.id.get_binding_identifiers() {
                 let twice = out.plain.contains_key(id.name.as_str());
+                out.fractions.remove(id.name.as_str());
+                if let Some(n) = part.clone().filter(|_| !twice) {
+                    out.fractions.insert(id.name.to_string(), n);
+                }
                 out.tables.remove(id.name.as_str());
                 out.plain.insert(id.name.to_string(), value.clone().filter(|_| !twice));
                 if let Some((name, t)) = table.clone().filter(|_| !twice) {
@@ -5126,7 +5140,7 @@ impl Lower<'_> {
     /// What `e` stands for, if it is a name or a field such as `a.b.c`.
     fn place(&mut self, e: &js::Expression) -> Res<Option<Bound>> {
         let e = of_place(e).unwrap_or(e);
-        if let js::Expression::ComputedMemberExpression(m) = e.bare()
+        if let Some(m) = e.bare().as_member_expression()
             && let Some(all) = self.looked_up(m)?
         {
             return Ok(Some(all));
@@ -5258,15 +5272,21 @@ impl Lower<'_> {
 
     /// `T[a][b]`, or `T[a]` where some of the keys lead to nothing, which is
     /// `undefined`.
-    fn looked_up(&mut self, m: &js::ComputedMemberExpression) -> Res<Option<Bound>> {
+    fn looked_up(&mut self, m: &js::MemberExpression) -> Res<Option<Bound>> {
         // Every object has these.
         const OF_ALL: &str = "`constructor`, `toString` and the like are there in every object, so they are not supported as keys that may be missing";
-        let is_place = matches!(m.expression.bare(), js::Expression::NumericLiteral(_));
-        if m.optional || is_place || self.table(&m.object)?.is_none() {
+        let refused = match m {
+            js::MemberExpression::ComputedMemberExpression(m) => m.optional || matches!(m.expression.bare(), js::Expression::NumericLiteral(_)),
+            // `T[a].b`
+            js::MemberExpression::StaticMemberExpression(m) => m.optional || !matches!(m.object.bare(), js::Expression::ComputedMemberExpression(_)),
+            js::MemberExpression::PrivateFieldExpression(_) => true,
+        };
+        if refused || self.table(m.object())?.is_none() {
             return Ok(None);
         }
+        let end = Span::new(m.span().end, m.span().end);
         let before = self.computed.len();
-        let (first, rows) = self.rows(&m.object)?;
+        let (first, rows) = self.rows(m.object())?;
         let rows: Option<Vec<_>> = rows.into_iter().map(|(text, row)| match row {
             Row::Node(Node::Object(all)) if !types::is_tuple(&all) => Some((text, all)),
             _ => None,
@@ -5276,7 +5296,15 @@ impl Lower<'_> {
             Ok(None)
         };
         let Some(rows) = rows else { return nothing(self) };
-        let key = self.expr(&m.expression)?;
+        let key = match m {
+            js::MemberExpression::ComputedMemberExpression(m) => self.expr(&m.expression)?,
+            m => {
+                let name = m.static_property_name().unwrap_or_default();
+                // As a key it would be new here.
+                let Some(i) = self.types.text(name).filter(|_| first.is_some()) else { return nothing(self) };
+                Expr { kind: Kind::Text(i, name.into()), ty: Ty::Text(1 << i), span: end }
+            }
+        };
         if key.ty == ANY_TEXT || !matches!(key.ty, Ty::Text(_)) {
             return nothing(self);
         }
@@ -5286,9 +5314,8 @@ impl Lower<'_> {
         let some = rows.iter().find_map(|r| texts.iter().find_map(|t| there(&r.1, t)));
         let Some(some) = some.filter(|_| first.is_some() || !full) else { return nothing(self) };
         if !full && texts.iter().any(|t| table::OF_ALL.contains(&&**t)) {
-            return err(m.expression.span(), OF_ALL);
+            return err(m.span(), OF_ALL);
         }
-        let end = Span::new(m.span.end, m.span.end);
         let mut all = vec![];
         for (text, entries) in rows {
             let mut inside = vec![];
@@ -5309,7 +5336,7 @@ impl Lower<'_> {
             None => all.pop().expect("one row without a key").1,
         };
         match all {
-            Bound::Unsupported(why) => err(m.span, why),
+            Bound::Unsupported(why) => err(m.span(), why),
             // The texts are known here, also for a variable that gets one of them.
             Bound::Maybe(a, there, value) => Ok(Some(Bound::Maybe(a, there, Box::new(match *value {
                 Bound::Value(e) if widens(&e) => {
@@ -5494,6 +5521,11 @@ impl Lower<'_> {
             }
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) if self.table(e)?.is_none() => {}
             js::Expression::ComputedMemberExpression(_) => {}
+            // `TABLE[key].name`
+            js::Expression::StaticMemberExpression(_) => {
+                let b = self.looked_up(e.as_member_expression().expect("just seen"))?;
+                return Ok(self.optional_bound(b, e.span()));
+            }
             _ => return Ok(None),
         }
         let b = self.place(e)?;
@@ -8102,15 +8134,38 @@ impl Lower<'_> {
         Ok(all)
     }
 
+    /// `VAT` for `const VAT = 0.2`
+    fn constant_fraction(&self, id: &js::IdentifierReference) -> Option<&ast::Real> {
+        let free = matches!(self.lookup(id.name.as_str(), id.span), Ok(None));
+        self.constants.fractions.get(id.name.as_str()).filter(|_| free)
+    }
+
+    /// Whether this can be a fraction: `a / b`, `0.2`, and sums and products of these.
+    fn is_real(&self, e: &js::Expression) -> bool {
+        use BinaryOperator as Op;
+        match e.bare() {
+            js::Expression::NumericLiteral(n) => n.value.fract() != 0.0,
+            js::Expression::Identifier(id) => self.constant_fraction(id).is_some(),
+            js::Expression::UnaryExpression(u) => u.operator == UnaryOperator::UnaryNegation && self.is_real(&u.argument),
+            js::Expression::BinaryExpression(b) => match b.operator {
+                Op::Division => true,
+                Op::Addition | Op::Subtraction | Op::Multiplication => self.is_real(&b.left) || self.is_real(&b.right),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// What is computed with fractions before it is rounded.
     fn real(&mut self, e: &js::Expression, whole: &mut Vec<Expr>) -> Res<ast::Real> {
         use ast::{Calc, Real};
         let e = e.bare();
-        if !is_real(e) {
+        if !self.is_real(e) {
             whole.push(self.typed(e, Ty::Int)?);
             return Ok(Real::Whole(whole.len() - 1));
         }
         match e {
+            js::Expression::Identifier(id) => Ok(self.constant_fraction(id).expect("just seen").clone()),
             js::Expression::NumericLiteral(n) => fraction(n).ok_or(()).or_else(|()| err(n.span, "a fraction has to be written with at most 12 digits here, such as `0.2`")),
             js::Expression::BinaryExpression(b) => {
                 let op = match b.operator {
@@ -8164,10 +8219,10 @@ impl Lower<'_> {
                 };
                 let a = argument(a)?.bare();
                 match a {
-                    js::Expression::BinaryExpression(b) if b.operator == BinaryOperator::Division && !is_real(&b.left) && !is_real(&b.right) => {
+                    js::Expression::BinaryExpression(b) if b.operator == BinaryOperator::Division && !self.is_real(&b.left) && !self.is_real(&b.right) => {
                         Kind::Div(op, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?)
                     }
-                    a if is_real(a) => {
+                    a if self.is_real(a) => {
                         let mut whole = vec![];
                         let real = self.real(a, &mut whole)?;
                         if real.steps() > ast::MOST_STEPS {
@@ -8191,21 +8246,6 @@ impl Lower<'_> {
             _ => return err(c.span, format!("`Math.{name}` is not supported")),
         };
         Ok(Expr { kind, ty: Ty::Int, span: c.span })
-    }
-}
-
-/// Whether this can be a fraction: `a / b`, `0.2`, and sums and products of these.
-fn is_real(e: &js::Expression) -> bool {
-    use BinaryOperator as Op;
-    match e.bare() {
-        js::Expression::NumericLiteral(n) => n.value.fract() != 0.0,
-        js::Expression::UnaryExpression(u) => u.operator == UnaryOperator::UnaryNegation && is_real(&u.argument),
-        js::Expression::BinaryExpression(b) => match b.operator {
-            Op::Division => true,
-            Op::Addition | Op::Subtraction | Op::Multiplication => is_real(&b.left) || is_real(&b.right),
-            _ => false,
-        },
-        _ => false,
     }
 }
 

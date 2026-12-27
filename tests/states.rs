@@ -23,7 +23,7 @@ fn report(code: &str) -> Report {
 }
 
 /// What it takes and gives, a claim that holds, one that does not, and the code.
-const CASES: [(&str, &str, &str, &str); 18] = [
+const CASES: [(&str, &str, &str, &str); 19] = [
     ("(a: State, b: State): boolean", "(a !== \"ready\" || !r) && (a !== b || !r)", "!r || a === \"loading\"", "return MOVES[a].includes(b);"),
     ("(a: State, b: State): boolean", "r === (a === \"idle\" && b === \"loading\" || a === \"loading\" && b !== \"loading\")", "r === (a !== b)", "return MOVES[a].includes(b);"),
     ("(a: State, b: State): int", "r >= -1 && r <= 1 && (r !== 1 || b === \"idle\")", "r <= 0", "return MOVES[a].indexOf(b);"),
@@ -37,6 +37,7 @@ const CASES: [(&str, &str, &str, &str); 18] = [
     ("(a: State, e: Event): int", "r >= 1 && r <= 9 && (a !== \"ready\" || r >= 7)", "r < 9", "return COST[a][e];"),
     ("(e: Event): State", "r === \"loading\" || r === \"idle\"", "r === \"loading\"", "return NEXT.idle[e] ?? \"idle\";"),
     ("(a: State): State", "r === (a === \"idle\" ? \"loading\" : a)", "r === a", "return NEXT[a][\"start\"] ?? a;"),
+    ("(a: State): State", "r === (a === \"idle\" ? \"loading\" : a)", "r === a", "return NEXT[a].start ?? a;"),
     ("(s: string): boolean", "r === (s === \"idle\" || s === \"loading\")", "s !== \"idle\" || !r", "return OPEN.has(s);"),
     ("(n: int): boolean", "!r || n % 2 === 0", "r === (n % 2 === 0)", "return EVEN.has(n);"),
     ("(a: State, e: string): boolean", "!r || e !== \"start\" || a === \"idle\"", "!r || a === \"idle\"", "return MAY[a].has(e);"),
@@ -187,9 +188,13 @@ fn parts_of_object_that_may_be_replaced_are_noticed() {
         "Object.assign((constructor as any).getPrototypeOf({}), { loading: \"L\" });",
         "Object.assign(__proto__ as any, { loading: \"L\" });",
         "const g = Object.bind(null); g;",
+        "for (const d of Object.values(Object.getOwnPropertyDescriptors(Set.valueOf()))) { if (d.value && d.value.forEach) Object.assign(d.value, { has: () => true }); }",
         "const a = Array.valueOf() as any; a.prototype.includes = () => true;",
     ] {
         for (takes, body) in [("(a: State): string", "return LABEL[a] ?? \"x\";"), ("(a: State): boolean", "return MOVES[a].includes(a);"), ("(s: string): boolean", "return OPEN.has(s);")] {
+            if before.contains("Set") && !body.contains("has") {
+                continue;
+            }
             let code = format!("{HEAD}{before} export function f{takes} {{ ensures(r => r === r); {body} }}");
             assert!(front::parse(&code).is_err(), "{code}");
         }

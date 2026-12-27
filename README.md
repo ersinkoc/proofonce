@@ -222,7 +222,7 @@ before.ts -> src/shipping.ts
 - **`✗`** comes with arguments for which both versions were run.
 - **`?`** is no proof. Loops that became `reduce`, `some` or `filter(...).length` are usually proved, and so are lists from `filter`, `map` and `toSorted` with other words for the same condition. A loop that does nothing but `push` counts as `filter` and `map`. Lists that are made in several steps are often not proved, nor is arithmetic in the condition of `some`, `every` and `find`.
 - `number` is taken for whole numbers, and it says so. Nothing is known about fractions.
-- Inputs for which the old version divides by zero, reads something that is not there or leaves the range of exact whole numbers are left out. One of them is shown; if none was found but there may be some, it says "if there are any".
+- Inputs for which the old version divides by zero, reads something that is not there, repeats a text less than 0 times or leaves the range of exact whole numbers are left out. One of them is shown; if none was found but there may be some, it says "if there are any".
 - An error has to be thrown for the same inputs, but its message is not compared. A list counts as the same if it has the same items, even if it is another list, `-0` counts as `0`, and a field that is `undefined` counts as one that is not there.
 - `requires` counts, because it throws: a function without it does something else for the inputs that it refused. What `ensures`, `invariant` and `assert` say does not.
 - Functions are matched by their names. Parameters can be renamed, but not added.
@@ -332,7 +332,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`. `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
 
-Not yet: `Map` and `Set`, lists in lists, lists that may be missing, `split` and `replace` of texts, bit operators, `try`, fractions, and recursion.
+Not yet: `Map` and `Set`, lists in lists, lists that may be missing, `split` of texts, bit operators, `try`, fractions, and recursion.
 
 ### Calls
 
@@ -514,7 +514,7 @@ export function discount(tier: Tier, total: int): int {
 ```
 
 - The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
-- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. `split` and `replace` are not supported yet.
+- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. `split` is not supported yet.
 - `name[0]` or `name[i]` is one letter, and the place is proved to be in the text. `name.charAt(i)` gives `""` outside of it.
 - `name.slice(1)`, `slice(0, n)`, `slice(-4)` and `substring` work, also with places outside of the text, as in JavaScript. It is known how long the result is and where it is from, and that `s.slice(0, n) + s.slice(n)` is `s` again:
 
@@ -534,6 +534,8 @@ export function discount(tier: Tier, total: int): int {
     return at === -1 ? email : email.slice(0, at);
   }
   ```
+- `text.repeat(n)` is proved to get no number below 0, because it throws then.
+- `text.replaceAll("-", "_")`, and `replace` for the first one, take two texts that are written there, without `$`, and no regular expression. It is known how much longer the result can be, that nothing changes if the old text is not in there, and that none is left if it is a single letter that the new one does not have.
 - `String(n).padStart(2, "0")` and `padEnd` work if the text that fills it is written there, in plain letters, digits and signs. It is known how long the result is, also because `String(n)` has as many digits as `n` needs.
 - `trim`, `trimStart`, `trimEnd`, `toUpperCase` and `toLowerCase` work. It is known that doing it twice changes nothing more, that trimming never makes a text longer, and that `toUpperCase` can: `"ß".toUpperCase()` is `"SS"`. Which letters change is only known for texts in the source, without letters such as `ß`.
 - `url.startsWith("https://")`, `endsWith` and `includes` can be asked, in code and in contracts:

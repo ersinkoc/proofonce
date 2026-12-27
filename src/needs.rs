@@ -94,6 +94,8 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Concat(a, b) => Kind::Concat(sub(a)?, sub(b)?),
         Kind::Within(at, a, b) => Kind::Within(*at, sub(a)?, sub(b)?),
         Kind::IndexOf(a, b) => Kind::IndexOf(sub(a)?, sub(b)?),
+        Kind::Repeat(a, b) => Kind::Repeat(sub(a)?, sub(b)?),
+        Kind::Swap(all, a, old, new) => Kind::Swap(*all, sub(a)?, old.clone(), new.clone()),
         Kind::Arith(op, a, b) => Kind::Arith(*op, sub(a)?, sub(b)?),
         Kind::Div(op, a, b) => Kind::Div(*op, sub(a)?, sub(b)?),
         Kind::Cmp(op, a, b) => Kind::Cmp(*op, sub(a)?, sub(b)?),
@@ -201,6 +203,13 @@ impl Walk<'_> {
                     boolean(Kind::And(Box::new(first), Box::new(last)))
                 });
                 self.need(Fail::Missing, e.span, guard, goal);
+            }
+            Kind::Repeat(_, n) => {
+                let goal = substitute(n, env).map(|n| {
+                    let zero = Expr { kind: Kind::Int(0), ty: Ty::Int, span: Span::default() };
+                    boolean(Kind::Cmp(Cmp::Ge, Box::new(n), Box::new(zero)))
+                });
+                self.need(Fail::Repeat, e.span, guard, goal);
             }
             Kind::Item(list, _, i) => {
                 let int = |kind| Box::new(Expr { kind, ty: Ty::Int, span: Span::default() });
@@ -437,6 +446,8 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Letter(Outside::Empty, a, i) => (9, format!("{}.charAt({})", text(f, a, 9), text(f, i, 0))),
         Kind::Slice(a, i, None) => (9, format!("{}.slice({})", text(f, a, 9), text(f, i, 0))),
         Kind::Slice(a, i, Some(j)) => (9, format!("{}.slice({}, {})", text(f, a, 9), text(f, i, 0), text(f, j, 0))),
+        Kind::Repeat(a, b) => (9, format!("{}.repeat({})", text(f, a, 9), text(f, b, 0))),
+        Kind::Swap(all, a, (_, old), (_, new)) => (9, format!("{}.{}({old:?}, {new:?})", text(f, a, 9), if *all { "replaceAll" } else { "replace" })),
         Kind::IndexOf(a, b) => (9, format!("{}.indexOf({})", text(f, a, 9), text(f, b, 0))),
         Kind::Within(at, a, b) => (9, format!("{}.{}({})", text(f, a, 9), at.method(), text(f, b, 0))),
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),

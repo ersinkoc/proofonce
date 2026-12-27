@@ -627,7 +627,7 @@ pub fn compare(old: (&Program, usize), new: (&Program, usize), from: &[usize]) -
 /// Whether this is about inputs for which JavaScript computes something else than
 /// is known here.
 pub fn limits(fail: Fail) -> bool {
-    matches!(fail, Fail::DivByZero | Fail::Place | Fail::Missing | Fail::Overflow | Fail::Round)
+    matches!(fail, Fail::DivByZero | Fail::Place | Fail::Missing | Fail::Overflow | Fail::Round | Fail::Repeat)
 }
 
 impl Gen<'_> {
@@ -1433,7 +1433,7 @@ impl Gen<'_> {
         for how in Change::ALL {
             writeln!(self.text, "(declare-fun {} (Int) Int)", how.method()).unwrap();
         }
-        writeln!(self.text, "(declare-fun letter (Int Int) Int)\n(declare-fun slice (Int Int Int) Int)\n(declare-fun index-of (Int Int) Int)").unwrap();
+        writeln!(self.text, "(declare-fun letter (Int Int) Int)\n(declare-fun slice (Int Int Int) Int)\n(declare-fun index-of (Int Int) Int)\n(declare-fun repeat (Int Int) Int)\n(declare-fun swap (Int Int Int) Int)\n(declare-fun swaps (Int Int) Int)").unwrap();
         writeln!(self.text, "(declare-fun pad-start (Int Int Int) Int)\n(declare-fun pad-end (Int Int Int) Int)").unwrap();
         for f in ["starts (Int Int)", "ends (Int Int)", "inside (Int Int)", "is-number (Int)"] {
             writeln!(self.text, "(declare-fun {f} Bool)").unwrap();
@@ -1472,10 +1472,10 @@ impl Gen<'_> {
 
     /// Which texts of the program two texts can be together, where one of the two
     /// is written there.
-    fn told_by_ends(&mut self, r: &str, a: (&Expr, &str), b: (&Expr, &str)) {
+    fn told_by_ends(&mut self, r: &str, a: (Option<usize>, &str), b: (Option<usize>, &str)) {
         let prog = self.prog;
         for (at_start, (e, of)) in [(true, a), (false, b)] {
-            let Kind::Text(end, _) = e.kind else { continue };
+            let Some(end) = e else { continue };
             let does = if at_start { "starts" } else { "ends" };
             writeln!(self.text, "(assert ({does} {of} {r}))").unwrap();
             // Once for each end.
@@ -1685,6 +1685,111 @@ impl Gen<'_> {
         }
         let letter = self.letter(whole, &first);
         writeln!(self.text, "(assert (=> (= {count} 1) (= {r} {letter})))").unwrap();
+        r
+    }
+
+    /// Two texts together, and how long that is.
+    fn concat(&mut self, a: (Option<usize>, String), b: (Option<usize>, String)) -> (String, String) {
+        let (x, y) = (&a.1, &b.1);
+        let term = format!("(concat {x} {y})");
+        let new = !self.lists.terms.contains_key(&term);
+        let r = self.define(ANY_TEXT, term);
+        let lengths = [(&r, true), (x, false), (y, false)].map(|(t, made)| self.length(t, made));
+        let [whole, first, second] = lengths;
+        let all = format!("(+ {first} {second})");
+        if new {
+            self.typed(&r, ANY_TEXT);
+            let empty = self.empty();
+            writeln!(self.text, "(assert (=> (<= {all} {MAX_TEXT}) (= {whole} {all})))").unwrap();
+            writeln!(self.text, "(assert (and (=> (= {x} {empty}) (= {r} {y})) (=> (= {y} {empty}) (= {r} {x}))))").unwrap();
+            // Either part and the whole say what the other part is.
+            writeln!(self.text, "(assert (and (= (after {x} {r}) {y}) (= (before {y} {r}) {x})))").unwrap();
+            self.told_by_ends(&r, (a.0, x), (b.0, y));
+            if self.looks {
+                let fits = self.define(Ty::Bool, format!("(<= {all} {MAX_TEXT})"));
+                self.put_together(Pieces { whole: r.clone(), fits, first: a.clone(), second: b.clone() });
+            }
+        }
+        (r, all)
+    }
+
+    /// `text.repeat(n)`, and how long that is.
+    fn repeat(&mut self, whole: (Option<usize>, String), n: &str) -> (String, String) {
+        let prog = self.prog;
+        let x = whole.1.clone();
+        let one = match whole.0 {
+            Some(t) => length_of(&prog.texts[t]).to_string(),
+            None => self.length(&x, false),
+        };
+        let all = self.define(Ty::Int, format!("(* {one} {n})"));
+        let term = format!("(repeat {x} {n})");
+        let new = !self.lists.terms.contains_key(&term);
+        let r = self.define(ANY_TEXT, term);
+        if !new {
+            return (r, all);
+        }
+        self.typed(&r, ANY_TEXT);
+        let (long, empty) = (self.length(&r, true), self.empty());
+        // Nothing is said about longer ones, which make the code stop.
+        let fits = self.define(Ty::Bool, format!("(and (<= 0 {n}) (<= {all} {MAX_TEXT}))"));
+        writeln!(self.text, "(assert (=> {fits} (and (= {long} {all}) (=> (= {n} 0) (= {r} {empty})) (=> (= {n} 1) (= {r} {x})))))").unwrap();
+        let (starts, ends) = (self.within(Where::Start, (None, r.clone()), whole.clone()), self.within(Where::End, (None, r.clone()), whole.clone()));
+        writeln!(self.text, "(assert (=> (and {fits} (< 0 {n})) (and {starts} {ends})))").unwrap();
+        for t in whole.0.map_or(self.whole.clone(), |t| vec![t]) {
+            let Some(n) = n.parse::<usize>().ok().filter(|n| n * prog.texts[t].len() <= 200) else { break };
+            let is = match prog.texts.iter().position(|x| **x == prog.texts[t].repeat(n)) {
+                Some(i) => format!("(= {r} {i})"),
+                None => format!("(<= {MAX_TEXTS} {r})"),
+            };
+            writeln!(self.text, "(assert (=> (= {x} {t}) {is}))").unwrap();
+        }
+        (r, all)
+    }
+
+    /// `text.replaceAll(old, new)` or `replace`, and how long that is.
+    fn swapped(&mut self, every: bool, whole: (Option<usize>, String), old: &(usize, Rc<str>), new: &(usize, Rc<str>)) -> (String, String) {
+        let prog = self.prog;
+        let x = whole.1.clone();
+        let (short, more) = (length_of(&old.1), length_of(&new.1) - length_of(&old.1));
+        let part = (Some(old.0), old.0.to_string());
+        let there = self.within(Where::Anywhere, whole.clone(), part.clone());
+        let long = self.length(&x, false);
+        let r = if every {
+            let known = format!("(swap {x} {} {})", old.0, new.0);
+            let first = !self.lists.terms.contains_key(&known);
+            let r = self.define(ANY_TEXT, known);
+            let count = self.define(Ty::Int, format!("(swaps {x} {})", old.0));
+            let all = format!("(+ {long} (* {} {count}))", int(more));
+            if first {
+                self.typed(&r, ANY_TEXT);
+                let after = self.length(&r, true);
+                writeln!(self.text, "(assert (and (<= 0 {count}) (<= (* {short} {count}) {long}) (= (< 0 {count}) {there}) (=> (not {there}) (= {r} {x})) (=> (<= {all} {MAX_TEXT}) (= {after} {all}))))").unwrap();
+                let made = (Some(new.0), new.0.to_string());
+                let has = self.within(Where::Anywhere, (None, r.clone()), made);
+                writeln!(self.text, "(assert (=> (and {there} (<= {all} {MAX_TEXT})) {has}))").unwrap();
+                if short == 1 && !new.1.contains(&*old.1) {
+                    let left = self.within(Where::Anywhere, (None, r.clone()), part);
+                    writeln!(self.text, "(assert (=> (<= {all} {MAX_TEXT}) (not {left})))").unwrap();
+                }
+            }
+            (r, all)
+        } else {
+            let place = self.index_of(whole.clone(), part);
+            let end = self.define(Ty::Int, format!("(+ {place} {short})"));
+            let (before, after) = (self.slice(whole.clone(), (Some(0), "0".into()), Some((None, place))), self.slice(whole.clone(), (None, end), None));
+            let (first, _) = self.concat((None, before), (Some(new.0), new.0.to_string()));
+            let (made, _) = self.concat((None, first), (None, after));
+            let r = self.define(ANY_TEXT, format!("(ite {there} {made} {x})"));
+            (r, format!("(+ {long} (ite {there} {} 0))", int(more)))
+        };
+        for t in whole.0.map_or(self.whole.clone(), |t| vec![t]) {
+            let made = crate::ast::swapped(every, &prog.texts[t], &old.1, &new.1);
+            let is = match prog.texts.iter().position(|x| **x == *made) {
+                Some(i) => format!("(= {} {i})", r.0),
+                None => format!("(<= {MAX_TEXTS} {})", r.0),
+            };
+            writeln!(self.text, "(assert (=> (= {x} {t}) {is}))").unwrap();
+        }
         r
     }
 
@@ -2083,26 +2188,29 @@ impl Gen<'_> {
             Kind::Concat(a, b) => {
                 self.abstracted = true;
                 let (x, y) = (self.eval(a, env, pc, mode), self.eval(b, env, pc, mode));
-                let term = format!("(concat {x} {y})");
-                let new = !self.lists.terms.contains_key(&term);
-                let r = self.define(ANY_TEXT, term);
-                let lengths = [(&r, true), (&x, false), (&y, false)].map(|(t, made)| self.length(t, made));
-                let [whole, first, second] = lengths;
-                let all = format!("(+ {first} {second})");
-                if new {
-                    self.typed(&r, ANY_TEXT);
-                    let empty = self.empty();
-                    writeln!(self.text, "(assert (=> (<= {all} {MAX_TEXT}) (= {whole} {all})))").unwrap();
-                    writeln!(self.text, "(assert (and (=> (= {x} {empty}) (= {r} {y})) (=> (= {y} {empty}) (= {r} {x}))))").unwrap();
-                    // Either part and the whole say what the other part is.
-                    writeln!(self.text, "(assert (and (= (after {x} {r}) {y}) (= (before {y} {r}) {x})))").unwrap();
-                    self.told_by_ends(&r, (a, &x), (b, &y));
-                    if self.looks {
-                        let fits = self.define(Ty::Bool, format!("(<= {all} {MAX_TEXT})"));
-                        self.put_together(Pieces { whole: r.clone(), fits, first: (known_text(a), x.clone()), second: (known_text(b), y.clone()) });
-                    }
-                }
+                let (r, all) = self.concat((known_text(a), x), (known_text(b), y));
                 // Longer texts than there can be make the code stop.
+                if mode == Mode::Code {
+                    self.assume(pc, &format!("(<= {all} {MAX_TEXT})"));
+                }
+                r
+            }
+            Kind::Repeat(a, n) => {
+                self.abstracted = true;
+                let (x, n) = (self.eval(a, env, pc, mode), self.eval(n, env, pc, mode));
+                if mode != Mode::Trusted {
+                    self.oblige(Fail::Repeat, e.span, pc, &format!("(<= 0 {n})"));
+                }
+                let (r, all) = self.repeat((known_text(a), x), &n);
+                if mode == Mode::Code {
+                    self.assume(pc, &format!("(<= {all} {MAX_TEXT})"));
+                }
+                r
+            }
+            Kind::Swap(every, a, old, new) => {
+                self.abstracted = true;
+                let x = self.eval(a, env, pc, mode);
+                let (r, all) = self.swapped(*every, (known_text(a), x), old, new);
                 if mode == Mode::Code {
                     self.assume(pc, &format!("(<= {all} {MAX_TEXT})"));
                 }
@@ -2680,6 +2788,8 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Letter(o, ..) => format!("letter {o:?}"),
         Kind::Slice(..) => "slice".into(),
         Kind::IndexOf(..) => "index".into(),
+        Kind::Repeat(..) => "repeat".into(),
+        Kind::Swap(every, _, (old, _), (new, _)) => format!("swap {every} {old} {new}"),
         Kind::Pad(at, _, _, (fill, _)) => format!("pad {at:?} {fill}"),
         Kind::Digits(_) => "digits".into(),
         Kind::IsInt(_) => "isint".into(),

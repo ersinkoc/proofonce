@@ -1096,7 +1096,9 @@ fn with_letters(r: &mut Rng, name: &str) -> String {
             return r.pick(&["s", "t", "k", "\" a \"", "\"Ab\"", "\"\"", "\"b\"", "\"é😀 \"", "`${a}`", "(xs.at(0) ?? \" b\")"]).to_string();
         }
         let d = depth - 1;
-        match r.below(9) {
+        match r.below(11) {
+            9 => format!("{}.{}({}, {})", text(r, d), r.pick(&["replace", "replaceAll", "replaceAll"]), r.pick(&["\"a\"", "\" \"", "\"b\"", "\"😀\"", "\"ab\"", "\"aa\""]), r.pick(&["\"\"", "\"x\"", "\"ab\"", "\"b\"", "\" a \""])),
+            10 => format!("{}.repeat({})", text(r, d), r.pick(&["0", "1", "2", "3", "Math.abs(a)", "Math.max(0, a - 6)"])),
             7 => format!("{}.{}({})", text(r, d), r.pick(&["slice", "substring"]), r.pick(&["", "1", "-1", "2", "a", "s.length", "-3", "s.indexOf(\"a\")", "t.indexOf(\" \") + 1"])),
             8 => format!("{}.{}({}, {})", text(r, d), r.pick(&["slice", "substring"]), r.pick(&["0", "0", "1", "-2", "a", "-9"]), r.pick(&["1", "2", "-1", "a", "s.length", "99", "a + 1"])),
             6 => format!("{}.{}({}, {})", text(r, d), r.pick(&["padStart", "padEnd"]), r.pick(&["2", "3", "a", "s.length", "s.length + 1"]), r.pick(&["\"0\"", "\" \"", "\"ab\""])),

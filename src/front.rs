@@ -1907,7 +1907,7 @@ fn can_fail(k: &Kind) -> Option<Failing> {
         Kind::Div(..) => Failing::Div,
         Kind::Item(..) | Kind::Upto(..) => Failing::Place,
         Kind::Needs(there, _) if marked(there).is_none() => Failing::Missing,
-        Kind::Place(..) | Kind::Letter(Outside::Fails, ..) => Failing::Missing,
+        Kind::Place(..) | Kind::Letter(Outside::Fails, ..) | Kind::Repeat(..) => Failing::Missing,
         Kind::Call(i, ..) => Failing::Call(*i),
         _ => return None,
     })
@@ -2168,9 +2168,9 @@ fn always(e: &Expr, part: &str) -> bool {
     }
     let one = |e: &Expr| always(e, part);
     match &e.kind {
-        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
+        Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Swap(_, a, ..) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
         Kind::Slice(a, from, to) => one(a) || one(from) || to.as_ref().is_some_and(|e| one(e)),
-        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::IndexOf(a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
+        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::IndexOf(a, b) | Kind::Repeat(a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
     }
@@ -7549,6 +7549,43 @@ impl Lower<'_> {
                 self.by_method("charAt", c.span)?;
                 let place = self.expr(argument(place)?)?;
                 return self.letter(Outside::Empty, whole, place, c.span);
+            }
+            if m.property.name == "repeat"
+                && !m.optional
+                && let [times] = c.arguments.as_slice()
+                && let Some(whole) = self.text(&m.object)
+            {
+                self.by_method("repeat", c.span)?;
+                // Others are never empty.
+                if self.types.text("").is_none() {
+                    return err(c.span, types::TOO_MANY_TEXTS);
+                }
+                let times = self.boxed(argument(times)?, Ty::Int)?;
+                return Ok(Expr { kind: Kind::Repeat(Box::new(whole), times), ty: ANY_TEXT, span: c.span });
+            }
+            if let name @ ("replace" | "replaceAll") = m.property.name.as_str()
+                && !m.optional
+                && let [old, new] = c.arguments.as_slice()
+                && let Some(whole) = self.text(&m.object)
+            {
+                self.by_method(name, c.span)?;
+                let mut both = vec![];
+                for a in [old, new] {
+                    let a = argument(a)?;
+                    match self.expr(a) {
+                        // `$&` and the like mean something there.
+                        Ok(Expr { kind: Kind::Text(i, t), .. }) if !t.contains('$') => both.push((i, t)),
+                        _ => return err(a.span(), format!("`{name}` is only supported with two texts that are written here, without `$`")),
+                    }
+                }
+                let (Some(new), Some(old)) = (both.pop(), both.pop()) else { unreachable!("two of them") };
+                if old.1.is_empty() {
+                    return err(c.span, "replacing the empty text is not supported");
+                }
+                if self.types.text("").is_none() {
+                    return err(c.span, types::TOO_MANY_TEXTS);
+                }
+                return Ok(Expr { kind: Kind::Swap(name == "replaceAll", Box::new(whole), old, new), ty: ANY_TEXT, span: c.span });
             }
             if m.property.name == "indexOf"
                 && !m.optional

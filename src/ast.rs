@@ -205,6 +205,12 @@ pub enum Kind {
     Within(Where, Box<Expr>, Box<Expr>),
     /// `text.indexOf(part)`: the first place where it is, or -1.
     IndexOf(Box<Expr>, Box<Expr>),
+    /// `text.repeat(n)`, which throws for less than 0.
+    Repeat(Box<Expr>, Box<Expr>),
+    /// `text.replaceAll(old, new)`, or `replace`, which only changes the first one. Both
+    /// are written there, with their places in [`Program::texts`], and the old one is
+    /// not empty.
+    Swap(bool, Box<Expr>, (usize, Rc<str>), (usize, Rc<str>)),
     /// `text.trim()` and the like.
     Changed(Change, Box<Expr>),
     /// `text[i]`, where the place has to be in the text, or `text.charAt(i)`, which
@@ -316,6 +322,11 @@ pub fn sliced(text: &str, from: i128, to: Option<i128>) -> Option<String> {
     let place = |n: i128| if n < 0 { (length + n).max(0) } else { n.min(length) } as usize;
     let (from, to) = (place(from), to.map_or(units.len(), place));
     String::from_utf16(units.get(from..to).unwrap_or_default()).ok()
+}
+
+/// `text.replaceAll(old, new)`, or `replace`.
+pub fn swapped(all: bool, text: &str, old: &str, new: &str) -> String {
+    if all { text.replace(old, new) } else { text.replacen(old, new, 1) }
 }
 
 /// `text.indexOf(part)`
@@ -725,6 +736,8 @@ pub enum Fail {
     /// The value may be `undefined` or `null`.
     Missing,
     Overflow,
+    /// `repeat` throws for a number below 0.
+    Repeat,
     /// The dividend is so large that JavaScript may round to the wrong side.
     Round,
     /// The n-th `requires` of the callee does not hold.
@@ -758,11 +771,12 @@ impl Expr {
                 Some(step) => vec![&s.upto, &step.start, &step.value],
                 None => vec![&s.upto, &s.term],
             },
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Swap(_, a, ..) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
             | Kind::IndexOf(a, b)
+            | Kind::Repeat(a, b)
             | Kind::Letter(_, a, b)
             | Kind::Pad(_, a, b, _)
             | Kind::Div(_, a, b)
@@ -792,11 +806,12 @@ impl Expr {
                 }
                 all
             }
-            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
+            Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Swap(_, a, ..) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
             | Kind::IndexOf(a, b)
+            | Kind::Repeat(a, b)
             | Kind::Letter(_, a, b)
             | Kind::Pad(_, a, b, _)
             | Kind::Div(_, a, b)
@@ -983,14 +998,14 @@ impl Program {
     /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
         let mut found = self.measured;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
         found
     }
 
     /// Whether it is asked what is in a text.
     pub fn looks_into_texts(&self) -> bool {
         let mut found = false;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::IndexOf(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
         found
     }
 
@@ -1024,6 +1039,11 @@ impl Program {
     pub fn parts_asked_for(&self) -> Vec<Rc<str>> {
         let mut found: Vec<Rc<str>> = vec![];
         self.each(&mut |e| {
+            if let Kind::Swap(_, _, (_, t), _) = &e.kind
+                && !found.contains(t)
+            {
+                found.push(t.clone());
+            }
             if let Kind::Within(_, _, part) | Kind::IndexOf(_, part) = &e.kind
                 && let Kind::Text(_, t) = &part.kind
                 && !t.is_empty()

@@ -525,6 +525,21 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
                 _ => return Err(Stop::TooBig),
             }
         }
+        Kind::Repeat(a, n) => {
+            let (a, n) = (content(m.prog, ev(a)?), ev(n)?);
+            if n < 0 {
+                return Err(Stop::Fail(Fail::Repeat, e.span));
+            }
+            match a {
+                Some(a) if a.is_empty() || n == 0 => number_of(m.prog, ""),
+                Some(a) if n <= LONGEST as Value && a.len() * n as usize <= LONGEST => number_of(m.prog, &a.repeat(n as usize)),
+                _ => return Err(Stop::TooBig),
+            }
+        }
+        Kind::Swap(all, a, (_, old), (_, new)) => match content(m.prog, ev(a)?) {
+            Some(a) if a.len() <= LONGEST => number_of(m.prog, &crate::ast::swapped(*all, &a, old, new)),
+            _ => return Err(Stop::TooBig),
+        },
         Kind::IndexOf(a, b) => match (content(m.prog, ev(a)?), content(m.prog, ev(b)?)) {
             (Some(a), Some(b)) => crate::ast::index_of(&a, &b) as Value,
             _ => return Err(Stop::TooBig),

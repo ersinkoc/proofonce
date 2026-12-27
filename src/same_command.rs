@@ -103,6 +103,7 @@ fn failure(fail: Fail) -> &'static str {
     match fail {
         Fail::DivByZero => "divides by zero",
         Fail::Place => "reads an item that is not there",
+        Fail::Repeat => "repeats a text less than 0 times",
         Fail::Missing => "uses a value that is missing",
         _ => "leaves the range of exact whole numbers",
     }

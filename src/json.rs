@@ -73,6 +73,7 @@ fn problem(c: &Checked, p: &Problem) -> Value {
         Fail::Place | Fail::Upto => "no_such_item",
         Fail::DivByZero => "division_by_zero",
         Fail::Overflow => "unsafe_integer",
+        Fail::Repeat => "repeated_less_than_0_times",
         Fail::Round => "inexact_rounding",
         Fail::CallRequires(..) => "requires_of_callee",
         Fail::CallThrows(..) => "throws_of_callee",

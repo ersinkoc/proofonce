@@ -13,7 +13,7 @@ pub fn not_ruled_out(prog: &Program, f: &Func) -> &'static str {
     let (mut calls, mut texts) = (false, false);
     walk_stmts(&f.body, &mut |e| {
         calls |= matches!(e.kind, Kind::Call(..));
-        texts |= matches!(e.kind, Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..));
+        texts |= matches!(e.kind, Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..));
     });
     if calls {
         "the `ensures` of a function it calls is too weak to rule this out"
@@ -31,6 +31,7 @@ pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
         Fail::Place | Fail::Upto => "the list may have no item at this place".to_string(),
         Fail::DivByZero => "division by zero".to_string(),
         Fail::Overflow => "the result may leave the safe integer range (±(2^53 - 1))".to_string(),
+        Fail::Repeat => "`repeat` throws for a number below 0".to_string(),
         Fail::Round => "`Math.round(a / b)` can be off by one if `a` is beyond ±2^52".to_string(),
         Fail::CallRequires(c, n) => {
             let c = &prog.funcs[c];

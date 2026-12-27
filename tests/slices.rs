@@ -11,7 +11,7 @@ fn report(code: &str) -> Report {
 }
 
 /// Each with a claim that holds and one that does not.
-const CASES: [(&str, &str, &str, &str); 36] = [
+const CASES: [(&str, &str, &str, &str); 52] = [
     ("(s: string, n: int): string", "r.length <= n", "r.length < n", "requires(n >= 1); if (s.length <= n) return s; return s.slice(0, n - 1) + \"…\";"),
     ("(s: string): string", "r.length === s.length", "r.length === s.length + 1", "requires(s.length > 0); return \"X\" + s.slice(1);"),
     ("(s: string): string", "r.length <= 4 && s.endsWith(r)", "r.length === 4", "return s.slice(-4);"),
@@ -48,6 +48,22 @@ const CASES: [(&str, &str, &str, &str); 36] = [
     ("(s: string): int", "r === 3", "r === 2", "return \"a😀b\".indexOf(\"b\") + s.indexOf(\"\");"),
     ("(s: string): string", "r === s", "r !== s", "requires(s.includes(\"--\")); const i = s.indexOf(\"--\"); return s.slice(0, i) + s.slice(i);"),
     ("(s: string): string", "!s.includes(\"--\") || r === \"--\"", "r === \"--\"", "const i = s.indexOf(\"--\"); return s.slice(i, i + 2);"),
+    ("(n: int): string", "r.length === n && (n === 0 || r.startsWith(\"*\"))", "r.startsWith(\"*\")", "requires(n >= 0 && n < 1000); return \"*\".repeat(n);"),
+    ("(card: string): string", "r.length === card.length || card.length < 4", "r.length === card.length + 1", "requires(card.length < 1000); return \"*\".repeat(Math.max(0, card.length - 4)) + card.slice(-4);"),
+    ("(s: string): string", "r === \"\"", "r === s", "return s.repeat(0);"),
+    ("(s: string): string", "r === s", "r === \"\"", "return s.repeat(1);"),
+    ("(k: \"a\" | \"bc\"): string", "r === \"aaa\" || r === \"bcbcbc\"", "r === \"aaa\"", "return k.repeat(3);"),
+    ("(s: string, n: int): string", "r.length === s.length * n", "r.length === n", "requires(n >= 0 && n < 100 && s.length < 100); return s.repeat(n);"),
+    ("(s: string): string", "!r.includes(\"-\") && r.length === s.length", "!r.includes(\"_\")", "return s.replaceAll(\"-\", \"_\");"),
+    ("(s: string): string", "!r.includes(\" \") && r.length <= s.length", "r.length < s.length", "return s.replaceAll(\" \", \"\");"),
+    ("(s: string): string", "s.includes(\"ab\") || r === s", "!r.includes(\"ab\")", "requires(s.length < 1000); return s.replaceAll(\"ab\", \"xaby\");"),
+    ("(s: string): string", "r.length >= s.length && r.length <= 2 * s.length", "r.length === s.length", "requires(s.length < 1000); return s.replaceAll(\"&\", \"++\");"),
+    ("(s: string): string", "!s.includes(\"/\") ? r === s : r.length === s.length - 1", "!r.includes(\"/\")", "return s.replace(\"/\", \"\");"),
+    ("(s: string): string", "r === s || r.includes(\"b\")", "r === s", "return s.replace(\"a\", \"b\");"),
+    ("(s: string): string", "!s.startsWith(\"http:\") || r.startsWith(\"https:\")", "r.startsWith(\"https:\")", "requires(s.length < 1000); return s.replace(\"http:\", \"https:\");"),
+    ("(k: \"a-b-c\" | \"-\"): string", "r === \"a.b.c\" || r === \".\"", "r === \".\"", "return k.replaceAll(\"-\", \".\");"),
+    ("(k: \"a-b-c\" | \"-\"): string", "r === \"ab-c\" || r === \"\"", "r === \"\"", "return k.replace(\"-\", \"\");"),
+    ("(s: string): string", "r === \"é.é\"", "r === \"é-é\"", "requires(s === \"é😀é\"); return s.replaceAll(\"😀\", \".\");"),
 ];
 
 #[test]
@@ -81,7 +97,7 @@ fn contract_first(code: &str) -> String {
 
 #[test]
 fn other_slices_are_refused() {
-    for body in ["return s?.slice(1);", "return s.slice(1, 2, 3);", "return s.slice(\"1\");", "return s.substr(1);"] {
+    for body in ["return s?.slice(1);", "return s.slice(1, 2, 3);", "return s.slice(\"1\");", "return s.substr(1);", "return s.replace(s, \"a\");", "return s.replace(\"a\", \"$&\");", "return s.replaceAll(\"\", \"a\");", "return s.replace(/a/g, \"b\");"] {
         let code = format!("import {{ ensures }} from \"./proofonce.ts\";\nexport function f(s: string): string {{ ensures(r => true); {body} }}");
         assert!(front::parse(&code).is_err(), "{body}");
     }
@@ -94,4 +110,11 @@ fn long_chains_take_no_time() {
     let start = std::time::Instant::now();
     report(&code);
     assert!(start.elapsed().as_secs() < 30);
+}
+
+/// It throws for these.
+#[test]
+fn texts_are_not_repeated_less_than_0_times() {
+    let r = report("export function f(s: string, n: int): string { requires(n < 9); ensures(r => true); return s.repeat(n); }");
+    assert!(r.problems.iter().any(|p| p.fail == proofonce::ast::Fail::Repeat && matches!(p.verdict, Verdict::Refuted(_))), "{r:?}");
 }

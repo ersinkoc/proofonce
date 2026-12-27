@@ -582,6 +582,15 @@ impl Scan {
         if self.patched() {
             return Err(PATCHED.into());
         }
+        let is_set = |name: &String| name == "Set";
+        if t.has_set()
+            && (self.tables.sets
+                || self.bound.iter().any(|b| is_set(&b.0))
+                || self.assigned.iter().any(|b| is_set(&b.0))
+                || self.uses.iter().any(|u| is_set(&u.0) && !self.tables.is_plain(u.1)))
+        {
+            return Err("this file may use another `Set`, or replace a part of it; it can only be used here as `new Set([...])`".into());
+        }
         let exported = exported || self.tables.exported.contains(name);
         let places = self.uses.iter().filter(|u| u.0 == name && !self.is_local(name, u.1)).map(|u| u.1);
         match t.changes(&self.tables, self.has_object(), exported, places) {
@@ -1412,7 +1421,7 @@ fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constan
             };
             let table = match (&d.id, &d.init) {
                 (js::BindingPattern::BindingIdentifier(id), Some(e)) if fixed => {
-                    Table::new(e, object, d.type_annotation.is_some(), &|e| constant(e, &out, types)).map(|t| (id.name.to_string(), t))
+                    Table::new(e, object, d.type_annotation.is_some(), &|e| constant(e, &out, types)).map(|t| (id.name.to_string(), t.read_only_set(d.type_annotation.as_ref().map(|t| &t.type_annotation))))
                 }
                 _ => None,
             };
@@ -1526,6 +1535,7 @@ fn literal_of(node: &Node, types: &Types) -> Result<Kind, &'static str> {
         Node::Text(s) => Kind::Text(types.text(s).ok_or(types::TOO_MANY_TEXTS)?, s.clone()),
         Node::Object(_) => return Err("this gives an object; use one of its fields"),
         Node::List(_) => return Err("this gives a list; only `indexOf`, `includes`, `some`, `every`, `length` and single items such as `LIST[0]` are supported"),
+        Node::Set(_) => return Err("of a set, only `has` is supported"),
         Node::Unknown => return Err("only values that are written there as a whole number, a boolean or a text can be used"),
     })
 }
@@ -2463,6 +2473,21 @@ fn of_place<'e, 'a>(e: &'e js::Expression<'a>) -> Option<&'e js::Expression<'a>>
     let js::Expression::TSNonNullExpression(e) = e.bare() else { return None };
     let e = e.expression.bare();
     matches!(e, js::Expression::ComputedMemberExpression(_)).then_some(e)
+}
+
+/// What an entry of a constant table is.
+fn bound(node: &Node, types: &Types, end: Span) -> Bound {
+    match node {
+        // It would be taken for a tuple, which has a `length`.
+        Node::Object(all) if types::is_tuple(all) => {
+            Bound::Unsupported("an object with numbers as names is only supported as a constant itself, as in `T[n]`, and not as an entry of another one".into())
+        }
+        Node::Object(all) => Bound::Object(all.iter().map(|(n, x)| (n.to_string(), bound(x, types, end))).collect()),
+        node => match literal_of(node, types) {
+            Ok(kind) => Bound::Value(Rc::new(Expr { ty: literal(&kind), kind, span: end })),
+            Err(why) => Bound::Unsupported(why.into()),
+        },
+    }
 }
 
 /// The item of a list at a place that is computed.
@@ -5076,6 +5101,11 @@ impl Lower<'_> {
     /// What `e` stands for, if it is a name or a field such as `a.b.c`.
     fn place(&mut self, e: &js::Expression) -> Res<Option<Bound>> {
         let e = of_place(e).unwrap_or(e);
+        if let js::Expression::ComputedMemberExpression(m) = e.bare()
+            && let Some(all) = self.looked_up(m)?
+        {
+            return Ok(Some(all));
+        }
         match e.bare() {
             js::Expression::ComputedMemberExpression(m) if !m.optional => match self.place(&m.object)? {
                 Some(Bound::List(list, item)) => {
@@ -5184,19 +5214,6 @@ impl Lower<'_> {
             return Ok(None);
         }
         let (Some(key), rows) = self.rows(e)? else { return Ok(None) };
-        fn bound(node: &Node, types: &Types, end: Span) -> Bound {
-            match node {
-                // It would be taken for a tuple, which has a `length`.
-                Node::Object(all) if types::is_tuple(all) => {
-                    Bound::Unsupported("an object with numbers as names is only supported as a constant itself, as in `T[n]`, and not as an entry of another one".into())
-                }
-                Node::Object(all) => Bound::Object(all.iter().map(|(n, x)| (n.to_string(), bound(x, types, end))).collect()),
-                node => match literal_of(node, types) {
-                    Ok(kind) => Bound::Value(Rc::new(Expr { ty: literal(&kind), kind, span: end })),
-                    Err(why) => Bound::Unsupported(why.into()),
-                },
-            }
-        }
         let end = Span::new(m.span.end, m.span.end);
         let rows: Vec<_> = rows.into_iter().map(|(text, row)| (text, match row {
             Row::Bound(b) => b,
@@ -5210,6 +5227,71 @@ impl Lower<'_> {
             Bound::Unsupported(why) => err(m.span, why),
             // The key would be forgotten together with the values.
             all if !is_computed(&all) => err(m.span, "none of the fields of these objects can be used"),
+            all => Ok(Some(all)),
+        }
+    }
+
+    /// `T[a][b]`, or `T[a]` where some of the keys lead to nothing, which is
+    /// `undefined`.
+    fn looked_up(&mut self, m: &js::ComputedMemberExpression) -> Res<Option<Bound>> {
+        // Every object has these.
+        const OF_ALL: &str = "`constructor`, `toString` and the like are there in every object, so they are not supported as keys that may be missing";
+        if m.optional || !matches!(table::index(m.expression.bare()), Step::Any) || self.table(&m.object)?.is_none() {
+            return Ok(None);
+        }
+        let before = self.computed.len();
+        let (first, rows) = self.rows(&m.object)?;
+        let rows: Option<Vec<_>> = rows.into_iter().map(|(text, row)| match row {
+            Row::Node(Node::Object(all)) if !types::is_tuple(&all) => Some((text, all)),
+            _ => None,
+        }).collect();
+        let nothing = |lower: &mut Self| {
+            lower.computed.truncate(before);
+            Ok(None)
+        };
+        let Some(rows) = rows else { return nothing(self) };
+        let key = self.expr(&m.expression)?;
+        if key.ty == ANY_TEXT || !matches!(key.ty, Ty::Text(_)) {
+            return nothing(self);
+        }
+        let texts: Vec<Rc<str>> = key.ty.members().into_iter().map(|i| self.types.known(i)).collect();
+        let there = |all: &[(String, Node)], t: &str| all.iter().find(|e| e.0 == t).map(|e| e.1.clone());
+        let full = rows.iter().all(|r| texts.iter().all(|t| there(&r.1, t).is_some()));
+        let some = rows.iter().find_map(|r| texts.iter().find_map(|t| there(&r.1, t)));
+        let Some(some) = some.filter(|_| first.is_some() || !full) else { return nothing(self) };
+        if !full && texts.iter().any(|t| t.starts_with("__") || ["constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"].contains(&&**t)) {
+            return err(m.expression.span(), OF_ALL);
+        }
+        let end = Span::new(m.span.end, m.span.end);
+        let mut all = vec![];
+        for (text, entries) in rows {
+            let mut inside = vec![];
+            for t in &texts {
+                let found = there(&entries, t);
+                let value = bound(found.as_ref().unwrap_or(&some), self.types, end);
+                inside.push((t.clone(), if full {
+                    value
+                } else {
+                    let is = Expr { kind: Kind::Bool(found.is_some()), ty: Ty::Bool, span: end };
+                    Bound::Maybe(Absent::Undefined, Box::new(Bound::Value(Rc::new(is))), Box::new(value))
+                }));
+            }
+            all.push((text, self.pick(&key, inside, end)?));
+        }
+        let all = match first {
+            Some(first) => self.pick(&first, all, end)?,
+            None => all.pop().expect("one row without a key").1,
+        };
+        match all {
+            Bound::Unsupported(why) => err(m.span, why),
+            // The texts are known here, also for a variable that gets one of them.
+            Bound::Maybe(a, there, value) => Ok(Some(Bound::Maybe(a, there, Box::new(match *value {
+                Bound::Value(e) if widens(&e) => {
+                    let yes = Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: end };
+                    Bound::Value(Rc::new(needs(yes, (*e).clone(), end)))
+                }
+                value => value,
+            })))),
             all => Ok(Some(all)),
         }
     }
@@ -5385,7 +5467,7 @@ impl Lower<'_> {
                 return Ok(Some(Optional::Maybe(a, there, Some(value))));
             }
             js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) if self.table(e)?.is_none() => {}
-            js::Expression::ComputedMemberExpression(_) if self.table(e)?.is_none() => {}
+            js::Expression::ComputedMemberExpression(_) => {}
             _ => return Ok(None),
         }
         let b = self.place(e)?;
@@ -6207,7 +6289,8 @@ impl Lower<'_> {
                     return err(init.span(), format!("a list cannot be used: {PATCHED}"));
                 }
                 // Whatever else is in there would run, and have to be translated.
-                let table = Table::new(init, false, false, &|e| constant(e, &known, types));
+                // Whether `Set` is the one of JavaScript is only asked for constants of the file.
+                let table = Table::new(init, false, false, &|e| constant(e, &known, types)).filter(|t| !t.has_set());
                 if let Some(table) = table.filter(Table::is_known) {
                     self.can_bind(id.name.as_str(), id.span)?;
                     let scope = self.scopes.last_mut().expect("at least one scope");
@@ -7092,7 +7175,7 @@ impl Lower<'_> {
             return None;
         }
         let table = Table::new(e, false, false, &|e| constant(e, &known, self.types));
-        let table = table.filter(Table::is_known).map(Rc::new);
+        let table = table.filter(|t| t.is_known() && !t.has_set()).map(Rc::new);
         if table.is_some() {
             self.relies.set(true);
         }
@@ -7258,6 +7341,7 @@ impl Lower<'_> {
             },
             Row::Node(Node::Unknown) => err(span, literal_of(&Node::Unknown, self.types).expect_err("not a value")),
             Row::Node(Node::Text(s)) if name == "length" => Ok(Row::Node(Node::Int(length_of(&s)))),
+            Row::Node(node @ Node::Set(_)) => err(span, literal_of(node, self.types).expect_err("not a value")),
             Row::Node(_) => err(span, "only objects have fields"),
         }
     }
@@ -7266,9 +7350,7 @@ impl Lower<'_> {
     /// for each item, and only computed until the answer is known.
     fn each_known(&mut self, list: &js::Expression, some: bool, c: &js::CallExpression) -> Res<Expr> {
         const FORM: &str = "a function such as `item => item === x`, written in place, is supported here";
-        let (None, Some((_, Row::Node(Node::List(all))))) = self.rows(list).map(|(k, r)| (k, r.into_iter().next()))? else {
-            return err(list.span(), "only a constant list can be searched");
-        };
+        let (key, lists) = self.lists(list, false)?;
         self.unpatched(c.span)?;
         let [f] = c.arguments.as_slice() else { return err(c.span, FORM) };
         let js::Expression::ArrowFunctionExpression(f) = argument(f)?.bare() else { return err(c.span, FORM) };
@@ -7276,14 +7358,42 @@ impl Lower<'_> {
             (names @ ([_] | [_, _]), Some(body)) if !f.r#async && f.type_parameters.is_none() && f.params.rest.is_none() => (names, body),
             _ => return err(f.span, FORM),
         };
-        if all.len() > 64 {
+        if lists.iter().any(|l| l.1.len() > 64) {
             return err(c.span, "a constant list with more than 64 items cannot be looked through here");
         }
-        let copies = self.more_copies(all.len().max(1), c.span)?;
+        let copies = self.more_copies(lists.iter().map(|l| l.1.len()).sum::<usize>().max(1), c.span)?;
         let before = std::mem::replace(&mut self.copies, copies);
-        let out = self.written_out(&all, some, names, body, c.span);
+        let out: Res<Vec<_>> = lists.into_iter().map(|(text, all)| Ok((text, self.written_out(&all, some, names, body, c.span)?))).collect();
         self.copies = before;
-        out
+        self.of_key(key, out?, c.span)
+    }
+
+    /// The constant list that this is, or one for each text that the key can have.
+    #[allow(clippy::type_complexity)]
+    fn lists(&mut self, list: &js::Expression, set: bool) -> Res<(Option<Expr>, Vec<(Rc<str>, Rc<[Node]>)>)> {
+        let (key, rows) = self.rows(list)?;
+        let lists: Option<Vec<_>> = rows.into_iter().map(|(text, row)| match row {
+            Row::Node(Node::List(all)) if !set => Some((text, all)),
+            Row::Node(Node::Set(all)) if set => Some((text, all)),
+            _ => None,
+        }).collect();
+        match lists.filter(|l| !l.is_empty()) {
+            Some(lists) => Ok((key, lists)),
+            None => err(list.span(), if set { "only a constant `new Set([...])` can be asked with `has`" } else { "only a constant list can be searched" }),
+        }
+    }
+
+    /// The answer for the list that the key leads to.
+    fn of_key(&self, key: Option<Expr>, mut all: Vec<(Rc<str>, Expr)>, span: Span) -> Res<Expr> {
+        let end = Span::new(span.end, span.end);
+        let last = all.pop().expect("at least one list").1;
+        let Some(key) = key else { return Ok(Expr { span, ..last }) };
+        let ty = last.ty;
+        let rows = all.into_iter().map(|(text, e)| {
+            let kind = self.key_literal(&key, text, span)?;
+            Ok((Expr { ty: literal(&kind), kind, span: end }, Expr { span: end, ..e }))
+        }).collect::<Res<_>>()?;
+        Ok(Expr { kind: Kind::Pick(Box::new(key), rows, Box::new(Expr { span: end, ..last })), ty, span })
     }
 
     /// How many there are if each of those so far is written out this often.
@@ -7336,26 +7446,40 @@ impl Lower<'_> {
     fn search(&mut self, list: &js::Expression, name: &str, c: &js::CallExpression) -> Res<Expr> {
         let place = match name {
             "indexOf" => true,
-            "includes" => false,
+            "includes" | "has" => false,
             "some" | "every" => return self.each_known(list, name == "some", c),
             _ => return err(c.span, "of a constant list only `indexOf`, `includes`, `some` and `every` can be called"),
         };
-        let (None, Some((_, Row::Node(Node::List(all))))) = self.rows(list).map(|(k, r)| (k, r.into_iter().next()))? else {
-            return err(list.span(), "only a constant list can be searched");
-        };
+        let (key, lists) = self.lists(list, name == "has")?;
         let [x] = c.arguments.as_slice() else { return err(c.span, format!("`{name}` takes one value here")) };
         let x = Box::new(self.expr(argument(x)?)?);
+        if key.is_some() {
+            let (mut size, mut calls) = (0, false);
+            x.walk(&mut |e| {
+                size += 1;
+                calls |= matches!(e.kind, Kind::Call(..)) || e.kind.goes_through().is_some();
+            });
+            // It is written out for each list.
+            if calls || size > 16 {
+                return err(x.span, "give this a name first: `const x = ...;`");
+            }
+        }
         let end = Span::new(c.span.end, c.span.end);
         let (ty, last) = if place { (Ty::Int, Kind::Int(-1)) } else { (Ty::Bool, Kind::Bool(false)) };
-        let mut rows = vec![];
-        for (i, item) in all.iter().enumerate() {
-            let kind = literal_of(item, self.types).or_else(|why| err(list.span(), why))?;
-            let item = Expr { ty: literal(&kind), kind, span: end };
-            self.comparable(&item, &x)?;
-            let found = if place { Kind::Int(i as i64) } else { Kind::Bool(true) };
-            rows.push((item, Expr { kind: found, ty, span: end }));
+        let mut found = vec![];
+        for (text, all) in lists {
+            let mut rows = vec![];
+            for (i, item) in all.iter().enumerate() {
+                let kind = literal_of(item, self.types).or_else(|why| err(list.span(), why))?;
+                let item = Expr { ty: literal(&kind), kind, span: end };
+                self.comparable(&item, &x)?;
+                let found = if place { Kind::Int(i as i64) } else { Kind::Bool(true) };
+                rows.push((item, Expr { kind: found, ty, span: end }));
+            }
+            let last = Box::new(Expr { kind: last.clone(), ty, span: end });
+            found.push((text, Expr { kind: Kind::Pick(x.clone(), rows, last), ty, span: end }));
         }
-        Ok(Expr { kind: Kind::Pick(x, rows, Box::new(Expr { kind: last, ty, span: end })), ty, span: c.span })
+        self.of_key(key, found, c.span)
     }
 
     /// What `${...}` makes of a value.

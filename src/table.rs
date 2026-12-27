@@ -22,6 +22,8 @@ pub(crate) enum Node {
     Text(Rc<str>),
     Object(Rc<[(String, Node)]>),
     List(Rc<[Node]>),
+    /// `new Set([...])`, which can only be asked with `has`.
+    Set(Rc<[Node]>),
     /// Something else. Nothing is proved about it, so it may change.
     Unknown,
 }
@@ -52,13 +54,13 @@ impl Table {
 
 impl Node {
     fn is_group(&self) -> bool {
-        matches!(self, Node::Object(_) | Node::List(_))
+        matches!(self, Node::Object(_) | Node::List(_) | Node::Set(_))
     }
 
     fn entries(&self) -> Vec<&Node> {
         match self {
             Node::Object(all) => all.iter().map(|e| &e.1).collect(),
-            Node::List(all) => all.iter().collect(),
+            Node::List(all) | Node::Set(all) => all.iter().collect(),
             _ => vec![],
         }
     }
@@ -84,6 +86,19 @@ impl Table {
         node.is_group().then(|| Table { node, frozen, readonly: is_const(e) && !typed, named: false })
     }
 
+    pub fn has_set(&self) -> bool {
+        fn has(n: &Node) -> bool {
+            matches!(n, Node::Set(_)) || n.entries().into_iter().any(has)
+        }
+        has(&self.node)
+    }
+
+    /// The variable is a `ReadonlySet`, so that TypeScript refuses changes in all files.
+    pub fn read_only_set(self, typed: Option<&js::TSType>) -> Table {
+        let is = matches!(typed, Some(js::TSType::TSTypeReference(t)) if t.type_name.get_identifier_reference().is_some_and(|id| id.name == "ReadonlySet"));
+        Table { readonly: self.readonly || is && matches!(self.node, Node::Set(_)), ..self }
+    }
+
     /// Whether every value in it is known, so that nothing else ran for it.
     pub fn is_known(&self) -> bool {
         fn known(n: &Node) -> bool {
@@ -99,6 +114,10 @@ impl Table {
         if self.frozen {
             return None;
         }
+        let set = self.has_set();
+        if exported && !self.readonly && set {
+            return Some("other files could change what is inside; leave out `export`, or give a set the type `ReadonlySet<...>`".into());
+        }
         if exported && !self.readonly {
             return Some(format!("other files could change what is inside; write `as const` after it, or {FREEZE}"));
         }
@@ -110,6 +129,9 @@ impl Table {
             if !uses.harmless.contains(&at) && !uses.reads.get(&at).is_some_and(reads) {
                 if self.named {
                     return Some("of an `enum`, only `E.Name` and `E[n]` are supported, for names and numbers that it has; this file uses it in another way".into());
+                }
+                if set {
+                    return Some("this file uses it in a way that could change what is inside; of a set, only `has` is supported here".into());
                 }
                 return Some(format!("this file uses it in a way that could change what is inside; {FREEZE}"));
             }
@@ -163,6 +185,22 @@ fn build(e: &js::Expression, object: bool, value: &dyn Fn(&js::Expression) -> Op
                 all.push(node);
             }
             Node::List(all.into())
+        }
+        js::Expression::NewExpression(n) if matches!(&n.callee, js::Expression::Identifier(id) if id.name == "Set") => {
+            let [a] = n.arguments.as_slice() else { return (Node::Unknown, false) };
+            let Some(js::Expression::ArrayExpression(a)) = a.as_expression().map(|a| a.get_inner_expression()) else {
+                return (Node::Unknown, false);
+            };
+            let mut all = vec![];
+            for item in a.elements.iter().take(MAX_ENTRIES + 1) {
+                let Some(item) = item.as_expression() else { return (Node::Unknown, false) };
+                all.push(build(item, object, value).0);
+            }
+            // `freeze` does not keep anybody from adding to it.
+            return match all.len() > MAX_ENTRIES || all.iter().any(Node::is_group) {
+                true => (Node::Unknown, false),
+                false => (Node::Set(all.into()), false),
+            };
         }
         js::Expression::StringLiteral(s) if !s.lone_surrogates => return (Node::Text(s.value.as_str().into()), true),
         e => {
@@ -237,6 +275,8 @@ pub(crate) enum Step {
     Entries,
     /// Like that, for a list only.
     Items,
+    /// Whether something is in a set.
+    Has,
 }
 
 /// How a file uses names, as far as it matters for tables.
@@ -253,6 +293,8 @@ pub(crate) struct Uses {
     plain: HashSet<Span>,
     /// Something in `Object` or `Array` may be replaced.
     pub patched: bool,
+    /// Whether something is stored as `x.Set` or `x.has`.
+    pub sets: bool,
     /// Whether `String`, `Number` or `Boolean` may be something else.
     pub converts: bool,
     /// Whether somebody gets one of them, and could change their methods. That
@@ -274,6 +316,8 @@ fn only_reads(node: &Node, steps: &[Step]) -> bool {
     match step {
         // Plain values cannot change, and nothing is proved about unknown ones.
         _ if !node.is_group() => true,
+        Step::Has => matches!(node, Node::Set(_)),
+        _ if matches!(node, Node::Set(_)) => false,
         Step::Names => true,
         Step::Entries => flat(node),
         Step::Items => matches!(node, Node::List(_)) && flat(node),
@@ -487,6 +531,11 @@ impl Uses {
         {
             self.read(&m.object, Some(Step::Items));
         }
+        if let js::Expression::StaticMemberExpression(m) = &c.callee
+            && m.property.name == "has"
+        {
+            self.read(&m.object, Some(Step::Has));
+        }
         // The third argument of the function would be the list itself. An object can
         // have a method with such a name that changes it.
         if let js::Expression::StaticMemberExpression(m) = &c.callee
@@ -524,6 +573,7 @@ impl Uses {
         let inner = t.get_expression().and_then(|e| e.get_inner_expression().as_member_expression());
         if let Some(name) = t.as_member_expression().or(inner).and_then(|m| m.static_property_name()) {
             self.patched |= ["Object", "freeze"].contains(&name);
+            self.sets |= ["Set", "has"].contains(&name);
             self.converts |= converts(name);
             self.given |= name == "toString";
         }
@@ -534,6 +584,11 @@ impl Uses {
             self.exported.insert(id.name.to_string());
             self.harmless.insert(id.span);
         }
+    }
+
+    /// Whether this use of `Set` leaves it as it is, as `new Set(...)` does.
+    pub fn is_plain(&self, at: Span) -> bool {
+        self.plain.contains(&at) || self.harmless.contains(&at)
     }
 
     /// These uses are in a type.

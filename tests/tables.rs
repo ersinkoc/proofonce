@@ -150,7 +150,6 @@ fn reading_a_table_elsewhere_is_fine() {
 #[test]
 fn what_is_not_a_constant_is_refused() {
     for (code, part) in [
-        (format!("const RATES = {{ gold: 20, silver: 10 }}; {RATE}"), "no `none`"),
         (format!("const RATES = {{ gold: 20, silver: 10, none: 0.5 }}; {RATE}"), "whole number"),
         (format!("const RATES = {{ gold: 20, silver: \"x\", none: 0 }}; {RATE}"), "different types"),
         (format!("let RATES = {{ gold: 20, silver: 10, none: 0 }}; {RATE}"), "RATES"),

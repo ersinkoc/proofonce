@@ -332,7 +332,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`. [`& | ^ ~ << >> >>>`](#bits). `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
 
-Not yet: `Map` and `Set`, lists in lists, lists that may be missing, regular expressions, `try`, fractions, and recursion.
+Not yet: `Map`, and `Set` except for [constant ones](#states-and-permissions), lists in lists, lists that may be missing, regular expressions, `try`, fractions, and recursion.
 
 ### Calls
 
@@ -446,7 +446,48 @@ If somebody makes `starter` more expensive than `pro`, this proof fails.
 - With `export`, `as const` or `Object.freeze` is needed. `as const` only counts if the variable has no written type, because `const PRICES: Record<Plan, number> = ...` allows changes again; use `satisfies` instead.
 - `const p = PLANS[plan]` gives the object with that key, for a table with `Object.freeze`, also inside.
 - A list in the function itself can only have constants in it.
-- Not yet: entries that are missing in some of the objects.
+- A key without an entry gives `undefined`, as in JavaScript: write `LABEL[state] ?? state`, or prove that the key is there. This is not known for names that every object has, such as `toString`.
+
+### States and permissions
+
+Which step may follow which, and who may do what, is often kept in a table. Then rules such as "a finished order never changes" can be proved for every state and every event:
+
+```ts
+import { ensures } from "proofonce";
+
+type State = "draft" | "paid" | "shipped" | "done";
+type Event = "pay" | "ship" | "deliver";
+type Role = "viewer" | "editor" | "admin";
+
+const NEXT: Record<State, Partial<Record<Event, State>>> = {
+  draft: { pay: "paid" },
+  paid: { ship: "shipped" },
+  shipped: { deliver: "done" },
+  done: {},
+};
+const ALLOWED: Record<Role, readonly string[]> = {
+  viewer: ["read"],
+  editor: ["read", "write"],
+  admin: ["read", "write", "delete"],
+};
+const LOCKED = new Set(["shipped", "done"]);
+
+export function next(state: State, event: Event): State {
+  ensures(r => state !== "done" || r === "done");
+  ensures(r => r !== "shipped" || state === "shipped" || (state === "paid" && event === "ship"));
+  return NEXT[state][event] ?? state;
+}
+
+export function mayEdit(role: Role, state: State): boolean {
+  ensures(r => role !== "viewer" || !r);
+  ensures(r => state !== "done" || !r);
+  return ALLOWED[role].includes("write") && !LOCKED.has(state);
+}
+```
+
+- `ALLOWED[role]` can be asked with `includes`, `indexOf`, `some`, `every` and `length`.
+- Of `new Set([...])` with constants in it, only `has` is supported, and nothing else in the file may use the set in another way. With `export`, it needs the type `ReadonlySet<...>`.
+- A `switch`, [unions with a `kind`](#unions-with-a-kind) and [bit masks](#bits) work as well.
 
 ### Functions in a function
 

@@ -76,6 +76,7 @@ Without the `proofonce` package, `proofonce init src` writes the same functions 
 | `--strict` | For CI: weak contracts and unconfirmed drafts are errors too. |
 | `--no-repair` | Do not look for fixes or invariants. |
 | `--no-cache` | Prove everything again. |
+| `--no-run` | With `diff`: only prove, run no code. |
 | `--json` | Print one JSON document instead of text. |
 
 Exit codes: `0` everything with a contract is proved, `1` something is not, or is too weak for `--strict`, `2` a file could not be verified or no file had a contract.
@@ -271,7 +272,7 @@ Some things to know:
 
 Imports are followed if they are relative or start with `@/` or `~/`, but not `import(...)`, other names from `paths` in `tsconfig.json`, packages or git submodules: a change there is not noticed. Functions that import from a `.json` or `.js` file that changed are named. Tests (`*.test.ts`, `*.spec.ts`, `__tests__`) and declaration files are left out. It reads git and your files, and changes nothing.
 
-The exit code is 1 if a function does something else, 2 if git could not be asked, and 0 otherwise, so also if functions could not be compared. With `--strict` it is 1 as well if anything is not proved to be the same.
+The exit code is 1 if a function does something else, 2 if git could not be asked, and 0 otherwise, so also if functions could not be compared. With `--strict` it is 1 as well if anything is not proved to be the same; for numbers a proof for whole ones is enough. `--no-run` leaves out the trial runs, so that no code is run at all.
 
 ### Using it with AI coding tools
 

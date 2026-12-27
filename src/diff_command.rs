@@ -18,12 +18,13 @@ const TRIED: usize = 1000;
 const SHOWN: usize = 8;
 
 pub fn main(args: &[String]) -> ExitCode {
-    let (mut commits, mut json, mut strict, mut cache) = (vec![], false, false, cache_file());
+    let (mut commits, mut json, mut strict, mut run, mut cache) = (vec![], false, false, true, cache_file());
     for a in args {
         match a.as_str() {
             "--json" => json = true,
             "--strict" => strict = true,
             "--no-cache" => cache = None,
+            "--no-run" => run = false,
             _ if !a.starts_with('-') => commits.push(a.as_str()),
             _ => return usage(),
         }
@@ -34,7 +35,7 @@ pub fn main(args: &[String]) -> ExitCode {
         _ => return usage(),
     };
     let mut smt = Smt::new(cache);
-    let found = look(commit).map(|l| (l.sha.clone(), compare(l, &mut smt)));
+    let found = look(commit).map(|l| (l.sha.clone(), compare(l, run, &mut smt)));
     if let Err(e) = smt.save() {
         eprintln!("warning: could not write the cache: {e}");
     }
@@ -286,7 +287,7 @@ fn versions(p: &Project, i: usize, root: &Path, wanted: &HashSet<String>, smt: &
     })
 }
 
-fn compare(l: Look, smt: &mut Smt) -> All {
+fn compare(l: Look, run: bool, smt: &mut Smt) -> All {
     let Look { root, project: p, removed, unread, foreign, .. } = l;
     let root = root.as_path();
     let name = |path: &Path| shown(path.strip_prefix(root).unwrap_or(path));
@@ -319,7 +320,7 @@ fn compare(l: Look, smt: &mut Smt) -> All {
         }
         files.insert(i, file);
     }
-    look_at(&p, root, &wanted, &mut files, smt);
+    look_at(&p, root, &wanted, &mut files, run, smt);
     // What certainly does the same.
     let settled = |files: &BTreeMap<usize, File>| -> HashSet<Name> {
         // Nothing is known about inputs that were left out, such as a division by zero.
@@ -335,7 +336,7 @@ fn compare(l: Look, smt: &mut Smt) -> All {
         wanted.entry(n.0).or_default().push(n.1);
     }
     let mut found: BTreeMap<usize, File> = wanted.keys().map(|i| (*i, empty(name(&p.files[*i].path)))).collect();
-    look_at(&p, root, &wanted, &mut found, smt);
+    look_at(&p, root, &wanted, &mut found, run, smt);
     // Whatever only uses functions that turned out to be the same is not concerned.
     let known = known.into_iter().chain(settled(&found)).collect();
     let concerned = p.users(&roots, &known);
@@ -366,7 +367,7 @@ fn compare(l: Look, smt: &mut Smt) -> All {
 }
 
 /// Proves what can be proved about these functions, and runs the others.
-fn look_at(p: &Project, root: &Path, wanted: &BTreeMap<usize, Vec<String>>, files: &mut BTreeMap<usize, File>, smt: &mut Smt) {
+fn look_at(p: &Project, root: &Path, wanted: &BTreeMap<usize, Vec<String>>, files: &mut BTreeMap<usize, File>, run: bool, smt: &mut Smt) {
     for (i, names) in wanted.iter().filter(|w| !w.1.is_empty()) {
         let file = files.get_mut(i).expect("it is there");
         match versions(p, *i, root, &names.iter().cloned().collect(), smt) {
@@ -383,6 +384,9 @@ fn look_at(p: &Project, root: &Path, wanted: &BTreeMap<usize, Vec<String>>, file
             }
             Err(why) => file.not.extend(names.iter().map(|n| (n.clone(), why.clone()))),
         }
+    }
+    if !run {
+        return;
     }
     // Also those that are only the same for whole numbers, or for most inputs.
     let open = |f: &same::Function| match f.outcome {

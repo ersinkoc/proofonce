@@ -42,5 +42,23 @@ jobs:
           path: ${{ github.workspace }}/../proofonce-cache
           key: proofs-${{ github.sha }}
       - run: npx --yes -p typescript@7.1.2 tsc -p .
+      # Trial runs promise to work from this version on, and to say so in older ones.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.13.0
+      - run: cargo test --locked --test diff
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+      - run: |
+          mkdir ../old && cd ../old && git init -q
+          echo 'export async function f(n: number) { return n; }' > a.ts
+          git add a.ts && git -c user.name=t -c user.email=t@example.invalid commit -qm one
+          echo 'export async function f(n: number) { return n + 1; }' > a.ts
+          "$GITHUB_WORKSPACE/target/debug/proofonce" diff --no-cache | tee out.txt
+          grep -q 'trial runs need Node 22.13 or newer' out.txt
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
       # The package's generated files must match their source.
       - run: npx --yes -p typescript@7.1.2 tsc -p runtime && git diff --exit-code runtime

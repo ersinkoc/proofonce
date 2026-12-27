@@ -464,3 +464,11 @@ fn long_sums_do_not_end_the_program() {
     let sum = |n: usize| format!("export function f(n: number): number {{ return {}; }}\n", vec!["n"; n].join(" + "));
     assert_eq!(tried("long", &sum(1500), &sum(1501)).len(), 1);
 }
+
+#[test]
+fn nothing_is_run_if_that_is_not_wanted() {
+    let dir = repository("no-run", &[("a.ts", "export async function f(n: number) { return n; }\n")]);
+    write(&dir, &[("a.ts", "export async function f(n: number) { return n + 1; }\n")]);
+    assert_eq!(statuses(&json(&dir, &[])), ["a.ts f: different"]);
+    assert_eq!(statuses(&json(&dir, &["--no-run"])), ["a.ts f: not_compared"]);
+}

@@ -43,6 +43,7 @@ usage: proofonce [options] <file.ts>...
   --fix        write proved fixes and missing invariants to the file; contracts stay as they are
   --no-repair  do not look for fixes or invariants
   --no-cache   ignore earlier proofs
+  --no-run     with diff: only prove, run no code
   --int        with add: the numbers in these files are whole, so turn `number` into `int`;
                no other file is changed
   --json       print one JSON document instead of text
@@ -117,8 +118,11 @@ fn init(dir: &str) -> ExitCode {
 
 /// Long sums are trees as deep as they are long.
 fn main() -> ExitCode {
-    let work = std::thread::Builder::new().stack_size(512 << 20).spawn(command);
-    work.expect("a thread can be started").join().unwrap_or(ExitCode::from(101))
+    match std::thread::Builder::new().stack_size(512 << 20).spawn(command) {
+        Ok(work) => work.join().unwrap_or(ExitCode::from(101)),
+        // Where there is no room for that, most files still do.
+        Err(_) => command(),
+    }
 }
 
 fn command() -> ExitCode {

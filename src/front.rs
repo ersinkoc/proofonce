@@ -3980,11 +3980,14 @@ impl Lower<'_> {
                     // `list.map(...).join(", ")`
                     if m.property.name == "join"
                         && let js::Expression::CallExpression(list) = m.object.bare()
-                        && !self.unnamed.contains_key(&list.span)
-                        && matches!(self.on_list(list)?, Some(("map" | "filter" | "slice" | "concat", ..)))
-                        && let Tree::List(length, item) = self.tree(m.object.bare(), Some(&mut *out))?
+                        && splits(list).is_none()
                     {
-                        self.unnamed.insert(list.span, Bound::List(length, item));
+                        self.unnamed.remove(&list.span);
+                        if matches!(self.on_list(list)?, Some(("map" | "filter" | "slice" | "concat", ..)))
+                            && let Tree::List(length, item) = self.tree(m.object.bare(), Some(&mut *out))?
+                        {
+                            self.unnamed.insert(list.span, Bound::List(length, item));
+                        }
                     }
                 }
                 c.arguments.iter().filter_map(|a| a.as_expression()).try_for_each(|a| self.unnamed_lists(a, out))
@@ -4007,6 +4010,8 @@ impl Lower<'_> {
         if let js::Expression::CallExpression(c) = of
             && (reorders(c).is_some() || splits(c).is_some())
         {
+            // The body of `do` is translated twice, and each time makes its own.
+            self.unnamed.remove(&c.span);
             self.unnamed_lists(of, out)?;
             if let Tree::List(length, item) = self.tree(of, Some(out))? {
                 self.unnamed.insert(c.span, Bound::List(length, item));
@@ -5852,6 +5857,7 @@ impl Lower<'_> {
         if let js::Expression::CallExpression(c) = f.right.bare()
             && makes_list(&f.right).is_some()
         {
+            self.unnamed.remove(&c.span);
             self.unnamed_lists(&f.right, before)?;
             if let Tree::List(length, item) = self.tree(&f.right, Some(before))? {
                 self.unnamed.insert(c.span, Bound::List(length, item));

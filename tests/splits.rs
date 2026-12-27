@@ -81,3 +81,22 @@ fn other_forms_are_refused() {
         assert!(front::parse(&code).is_err(), "{body}");
     }
 }
+
+/// The body of `do` is translated twice, and each round has lists of its own.
+#[test]
+fn every_round_of_a_loop_makes_its_own_lists() {
+    for (first, count, made) in [
+        ("xyz", 3, "n = t.split(\",\").join(\"+\").length;"),
+        ("a,b,c", 3, "const p = t.split(\",\").toReversed(); n = p.length;"),
+        ("a,b,c", 3, "n = 0; for (const p of t.split(\",\")) { n = n + 1; }"),
+        ("a,b,c", 3, "n = 0; for (const p of t.split(\",\").filter(x => x !== \"\")) { n = n + 1; }"),
+        ("a,b,c", 5, "n = t.split(\",\").map(x => x).join(\"+\").length;"),
+        ("abc", 5, "n = [t, \"x\"].join(\"+\").length;"),
+    ] {
+        let code = |claim: String| format!("import {{ invariant, decreases }} from \"./proofonce.ts\";
+            export function f(s: string): int {{ requires(s === \"{first}\"); ensures(r => {claim}); let t = s; let n = 0; let i = 0;
+            do {{ decreases(() => 2 - i); invariant(() => i >= 0 && i <= 2 && (i === 0 ? t === \"{first}\" : t === \"a\")); {made} t = \"a\"; i = i + 1; }} while (i < 2); return n; }}");
+        let r = report(&code(format!("r === {count}")));
+        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{made}");
+    }
+}

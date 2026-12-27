@@ -3888,7 +3888,7 @@ impl Lower<'_> {
         if c.optional || m.optional || c.type_arguments.is_some() {
             return err(c.span, "this form of call is not supported");
         }
-        let Some(text) = self.text(&m.object) else { return err(m.object.span(), "only a text can be split") };
+        let Some(text) = self.text(&m.object) else { return err(m.object.span(), "this expression is outside the verified subset; `split` works on texts") };
         self.by_method("split", c.span)?;
         self.unpatched(c.span)?;
         let between = self.between(c)?;

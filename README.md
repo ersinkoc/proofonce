@@ -423,7 +423,7 @@ JavaScript rounds every step of such a calculation, and proofonce takes that int
       counterexample (executed): n = 29  ->  returns 28
 ```
 
-- Fractions are written like `0.2`, with at most 12 digits, or are a constant such as `const VAT = 0.2`. Tables with fractions are not supported yet. `+ - * /` can be used, up to 16 steps. What is divided by can be a number or a product, but not a sum with fractions.
+- Fractions are written like `0.2`, with at most 12 digits, or are a constant such as `const VAT = 0.2` or `-0.2`. Tables with fractions are not supported yet. `+ - * /` can be used, up to 16 steps. What is divided by can be a number or a product, but not a sum with fractions.
 - The numbers have to be small enough for the result to be exact, except at the place where the rounding changes. Give them a limit in `requires`.
 - `a * 20 / 100` and `a * 0.2` can differ by one where the exact result is right in the middle. Prefer whole numbers up to one last division, as in `Math.round(a * 20 / 100)`.
 

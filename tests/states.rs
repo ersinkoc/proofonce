@@ -200,3 +200,30 @@ fn parts_of_object_that_may_be_replaced_are_noticed() {
         }
     }
 }
+
+/// A name that only some of the objects have, read in several steps.
+#[test]
+fn fields_that_some_entries_lack_are_missing() {
+    let head = "const INFO = Object.freeze({ idle: Object.freeze({ name: \"I\", wait: 3 }), loading: Object.freeze({ wait: 5 }), ready: Object.freeze({}) }) as Record<State, { name?: string; wait?: int }>;";
+    for (gives, right, wrong, body) in [
+        ("string", "r === (a === \"idle\" ? \"I\" : \"x\")", "r === \"x\"", "const x = INFO[a].name; return x ?? \"x\";"),
+        ("string", "r === (a === \"idle\" ? \"I\" : \"x\")", "r === \"x\"", "const d = INFO[a]; return d.name ?? \"x\";"),
+        ("int", "r === (a === \"idle\" ? 3 : a === \"loading\" ? 5 : 0)", "r > 0", "const d = INFO[a]; return d.wait ?? 0;"),
+        ("int", "r === (a === \"idle\" ? 3 : a === \"loading\" ? 5 : 0)", "r > 0", "const { wait } = INFO[a]; return wait ?? 0;"),
+        ("State", "a !== \"ready\" || r === a", "r === a", "const to = NEXT[a].start; if (to === undefined) return a; return to;"),
+    ] {
+        let code = |claim: &str| format!("{head} export function f(a: State): {gives} {{ ensures(r => {claim}); {body} }}");
+        let r = report(&code(right));
+        assert!(r.ok(), "{r:?}\n{body}");
+        let r = report(&code(wrong));
+        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{body}");
+    }
+    // It has to be there where nothing else is done about it.
+    let r = report(&format!("{head} export function f(a: State): int {{ ensures(r => true); const d = INFO[a]; return d.wait!; }}"));
+    assert!(!r.ok(), "{r:?}");
+    // What a parameter does not say about its fields is not known.
+    let code = format!("{HEAD}export function f(a: \"x\" | \"y\", o: {{ x: {{ n: int }}; y: {{ m: int }} }}): int {{ ensures(r => true); const d = o[a]; return d.n ?? 0; }}");
+    assert!(front::parse(&code).is_err());
+    let code = format!("{HEAD}const SAME = Object.freeze({{ x: Object.freeze({{ toString: 1 }}), y: Object.freeze({{ n: 1 }}) }}); export function f(a: \"x\" | \"y\"): int {{ ensures(r => true); const d = SAME[a]; return d.toString ?? 0; }}");
+    assert!(front::parse(&code).is_err());
+}

@@ -83,13 +83,16 @@ fn other_fractions_are_refused() {
 /// `const VAT = 0.2`
 #[test]
 fn constants_can_be_fractions() {
-    let head = "import { type int, requires, ensures } from \"./proofonce.ts\"; const VAT = 0.2; const LIMIT = 100; ";
+    let head = "import { type int, requires, ensures } from \"./proofonce.ts\"; const VAT = 0.2; const LIMIT = 100; const OFF = -0.2; ";
     let parse = |code: &str| front::parse(&format!("{head}{code}"));
     for (claim, value, ok) in [
         ("r >= a && 5 * r <= 6 * a + 3", "Math.round(a * (1 + VAT))", true),
         ("r === Math.round(a * 0.2)", "Math.round(a * VAT)", true),
         ("r <= a", "Math.round(a * (1 + VAT))", false),
         ("r === 0", "Math.round(VAT)", true),
+        ("r >= 0 && r <= a && 5 * r >= 4 * a - 3", "Math.round(a * (1 + OFF))", true),
+        ("r >= a", "Math.round(a * (1 + OFF))", false),
+        ("r === Math.round(a * -0.2)", "Math.round(a * OFF)", true),
     ] {
         let p = parse(&format!("export function f(a: int): int {{ requires(a >= 0 && a <= LIMIT); ensures(r => {claim}); return {value}; }}")).unwrap_or_else(|d| panic!("{d:?}"));
         assert_eq!(verify(&p, 0, &mut Smt::new(None)).ok(), ok, "{value}");

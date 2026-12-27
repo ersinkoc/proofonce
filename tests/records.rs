@@ -60,6 +60,7 @@ fn keys_are_told_apart() {
         r#"export function main(o: Required<{ a: int | undefined }>): int { ensures(r => true); return o.a!; }"#,
         r#"export function main(o: Required<{ a: int | undefined }>): int { ensures(r => true); return o.a + 1 > 0 && o.a === undefined ? o.a : 1; }"#,
         r#"export function main(m: Partial<Record<Plan, [int, int]>>): int { ensures(r => r === 2); return m.pro!.length; }"#,
+        r#"export function main(k: Plan): int { ensures(r => true); const p = PLANS[k]; return p.extra; }"#,
     ] {
         let r = report(code);
         assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
@@ -77,7 +78,6 @@ fn other_uses_are_refused() {
         r#"export function main(m: Record<"a-b" | "b", int>): int { ensures(r => true); return m["a-b"]; }"#,
         r#"export function main(a: int): Record<Plan, int> { ensures(r => true); return { free: a }; }"#,
         r#"export function main(o: Partial<{ xs: int[] }>): int { ensures(r => true); return o.xs!.length; }"#,
-        r#"export function main(k: Plan): int { ensures(r => true); const p = PLANS[k]; return p.extra; }"#,
         r#"export function main(k: string): int { ensures(r => true); const p = PLANS[k]; return p.price; }"#,
         r#"export function main(k: Plan): int { ensures(r => true); const p = USED[k]; return p.price; }"#,
         r#"export function main(o: Required<{ a?: int | undefined }>): int { ensures(r => true); return o.a; }"#,

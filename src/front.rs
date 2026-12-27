@@ -1454,7 +1454,7 @@ fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constan
                 _ => None,
             };
             let part = match (&d.id, d.init.as_ref().map(|e| e.get_inner_expression())) {
-                (js::BindingPattern::BindingIdentifier(_), Some(js::Expression::NumericLiteral(n))) if fixed && n.value.fract() != 0.0 => fraction(n),
+                (js::BindingPattern::BindingIdentifier(_), Some(e)) if fixed => constant_part(e),
                 _ => None,
             };
             for id in d.id.get_binding_identifiers() {
@@ -2509,6 +2509,17 @@ fn of_place<'e, 'a>(e: &'e js::Expression<'a>) -> Option<&'e js::Expression<'a>>
     let js::Expression::TSNonNullExpression(e) = e.bare() else { return None };
     let e = e.expression.bare();
     matches!(e, js::Expression::ComputedMemberExpression(_)).then_some(e)
+}
+
+/// A text that is known keeps its type, also for a variable that gets it.
+fn known_texts(b: Bound, end: Span) -> Bound {
+    match b {
+        Bound::Value(e) if widens(&e) => {
+            let yes = Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: end };
+            Bound::Value(Rc::new(needs(yes, (*e).clone(), end)))
+        }
+        b => b,
+    }
 }
 
 /// What an entry of a constant table is.
@@ -3624,6 +3635,12 @@ impl Lower<'_> {
             // `PRICES[plan]` can be an object.
             if let js::Expression::ComputedMemberExpression(_) = e
                 && let Some(bound) = self.place(e)?
+            {
+                return Ok(self.copy(&bound, e.span()));
+            }
+            // `NEXT[state].start` can be missing.
+            if let js::Expression::StaticMemberExpression(_) = e
+                && let Some(bound) = self.looked_up(e.as_member_expression().expect("just seen"))?
             {
                 return Ok(self.copy(&bound, e.span()));
             }
@@ -5254,9 +5271,31 @@ impl Lower<'_> {
         }
         let (Some(key), rows) = self.rows(e)? else { return Ok(None) };
         let end = Span::new(m.span.end, m.span.end);
-        let rows: Vec<_> = rows.into_iter().map(|(text, row)| (text, match row {
-            Row::Bound(b) => b,
-            Row::Node(node) => bound(&node, self.types, end),
+        let mut names: Vec<(String, Node)> = vec![];
+        for (_, row) in &rows {
+            if let Row::Node(Node::Object(all)) = row {
+                for (name, node) in all.iter() {
+                    if !names.iter().any(|n| n.0 == *name) {
+                        names.push((name.clone(), node.clone()));
+                    }
+                }
+            }
+        }
+        // Everything about a constant object is known, also what it does not have.
+        let lacks = |all: &[(String, Node)], name: &str| !all.iter().any(|e| e.0 == name) && !table::OF_ALL.contains(&name);
+        let rows: Vec<_> = rows.iter().map(|(text, row)| (text.clone(), match row {
+            Row::Bound(b) => b.clone(),
+            Row::Node(node) => match (bound(node, self.types, end), node) {
+                (Bound::Object(mut fields), Node::Object(all)) => {
+                    for (name, other) in names.iter().filter(|n| lacks(all, &n.0)) {
+                        let no = Expr { kind: Kind::Bool(false), ty: Ty::Bool, span: end };
+                        let value = known_texts(bound(other, self.types, end), end);
+                        fields.push((name.clone(), Bound::Maybe(Absent::Undefined, Box::new(Bound::Value(Rc::new(no))), Box::new(value))));
+                    }
+                    Bound::Object(fields)
+                }
+                (b, _) => b,
+            },
         })).collect();
         if !rows.iter().any(|r| matches!(r.1, Bound::Object(_) | Bound::Maybe(..))) {
             return Ok(None);
@@ -5338,13 +5377,7 @@ impl Lower<'_> {
         match all {
             Bound::Unsupported(why) => err(m.span(), why),
             // The texts are known here, also for a variable that gets one of them.
-            Bound::Maybe(a, there, value) => Ok(Some(Bound::Maybe(a, there, Box::new(match *value {
-                Bound::Value(e) if widens(&e) => {
-                    let yes = Expr { kind: Kind::Bool(true), ty: Ty::Bool, span: end };
-                    Bound::Value(Rc::new(needs(yes, (*e).clone(), end)))
-                }
-                value => value,
-            })))),
+            Bound::Maybe(a, there, value) => Ok(Some(Bound::Maybe(a, there, Box::new(known_texts(*value, end))))),
             all => Ok(Some(all)),
         }
     }
@@ -8246,6 +8279,18 @@ impl Lower<'_> {
             _ => return err(c.span, format!("`Math.{name}` is not supported")),
         };
         Ok(Expr { kind, ty: Ty::Int, span: c.span })
+    }
+}
+
+/// `0.2` or `-0.2`
+fn constant_part(e: &js::Expression) -> Option<ast::Real> {
+    match e.get_inner_expression() {
+        js::Expression::NumericLiteral(n) if n.value.fract() != 0.0 => fraction(n),
+        js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => match constant_part(&u.argument)? {
+            ast::Real::Number(n, top, bottom) => Some(ast::Real::Number(-n, -top, bottom)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

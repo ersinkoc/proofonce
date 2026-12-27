@@ -119,6 +119,19 @@ fn functions_without_braces_are_compared() {
 }
 
 #[test]
+fn functions_called_with_fractions_are_refused() {
+    for (old, new) in [
+        ("function f(n: number): number { return n + n; }", "function f(n: number): number { return 2 * n; }"),
+        ("const f = (n: number): number => n + n;", "const f = (n: number): number => 2 * n;"),
+        ("const f = (n: number): number => { return n + n; };", "const f = (n: number): number => { return 2 * n; };"),
+    ] {
+        let c = compared(&format!("{old}\nconst half = f(0.5);"), &format!("{new}\nconst half = f(0.5);"));
+        assert!(matches!(&c.functions[0].outcome, Outcome::Refused(why) if why.contains("0.5")), "{old}");
+        assert!(matches!(compared(old, new).functions[0].outcome, Outcome::Same), "{old}");
+    }
+}
+
+#[test]
 fn numbers_as_types_in_lists_are_refused() {
     let old = "(xs: (1 | 2 | 3)[]): boolean { return true; }";
     assert!(matches!(outcome(old, "(xs: (1 | 2 | 3)[]): boolean { return xs.every(x => x <= 3); }"), Outcome::Refused(_)));

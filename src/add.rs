@@ -442,14 +442,22 @@ pub(crate) fn opened(src: &str, path: &Path) -> Result<Opened, Vec<Diag>> {
     }
     let numbers = front::numbers(src);
     // `n => n + 1` gets braces, where a contract would go.
-    for (name, _, value) in &outline.values {
+    let fraction = |name: &str| {
+        let Trace { file, value } = outline.traces.of_call(name)?;
+        Some((name.to_string(), format!("{file} calls it with {value}, and fractions are not supported")))
+    };
+    for (name, span, value) in &outline.values {
+        if let Some(why) = fraction(name).filter(|_| numbers.iter().any(|n| span.contains_inclusive(*n))) {
+            skipped.push(why);
+            continue;
+        }
         open.push(name.clone());
         edits.push((Span::new(value.start, value.start), format!("{{{PLACEHOLDER}return (")));
         edits.push((Span::new(value.end, value.end), ");}".into()));
     }
     for f in &outline.functions {
-        if let Some(Trace { file, value }) = outline.traces.of_call(&f.name).filter(|_| !f.numbers.is_empty()) {
-            skipped.push((f.name.clone(), format!("{file} calls it with {value}, and fractions are not supported")));
+        if let Some(why) = fraction(&f.name).filter(|_| !f.numbers.is_empty()) {
+            skipped.push(why);
         } else if !f.contracted {
             open.push(f.name.clone());
             edits.push((Span::new(f.body_start, f.body_start), PLACEHOLDER.into()));

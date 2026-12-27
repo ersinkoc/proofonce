@@ -441,13 +441,13 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Changed(how, a) => (9, format!("{}.{}()", text(f, a, 9), how.method())),
         Kind::Pad(at, a, n, (_, fill)) => {
             let name = if *at == Where::Start { "padStart" } else { "padEnd" };
-            (9, format!("{}.{name}({}, {fill:?})", text(f, a, 9), text(f, n, 0)))
+            (9, format!("{}.{name}({}, {})", text(f, a, 9), text(f, n, 0), quoted(fill)))
         }
         Kind::Letter(Outside::Empty, a, i) => (9, format!("{}.charAt({})", text(f, a, 9), text(f, i, 0))),
         Kind::Slice(a, i, None) => (9, format!("{}.slice({})", text(f, a, 9), text(f, i, 0))),
         Kind::Slice(a, i, Some(j)) => (9, format!("{}.slice({}, {})", text(f, a, 9), text(f, i, 0), text(f, j, 0))),
         Kind::Repeat(a, b) => (9, format!("{}.repeat({})", text(f, a, 9), text(f, b, 0))),
-        Kind::Swap(all, a, (_, old), (_, new)) => (9, format!("{}.{}({old:?}, {new:?})", text(f, a, 9), if *all { "replaceAll" } else { "replace" })),
+        Kind::Swap(all, a, (_, old), (_, new)) => (9, format!("{}.{}({}, {})", text(f, a, 9), if *all { "replaceAll" } else { "replace" }, quoted(old), quoted(new))),
         Kind::IndexOf(a, b) => (9, format!("{}.indexOf({})", text(f, a, 9), text(f, b, 0))),
         Kind::Within(at, a, b) => (9, format!("{}.{}({})", text(f, a, 9), at.method(), text(f, b, 0))),
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),

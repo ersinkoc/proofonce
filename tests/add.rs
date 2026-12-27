@@ -387,3 +387,12 @@ fn typescript_accepts_what_is_written_about_an_enum() {
 fn a_fixed_place_asks_for_the_length() {
     assert_eq!(lines("function f(xs: int[]): int { return xs[2]; }")[0], "requires(xs.length > 2);");
 }
+
+/// Texts are written as JavaScript reads them: `"\01"` is an error there.
+#[test]
+fn odd_letters_are_written_so_that_they_can_be_read() {
+    for call in [r#"replaceAll("\x001", "b")"#, r#"replace("a", "\x002")"#, r#"padStart(9, "\x003")"#] {
+        let all = lines(&format!("function f(s: string, xs: string[]): string {{ return xs[s.{call}.length]!; }}"));
+        assert!(all.iter().any(|l| l.contains(r"\u0000")) && !all.iter().any(|l| l.contains(r"\0")), "{all:?}");
+    }
+}

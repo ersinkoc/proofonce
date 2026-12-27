@@ -60,7 +60,7 @@ fn wrong_claims_are_refuted() {
         // What is looked for is computed, also for an empty list.
         ("function f(xs: int[], a: int): boolean { requires(xs.length === 0); ensures(r => true); return xs.includes(id(a)); }", Fail::CallRequires(0, 0)),
         ("function f(xs: int[], a: int): int { requires(xs.length === 0); ensures(r => true); return xs.indexOf(a + 1); }", Fail::Overflow),
-        ("function f(xs: int[], n: int): boolean { ensures(r => true); return xs.slice(0, n).includes(1); }", Fail::Place),
+        ("function f(xs: int[], n: int): boolean { ensures(r => true); return xs.slice(0, n).includes(1); }", Fail::Upto),
         // The first one, and not any.
         ("function f(xs: int[]): int { requires(xs.length > 1 && xs[0] > 3 && xs[1] > 3); ensures(r => r === 1); return xs.findIndex(x => x > 3); }", Fail::Ensures(0)),
         ("function f(xs: int[], a: int): int { ensures(r => r === xs.indexOf(a)); let at = -1; for (let i = 0; i < xs.length; i++) { if (xs[i] === a) at = i; } return at; }", Fail::Ensures(0)),

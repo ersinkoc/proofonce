@@ -69,7 +69,7 @@ fn wrong_places_and_claims_are_refuted() {
         ("function f(xs: int[]): int { ensures(r => true); for (let i = 0; i < xs.length; i++) { if (xs[i] > xs[i + 1]) return i; } return 0; }", Fail::Place),
         ("function f(xs: int[]): int { requires(xs[0] > 1); ensures(r => r > 1); return xs[0]; }", Fail::Place),
         ("function f(xs: int[]): int { ensures(r => xs[r] === 1); return 0; }", Fail::Place),
-        ("function f(xs: int[], n: int): boolean { requires(n > 0); ensures(r => true); return xs.slice(0, n).every(x => x > 1); }", Fail::Place),
+        ("function f(xs: int[], n: int): boolean { requires(n > 0); ensures(r => true); return xs.slice(0, n).every(x => x > 1); }", Fail::Upto),
         ("function f(ls: Item[]): int { ensures(r => true); const l = ls[1]; return 1; }", Fail::Place),
         ("function f(ls: Item[]): int { ensures(r => true); const { price } = ls[1]; return 1; }", Fail::Place),
         ("function f(xs: int[], a: int): int { requires(xs.length > 3); ensures(r => true); return xs[id(a)]; }", Fail::CallRequires(0, 0)),

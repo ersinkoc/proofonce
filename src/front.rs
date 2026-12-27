@@ -146,7 +146,7 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         for f in out.funcs.iter().filter(|f| f.sets) {
             let own = f.source.as_ref().map_or_else(|| root.name(), |s| s.path.clone());
             if let Some(other) = link.sets.iter().find(|p| **p != own) {
-                let msg = format!("`{}` relies on `Set`, and {other} may replace a part of it", f.name);
+                let msg = format!("`{}` relies on `Set` or `Map`, and {other} may replace a part of them", f.name);
                 diags.push(Diag { span: if f.source.is_none() { f.name_span } else { Span::default() }, msg });
             }
         }
@@ -611,9 +611,10 @@ impl Scan {
 
     /// Whether the file may replace `Set` or a part of it.
     fn changes_set(&self) -> bool {
+        let is_set = |name: &str| matches!(name, "Set" | "Map");
         self.tables.sets
-            || self.assigned.iter().any(|b| b.0 == "Set")
-            || self.uses.iter().any(|u| u.0 == "Set" && !self.tables.is_plain(u.1))
+            || self.assigned.iter().any(|b| is_set(&b.0))
+            || self.uses.iter().any(|u| is_set(&u.0) && !self.tables.is_plain(u.1))
     }
 
     fn within(&mut self, span: Span, function: bool, visit: impl FnOnce(&mut Self)) {
@@ -1385,6 +1386,8 @@ struct Constants {
     tables: HashMap<String, Result<Rc<Table>, String>>,
     /// The file may replace `indexOf` and the like.
     patched: bool,
+    /// The same for `Map` and `Set`.
+    sets: bool,
     /// `String` or `Number` is something else somewhere in the file.
     globals: bool,
     /// Whether their methods may be replaced.
@@ -1403,6 +1406,7 @@ impl Constants {
 fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constants) -> Constants {
     let object = scan.has_object();
     out.patched = scan.patched();
+    out.sets = scan.changes_set();
     let global = |name: &String| matches!(name.as_str(), "String" | "Number");
     out.given = scan.tables.given;
     out.globals = scan.tables.converts || scan.bound.iter().any(|b| global(&b.0)) || scan.assigned.iter().any(|b| global(&b.0));
@@ -1630,7 +1634,7 @@ fn values(ty: &Type, path: &str, out: &mut Vec<(String, Ty)>) {
         Type::Only(_, ty) => values(ty, path, out),
         Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
         // Refused as results, see [`incomplete`].
-        Type::Unsupported(_) => {}
+        Type::Keyed(..) | Type::Unsupported(_) => {}
     }
 }
 
@@ -1647,11 +1651,11 @@ fn made(ty: &Type, next: &mut usize, out: &mut Vec<List>) {
             let length = *next;
             *next += 1;
             made(item, next, out);
-            out.push(List { length, columns: (length + 1..*next).collect() });
+            out.push(List { length, columns: (length + 1..*next).collect(), keyed: None });
         }
         Type::Only(_, ty) => made(ty, next, out),
         Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
-        Type::Unsupported(_) => {}
+        Type::Keyed(..) | Type::Unsupported(_) => {}
     }
 }
 
@@ -1686,7 +1690,7 @@ fn absent_values(ty: &Type, next: &mut usize, out: &mut Vec<Maybe>, types: &Type
         }
         Type::Only(_, ty) => absent_values(ty, next, out, types),
         Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
-        Type::Unsupported(_) => {}
+        Type::Keyed(..) | Type::Unsupported(_) => {}
     }
 }
 
@@ -1717,6 +1721,7 @@ fn incomplete(ty: &Type) -> Option<String> {
             fields.iter().find_map(|(f, t)| incomplete(t).map(|why| format!("`{f}`: {why}")))
         }
         Type::List(item) => incomplete(item),
+        Type::Keyed(..) => Some("a `Map` or `Set` cannot be returned yet".into()),
         Type::Maybe(_, ty) | Type::Only(_, ty) => incomplete(ty),
         Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
         Type::Unsupported(why) => Some(why.clone()),
@@ -1792,6 +1797,7 @@ fn ty(t: &js::TSType, types: &Types) -> Res<Ty> {
         Type::Plain(ty) => Ok(ty),
         Type::Object(_) => err(t.span(), "an object cannot be used here"),
         Type::List(_) => err(t.span(), LIST),
+        Type::Keyed(..) => err(t.span(), KEYED),
         Type::Only(..) | Type::Flag(_) | Type::Digits(..) => unreachable!("never on its own"),
         Type::Maybe(a, _) => err(t.span(), format!("a type with `{}` is not supported here yet", a.text())),
         Type::Unsupported(why) if why == types::SUPPORTED => err(t.span(), "supported types here: `int`, `boolean`, `string`, and texts such as `\"a\" | \"b\"`"),
@@ -1851,6 +1857,8 @@ enum Bound {
     Table(Rc<Table>),
     /// A list that is given: its length, and its items with columns for variables.
     List(VarId, Box<Bound>),
+    /// A `Map` or `Set`, as such a list.
+    Keyed(Keyed, Box<Bound>),
     /// What is in a column, at the place that the second variable has.
     At(VarId, VarId),
     /// What is in a column of a list, at the place that is computed there.
@@ -2565,7 +2573,7 @@ fn is_read(b: &Bound) -> bool {
 
 fn holds_list(b: &Bound) -> bool {
     match b {
-        Bound::List(..) => true,
+        Bound::List(..) | Bound::Keyed(..) => true,
         Bound::Object(all) => all.iter().any(|f| holds_list(&f.1)),
         Bound::Maybe(_, _, value) => holds_list(value),
         _ => false,
@@ -2621,7 +2629,7 @@ fn item_type(item: &Bound, vars: &[Var]) -> Type {
             }
         }
         Bound::Unsupported(why) => Type::Unsupported(why.clone()),
-        Bound::Table(_) | Bound::Local(_) | Bound::List(..) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Is(..) => unreachable!("never in a list"),
+        Bound::Table(_) | Bound::Local(_) | Bound::List(..) | Bound::Keyed(..) | Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Is(..) => unreachable!("never in a list"),
     }
 }
 
@@ -3060,8 +3068,13 @@ impl Lower<'_> {
                 params.push(length);
                 let first = params.len();
                 let item = self.columns(&format!("{name}[]"), item, params);
-                self.lists.push(List { length, columns: params[first..].to_vec() });
+                self.lists.push(List { length, columns: params[first..].to_vec(), keyed: None });
                 Bound::List(length, Box::new(item))
+            }
+            Type::Keyed(of, item) => {
+                let list = self.parameter(name, &Type::List(item.clone()), params);
+                self.lists.last_mut().expect("just added").keyed = Some(*of);
+                Bound::Keyed(*of, Box::new(list))
             }
             Type::Maybe(a, ty) => {
                 let there = self.variable(format!("({name} !== {})", a.text()), Ty::Bool, false);
@@ -3116,7 +3129,7 @@ impl Lower<'_> {
                 let value = self.columns(&format!("{name}!"), ty, params);
                 self.maybe(*a, there, value)
             }
-            Type::List(_) => unreachable!("lists in lists are refused with the type"),
+            Type::List(_) | Type::Keyed(..) => unreachable!("lists in lists are refused with the type"),
             Type::Unsupported(why) => Bound::Unsupported(why.clone()),
         }
     }
@@ -3125,6 +3138,13 @@ impl Lower<'_> {
     fn unpatched(&self, span: Span) -> Res<()> {
         self.relies.set(true);
         if self.constants.patched { err(span, format!("a list cannot be used: {PATCHED}")) } else { Ok(()) }
+    }
+
+    /// The same for `Map` and `Set`.
+    fn unpatched_sets(&self, span: Span) -> Res<()> {
+        self.unpatched(span)?;
+        self.sets.set(true);
+        if self.constants.sets { err(span, "this file may replace `Map`, `Set` or a part of them; they can only be used here as `new Map(...)` and `new Set(...)`") } else { Ok(()) }
     }
 
     /// The method, the list it is called on, and up to which place, if that is what
@@ -3238,15 +3258,52 @@ impl Lower<'_> {
         })
     }
 
+    /// `map.get(key)`, `map.has(key)` and `set.has(key)`: the name, the keys as a list,
+    /// and the list with everything.
+    fn keyed(&mut self, c: &js::CallExpression) -> Res<Option<(&'static str, Bound, Bound)>> {
+        let js::Expression::StaticMemberExpression(m) = &c.callee else { return Ok(None) };
+        if !matches!(m.object.bare(), js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_)) || self.table(&m.object)?.is_some() {
+            return Ok(None);
+        }
+        let Some(Bound::Keyed(of, list)) = self.place(&m.object)? else { return Ok(None) };
+        let name = match (m.property.name.as_str(), of) {
+            ("has", _) => "has",
+            ("get", Keyed::Map) => "get",
+            _ => return err(c.span, KEYED),
+        };
+        if c.optional || m.optional || c.type_arguments.is_some() {
+            return err(c.span, "this form of call is not supported");
+        }
+        self.unpatched_sets(c.span)?;
+        let Bound::List(length, item) = &*list else { unreachable!("made as a list") };
+        let key = match &**item {
+            Bound::Object(all) => all[0].1.clone(),
+            key => key.clone(),
+        };
+        Ok(Some((name, Bound::List(*length, Box::new(key)), *list)))
+    }
+
     /// `list.find(...)`, if that is what this is: the place, and the item there.
     /// With `out`, the place gets a variable, so that it is only asked for once.
     fn find(&mut self, c: &js::CallExpression, out: Option<&mut Vec<Stmt>>) -> Res<Option<Bound>> {
-        let Some((name @ ("find" | "at"), list, upto)) = self.on_list(c)? else { return Ok(None) };
-        let mut at = match name {
-            "at" => self.counted(c, upto)?,
-            _ => self.first("find", &list, upto, c)?,
-        };
         let end = Span::new(c.span.end, c.span.end);
+        let (name, list, mut at) = match self.keyed(c)? {
+            Some(("get", keys, list)) => {
+                let Bound::List(length, _) = &list else { unreachable!("made as a list") };
+                let upto = Expr { kind: Kind::Var(*length), ty: Ty::Int, span: end };
+                let at = self.first("indexOf", &keys, upto, c)?;
+                ("get", list, at)
+            }
+            Some(_) => return Ok(None),
+            None => {
+                let Some((name @ ("find" | "at"), list, upto)) = self.on_list(c)? else { return Ok(None) };
+                let at = match name {
+                    "at" => self.counted(c, upto)?,
+                    _ => self.first("find", &list, upto, c)?,
+                };
+                (name, list, at)
+            }
+        };
         if let Some(out) = out {
             let v = self.variable(" found".into(), Ty::Int, false);
             out.push(Stmt::Set(v, at));
@@ -3264,6 +3321,10 @@ impl Lower<'_> {
                 Expr { kind: both, ty: Ty::Bool, span: end }
             }
             _ => found_at(&at, end),
+        };
+        let item = match &**item {
+            Bound::Object(all) if name == "get" => &all[1].1,
+            item => item,
         };
         let item = self.or_anything(&there, &picked(item, *length, &Rc::new(at)), end);
         Ok(Some(Bound::Maybe(Absent::Undefined, Box::new(Bound::Value(Rc::new(there))), Box::new(item))))
@@ -4581,6 +4642,7 @@ impl Lower<'_> {
                 let Tree::One(tag) = self.copy(tag, at) else { unreachable!("a single value") };
                 Tree::One(is_one_of(&tag, *set, self.types))
             }
+            Bound::Keyed(..) => Tree::Unsupported(KEYED.into()),
             Bound::List(length, item) => {
                 self.shared.borrow_mut().insert(*length);
                 Tree::List(*length, item.clone())
@@ -4867,7 +4929,7 @@ impl Lower<'_> {
                     let there = Box::new(one(Ty::Bool));
                     Bound::Maybe(*a, there, Box::new(build(ty, next, part)))
                 }
-                Type::List(_) | Type::Unsupported(_) => unreachable!("refused as a result"),
+                Type::List(_) | Type::Keyed(..) | Type::Unsupported(_) => unreachable!("refused as a result"),
             }
         }
         let sigs = self.sigs;
@@ -5060,6 +5122,7 @@ impl Lower<'_> {
                 self.rename(&Bound::Var(*length), &format!("{name}.length"));
                 self.rename(item, &format!("{name}[]"));
             }
+            Bound::Keyed(_, list) => self.rename(list, name),
             Bound::Maybe(_, there, value) if matches!(**there, Bound::Is(..)) => self.rename(value, name),
             Bound::Maybe(a, there, value) => {
                 if let Bound::Var(there) = **there
@@ -5130,6 +5193,12 @@ impl Lower<'_> {
             },
             Bound::Table(_) => err(span, TABLE),
             Bound::Local(_) => err(span, FUNCTION),
+            Bound::Keyed(_, list) if name == "size" => {
+                self.unpatched_sets(span)?;
+                let Bound::List(length, _) = **list else { unreachable!("made as a list") };
+                Ok(Bound::Var(length))
+            }
+            Bound::Keyed(..) => err(span, KEYED),
             Bound::List(length, _) if name == "length" => Ok(Bound::Var(*length)),
             Bound::List(..) => err(span, LIST),
             Bound::Maybe(..) if matches!(self.present(of.clone(), span), Bound::Object(_)) => {
@@ -5305,6 +5374,10 @@ impl Lower<'_> {
             Bound::Unsupported(why) => err(m.span, why),
             // The key would be forgotten together with the values.
             all if !is_computed(&all) => err(m.span, "none of the fields of these objects can be used"),
+            Bound::Object(fields) => Ok(Some(Bound::Object(fields.into_iter().map(|(name, b)| (name, match b {
+                Bound::Maybe(a, there, value) => Bound::Maybe(a, there, Box::new(known_texts(*value, end))),
+                b => b,
+            })).collect()))),
             all => Ok(Some(all)),
         }
     }
@@ -6358,6 +6431,7 @@ impl Lower<'_> {
                             out.push(Stmt::Set(v, (*e).clone()));
                             continue;
                         }
+                        Bound::Keyed(..) => return err(id.span, KEYED),
                         Bound::List(..) | Bound::At(..) | Bound::Item(..) | Bound::Is(..) => return err(id.span, LIST),
                         Bound::Unsupported(why) => return err(id.span, why),
                     };
@@ -7344,6 +7418,7 @@ impl Lower<'_> {
             Row::Bound(Bound::Var(v)) => Ok(Expr { kind: Kind::Var(v), ty: self.vars[v].ty, span }),
             Row::Bound(Bound::Unsupported(why)) => err(span, why),
             Row::Bound(Bound::List(..)) => err(span, LIST),
+            Row::Bound(Bound::Keyed(..)) => err(span, KEYED),
             Row::Bound(Bound::Local(_)) => err(span, FUNCTION),
             Row::Bound(Bound::Maybe(..)) => err(span, "a value that may be missing cannot be looked up with a key yet"),
             Row::Bound(b @ (Bound::At(..) | Bound::Item(..) | Bound::Value(_) | Bound::Is(..))) => match self.copy(&b, span) {
@@ -7824,6 +7899,19 @@ impl Lower<'_> {
                 && !m.optional
             {
                 return self.math(m.property.name.as_str(), c);
+            }
+            if let Some((name, keys, _)) = self.keyed(c)? {
+                let end = Span::new(c.span.end, c.span.end);
+                if name == "get" {
+                    return match self.optional_call(c)? {
+                        Some(Optional::Maybe(_, there, Some(value))) => Ok(needs(there, value, c.span)),
+                        _ => err(c.span, "an object cannot be used here; use its fields"),
+                    };
+                }
+                let Bound::List(length, _) = &keys else { unreachable!("made as a list") };
+                let upto = Expr { kind: Kind::Var(*length), ty: Ty::Int, span: end };
+                let first = self.first("includes", &keys, upto, c)?;
+                return Ok(Expr { span: c.span, ..if self.for_item { first } else { found_at(&first, end) } });
             }
             if let Some((name, list, upto)) = self.on_list(c)? {
                 let negated = match name {
@@ -8325,6 +8413,7 @@ fn leaves(s: &js::Statement) -> bool {
 
 const ITEMS: &str = "only the form `list.every(item => condition)` is supported here";
 const SUMS: &str = "only sums such as `list.reduce((sum, item) => sum + item.price, 0)` are supported here; write other kinds as `for (const item of list) { ... }`";
+const KEYED: &str = "of a `Map` or `Set` that is given, only `get`, `has` and `size` are supported here, and it cannot be passed on yet";
 const SLICE: &str = "only `list.slice(0, n)`, followed by `every`, `some`, `find`, `includes`, `reduce` or `filter(...).length`, is supported here";
 const LIST: &str = "a list can only be used with `every`, `some`, `find`, `findIndex`, `indexOf`, `includes`, `reduce`, `filter(...).length` and `length` here, or passed on to a contracted function";
 /// More than that takes the solver too long.
@@ -8381,7 +8470,7 @@ fn anything(ty: &Type, end: Span, out: &mut Vec<Expr>) {
         Type::Maybe(_, ty) => return absent(ty, end, out),
         Type::Only(_, ty) => return anything(ty, end, out),
         Type::Flag(_) | Type::Digits(..) => unreachable!("never in a type that is resolved"),
-        Type::List(_) => unreachable!("refused with the type"),
+        Type::List(_) | Type::Keyed(..) => unreachable!("refused with the type"),
         Type::Unsupported(_) => return,
     };
     let kind = match ty {
@@ -8402,6 +8491,7 @@ pub(crate) fn same(a: &Type, b: &Type) -> bool {
                 && a.iter().all(|(f, t)| b.iter().any(|(g, u)| f == g && same(t, u)))
         }
         (Type::List(a), Type::List(b)) => same(a, b),
+        (Type::Keyed(a, x), Type::Keyed(b, y)) => a == b && same(x, y),
         (Type::Unsupported(a), Type::Unsupported(b)) => a == b,
         _ => false,
     }

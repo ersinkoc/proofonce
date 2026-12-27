@@ -687,6 +687,15 @@ impl Entries {
 pub struct List {
     pub length: VarId,
     pub columns: Vec<VarId>,
+    /// It stands for a `Map` or a `Set`: its first column has the keys, and no two of
+    /// them are the same.
+    pub keyed: Option<Keyed>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keyed {
+    Map,
+    Set,
 }
 
 /// Something that may be missing: whether it is there, and what it is. The names

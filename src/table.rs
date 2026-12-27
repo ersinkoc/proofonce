@@ -524,7 +524,7 @@ impl Uses {
         self.patched |= matches!(of_object(&c.callee), Some("getPrototypeOf" | "setPrototypeOf"));
         self.plain(&c.callee);
         if let js::Expression::StaticMemberExpression(m) = &c.callee {
-            let builtin = matches!(&m.object, js::Expression::Identifier(id) if is_builtin(&id.name) || converts(&id.name) || id.name == "Set");
+            let builtin = matches!(&m.object, js::Expression::Identifier(id) if is_builtin(&id.name) || converts(&id.name) || id.name == "Set" || id.name == "Map");
             if !builtin || !m.optional && keeps(&m.property.name) {
                 self.plain(&m.object);
             }
@@ -602,7 +602,7 @@ impl Uses {
         let inner = t.get_expression().and_then(|e| e.get_inner_expression().as_member_expression());
         if let Some(name) = t.as_member_expression().or(inner).and_then(|m| m.static_property_name()) {
             self.patched |= ["Object", "freeze"].contains(&name);
-            self.sets |= ["Set", "has"].contains(&name);
+            self.sets |= ["Set", "Map", "has", "get"].contains(&name);
             self.converts |= converts(name);
             self.given |= name == "toString";
         }

@@ -121,6 +121,8 @@ fn replay(prog: &Program, index: usize, mut values: Vec<Value>, o: &Obligation) 
     if !o.abstracted {
         return match ran {
             Err(Stop::Fail(..)) => Verdict::Refuted(args),
+            // The solver does not know that no key is in a `Map` twice.
+            Err(Stop::Precondition) => search(prog, index, o),
             Err(_) => Verdict::Unknown,
             // Only the first items of a very long list are known here.
             Ok(_) if prog.funcs[index].lists.iter().any(|l| {

@@ -135,6 +135,9 @@ fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Vec<Value>> {
     for (&p, &a) in f.params.iter().zip(args) {
         env[p] = a;
     }
+    if repeats(f, &env) {
+        return Err(Stop::Precondition);
+    }
     for r in &f.requires {
         if eval(m, r, &env, Mode::Spec)? == 0 {
             return Err(Stop::Precondition);
@@ -163,6 +166,15 @@ fn enter(m: &Machine, func: usize, args: &[Value]) -> Res<Vec<Value>> {
         }
     }
     Ok(v)
+}
+
+/// Whether a key is in a `Map` or `Set` twice, which none can have.
+fn repeats(f: &Func, env: &[Value]) -> bool {
+    f.lists.iter().filter(|l| l.keyed.is_some()).any(|l| {
+        // Only the first ones are known of longer ones.
+        let keys: Vec<_> = (0..env[l.length].clamp(0, 64) as usize).map(|i| item(env[l.columns[0]], i)).collect();
+        keys.iter().enumerate().any(|(i, k)| keys[..i].contains(k))
+    })
 }
 
 /// How a list of statements ends.
@@ -749,6 +761,21 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
         .iter()
         .zip(prog.relevant_params(func))
         .map(|(&p, relevant)| match f.vars[p].ty {
+            Ty::Column(of) if f.lists.iter().any(|l| l.keyed.is_some() && l.columns[0] == p) => {
+                let mut all = values(prog, of.ty(), &pool);
+                if of.ty() == ANY_TEXT {
+                    // Others, of different lengths.
+                    all.extend((1..=12).map(|n| MAX_TEXTS as Value + n).filter(|n| !all.contains(n)).collect::<Vec<_>>());
+                }
+                (0..all.len().min(24)).map(|n| {
+                    let mut keys = all.clone();
+                    keys.rotate_left(n);
+                    // Not always in the same order, and only some of them.
+                    keys.sort_by_key(|k| (k.unsigned_abs() as usize * (n % 5) + n) % 7);
+                    keys.truncate(12);
+                    column(&keys)
+                }).collect()
+            }
             // The result is the same whatever is in there.
             _ if !relevant => vec![0],
             _ if f.lists.iter().any(|l| l.length == p) => lengths.clone(),
@@ -781,8 +808,10 @@ pub fn samples(prog: &Program, func: usize, limit: usize) -> Vec<Vec<Value>> {
                 c[pick]
             })
             .collect();
+        let mut env = vec![0; f.vars.len()];
+        f.params.iter().zip(&args).for_each(|(&p, &a)| env[p] = a);
         // Throwing on purpose is one of the things that it does.
-        if matches!(first_broken_requires(&Machine::new(prog, 0), func, &args), Ok(None | Some(Fail::CallThrows(..)))) {
+        if !repeats(f, &env) && matches!(first_broken_requires(&Machine::new(prog, 0), func, &args), Ok(None | Some(Fail::CallThrows(..)))) {
             out.push(args);
             if out.len() == limit {
                 break;

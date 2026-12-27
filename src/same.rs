@@ -324,7 +324,7 @@ fn fits(old: &Func, new: &Func) -> Result<Vec<usize>, String> {
     }
     let places = |f: &Func| {
         let of = |v: &VarId| f.params.iter().position(|p| p == v);
-        let lists: Vec<_> = f.lists.iter().map(|l| (of(&l.length), l.columns.iter().map(of).collect::<Vec<_>>())).collect();
+        let lists: Vec<_> = f.lists.iter().map(|l| (of(&l.length), l.columns.iter().map(of).collect::<Vec<_>>(), l.keyed)).collect();
         let maybes: Vec<_> = f.maybes.iter().filter(|m| of(&m.there).is_some()).map(|m| (of(&m.there), m.absent)).collect();
         format!("{lists:?} {maybes:?}")
     };

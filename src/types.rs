@@ -4,7 +4,7 @@
 //! Whatever cannot be followed becomes [`Type::Unsupported`]. That is only a
 //! problem for a function that uses it.
 
-use crate::ast::{ANY_TEXT, Absent, MAX_TEXTS, Ty};
+use crate::ast::{ANY_TEXT, Absent, Keyed, MAX_TEXTS, Ty};
 use crate::front;
 use crate::table::Node;
 use oxc_allocator::Allocator;
@@ -25,6 +25,9 @@ pub(crate) enum Type {
     /// Every field once, whether or not its type is supported.
     Object(Vec<(String, Type)>),
     List(Box<Type>),
+    /// A `Map` or `Set` that is only read. It is a list of the keys, or of objects with
+    /// a key and a value.
+    Keyed(Keyed, Box<Type>),
     /// It can be `undefined` or `null` instead.
     Maybe(Absent, Box<Type>),
     /// A field that only some of the types in a union have: only there if the field
@@ -334,7 +337,7 @@ fn named_field(name: &str) -> Option<Shape> {
 }
 
 /// Types of TypeScript that make an object type, and how much they take.
-const MAKERS: [(&str, usize); 5] = [("Record", 2), ("Partial", 1), ("Required", 1), ("Pick", 2), ("Omit", 2)];
+const MAKERS: [(&str, usize); 9] = [("Map", 2), ("ReadonlyMap", 2), ("Set", 1), ("ReadonlySet", 1), ("Record", 2), ("Partial", 1), ("Required", 1), ("Pick", 2), ("Omit", 2)];
 
 const INHERITED: [&str; 11] = [
     "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf",
@@ -860,6 +863,7 @@ impl Types {
                 Type::Digits(..) => Type::Plain(Ty::Int),
                 Type::Object(all) => Type::Object(all.into_iter().map(|(n, t)| (n, plain(t))).collect()),
                 Type::List(ty) => Type::List(inside(ty)),
+                Type::Keyed(of, ty) => Type::Keyed(of, inside(ty)),
                 Type::Maybe(a, ty) => Type::Maybe(a, inside(ty)),
                 Type::Only(tag, ty) => Type::Only(tag, inside(ty)),
                 ty => ty,
@@ -880,7 +884,7 @@ impl Types {
             match ty {
                 Type::Digits(_, sure) => *sure as usize,
                 Type::Object(fields) => fields.iter().map(|f| go(&f.1)).sum(),
-                Type::List(ty) | Type::Maybe(_, ty) | Type::Only(_, ty) => go(ty),
+                Type::List(ty) | Type::Keyed(_, ty) | Type::Maybe(_, ty) | Type::Only(_, ty) => go(ty),
                 _ => 0,
             }
         }
@@ -1041,6 +1045,25 @@ impl Types {
             Type::Unsupported(why) => Err(why),
             _ => Err(format!("the keys of `{name}` have to be known texts here, such as `\"a\" | \"b\"`")),
         };
+        if let "Map" | "ReadonlyMap" | "Set" | "ReadonlySet" = name {
+            let mut all = vec![];
+            for s in of {
+                match self.within(s, m, open, left) {
+                    Type::Unsupported(why) => return unsupported(why),
+                    ty => all.push(ty),
+                }
+            }
+            let key = all.remove(0);
+            if !matches!(key, Type::Plain(_) | Type::Flag(_) | Type::Digits(..)) {
+                return unsupported(format!("the keys of a `{name}` have to be `int`, `boolean` or texts here; objects are only found as the same object"));
+            }
+            return match all.pop() {
+                None => Type::Keyed(Keyed::Set, Box::new(key)),
+                Some(Type::Maybe(..)) => unsupported("a `Map` with values that may be missing is not supported: `get` would not tell them from keys that are not there"),
+                Some(value) if has_list(&value) => unsupported("lists, maps and sets in a `Map` are not supported yet"),
+                Some(value) => Type::Keyed(Keyed::Map, Box::new(Type::Object(vec![("key".into(), key), ("value".into(), value)]))),
+            };
+        }
         if name == "Record" {
             let keys = match keys(&of[0], open, left) {
                 Ok(keys) => keys,
@@ -1356,7 +1379,7 @@ pub(crate) fn is_tuple<T>(fields: &[(String, T)]) -> bool {
 
 pub(crate) fn has_list(t: &Type) -> bool {
     match t {
-        Type::List(_) => true,
+        Type::List(_) | Type::Keyed(..) => true,
         Type::Object(fields) => fields.iter().any(|f| has_list(&f.1)),
         Type::Maybe(_, ty) | Type::Only(_, ty) => has_list(ty),
         _ => false,

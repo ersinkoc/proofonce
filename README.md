@@ -325,6 +325,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 - [Texts](#texts-and-switch) such as `"gold" | "silver"`, and `string`: compared, measured and put together
 - [Objects](#objects) as parameters, results and locals, [tuples](#tuples), [unions with a `kind`](#unions-with-a-kind), and [`Record`, `Partial` and the like](#record-partial-pick)
 - [Lists](#lists): `items[i]`, `length`, `find`, `includes`, `every`, `some`, `forEach`, `at`, sums with `reduce`, and new ones with `map`, `filter`, `push`, `slice`, `[...a, b]`, `toSorted`, `toReversed` and `split`; `join` makes a text of one
+- [`Map` and `Set`](#maps-and-sets) as parameters: `get`, `has` and `size`
 - [Values that may be missing](#missing-values): optional fields and parameters, `int | null`, `User | undefined`, with `??` and `?.`
 - [Constants](#constants), and [constant objects and lists](#constant-objects-and-lists) such as `PRICES[plan]`, also from other files
 
@@ -332,7 +333,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b` and of [other sums with fractions](#percentages-and-other-fractions). [`& | ^ ~ << >> >>>`](#bits). `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
 
-Not yet: `Map`, and `Set` except for [constant ones](#states-and-permissions), lists in lists, lists that may be missing, regular expressions, `try`, fractions that are not rounded, and recursion.
+Not yet: changing a `Map` or `Set` or looping over one, lists in lists, lists that may be missing, regular expressions, `try`, fractions that are not rounded, and recursion.
 
 ### Calls
 
@@ -834,6 +835,25 @@ export function indexOf(xs: int[], a: int): int {
 - For other loops, `list.slice(0, i)` in an `invariant` says what holds so far, followed by `every`, `some`, `reduce` or `filter(...).length`: `invariant(() => xs.slice(0, i).every(x => x <= max))`. Contracts can use no other `slice`.
 - In a condition about all items, the place cannot depend on the item: `xs.every(x => x >= xs[0])` works, `xs.every(x => xs[x] > 0)` does not.
 
+#### Maps and sets
+
+```ts
+interface Item { price: int; stock: int }
+
+export function total(items: Map<string, Item>, onSale: Set<string>, id: string, count: int): int {
+  requires(items.has(id) && count >= 0 && count <= 1000);
+  requires(items.get(id)!.price >= 0 && items.get(id)!.price <= 1_000_000);
+  ensures(r => r >= 0 && r <= items.get(id)!.price * count);
+
+  const price = items.get(id)?.price ?? 0;
+  return onSale.has(id) ? Math.floor((price * count) / 2) : price * count;
+}
+```
+
+- `get`, `has` and `size` of a `Map`, `ReadonlyMap`, `Set` or `ReadonlySet` that is a parameter, or a field of one. `get` gives `undefined` for a key that is not there, and the code has to handle that or prove that the key is there.
+- Keys are `int`, `boolean` or texts. Values can also be objects, but not lists or something that may be missing itself.
+- Not yet: `set`, `add` and `delete`, loops over them, returning them or passing them on. An object with any `string` as its key, `Record<string, int>`, is not supported either, because `prices["toString"]` is there in every object. Use a `Map`.
+
 #### Lists in another order
 
 ```ts
@@ -891,7 +911,7 @@ export function total(items: Item[]): int {
 - **Texts at the border.** Nothing checks that a caller really passes `"gold"` or `"silver"`. If the value comes from outside, guard the function with `requires(tier === "gold" || tier === "silver")`.
 - **Plain data in objects.** Reading a field twice is expected to give the same value. TypeScript also accepts an object with a getter or a proxy there, which can answer differently each time, or an instance of a class, whose inherited getters are not copied by `...`. Such a class is only noticed in the files that are read. Such code, and values that do not have the type they claim, such as the result of `JSON.parse(...) as Order`, are not noticed; `requires(isInt(order.price))` stops a missing or fractional number.
 - **Exact numbers in contracts.** The proof computes contracts with exact integers, while a `requires` that runs uses JavaScript numbers. They can differ when a contract itself computes something beyond ±(2^53 - 1). Naming each step, as in `isInt(a + b, a + b - c)`, avoids that.
-- **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`. Replacing `Object.freeze`, `toString`, `String`, `Number` or methods of lists such as `indexOf`, and adding fields to `Object.prototype`, is looked for in the file and in those whose functions or constants it uses. Other modules are not read, such as one that is only there as `import "./setup"`, and names that are only put together when the code runs, as in `x[a + b]`, are not noticed.
+- **Unmodified built-ins.** Replacing `Math.abs` is rejected in the file being checked, but not noticed when another module does it, or when it happens through `globalThis`. Replacing `Object.freeze`, `toString`, `String`, `Number` or methods of lists such as `indexOf`, and adding fields to `Object.prototype`, and replacing a part of `Map` or `Set`, is looked for in the file and in those whose functions or constants its verified functions use. Other modules are not read, such as one that is only there as `import "./setup"` or for code outside of these functions, and names that are only put together when the code runs, as in `x[a + b]`, are not noticed.
 - **A loaded file.** Calling a function while its file is still being loaded, before a constant that it uses, throws a `ReferenceError`. This is not noticed.
 - **Errors that can be made.** What `throw new NotFound(id)` runs to make the error is not looked at, so a constructor that never ends is not noticed.
 - **Enough memory.** JavaScript stops with an error when there is no memory left, or when a text gets longer than the engine allows (about 537 million characters in Node). A proof is about runs in which that does not happen.

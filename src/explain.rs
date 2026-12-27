@@ -197,6 +197,8 @@ pub enum Shown {
     Missing(Absent),
     Object(Vec<(String, Shown)>),
     List(Vec<Shown>),
+    /// A `Map` or `Set` with these entries or items.
+    Keyed(Keyed, Vec<Shown>),
 }
 
 /// Whether these are the items of a tuple, with none left out in front.
@@ -219,6 +221,16 @@ pub fn written(x: &Shown) -> String {
                 return "{}".into();
             }
             format!("{{ {} }}", fields.join(", "))
+        }
+        Shown::Keyed(of, items) => {
+            let one = |x: &Shown| match (of, x) {
+                (Keyed::Map, Shown::Object(all)) => {
+                    let part = |name: &str| all.iter().find(|f| f.0 == name).map_or_else(|| "undefined".into(), |f| written(&f.1));
+                    format!("[{}, {}]", part("key"), part("value"))
+                }
+                _ => written(x),
+            };
+            format!("new {of:?}([{}])", items.iter().map(one).collect::<Vec<_>>().join(", "))
         }
         Shown::List(items) => format!("[{}]", items.iter().map(written).collect::<Vec<_>>().join(", ")),
     }
@@ -281,7 +293,10 @@ pub fn arguments(prog: &Program, index: usize, args: &[interp::Value]) -> Vec<(S
             }
         });
         let items = items.collect();
-        out.push((name, Shown::List(items)));
+        out.push((name, match l.keyed {
+            None => Shown::List(items),
+            Some(of) => Shown::Keyed(of, items),
+        }));
     }
     gather(out.into_iter())
 }

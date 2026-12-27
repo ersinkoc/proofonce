@@ -94,7 +94,7 @@ fn merge(all: &mut Vec<(String, Shown)>, more: (String, Shown)) {
 fn both(a: &mut Shown, b: Shown) {
     match (a, b) {
         (Shown::Object(a), Shown::Object(b)) => b.into_iter().for_each(|x| merge(a, x)),
-        (Shown::List(a), Shown::List(b)) => a.iter_mut().zip(b).for_each(|(a, b)| both(a, b)),
+        (Shown::List(a), Shown::List(b)) | (Shown::Keyed(_, a), Shown::Keyed(_, b)) => a.iter_mut().zip(b).for_each(|(a, b)| both(a, b)),
         _ => {}
     }
 }

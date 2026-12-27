@@ -120,9 +120,20 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
         }
     };
     f.from = from.clone();
-    let pair = Pair { old: bare(old, i), new: bare(new, j), i, j, from };
+    let mut types = bare(new, j);
+    types.funcs[j].requires.truncate(b.given);
+    types.funcs[j].body.clear();
+    let pair = Pair { old: bare(old, i), new: bare(new, j), types, i, j, from };
+    // Also inputs that `requires` refuses.
+    let open = |p: &Program, n: usize| {
+        let mut p = p.clone();
+        let given = p.funcs[n].given;
+        p.funcs[n].requires.truncate(given);
+        interp::samples(&p, n, SAMPLES)
+    };
     let mut inputs = interp::samples(&pair.new, j, SAMPLES);
-    inputs.extend(interp::samples(&pair.old, i, SAMPLES).iter().map(|a| pair.from.iter().map(|&n| a[n]).collect()));
+    inputs.extend(open(&pair.new, j));
+    inputs.extend(interp::samples(&pair.old, i, SAMPLES).into_iter().chain(open(&pair.old, i)).map(|a| pair.from.iter().map(|&n| a[n]).collect()));
     let mut tried = 0;
     for args in inputs {
         match pair.run(&args, interp::QUICK) {
@@ -190,15 +201,21 @@ fn meaning(prog: &Program, index: usize) -> String {
     let mut called: Vec<usize> = vec![];
     each_expr(&f.body, &mut |e| e.walk(&mut |e| if let Kind::Call(i, ..) = e.kind && !called.contains(&i) { called.push(i) }));
     // What `requires` says counts as well: it runs.
-    let mut out = format!("{:?} {:?} {:?} {:?}", f.params, f.vars, f.requires, f.body);
-    while let Some(at) = out.find("Span {") {
-        let end = at + out[at..].find('}').expect("a span ends") + 1;
-        out.replace_range(at..end, "_");
-    }
+    let result = format!("{:?} {:?} {:?}", f.results, f.made, f.absent_results);
+    let mut out = placeless(format!("{:?} {:?} {:?} {} {:?} {result}", f.params, f.vars, f.requires, f.given, f.body));
     for i in &called {
         out = out.replace(&format!("Call({i},"), &format!("Call<{}>(", meaning(prog, *i)));
     }
     out
+}
+
+/// Without places in the source.
+fn placeless(mut text: String) -> String {
+    while let Some(at) = text.find("Span {") {
+        let end = at + text[at..].find('}').expect("a span ends") + 1;
+        text.replace_range(at..end, "_");
+    }
+    text
 }
 
 /// For each parameter of the newer version the place of the same one in the older.
@@ -216,6 +233,11 @@ fn fits(old: &Func, new: &Func) -> Result<Vec<usize>, String> {
     let Some(from) = from.filter(|_| old.takes.len() == new.takes.len()) else {
         return Err("the parameters have other types now".into());
     };
+    // What `1 | 2` says about them.
+    let given = |f: &Func| placeless(format!("{:?}", &f.requires[..f.given]));
+    if given(old) != given(new) {
+        return Err("the parameters have other types now".into());
+    }
     if old.defaults != new.defaults {
         return Err("the default values of the parameters are different".into());
     }
@@ -234,7 +256,7 @@ fn fits(old: &Func, new: &Func) -> Result<Vec<usize>, String> {
         format!("{all:?} {:?} {:?}", f.made, f.absent_results)
     };
     if result(old) != result(new) {
-        return Err("the result has another type now".into());
+        return Err("the result has another type now, or its fields another order".into());
     }
     Ok(from)
 }
@@ -242,6 +264,8 @@ fn fits(old: &Func, new: &Func) -> Result<Vec<usize>, String> {
 struct Pair {
     old: Program,
     new: Program,
+    /// The newer one without a body, to ask whether the types allow an input.
+    types: Program,
     i: usize,
     j: usize,
     from: Vec<usize>,
@@ -264,10 +288,14 @@ pub fn first(from: &[usize], args: &[Value]) -> Vec<Value> {
 
 impl Pair {
     fn run(&self, args: &[Value], limit: u32) -> Ran {
+        if interp::run(&self.types, self.j, args, limit) == Err(Stop::Precondition) {
+            return Ran::Unclear;
+        }
         let first = first(&self.from, args);
         let end = |r: Result<Vec<Value>, Stop>| match r {
             Ok(v) => Some(End::Returns(v)),
-            Err(Stop::Fail(Fail::Throw, _) | Stop::Thrown) => Some(End::Throws),
+            // `requires` throws as well when the code runs.
+            Err(Stop::Fail(Fail::Throw, _) | Stop::Thrown | Stop::Precondition) => Some(End::Throws),
             Err(Stop::Fail(fail, _)) if vc::limits(fail) => Some(End::Fails(fail)),
             Err(_) => None,
         };
@@ -276,10 +304,7 @@ impl Pair {
             Some(e) => e,
             None => return Ran::Unclear,
         };
-        let now = interp::run(&self.new, self.j, args, limit);
-        // `requires` throws as well when the code runs.
-        let now = if now == Err(Stop::Precondition) { Some(End::Throws) } else { end(now) };
-        match now {
+        match end(interp::run(&self.new, self.j, args, limit)) {
             None => Ran::Unclear,
             Some(now) if self.equal(&before, &now) => Ran::Same(before),
             Some(now) => Ran::Different(before, now),

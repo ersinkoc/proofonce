@@ -191,7 +191,7 @@ before.ts -> src/shipping.ts
 - `number` is taken for whole numbers, and it says so. Nothing is known about fractions.
 - Inputs for which the old version divides by zero, reads something that is not there or leaves the range of exact whole numbers are left out. One of them is shown.
 - An error has to be thrown for the same inputs, but its message is not compared. A list counts as the same if it has the same items, even if it is another list, and `-0` counts as `0`.
-- `requires` counts, because it throws. What `ensures`, `invariant` and `assert` say does not.
+- `requires` counts, because it throws: a function without it does something else for the inputs that it refused. What `ensures`, `invariant` and `assert` say does not.
 - Functions are matched by their names. Parameters can be renamed, but not added.
 - Not yet: changed functions that call other functions.
 

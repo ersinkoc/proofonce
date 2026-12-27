@@ -590,11 +590,12 @@ pub fn compare(old: (&Program, usize), new: (&Program, usize), from: &[usize]) -
         writeln!(g.text, "(assert (and (<= 0 {length}) (<= {length} {MAX_LENGTH})))").unwrap();
         g.add_example(&length, "0");
     }
-    for r in &before.requires {
+    for r in &before.requires[..before.given] {
         let t = g.eval(r, &env, "true", Mode::Spec);
         g.assume("true", &t);
     }
-    if let Some((pc, _)) = g.exec(&before.body, "true".into(), env) {
+    let pc = g.checks(before, &env);
+    if let Some((pc, _)) = g.exec(&before.body, pc, env) {
         g.oblige(Fail::MissingReturn, Span::default(), &pc, "false");
     }
     // What limits the inputs is taken for granted, but not what somebody claimed.
@@ -607,11 +608,8 @@ pub fn compare(old: (&Program, usize), new: (&Program, usize), from: &[usize]) -
     (beside.first, beside.ranges) = (false, Some(ranges));
     (g.prog, g.func) = (new, now);
     g.state.clear();
-    for r in &now.requires {
-        let t = g.eval(r, &env_now, "true", Mode::Spec);
-        g.oblige(Fail::Same, r.span, "true", &t);
-    }
-    if let Some((pc, _)) = g.exec(&now.body, "true".into(), env_now) {
+    let pc = g.checks(now, &env_now);
+    if let Some((pc, _)) = g.exec(&now.body, pc, env_now) {
         let end = Span::new(now.body_end, now.body_end + 1);
         g.oblige(Fail::MissingReturn, end, &pc, "false");
     }
@@ -625,6 +623,20 @@ pub fn limits(fail: Fail) -> bool {
 }
 
 impl Gen<'_> {
+    /// What is written with `requires` runs first and throws. Gives the condition for
+    /// getting past all of them.
+    fn checks(&mut self, func: &Func, env: &Env) -> String {
+        let mut pc = "true".to_string();
+        for r in &func.requires[func.given..] {
+            let holds = self.eval(r, env, &pc, Mode::Spec);
+            let not = self.define(Ty::Bool, format!("(not {holds})"));
+            let throws = self.and(&pc, &not);
+            self.ends(None, &throws, r.span);
+            pc = self.and(&pc, &holds);
+        }
+        pc
+    }
+
     /// One version gets to its end here.
     fn ends(&mut self, what: Option<Vec<String>>, pc: &str, span: Span) {
         let beside = self.beside.as_mut().expect("asked before");

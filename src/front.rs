@@ -2693,6 +2693,7 @@ impl Lower<'_> {
                 requires.extend(self.numbered(&bound, &t.type_annotation, p.span)?);
             }
         }
+        let given = requires.len();
         if let Some(t) = r.ret.filter(|t| !self.types.numbers(&t.type_annotation).is_empty()) {
             let mut result = vec![];
             let bound = self.parameter("result", &sig.ret, &mut result);
@@ -2788,6 +2789,7 @@ impl Lower<'_> {
                 all
             },
             requires,
+            given,
             throws,
             ensures,
             body,

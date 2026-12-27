@@ -594,6 +594,9 @@ pub struct Func {
     /// names are like those of variables, but without one for the result itself.
     pub absent_results: Vec<Maybe>,
     pub requires: Vec<Expr>,
+    /// So many of these, the first ones, only repeat what the types of the parameters
+    /// say. The others run, and throw.
+    pub given: usize,
     /// It throws on purpose if one of these holds, and only then.
     pub throws: Vec<Expr>,
     pub ensures: Vec<Ensures>,

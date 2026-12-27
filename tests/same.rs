@@ -89,6 +89,30 @@ fn loops_can_become_calls() {
     is_different("(xs: number[]): number { let s = 0; for (const x of xs) { s += x; } return s; }", "(xs: number[]): number { let s = 0; for (const x of xs) { if (s > 90) break; s += x; } return s; }");
 }
 
+/// It throws when the code runs, so it is a part of what a function does.
+#[test]
+fn requires_is_compared() {
+    let head = "import { type int, requires, ensures } from \"./proofonce.ts\"; ";
+    let f = |rest: &str| format!("{head}function f(a: int, b: int){rest}");
+    let is = |old: &str, new: &str| compared(&f(old), &f(new)).functions.remove(0).outcome;
+    let with = "requires(b > 0); return a + b;";
+    for new in ["return a + b;", "requires(b > -5); return a + b;", "requires(b > 7); return a + b;"] {
+        for (x, y) in [(with, new), (new, with)] {
+            assert!(matches!(is(&format!(": int {{ {x} }}"), &format!(": int {{ {y} }}")), Outcome::Different { .. }), "{x} {y}");
+        }
+    }
+    for new in ["requires(0 < b); return b + a;", "if (b <= 0) throw new Error(); return a + b;", "requires(a === a); requires(b >= 1); return a + b;"] {
+        assert!(matches!(is(&format!(": int {{ {with} }}"), &format!(": int {{ {new} }}")), Outcome::Same), "{new}");
+    }
+    // The same code with another meaning of the result.
+    let swapped = is(": { x: int; y: int } { requires(a > 0); return { x: a, y: b }; }", ": { y: int; x: int } { requires(a > 0); return { y: a, x: b }; }");
+    assert!(matches!(swapped, Outcome::Refused(_)));
+    let missing = is(": int | undefined { requires(a > 0); return undefined; }", ": int | null { requires(a > 0); return null; }");
+    assert!(matches!(missing, Outcome::Refused(_)));
+    let narrow = compared("function f(a: 1 | 2): number { return a; }", "function f(a: 1 | 2 | 3): number { return a; }");
+    assert!(matches!(narrow.functions[0].outcome, Outcome::Refused(_)));
+}
+
 /// What somebody wrote about the old version is not taken for granted.
 #[test]
 fn claims_are_not_believed() {

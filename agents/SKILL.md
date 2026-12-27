@@ -54,7 +54,7 @@ If `fix_applied` is true, the file was changed and the entry describes it as it 
 
 ### After rewriting code
 
-When you change how a function is written, but not what it does, prove it: save the old version next to the file (`git show HEAD:src/a.ts > src/a.before.ts`), run `proofonce same --json src/a.before.ts src/a.ts`, and delete the copy. `status` is `same` or `unchanged` (proved), `different` (with `arguments`, `before` and `now` from real runs), `not_proved` (no difference was seen, which is not a proof) or `not_compared`. If it is `different` and the user did not ask for that, your rewrite is wrong. Say what `left_out` and `number_taken_for_whole` mean for the user's code.
+When you change how a function is written, but not what it does, prove it: save the old version next to the file (`git show HEAD:src/a.ts > src/a.before.ts`), run `proofonce same --json src/a.before.ts src/a.ts`, and delete the copy. `status` is `same` or `unchanged` (proved), `different` (with `arguments`, `before` and `now` from real runs), `not_proved` (no difference was seen, which is not a proof) or `not_compared`. If it is `different` and the user did not ask for that, your rewrite is wrong. This also checks code that you took out into a function of its own in the same file. Say what `left_out` and `number_taken_for_whole` mean for the user's code.
 
 ### Suggestions in the output
 

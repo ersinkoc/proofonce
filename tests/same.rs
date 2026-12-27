@@ -160,6 +160,94 @@ fn numbers_as_types_in_lists_are_refused() {
     assert!(matches!(outcome(old, "(xs: (1 | 2 | 3)[]): boolean { return xs.every(x => x <= 3); }"), Outcome::Refused(_)));
 }
 
+fn all(old: &str, new: &str) -> Vec<(String, Outcome)> {
+    compared(old, new).functions.into_iter().map(|f| (f.name, f.outcome)).collect()
+}
+
+/// Code that is taken out into a function of its own does the same.
+#[test]
+fn calls_are_followed() {
+    let old = "export function timer(n: number, every: number): number { return n > 0 && n % every === 0 ? 15 : 5; }
+        export function total(xs: number[]): number { let s = 0; for (const x of xs) { if (x > 0) s += x; } return s; }
+        export function has(xs: number[], n: number): boolean { return xs.some(x => x === n); }
+        export function text(on: boolean, t: string): string { return on ? t + '!' : t; }
+        export function big(xs: number[]): number[] { return xs.filter(x => x > 9); }";
+    let new = "function isLong(n: number, every: number): boolean { return n > 0 && n % every === 0; }
+        function positive(x: number): number { if (x > 0) { return x; } return 0; }
+        function find(xs: number[], n: number): number { for (let i = 0; i < xs.length; i++) { if (xs[i] === n) return i; } return -1; }
+        function add(t: string, on: boolean): string { if (on) { return t + '!'; } return t; }
+        function isBig(x: number): boolean { return !(x <= 9); }
+        export function timer(n: number, every: number): number { return isLong(n, every) ? 15 : 5; }
+        export function total(xs: number[]): number { return xs.reduce((s, x) => s + positive(x), 0); }
+        export function has(xs: number[], n: number): boolean { return find(xs, n) >= 0; }
+        export function text(on: boolean, t: string): string { return add(t, on); }
+        export function big(xs: number[]): number[] { return xs.filter(isBig); }";
+    for (name, outcome) in all(old, new) {
+        assert!(matches!(outcome, Outcome::Same), "{name}");
+    }
+}
+
+/// A call runs where it is written, and only if the code gets there.
+#[test]
+fn calls_run_when_they_are_reached() {
+    let boom = "function boom(n: number): boolean { if (n > 3) { throw new Error('no'); } return true; }\n";
+    let one = |a: &str, b: &str| {
+        let whole = |body: &str| format!("{boom}export function f(on: boolean, n: number): boolean {{ {body} }}");
+        all(&whole(a), &whole(b)).pop().unwrap().1
+    };
+    for (a, b) in [
+        ("return on && boom(n);", "return on ? boom(n) : false;"),
+        ("return on || boom(n);", "if (on) { return true; } return boom(n);"),
+        ("return on && n > 5 || boom(n);", "return (on && n > 5) ? true : boom(n);"),
+    ] {
+        assert!(matches!(one(a, b), Outcome::Same), "{a} {b}");
+    }
+    for (a, b) in [
+        ("return on && boom(n);", "const t = boom(n); return on && t;"),
+        ("return on;", "const t = boom(n); return on;"),
+        ("return on || boom(n);", "return boom(n) || on;"),
+        ("return on ? boom(n) : true;", "return boom(on ? n : 9);"),
+    ] {
+        assert!(matches!(one(a, b), Outcome::Different { .. }), "{a} {b}");
+    }
+}
+
+#[test]
+fn some_calls_are_refused() {
+    let f = "export function f(xs: number[], n: number): number";
+    for (helper, body, why) in [
+        ("function g(xs: number[]): number[] { return xs.map(x => x + 1); }", "const ys = g(xs); return ys.length;", "returns a list"),
+        ("function g(x: number): boolean { const y = x + 1; return y > 2; }", "return xs.filter(x => g(x)).length;", "for each item"),
+    ] {
+        let old = format!("{helper}\n{f} {{ {body} }}");
+        let new = old.replace(body, &format!("const z = 0; {body}"));
+        let outcome = all(&old, &new).pop().unwrap().1;
+        assert!(matches!(&outcome, Outcome::Refused(w) if w.contains(why)), "{helper}");
+    }
+}
+
+/// Lists that are made in other words, but with the same items.
+#[test]
+fn new_lists_are_compared_item_by_item() {
+    let f = |body: &str| format!("(xs: number[], is: {{ p: number; q: number; on: boolean }}[], n: number): number[] {{ return {body}; }}");
+    for (a, b) in [
+        ("xs.filter(x => x > n)", "xs.filter(x => !(x <= n))"),
+        ("is.filter(i => i.on && i.q > 0).map(i => i.p)", "is.filter(i => i.q > 0 && i.on).map(i => i.p)"),
+        ("is.toSorted((a, b) => a.p - b.p).map(i => i.q)", "is.toSorted((x, y) => x.p - y.p).map(j => j.q)"),
+    ] {
+        assert!(matches!(outcome(&f(a), &f(b)), Outcome::Same | Outcome::Unchanged), "{a} {b}");
+    }
+    for (a, b) in [
+        ("xs.filter(x => x > n)", "xs.filter(x => x >= n)"),
+        ("is.filter(i => i.on).map(i => i.p)", "is.filter(i => i.on).map(i => i.q)"),
+        ("is.filter(i => i.on && i.q > 0).map(i => i.p)", "is.filter(i => i.on || i.q > 0).map(i => i.p)"),
+        ("xs.toSorted((a, b) => a - b)", "xs.toSorted((a, b) => b - a)"),
+        ("xs.filter(x => x > 0)", "xs.filter(x => x > 0).toReversed()"),
+    ] {
+        assert!(matches!(outcome(&f(a), &f(b)), Outcome::Different { .. }), "{a} {b}");
+    }
+}
+
 /// It throws when the code runs, so it is a part of what a function does.
 #[test]
 fn requires_is_compared() {

@@ -143,6 +143,8 @@ struct Lists {
     /// Lists that were made from others.
     made: Vec<Rc<Made>>,
     joined: Vec<Rc<Parts>>,
+    /// What says that two of [`Self::made`] are the same.
+    twins: Vec<Rc<(String, Rc<Made>, Rc<Made>)>>,
     /// Texts that were put together, if anybody asks what is in one.
     pieces: Vec<Rc<Pieces>>,
     /// What was asked about texts: where, in which one, and the part that is
@@ -984,6 +986,14 @@ impl Gen<'_> {
                 self.tell_made(&m, list, place);
             }
         }
+        for t in self.lists.twins.clone() {
+            let (same, a, b) = &*t;
+            if list == a.to || list == b.to {
+                for (x, y) in a.columns.iter().zip(&b.columns) {
+                    writeln!(self.text, "(assert (=> (and {same} {}) (= ({x} {place}) ({y} {place}))))", below(place, &a.to)).unwrap();
+                }
+            }
+        }
         for j in self.lists.joined.clone() {
             if j.to == list || j.pieces.iter().any(|p| matches!(&p.1, Part::Of { list: of, .. } if of == list)) {
                 self.tell_joined(&j, list, place);
@@ -1079,6 +1089,43 @@ impl Gen<'_> {
             }
         }
         store(env, &j.new, &[vec![to], columns].concat());
+    }
+
+    /// Two versions may choose the same items of the same list, each in its words. If
+    /// they differ, there is an item that shows it.
+    fn find_twins(&mut self, new: &Rc<Made>) {
+        if self.beside.is_none() || new.only.is_none() {
+            return;
+        }
+        for old in self.lists.made.clone() {
+            let (Some(a), Some(b)) = (&old.only, &new.only) else { continue };
+            let keys = match (&old.by, &new.by) {
+                (None, None) | (Some(Order::Reversed), Some(Order::Reversed)) => None,
+                (Some(Order::By(x, i)), Some(Order::By(y, j))) if i == j => Some((x, y)),
+                _ => continue,
+            };
+            if old.to == new.to || old.from != new.from || old.columns.len() != new.columns.len() {
+                continue;
+            }
+            let pairs: Vec<_> = [(&a.holds, &b.holds)].into_iter().chain(old.values.iter().zip(&new.values)).chain(keys).collect();
+            // The answers to questions in there may be unknown, which is no difference.
+            let mut asks = false;
+            pairs.iter().for_each(|(x, y)| [x, y].iter().for_each(|e| e.walk(&mut |e| asks |= matches!(e.kind, Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) | Kind::Call(..)))));
+            if asks || pairs.iter().any(|(x, y)| x.ty.or(y.ty).is_none()) {
+                continue;
+            }
+            let w = self.anywhere(&new.from);
+            let mut both = pairs.into_iter().map(|(x, y)| {
+                let (x, y) = (self.item(x, &old.env, old.place, &w), self.item(y, &new.env, new.place, &w));
+                (x.clone(), format!("(= {x} {y})"))
+            });
+            let (taken, chosen) = both.next().expect("whether it is taken");
+            let rest: Vec<_> = both.map(|x| x.1).collect();
+            let inside = below(&w, &new.from);
+            let same = self.declare(Ty::Bool);
+            writeln!(self.text, "(assert (=> (and {} {} (=> {inside} (and {chosen} (=> {taken} (and true {}))))) (and {same} (= {} {}))))", old.pc, new.pc, rest.join(" "), old.to, new.to).unwrap();
+            self.lists.twins.push(Rc::new((same, old.clone(), new.clone())));
+        }
     }
 
     /// What is at a place of a new list. Only where it is made: elsewhere its
@@ -1229,6 +1276,7 @@ impl Gen<'_> {
         let made = Rc::new(Made { from: from.clone(), to: to.clone(), columns: columns.clone(), place: m.place, values: m.values.clone(), env: env.clone(), pc: pc.to_string(), only, by: m.by.clone() });
         self.lists.made.push(made.clone());
         self.list(&to, &columns, pc);
+        self.find_twins(&made);
         for p in self.lists.places.clone() {
             if p.0 == from {
                 self.at_place(&p, |g| g.tell_made(&made, &from, &p.1));

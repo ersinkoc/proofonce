@@ -3,6 +3,7 @@ pub mod ast;
 pub mod found;
 pub mod fractions;
 pub mod front;
+mod inline;
 pub mod interp;
 pub mod needs;
 pub mod repair;

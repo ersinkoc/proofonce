@@ -3,6 +3,7 @@
 use crate::add;
 use crate::ast::*;
 use crate::front::Diag;
+use crate::inline::inlined;
 use crate::interp::{self, Stop, Value};
 use crate::smt::{Answer, FULL, Smt};
 use crate::suggest;
@@ -93,7 +94,7 @@ pub fn same(old: Version, new: Version, smt: &mut Smt) -> Result<Compared, (bool
             out.added.push(name.clone());
             continue;
         }
-        let whole = a.converted.contains(name) || b.converted.contains(name);
+        let whole = [(&a, &out.old), (&b, &out.new)].iter().any(|(o, p)| reached(p, name).iter().any(|f| o.converted.contains(f)));
         let why = |o: &add::Opened, which: &str| o.skipped.iter().find(|s| s.0 == *name).map(|s| format!("{which}: {}", s.1));
         let mut f = Function { name: name.clone(), outcome: Outcome::Open(0), whole, left_out: None, may_leave_out: None, from: vec![], throws: false };
         match why(&b, "now").or_else(|| why(&a, "before")) {
@@ -128,7 +129,14 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
     let mut types = bare(new, j);
     types.funcs[j].requires.truncate(b.given);
     types.funcs[j].body.clear();
-    let (before, now) = (bare(old, i), bare(new, j));
+    let open = |p: Program, n: usize, which: &str| inlined(&p, n).map_err(|why| format!("{which}: {why}"));
+    let (before, now) = match (open(bare(old, i), i, "before"), open(bare(new, j), j, "now")) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(why), _) | (_, Err(why)) => {
+            f.outcome = Outcome::Refused(why);
+            return;
+        }
+    };
     let pair = Pair { old: running(&before, i), new: running(&now, j), types, i, j, from };
     // Also inputs that `requires` refuses.
     let open = |p: &Program, n: usize| {
@@ -224,6 +232,21 @@ fn running(prog: &Program, index: usize) -> Program {
     p
 }
 
+/// The names of this function and of all that it calls.
+fn reached(prog: &Program, name: &str) -> Vec<String> {
+    let mut all: Vec<usize> = prog.funcs[..prog.own].iter().position(|f| f.name == name).into_iter().collect();
+    let mut n = 0;
+    while n < all.len() {
+        for c in prog.funcs[all[n]].callees() {
+            if !all.contains(&c) {
+                all.push(c);
+            }
+        }
+        n += 1;
+    }
+    all.iter().map(|&i| prog.funcs[i].name.clone()).collect()
+}
+
 /// The program where nothing is claimed about this function: only what it does counts.
 fn bare(prog: &Program, index: usize) -> Program {
     let mut p = prog.clone();
@@ -258,13 +281,6 @@ fn placeless(mut text: String) -> String {
 
 /// For each parameter of the newer version the place of the same one in the older.
 fn fits(old: &Func, new: &Func) -> Result<Vec<usize>, String> {
-    for (f, which) in [(old, "before"), (new, "now")] {
-        let mut called = None;
-        crate::ast::each_expr(&f.body, &mut |e| e.walk(&mut |e| if let Kind::Call(..) = e.kind { called = Some(()) }));
-        if called.is_some() {
-            return Err(format!("{which}: it calls another function, which is not supported here yet"));
-        }
-    }
     let types = |f: &Func| f.params.iter().map(|&p| f.vars[p].ty).collect::<Vec<_>>();
     let (a, b) = (types(old), types(new));
     let from: Option<Vec<usize>> = new.takes.iter().zip(&b).map(|(name, ty)| old.takes.iter().zip(&a).position(|o| o == (name, ty))).collect();

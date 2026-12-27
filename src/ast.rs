@@ -874,6 +874,22 @@ pub(crate) fn each_expr<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     }
 }
 
+/// Visits every list that is made from another one.
+fn mapped(stmts: &[Stmt], f: &mut dyn FnMut(&Mapped)) {
+    for s in stmts {
+        match s {
+            Stmt::Map(m) => f(m),
+            Stmt::If(_, a, b, _) => {
+                mapped(a, f);
+                mapped(b.as_deref().unwrap_or_default(), f);
+            }
+            Stmt::Block(b) => mapped(b, f),
+            Stmt::While(w) => mapped(&w.body, f),
+            _ => {}
+        }
+    }
+}
+
 /// Numbers of texts from here on, divided by [`MAX_TEXT`], are for those that the
 /// interpreter makes.
 pub const MADE_TEXTS: u128 = 1 << 90;
@@ -1016,6 +1032,8 @@ impl Program {
         f.requires.iter().chain(&f.throws).for_each(&mut note);
         f.ensures.iter().for_each(|e| note(&e.pred));
         each_expr(&f.body, &mut note);
+        // How long the new list is depends on the old one, whatever is in there.
+        mapped(&f.body, &mut |m| read[m.list] = true);
         // One of them alone would not say what the value is.
         for m in &f.maybes {
             read[m.there] |= m.values.iter().any(|&v| read[v] || !f.vars[v].is_field());

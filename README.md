@@ -187,13 +187,13 @@ before.ts -> src/shipping.ts
 
 - **`✓`** is a proof, for every input. `unchanged` means that only comments or the layout changed, if anything did.
 - **`✗`** comes with arguments for which both versions were run.
-- **`?`** is no proof. Loops that became `reduce`, `some` or `filter(...).length` are usually proved. A list that is made in another way, such as `push` in a loop instead of `filter`, is not yet, nor is arithmetic in the condition of `some`, `every` and `find`.
+- **`?`** is no proof. Loops that became `reduce`, `some` or `filter(...).length` are usually proved, and so are lists from `filter`, `map` and `toSorted` with other words for the same condition. A loop that does nothing but `push` counts as `filter` and `map`. Lists that are made in several steps are often not proved, nor is arithmetic in the condition of `some`, `every` and `find`.
 - `number` is taken for whole numbers, and it says so. Nothing is known about fractions.
 - Inputs for which the old version divides by zero, reads something that is not there or leaves the range of exact whole numbers are left out. One of them is shown; if none was found but there may be some, it says "if there are any".
 - An error has to be thrown for the same inputs, but its message is not compared. A list counts as the same if it has the same items, even if it is another list, `-0` counts as `0`, and a field that is `undefined` counts as one that is not there.
 - `requires` counts, because it throws: a function without it does something else for the inputs that it refused. What `ensures`, `invariant` and `assert` say does not.
 - Functions are matched by their names. Parameters can be renamed, but not added.
-- Not yet: changed functions that call other functions.
+- Calls are followed into functions of the same file, so code that was taken out into a function of its own can be compared. Not yet: functions that call themselves or return a list, and functions without a contract from other files. Where something is called for each item, as in `xs.some(x => isOpen(x))`, or in the condition of a loop, the function has to be a single expression, or `if`s with one in each branch.
 
 The exit code is 0 if everything that was compared is the same, 1 if something is not or is not certain, and 2 if nothing could be compared. `--json` prints it for tools. If types are imported, put the old version into the same folder.
 

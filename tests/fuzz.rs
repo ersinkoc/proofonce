@@ -819,11 +819,12 @@ fn proofs_about_loops_that_run_once_survive_execution() {
 /// Questions about one list for each item of another, or of the same one, and the
 /// largest item.
 fn nested(r: &mut Rng, name: &str) -> String {
-    let lists = "const xs = os.filter(o => o.v > 0); const ys = os.map(o => o.v); const zs = [a, p.v];";
+    let lists = "const xs = os.filter(o => o.v > 0); const ys = os.map(o => o.v); const zs = [a, p.v]; const sy = new Set(ys); const sz = new Set(zs);";
     fn inner(r: &mut Rng) -> String {
         let list = r.pick(&["xs", "os"]);
         let some = r.pick(&["some", "every"]);
-        match r.below(3) {
+        match r.below(4) {
+            3 => format!("{}.has({})", r.pick(&["sy", "sz"]), r.pick(&["x.v", "a", "x.v + 1", "i"])),
             0 => format!("{}.includes({})", r.pick(&["ys", "zs"]), r.pick(&["x.v", "a", "x.v + 1", "i"])),
             1 => format!("{}.{some}(y => y {} x.v)", r.pick(&["ys", "zs"]), r.pick(&["<", "===", "!==", ">="])),
             _ => format!("{list}.{some}((y, j) => {})", r.pick(&["y.v === x.v", "j <= i", "y.v > a || y.v < x.v", "i === j || y.v !== x.v", "y.d === x.d", "i > 0 && os[i - 1].v > x.v", "i > 0 && os[i - 1].v === y.v"])),
@@ -848,6 +849,19 @@ fn nested(r: &mut Rng, name: &str) -> String {
         let both = if r.below(2) == 0 { format!("m, {item}") } else { format!("{item}, m") };
         format!("{list}.reduce((m, x) => Math.{f}({both}), {})", r.pick(&["0", "a", "-5", "p.v"]))
     };
+    // Items that are taken if something holds for a list.
+    if r.below(3) == 0 {
+        let test = inner(r);
+        let made = match r.below(4) {
+            0 => format!("const ts = os.filter((x, i) => {test}).map(x => x.v);"),
+            1 => format!("const ts: int[] = []; os.forEach((x, i) => {{ if ({test}) ts.push(x.v); }});"),
+            2 => format!("const ts: int[] = []; os.forEach((x, i) => {{ if ({test}) return; ts.push(x.v); }});"),
+            _ => format!("const ts = os.filter((x, i) => !({test}) && x.v !== a).map(x => x.v);"),
+        };
+        let value = r.pick(&["ts.length", "ts.includes(a) ? 1 : 0", "ts.every(t => ys.includes(t)) ? 1 : 0", "ts.some(t => zs.includes(t)) ? 1 : 0", "ts.indexOf(p.v)"]);
+        let claim = r.pick(&["r >= -1", "r >= 0", "r <= os.length", "r !== 0", "r < os.length", "r === 0", "r === 1", "os.some(o => o.v === a) || r !== 1"]);
+        return with_missing(name, "int", claim, &format!("  {lists}\n  {made}\n  return {value};\n"));
+    }
     // Two of them could lead to each other without end.
     let value = match r.below(5) {
         0 | 1 => outer(r),

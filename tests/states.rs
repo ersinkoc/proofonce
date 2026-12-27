@@ -140,7 +140,6 @@ fn other_forms_are_refused() {
         ("(a: State): boolean", "return OPEN.includes(a);"),
         ("(a: State): boolean", "for (const x of OPEN) { if (x === a) return true; } return false;"),
         ("(a: State): boolean", "return { idle: new Set([\"a\"]), loading: new Set([\"b\"]), ready: new Set([\"c\"]) }[a].has(\"a\");"),
-        ("(a: State): boolean", "const own = new Set([\"a\"]); return own.has(a);"),
         ("(a: State): boolean", "const own = { idle: new Set([\"a\"]) }; return own.idle.has(a);"),
     ] {
         let code = format!("{HEAD}export function f{takes} {{ ensures(r => true); {body} }}");

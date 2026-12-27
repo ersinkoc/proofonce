@@ -1406,7 +1406,7 @@ impl Constants {
 fn constants(program: &js::Program, types: &Types, scan: &Scan, mut out: Constants) -> Constants {
     let object = scan.has_object();
     out.patched = scan.patched();
-    out.sets = scan.changes_set();
+    out.sets = scan.changes_set() || scan.bound.iter().any(|b| matches!(&*b.0, "Set" | "Map"));
     let global = |name: &String| matches!(name.as_str(), "String" | "Number");
     out.given = scan.tables.given;
     out.globals = scan.tables.converts || scan.bound.iter().any(|b| global(&b.0)) || scan.assigned.iter().any(|b| global(&b.0));
@@ -1863,8 +1863,9 @@ enum Bound {
     Table(Rc<Table>),
     /// A list that is given: its length, and its items with columns for variables.
     List(VarId, Box<Bound>),
-    /// A `Map` or `Set`, as such a list.
-    Keyed(Keyed, Box<Bound>),
+    /// A `Map` or `Set`, as such a list. Without the kind, it is `new Set(list)`, whose
+    /// items can be in the list more than once.
+    Keyed(Option<Keyed>, Box<Bound>),
     /// What is in a column, at the place that the second variable has.
     At(VarId, VarId),
     /// What is in a column of a list, at the place that is computed there.
@@ -3082,7 +3083,7 @@ impl Lower<'_> {
                 let made = self.lists.last_mut().expect("just added");
                 made.keyed = Some(*of);
                 self.vars[made.length].name = format!("{name}.size");
-                Bound::Keyed(*of, Box::new(list))
+                Bound::Keyed(Some(*of), Box::new(list))
             }
             Type::Maybe(a, ty) => {
                 let there = self.variable(format!("({name} !== {})", a.text()), Ty::Bool, false);
@@ -3276,7 +3277,8 @@ impl Lower<'_> {
         let Some(Bound::Keyed(of, list)) = self.place(&m.object)? else { return Ok(None) };
         let name = match (m.property.name.as_str(), of) {
             ("has", _) => "has",
-            ("get", Keyed::Map) => "get",
+            ("get", Some(Keyed::Map)) => "get",
+            (_, None) => return err(c.span, SET_OF),
             _ => return err(c.span, KEYED),
         };
         if c.optional || m.optional || c.type_arguments.is_some() {
@@ -4184,6 +4186,17 @@ impl Lower<'_> {
         self.unnamed_lists(of, out)
     }
 
+    /// `new Set(list)`: the items that the list has now, whatever happens to it later.
+    fn set_of(&mut self, span: Span, items: &js::Expression, out: &mut Vec<Stmt>) -> Res<Bound> {
+        self.unpatched_sets(span)?;
+        self.unnamed_lists(items, out)?;
+        match self.copied_list(items, out)? {
+            Tree::List(length, item) if matches!(*item, Bound::Var(_)) => Ok(Bound::Keyed(None, Box::new(Bound::List(length, item)))),
+            Tree::Unsupported(why) => err(items.span(), why),
+            _ => err(items.span(), "a `Set` can only be made of a list of numbers, booleans or texts here"),
+        }
+    }
+
     /// A list whose items are copied, so nothing else knows it afterwards.
     fn copied_list(&mut self, e: &js::Expression, out: &mut Vec<Stmt>) -> Res<Tree> {
         let before = self.shared.borrow().clone();
@@ -4376,6 +4389,16 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// The condition for an item of a new list, which can ask about all items of a list.
+    fn taken(&mut self, test: &js::Expression) -> Res<Expr> {
+        let outside = std::mem::replace(&mut self.nest, true);
+        let c = self.test(test);
+        self.nest = outside;
+        let c = c?;
+        self.not_too_deep(&c, true, test.span())?;
+        Ok(c)
+    }
+
     /// `for (const x of xs) { if (...) out.push(...); }`, which is the same as a new
     /// list from `filter(...)` and `map(...)`. The innermost scope is for the item.
     fn fill(&mut self, name: &str, list: &Bound, pattern: &js::BindingPattern, i: Option<&js::FormalParameter>, body: &[js::Statement], each: bool, span: Span) -> Res<Vec<Stmt>> {
@@ -4434,7 +4457,7 @@ impl Lower<'_> {
                     }
                 }
                 js::Statement::IfStatement(i) if i.alternate.is_none() && goes_on(&i.consequent, each) => {
-                    let c = self.test(&i.test)?;
+                    let c = self.taken(&i.test)?;
                     let not = Expr { kind: Kind::Not(Box::new(c)), ty: Ty::Bool, span: end };
                     and(&mut only, &mut computed, not);
                 }
@@ -4457,7 +4480,7 @@ impl Lower<'_> {
         }
         let (value, at_value) = match last {
             js::Statement::IfStatement(i) => {
-                let c = self.test(&i.test)?;
+                let c = if i.alternate.is_none() { self.taken(&i.test)? } else { self.test(&i.test)? };
                 match &i.alternate {
                     None => {
                         and(&mut only, &mut computed, c);
@@ -4507,7 +4530,11 @@ impl Lower<'_> {
         }
         let place = self.variable(" place".into(), Ty::Int, false);
         let expected = self.expected.take();
-        let (item, mut only, mut computed) = self.layers(list, place, c)?;
+        // Whether an item is taken can depend on all items of a list.
+        let outside = std::mem::replace(&mut self.nest, true);
+        let before = self.layers(list, place, c);
+        self.nest = outside;
+        let (item, mut only, mut computed) = before?;
         // What a union says about its fields is only known by its type.
         let mut declared = match (&expected, list) {
             (_, Bound::List(_, item)) if !has_map(c) => Some(item_type(item, &self.vars)),
@@ -4518,7 +4545,10 @@ impl Lower<'_> {
         let (value, at_body) = match map {
             true => self.mapped(&item, place, c)?,
             false => {
-                only = Some(self.kept(&item, only, &mut computed, place, c)?);
+                let outside = std::mem::replace(&mut self.nest, true);
+                let holds = self.kept(&item, only, &mut computed, place, c);
+                self.nest = outside;
+                only = Some(holds?);
                 (self.copy(&item, Span::new(c.span.end, c.span.end)), c.span)
             }
         };
@@ -5205,6 +5235,7 @@ impl Lower<'_> {
             },
             Bound::Table(_) => err(span, TABLE),
             Bound::Local(_) => err(span, FUNCTION),
+            Bound::Keyed(None, _) => err(span, SET_OF),
             Bound::Keyed(_, list) if name == "size" => {
                 self.unpatched_sets(span)?;
                 let Bound::List(length, _) = **list else { unreachable!("made as a list") };
@@ -6477,6 +6508,19 @@ impl Lower<'_> {
                     scope.insert(id.name.to_string(), Some(Bound::Table(Rc::new(table))));
                     continue;
                 }
+            }
+            if let js::Expression::NewExpression(n) = init.bare()
+                && matches!(&n.callee, js::Expression::Identifier(id) if id.name == "Set")
+                && let [items] = n.arguments.as_slice()
+            {
+                let set = self.set_of(n.span, argument(items)?, out)?;
+                let right = d.type_annotation.as_ref().is_none_or(|t| matches!(self.types.resolve(&t.type_annotation), Type::Keyed(Keyed::Set, _)));
+                if mutable || !right {
+                    return err(d.span, "write `const` and no other type for a `Set` that is made here");
+                }
+                self.can_bind(id.name.as_str(), id.span)?;
+                self.scopes.last_mut().expect("at least one scope").insert(id.name.to_string(), Some(set));
+                continue;
             }
             // Nobody can change a list here, so a second name is no copy.
             if !mutable && !here && !new && let Some(list @ Bound::List(length, _)) = self.place(init)? {
@@ -8425,6 +8469,7 @@ fn leaves(s: &js::Statement) -> bool {
 
 const ITEMS: &str = "only the form `list.every(item => condition)` is supported here";
 const SUMS: &str = "only sums such as `list.reduce((sum, item) => sum + item.price, 0)` are supported here; write other kinds as `for (const item of list) { ... }`";
+const SET_OF: &str = "of `new Set(list)`, only `has` is supported here yet, and it cannot be passed on";
 const KEYED: &str = "of a `Map` or `Set` that is given, only `get`, `has` and `size` are supported here, and it cannot be passed on yet";
 const SLICE: &str = "only `list.slice(0, n)`, followed by `every`, `some`, `find`, `includes`, `reduce` or `filter(...).length`, is supported here";
 const LIST: &str = "a list can only be used with `every`, `some`, `find`, `findIndex`, `indexOf`, `includes`, `reduce`, `filter(...).length` and `length` here, or passed on to a contracted function";

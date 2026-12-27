@@ -852,7 +852,8 @@ export function total(items: Map<string, Item>, onSale: Set<string>, id: string,
 
 - `get`, `has` and `size` of a `Map`, `ReadonlyMap`, `Set` or `ReadonlySet` that is a parameter, or a field of one. `get` gives `undefined` for a key that is not there, and the code has to handle that or prove that the key is there.
 - Keys are `int`, `boolean` or texts. Values can also be objects, but not lists or something that may be missing itself.
-- Not yet: `set`, `add` and `delete`, loops over them, returning them or passing them on. An object with any `string` as its key, `Record<string, int>`, is not supported either, because `prices["toString"]` is there in every object. Use a `Map`.
+- `const done = new Set(list)` in a function has what the list has at that time, and is only for `has`: `items.filter(i => !done.has(i.id))`. The list can also be made there, as in `new Set(items.map(i => i.id))`. A contract says the same with the list: `ensures(r => r.every(i => !list.includes(i.id)))`.
+- Not yet: `size` of such a set, `set`, `add` and `delete`, loops over them, returning them or passing them on. An object with any `string` as its key, `Record<string, int>`, is not supported either, because `prices["toString"]` is there in every object. Use a `Map`.
 
 #### Lists in another order
 

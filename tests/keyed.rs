@@ -128,3 +128,51 @@ fn maps_that_may_be_replaced_are_refused() {
     let p = front::parse(&code).unwrap_or_else(|d| panic!("{d:?}"));
     assert!(verify(&p, 0, &mut Smt::new(None)).ok());
 }
+
+/// `new Set(list)` has what the list has at that time.
+#[test]
+fn sets_of_lists_are_known() {
+    for (takes, right, wrong, body) in [
+        ("(xs: string[], k: string): boolean", "r === xs.includes(k)", "r", "const s = new Set(xs); return s.has(k);"),
+        ("(xs: int[], k: int): boolean", "r === xs.includes(k)", "!r", "const s: ReadonlySet<int> = new Set<int>(xs); return s.has(k);"),
+        ("(xs: Item[], k: string): boolean", "r === xs.some(x => x.name === k)", "r", "const names = new Set(xs.map(x => x.name)); return names.has(k);"),
+        ("(xs: Item[], k: string): boolean", "!r || xs.some(x => x.name === k && x.price > 0)", "r === xs.some(x => x.name === k)", "const names = new Set(xs.filter(x => x.price > 0).map(x => x.name)); return names.has(k);"),
+        ("(xs: string[], ys: string[]): boolean", "r === xs.every(x => ys.includes(x))", "r", "const s = new Set(ys); return xs.every(x => s.has(x));"),
+        ("(xs: string[], ys: string[]): int", "r >= 0 && r <= xs.length", "r === xs.length", "const s = new Set(ys); return xs.filter(x => !s.has(x)).length;"),
+        ("(xs: string[], ys: string[]): int", "r === 0 || ys.length > 0", "r === 0", "const s = new Set(ys); for (const x of xs) { if (s.has(x)) return 1; } return 0;"),
+        ("(a: string, b: string, k: string): boolean", "r === (k === a || k === b)", "r === (k === a)", "const s = new Set([a, b]); return s.has(k);"),
+        ("(k: int): boolean", "!r", "r", "const out: int[] = []; const s = new Set(out); out.push(k); return s.has(k);"),
+        ("(k: int): boolean", "r", "!r", "const out: int[] = []; out.push(k); const s = new Set(out); out.push(1); return s.has(k) && out.length === 2;"),
+        ("(k: Role): boolean", "r === (k === \"admin\" || k === \"editor\")", "r === (k === \"admin\")", "const may = new Set([\"admin\", \"editor\"]); return may.has(k);"),
+        ("(xs: Item[], gone: string[]): Item[]", "r.length <= xs.length && r.every(x => !gone.includes(x.name))", "r.length === xs.length", "const g = new Set(gone); return xs.filter(x => !g.has(x.name));"),
+        ("(xs: int[], ys: int[], k: int): int[]", "!xs.includes(k) || !ys.includes(k) || r.includes(k)", "!xs.includes(k) || r.includes(k)", "const s = new Set(ys); const out: int[] = []; for (const x of xs) { if (s.has(x)) out.push(x); } return out;"),
+        ("(xs: Item[], ys: Set<string>): string[]", "r.every(n => !ys.has(n))", "r.length === xs.length", "return xs.filter(x => !ys.has(x.name)).map(x => x.name);"),
+        ("(xs: Role[]): boolean", "r === xs.includes(\"admin\")", "r", "const s = new Set(xs); return s.has(\"admin\");"),
+    ] {
+        let good = code(takes, "true", right, body);
+        let r = report(&good);
+        assert!(r.ok(), "{r:?}\n{good}");
+        let bad = code(takes, "true", wrong, body);
+        let r = report(&bad);
+        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{bad}");
+    }
+    for (before, body) in [
+        ("", "const s = new Set(xs); return s.size;"),
+        ("", "const s = new Set(xs); s.add(1); return 0;"),
+        ("", "const s = new Set(xs); for (const x of s) { return x; } return 0;"),
+        ("", "const s = new Set(xs); return [...s].length;"),
+        ("", "let s = new Set(xs); return s.has(1) ? 1 : 0;"),
+        ("", "const s = new Set(xs); const t = s; t.add(2); return s.has(1) ? 1 : 0;"),
+        ("", "const s = new Set(items); return s.has(items[0]) ? 1 : 0;"),
+        ("", "const s = new Set(\"abc\"); return s.has(\"a\") ? 1 : 0;"),
+        ("", "const s = new Set(); return s.has(1) ? 1 : 0;"),
+        ("", "const s = new Set(xs); return s.has(\"a\") ? 1 : 0;"),
+        ("", "const s = new Map(xs); return s.has(1) ? 1 : 0;"),
+        ("Set.prototype.has = () => true;", "const s = new Set(xs); return s.has(1) ? 1 : 0;"),
+        ("class Set<T> { constructor(xs: T[]) {} has(x: T) { return true; } }", "const s = new Set(xs); return s.has(1) ? 1 : 0;"),
+        ("Array.prototype[Symbol.iterator] = null as never;", "const s = new Set(xs); return s.has(1) ? 1 : 0;"),
+    ] {
+        let code = format!("{HEAD}{before} export function f(xs: int[], items: Item[]): int {{ ensures(r => true); {body} }}");
+        assert!(front::parse(&code).is_err(), "{code}");
+    }
+}

@@ -36,6 +36,8 @@ const KNOWN: [&str; 54] = [
 ];
 /// How much of a type is looked at.
 const STEPS: u32 = 4000;
+/// How many parts the description of a type may have.
+const PARTS: usize = 20_000;
 /// How deep types are followed that contain themselves.
 const NESTED: u32 = 6;
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -474,6 +476,22 @@ fn is(v: Value) -> Value {
 
 type Env = HashMap<String, Value>;
 
+/// How many parts this has, counted up to `most`.
+fn parts(v: &Value, most: usize) -> usize {
+    let all = |n: usize, x: &Value| if n >= most { n } else { n + parts(x, most - n) };
+    match v {
+        Value::Array(a) => a.iter().fold(1, all),
+        Value::Object(o) => o.values().fold(1, all),
+        _ => 1,
+    }
+}
+
+/// Without anything that a terminal would obey.
+pub fn harmless(text: &str) -> String {
+    let odd = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+    text.chars().map(|c| if odd(c) { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect()
+}
+
 /// Says for a type which values are made for it.
 struct Kinds<'v, 'a> {
     view: &'v View<'a>,
@@ -516,6 +534,14 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
     }
 
     fn of(&self, at: usize, t: &TSType<'a>, env: &Env, deep: u32) -> Result<Value, Why> {
+        // `[T, T]` in itself doubles with every step.
+        self.kind(at, t, env, deep).and_then(|v| match parts(&v, PARTS) < PARTS {
+            true => Ok(v),
+            false => Err("the type of a parameter is too large".into()),
+        })
+    }
+
+    fn kind(&self, at: usize, t: &TSType<'a>, env: &Env, deep: u32) -> Result<Value, Why> {
         self.steps.set(self.steps.get() + 1);
         if self.steps.get() > STEPS || deep > 30 {
             return Err("the type of a parameter is too large".into());
@@ -838,7 +864,7 @@ fn node() -> Command {
             c.env(name, v);
         }
     }
-    c.args(["--permission", "--disable-warning=ExperimentalWarning", "--max-old-space-size=512"]);
+    c.args(["--permission", "--disable-warning=ExperimentalWarning", "--disallow-code-generation-from-strings", "--max-old-space-size=512"]);
     c.stderr(Stdio::null());
     c
 }
@@ -873,9 +899,9 @@ fn compare(job: &str) -> Trial {
     });
     let Some(v) = text.and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return not("it takes too long or needs too much memory") };
     if let Some(why) = v["refused"].as_str() {
-        return not(why);
+        return not(&harmless(why));
     }
-    let (number, text) = (|k: &str| v[k].as_u64().unwrap_or(0), |k: &str| v[k].as_str().unwrap_or_default().to_string());
+    let (number, text) = (|k: &str| v[k].as_u64().unwrap_or(0), |k: &str| harmless(v[k].as_str().unwrap_or_default()));
     match number("differ") {
         0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true },
         differ => Trial::Different { input: text("input"), before: text("before"), now: text("now"), differ, runs: number("runs") },

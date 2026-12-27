@@ -152,22 +152,24 @@ export function may(role: Role, action: Action, locked: boolean): boolean {
   },
 ];
 
-/** What `proofonce same` prints about two versions of a function without a contract. */
-export const rewrite = {
-  code: `// before
-if (total >= 5000) {
-  if (express) { return 500; } else { return 0; }
+/** What `proofonce diff` prints after somebody took out the line with `filter`. */
+export const change = {
+  code: `export function initials(name: string): string {
+  return name
+    .split(" ")
+    .map(word => word[0].toUpperCase())
+    .join("");
 }
-if (express) { return 1200; }
-return 700;
 
-// now
-const free = total > 5000;
-if (express) return free ? 500 : 1200;
-return free ? 0 : 700;`,
-  output: `✗ shipping: not the same
-    total = 5000, express = false
-    ->  before: 0, now: 700`,
+export function badge(user: User): string {
+  return user.admin ? "★" : initials(user.name);
+}`,
+  output: `✗ initials: not the same
+    name = ""
+    ->  before: "", now: uses a value that is missing
+✗ badge: not the same
+    user = { name: "", admin: false }
+    ->  before: "", now: uses a value that is missing`,
 };
 
 /** What `proofonce split` finds in a component. */

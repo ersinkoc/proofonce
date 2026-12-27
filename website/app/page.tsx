@@ -3,7 +3,7 @@ import { Command } from "@/components/command";
 import { Examples } from "@/components/examples";
 import { Hero } from "@/components/hero";
 import { Limits } from "@/components/limits";
-import { inside, rewrite } from "@/lib/examples";
+import { inside, change } from "@/lib/examples";
 
 const words = [
   ["requires", "What has to be true when the function is called. Verified callers prove it. For everyone else it is checked when the code runs."],
@@ -20,10 +20,10 @@ const steps = [
 
 const without = [
   {
-    title: "Is the rewrite still the same?",
-    command: "npx proofonce same old.ts new.ts",
-    text: "Compares two versions of a file for every input. Here somebody tidied up and wrote > instead of >=. Good for checking what an AI refactored.",
-    ...rewrite,
+    title: "What did I just change?",
+    command: "npx proofonce diff",
+    text: "Compares every function that changed since the last commit, and those that use it. What cannot be proved is run 1000 times in both versions. Here a filter that looked useless was taken out. Good for checking what an AI refactored.",
+    ...change,
   },
   {
     title: "Which rules hide in there?",

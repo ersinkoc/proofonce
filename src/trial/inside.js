@@ -1,6 +1,10 @@
 // Runs inside of an empty context: makes arguments, calls the function, and writes down
 // what came out. Nothing here can reach files, the network or the time of day.
 (() => {
+  // Stack traces lead to the functions outside.
+  Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: false, configurable: false });
+  Object.defineProperty(Error, "stackTraceLimit", { value: 0, writable: false, configurable: false });
+  delete Error.captureStackTrace;
   const RealDate = Date, NOW = 1767225600000;
   globalThis.Date = class Date extends RealDate {
     constructor(...a) { if (a.length) super(...a); else super(NOW); }
@@ -93,6 +97,7 @@
     }
     throw new Error("kind " + t.k);
   };
+  const word = name => /^[A-Za-z_$][\w$]*$/.test(name) ? name : "Object";
   const key = k => /^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k);
   // As it could be written in the source. `functions` counts what cannot be compared.
   const show = (v, seen = []) => {
@@ -107,10 +112,10 @@
     if (Array.isArray(v)) return `[${all(v)}]`;
     if (v instanceof RealDate) return `new Date(${isNaN(v) ? "NaN" : JSON.stringify(v)})`;
     if (v instanceof RegExp) return String(v);
-    if (v instanceof Error) return `new ${v.name}(...)`;
+    if (v instanceof Error) return `new ${word(v.name)}(...)`;
     if (v instanceof Map) return `new Map([${all(v)}])`;
     if (v instanceof Set) return `new Set([${all(v)}])`;
-    if (ArrayBuffer.isView(v) && v.length !== undefined) return `new ${v.constructor.name}([${Array.from(v).join(", ")}])`;
+    if (ArrayBuffer.isView(v) && v.length !== undefined) return `new ${word(v.constructor?.name)}([${Array.from(v).join(", ")}])`;
     if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v instanceof ArrayBuffer) { functions++; return "..."; }
     const fields = Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => `${key(k)}: ${show(v[k], inside)}`);
     return fields.length ? `{ ${fields.join(", ")} }` : "{}";

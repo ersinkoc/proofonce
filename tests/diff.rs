@@ -278,6 +278,20 @@ export function sum(a: number, b: number, c: number): number { return [a, b, c].
     assert!(!all[7].contains("different"), "{}", all[7]);
 }
 
+/// `node:vm` alone would let these out.
+#[test]
+fn nothing_leads_out_of_the_runs() {
+    let trace = "export function f(s: string) { const E: any = Error; E.prepareStackTrace = (_: any, t: any) => t; E.stackTraceLimit = 50; const t: any = new Error().stack; return s + (Array.isArray(t) ? t.length : typeof t); }\n";
+    let all = tried("trace", trace, &trace.replace("return s +", "return \"!\" + s +"));
+    assert!(all[0].starts_with("f different") && all[0].contains("string"), "{all:?}");
+    let double = |n: u32| format!("type D<T> = [T, T, T, T, T, T, T, T, T, T];\nexport function f(x: {}number{}) {{ return [x].length + {n}; }}\n", "D<".repeat(7), ">".repeat(7));
+    assert_eq!(tried("double", &double(1), &double(2)), ["f not_compared the type of a parameter is too large"]);
+    let odd = "export function f(s: string) { return s === \"\\u001b[2J\" ? 1 : 0; }\n";
+    let dir = repository("escapes", &[("a.ts", odd)]);
+    write(&dir, &[("a.ts", &odd.replace("? 1", "? 2"))]);
+    assert!(!run(&dir, &[]).1.contains('\u{1b}'));
+}
+
 /// Rounding is no difference, but one more is, also for a time.
 #[test]
 fn how_close_numbers_have_to_be() {

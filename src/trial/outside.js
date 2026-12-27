@@ -1,13 +1,22 @@
 // One comparison in a process of its own, which has no permission for anything.
-const vm = require("node:vm"), { stripTypeScriptTypes } = require("node:module");
+"use strict";
+const vm = require("node:vm"), { stripTypeScriptTypes } = require("node:module"), { types } = require("node:util"), { stdin, stdout } = process;
+// `node:vm` is no wall. Whoever gets over it should find nothing of use.
+for (const name of ["binding", "_linkedBinding", "getBuiltinModule", "dlopen", "mainModule", "kill", "env"]) {
+  try { Object.defineProperty(process, name, { value: undefined, configurable: false, writable: false }); } catch { delete process[name]; }
+}
+for (const name of ["require", "module", "exports", "fetch", "WebSocket", "EventSource"]) delete globalThis[name];
 const RUNS = 1000, AT_ONCE = 50, PATIENCE = 1500, TOTAL = 4000;
 let input = "";
-process.stdin.on("data", d => input += d).on("end", () => {
+stdin.on("data", d => input += d).on("end", () => {
   let out;
-  try { out = compare(JSON.parse(input)); } catch (e) { out = { refused: e instanceof Refused ? e.message : /timed out/.test(e?.message) ? "it takes too long" : `it does not run on its own: ${String(e?.message ?? e).split("\n")[0]}` }; }
-  process.stdout.write(JSON.stringify(out));
+  try { out = compare(JSON.parse(input)); } catch (e) { out = { refused: e instanceof Refused ? e.message : late(e) ? "it takes too long" : "it does not run on its own" }; }
+  stdout.write(JSON.stringify(out));
 });
 class Refused extends Error {}
+// What was thrown inside must not run anything out here, as a getter would.
+const late = e => types.isNativeError(e) && Object.getOwnPropertyDescriptor(e, "code")?.value === "ERR_SCRIPT_EXECUTION_TIMEOUT";
+const text = v => { if (typeof v !== "string") throw new Refused("it does not run on its own"); return v; };
 function start(job, code) {
   const c = vm.createContext(Object.create(null), { microtaskMode: "afterEvaluate", codeGeneration: { strings: false, wasm: false } });
   vm.runInContext(job.inside, c);
@@ -16,9 +25,9 @@ function start(job, code) {
   return {
     runs(from, count = AT_ONCE) {
       vm.runInContext(`__run(${rest}, ${from}, ${from + count})`, c, { timeout: PATIENCE });
-      return JSON.parse(vm.runInContext("__out()", c, { timeout: PATIENCE }));
+      return JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
     },
-    input: i => vm.runInContext(`__input(${rest}, ${i})`, c, { timeout: PATIENCE }),
+    input: i => text(vm.runInContext(`__input(${rest}, ${i})`, c, { timeout: PATIENCE })),
   };
 }
 // Numbers may differ by what rounding does, as in `a + b + c` and `a + (b + c)`.
@@ -45,12 +54,12 @@ function compare(job) {
     const a = old.runs(from), b = again.runs(from);
     let c;
     try { c = now.runs(from); } catch (e) {
-      if (!/timed out/.test(e.message)) throw e;
+      if (!late(e)) throw e;
       // One of these does not end any more.
       const fresh = start(job, job.now);
       for (let i = 0; i < AT_ONCE; i++) {
         try { fresh.runs(from + i, 1); } catch (e) {
-          if (!/timed out/.test(e.message)) throw e;
+          if (!late(e)) throw e;
           return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i), before: said(a[i], ["", "", "", ""]), now: `not done after ${PATIENCE / 1000} seconds` };
         }
       }

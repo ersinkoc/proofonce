@@ -5,7 +5,7 @@ use crate::{USAGE, cache_file, json};
 use proofonce::changed::{Before, Changed, Name, Project, Source};
 use proofonce::same::{self, Compared, Outcome, Version};
 use proofonce::smt::Smt;
-use proofonce::trial::{self, Trial};
+use proofonce::trial::{self, Trial, harmless};
 use proofonce::types::{Files, real, shown};
 use serde_json::json as object;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -405,8 +405,8 @@ fn as_text(commit: &str, sha: &str, all: &All) {
     let mut notes = Notes::default();
     for f in &all.files {
         match &f.was {
-            Some(was) => println!("\n{} (was {was})", f.path),
-            None => println!("\n{}", f.path),
+            Some(was) => println!("\n{} (was {})", harmless(&f.path), harmless(was)),
+            None => println!("\n{}", harmless(&f.path)),
         }
         if let Some(why) = &f.error {
             println!("  ! {why}");
@@ -439,12 +439,12 @@ fn as_text(commit: &str, sha: &str, all: &All) {
         }
     }
     if !all.removed.is_empty() {
-        println!("\nremoved files: {}", some(&all.removed));
+        println!("\nremoved files: {}", harmless(&some(&all.removed)));
     }
     if !all.users.is_empty() {
         println!("\nthese use something that changed, and were not compared:");
         for (path, names) in all.users.iter().take(SHOWN) {
-            println!("  {path}: {}", some(names));
+            println!("  {}: {}", harmless(path), some(names));
         }
         if all.users.len() > SHOWN {
             println!("  and more in {} other files", all.users.len() - SHOWN);

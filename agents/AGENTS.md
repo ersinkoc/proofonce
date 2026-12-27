@@ -9,6 +9,7 @@ Some TypeScript functions here carry contracts: calls to `requires`, `throws`, `
 - `"type": "counterexample"` was found by running the function: fix the body. `"type": "not_ruled_out"` usually means that an `invariant` or the `ensures` of a called function says too little, not that the code is wrong.
 - Put rules and limits into small functions of their own, apart from code that loads, saves or draws, so that they can be proved. `npx proofonce split <file>` shows some that are there.
 - After a rewrite that must not change what a function does, run `npx proofonce same <old copy> <file>`. It needs no contracts. Only `same` and `unchanged` are proofs.
+- `npx proofonce diff` does the same for every function that changed since the last commit. If one is `not the same` and nobody asked for that, the change is wrong.
 - `proofonce --fix <file>` writes proved fixes and missing invariants, but nothing where several fixes behave differently. `proofonce add <file>` writes contracts for functions that have none. Add `--int`, which turns `number` into `int`, only after the user has said that the numbers in that file are whole. Read the diff afterwards.
 - Do not edit `proofonce.ts` or the installed `proofonce` package.
 - Functions listed under `not_checked` have no contract, so nothing is known about them, even with exit code 0.

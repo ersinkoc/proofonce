@@ -62,6 +62,7 @@ Without the `proofonce` package, `proofonce init src` writes the same functions 
 | Command | Effect |
 |---|---|
 | `proofonce <file.ts>...` | Prove every function with a contract. |
+| `proofonce diff [commit]` | [Which functions do something else](#what-did-i-change) than in a commit, without contracts. |
 | `proofonce same <old.ts> <new.ts>` | [Whether two versions do the same](#is-it-still-the-same), without contracts. |
 | `proofonce split <file.ts>...` | [Show rules in large functions](#rules-inside-of-large-functions) that could be proved on their own. |
 | `proofonce add <file.ts>...` | [Write contracts](#letting-proofonce-write-them) for functions that have none. |
@@ -229,6 +230,32 @@ before.ts -> src/shipping.ts
 - Calls are followed into functions of the same file, so code that was taken out into a function of its own can be compared. Not yet: functions that call themselves or return a list, and functions without a contract from other files. Where something is called for each item, as in `xs.some(x => isOpen(x))`, or in the condition of a loop, the function has to be a single expression, or `if`s with one in each branch.
 
 The exit code is 0 if everything that was compared is the same, 1 if something is not or is not certain, and 2 if nothing could be compared. `--json` prints it for tools. If types are imported, put the old version into the same folder.
+
+### What did I change?
+
+`proofonce diff` does the same for everything that changed since the last commit, or since another one, as in `proofonce diff main`:
+
+```
+since HEAD (4c1d07ab52)
+
+src/price.ts
+  ✓ shipping: the same for every input
+  ✗ discount: not the same
+      total = 0, percent = 0  ->  before: 0, now: 1
+  - loud: not compared; now: an `async` function cannot be verified
+  - changed as well: RATE
+
+these use something that changed, and were not compared:
+  src/cart.ts: checkout
+
+functions: 1 not the same, 1 the same, 1 not compared
+```
+
+- Only functions whose code changed are listed, not those where only comments or the layout did. A function that did not change itself is compared too if it uses something that did, also through other files, and is listed if it does something else now.
+- Imports are followed if they are relative. Tests (`*.test.ts`, `*.spec.ts`, `__tests__`) and declaration files are left out, and so are types: they do nothing when the code runs.
+- It reads git and your files, and changes nothing.
+
+The exit code is 1 if a function does something else, 2 if git could not be asked, and 0 otherwise, so also if functions could not be compared. With `--strict` those give 1 as well, and so does what is not certain.
 
 ### Using it with AI coding tools
 

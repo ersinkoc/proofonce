@@ -38,7 +38,7 @@ pub fn main(args: &[String]) -> ExitCode {
         Err(why) => return fail(new, why),
     };
     let mut smt = Smt::new(cache);
-    let version = |path, text| Version { path: Path::new(path), text };
+    let version = |path, text| Version::new(Path::new(path), text);
     let c = match same::same(version(old, &before), version(new, &now), &mut smt) {
         Ok(c) => c,
         Err((newer, diags)) => {
@@ -116,85 +116,109 @@ fn call(args: Vec<(String, Shown)>) -> String {
     }
 }
 
+/// What was found out about one function, and below it what was left out.
+pub fn function_text(c: &Compared, f: &Function) {
+    let name = &f.name;
+    let end = |p: &Program, e: &End| match e {
+        End::Returns(v) => written(&explain::result(p, of(p, name).1, v)),
+        End::Throws => "throws".into(),
+        End::Fails(fail) => failure(*fail).into(),
+    };
+    match &f.outcome {
+        Outcome::Unchanged => println!("  ✓ {name}: unchanged"),
+        Outcome::Same => println!("  ✓ {name}: the same for every input{}", if f.left_out.is_some() || f.may_leave_out.is_some() { " that is not left out" } else { "" }),
+        Outcome::Different { args, before, now } => {
+            println!("  ✗ {name}: not the same");
+            println!("      {}  ->  before: {}, now: {}", call(arguments(c, f, args)), end(&c.old, before), end(&c.new, now));
+        }
+        Outcome::Open(n) => println!("  ? {name}: no difference in {n} runs, but not proved"),
+        Outcome::Refused(why) => println!("  - {name}: not compared; {why}"),
+    }
+    if let (Some((args, fail)), false) = (&f.left_out, matches!(f.outcome, Outcome::Refused(_))) {
+        println!("      left out: inputs where the old version {}, such as {}", failure(*fail), call(arguments(c, f, args)));
+    }
+    if let (Some(fail), None) = (f.may_leave_out, &f.left_out) {
+        println!("      left out: inputs where the old version {}, if there are any", failure(fail));
+    }
+}
+
+/// What has to be said once, below everything.
+#[derive(Default)]
+pub struct Notes {
+    whole: bool,
+    throws: bool,
+}
+
+impl Notes {
+    pub fn see(&mut self, f: &Function) {
+        let shown = !matches!(f.outcome, Outcome::Refused(_));
+        self.whole |= f.whole && shown;
+        self.throws |= f.throws && shown;
+    }
+
+    pub fn print(&self) {
+        if self.whole {
+            println!("\n`number` was taken for whole numbers; nothing is known about fractions");
+        }
+        if self.throws {
+            println!("\nthat they throw is compared, but not what they throw");
+        }
+    }
+}
+
 fn as_text(c: &Compared, old: &str, new: &str, compared: bool) {
     println!("{old} -> {new}");
-    let (mut whole, mut throws) = (false, false);
+    let mut notes = Notes::default();
     for f in &c.functions {
-        let name = &f.name;
-        let end = |p: &Program, e: &End| match e {
-            End::Returns(v) => written(&explain::result(p, of(p, name).1, v)),
-            End::Throws => "throws".into(),
-            End::Fails(fail) => failure(*fail).into(),
-        };
-        match &f.outcome {
-            Outcome::Unchanged => println!("  ✓ {name}: unchanged"),
-            Outcome::Same => println!("  ✓ {name}: the same for every input{}", if f.left_out.is_some() || f.may_leave_out.is_some() { " that is not left out" } else { "" }),
-            Outcome::Different { args, before, now } => {
-                println!("  ✗ {name}: not the same");
-                println!("      {}  ->  before: {}, now: {}", call(arguments(c, f, args)), end(&c.old, before), end(&c.new, now));
-            }
-            Outcome::Open(n) => println!("  ? {name}: no difference in {n} runs, but not proved"),
-            Outcome::Refused(why) => println!("  - {name}: not compared; {why}"),
-        }
-        if let (Some((args, fail)), false) = (&f.left_out, matches!(f.outcome, Outcome::Refused(_))) {
-            println!("      left out: inputs where the old version {}, such as {}", failure(*fail), call(arguments(c, f, args)));
-        }
-        if let (Some(fail), None) = (f.may_leave_out, &f.left_out) {
-            println!("      left out: inputs where the old version {}, if there are any", failure(fail));
-        }
-        let shown = !matches!(f.outcome, Outcome::Refused(_));
-        whole |= f.whole && shown;
-        throws |= f.throws && shown;
+        function_text(c, f);
+        notes.see(f);
     }
     for (names, which) in [(&c.gone, "only in the old file"), (&c.added, "only in the new file")] {
         if !names.is_empty() {
             println!("  - {which}: {}", names.join(", "));
         }
     }
-    if whole {
-        println!("\n`number` was taken for whole numbers; nothing is known about fractions");
-    }
-    if throws {
-        println!("\nthat they throw is compared, but not what they throw");
-    }
+    notes.print();
     if !compared {
         println!("\nnothing was compared");
     }
 }
 
+pub fn function_json(c: &Compared, f: &Function) -> serde_json::Value {
+    let end = |p: &Program, e: &End| match e {
+        End::Returns(v) => object!({ "returns": json::value(explain::result(p, of(p, &f.name).1, v)) }),
+        End::Throws => object!({ "throws": true }),
+        End::Fails(fail) => object!({ "fails": failure(*fail) }),
+    };
+    let mut out = object!({ "name": f.name, "number_taken_for_whole": f.whole, "throws_were_seen": f.throws });
+    out["status"] = match &f.outcome {
+        Outcome::Unchanged => "unchanged",
+        Outcome::Same => "same",
+        Outcome::Different { .. } => "different",
+        Outcome::Open(_) => "not_proved",
+        Outcome::Refused(_) => "not_compared",
+    }
+    .into();
+    match &f.outcome {
+        Outcome::Different { args, before, now } => {
+            out["arguments"] = json::values(arguments(c, f, args));
+            (out["before"], out["now"]) = (end(&c.old, before), end(&c.new, now));
+        }
+        Outcome::Open(n) => out["runs_without_a_difference"] = (*n).into(),
+        Outcome::Refused(why) => out["reason"] = why.as_str().into(),
+        Outcome::Same | Outcome::Unchanged => {}
+    }
+    if let Some((args, fail)) = &f.left_out {
+        out["left_out"] = object!({ "inputs_where_the_old_version": failure(*fail), "for_example": json::values(arguments(c, f, args)) });
+    }
+    if let (Some(fail), None) = (f.may_leave_out, &f.left_out) {
+        out["left_out"] = object!({ "inputs_where_the_old_version": failure(fail) });
+    }
+    out
+}
+
 fn as_json(c: &Compared, code: u8) {
-    let functions: Vec<_> = c.functions.iter().map(|f| {
-        let end = |p: &Program, e: &End| match e {
-            End::Returns(v) => object!({ "returns": json::value(explain::result(p, of(p, &f.name).1, v)) }),
-            End::Throws => object!({ "throws": true }),
-            End::Fails(fail) => object!({ "fails": failure(*fail) }),
-        };
-        let mut out = object!({ "name": f.name, "number_taken_for_whole": f.whole, "throws_were_seen": f.throws });
-        out["status"] = match &f.outcome {
-            Outcome::Unchanged => "unchanged",
-            Outcome::Same => "same",
-            Outcome::Different { .. } => "different",
-            Outcome::Open(_) => "not_proved",
-            Outcome::Refused(_) => "not_compared",
-        }
-        .into();
-        match &f.outcome {
-            Outcome::Different { args, before, now } => {
-                out["arguments"] = json::values(arguments(c, f, args));
-                (out["before"], out["now"]) = (end(&c.old, before), end(&c.new, now));
-            }
-            Outcome::Open(n) => out["runs_without_a_difference"] = (*n).into(),
-            Outcome::Refused(why) => out["reason"] = why.as_str().into(),
-            Outcome::Same | Outcome::Unchanged => {}
-        }
-        if let Some((args, fail)) = &f.left_out {
-            out["left_out"] = object!({ "inputs_where_the_old_version": failure(*fail), "for_example": json::values(arguments(c, f, args)) });
-        }
-        if let (Some(fail), None) = (f.may_leave_out, &f.left_out) {
-            out["left_out"] = object!({ "inputs_where_the_old_version": failure(fail) });
-        }
-        out
-    }).collect();
+    let functions: Vec<_> = c.functions.iter().map(|f| function_json(c, f)).collect();
     let all = object!({
         "schema": json::SCHEMA,
         "version": env!("CARGO_PKG_VERSION"),

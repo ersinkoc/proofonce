@@ -6,7 +6,7 @@ use proofonce::smt::Smt;
 use std::path::Path;
 
 fn compared(old: &str, new: &str) -> Compared {
-    let version = |text| Version { path: Path::new("a.ts"), text };
+    let version = |text| Version::new(Path::new("a.ts"), text);
     same(version(old), version(new), &mut Smt::new(None)).unwrap_or_else(|e| panic!("{e:?}\n{old}\n{new}"))
 }
 

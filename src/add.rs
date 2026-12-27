@@ -432,8 +432,12 @@ pub(crate) struct Opened {
 }
 
 pub(crate) fn opened(src: &str, path: &Path) -> Result<Opened, Vec<Diag>> {
+    opened_in(src, path, &Files::around(path))
+}
+
+/// The same, where other files may have other texts than on the disk.
+pub(crate) fn opened_in(src: &str, path: &Path, files: &Files) -> Result<Opened, Vec<Diag>> {
     let outline = front::outline(src)?;
-    let files = Files::around(path);
     let library = outline.runtime.as_ref().map_or(library_for(path), |r| &r.0).to_string();
     let (mut open, mut skipped) = (vec![], vec![]);
     let mut edits: Vec<(Span, String)> = vec![];
@@ -466,7 +470,7 @@ pub(crate) fn opened(src: &str, path: &Path) -> Result<Opened, Vec<Diag>> {
     }
     edits.extend(numbers.iter().map(|n| (*n, CONVERTED.into())));
     let mut source = edited(src, edits);
-    settle(&mut source, &mut open, &mut skipped, &files)?;
+    settle(&mut source, &mut open, &mut skipped, files)?;
     // In the function itself, or in a type that it may use.
     let mut all: Vec<(String, Span)> = outline.functions.iter().map(|f| (f.name.clone(), f.span)).collect();
     all.extend(outline.values.iter().map(|v| (v.0.clone(), v.1)));

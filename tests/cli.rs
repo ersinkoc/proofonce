@@ -269,7 +269,7 @@ fn agents_installs_and_updates_without_touching_the_rest() {
 /// The instructions name fields and values; all of them must exist.
 #[test]
 fn instructions_match_the_output() {
-    let code = [include_str!("../src/json.rs"), include_str!("../src/main.rs"), include_str!("../src/same_command.rs"), include_str!("../src/split_command.rs")].concat();
+    let code = [include_str!("../src/json.rs"), include_str!("../src/main.rs"), include_str!("../src/same_command.rs"), include_str!("../src/diff_command.rs"), include_str!("../src/split_command.rs")].concat();
     let skill = include_str!("../agents/SKILL.md");
     let words = skill.split('`').skip(1).step_by(2).filter(|w| {
         w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || matches!(c, '_' | '.'))

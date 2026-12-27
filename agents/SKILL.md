@@ -24,6 +24,7 @@ proofonce proves that a TypeScript function meets the contract written inside it
 | `proofonce --strict --json <file.ts>` | For CI: weak contracts and unconfirmed drafts are errors too. |
 | `proofonce --fix --json <file.ts>` | Write proved fixes and missing invariants. Contracts are not touched, and where several fixes behave differently none is written, so it is safe on any file. |
 | `proofonce split --json <file.ts>` | Rules in functions that cannot be verified as a whole, each as a function with a contract. Changes nothing. |
+| `proofonce diff --json [commit]` | Which functions do something else than in the last commit, or in `commit`. Needs no contracts. |
 | `proofonce same --json <old.ts> <new.ts>` | Whether functions still do the same after a rewrite. Needs no contracts. |
 | `proofonce add --json <file.ts>` | Write contracts for functions that have none: `requires` as needed, `throws` for errors that the function throws on purpose, facts about the result as `draft`. Functions that use `number` are listed in `added.whole_numbers_unclear`, not changed. `added.whole_numbers_unclear_in` lists other files with types that they need. |
 | `proofonce add --int --json <file.ts>` | The same, and turn `number` into `int`. **Only after the user has said that the numbers in these files are whole.** Name the files from `whole_numbers_unclear_in` too, and ask about them; other files are never changed. `added.types_changed_in` lists the files whose types were changed; tell the user. |
@@ -58,6 +59,8 @@ If `fix_applied` is true, the file was changed and the entry describes it as it 
 When a function loads, saves or draws something, its rules can still be proved. `proofonce split --json` lists some in `parts`: the `code` at `line`, the `function` it could be, and the `call` that replaces it. Take out only the rules that matter, name them after what they mean, replace `draft` with what the user wants, and run `tsc` and the proof. `requires` in there is no bug report: look whether the code around it already makes sure of it. Do not take out what can be a fraction (`number_taken_for_whole`).
 
 When you change how a function is written, but not what it does, prove it: save the old version next to the file (`git show HEAD:src/a.ts > src/a.before.ts`), run `proofonce same --json src/a.before.ts src/a.ts`, and delete the copy. `status` is `same` or `unchanged` (proved), `different` (with `arguments`, `before` and `now` from real runs), `not_proved` (no difference was seen, which is not a proof) or `not_compared`. If it is `different` and the user did not ask for that, your rewrite is wrong. This also checks code that you took out into a function of its own in the same file. Say what `left_out` and `number_taken_for_whole` mean for the user's code.
+
+For everything that changed since the last commit there is `proofonce diff --json`, which needs no copy. `functions` of each file have the same `status`. `not_compared_but_use_what_changed` names functions, also in other files, that nothing is known about: look at them yourself.
 
 ### Suggestions in the output
 

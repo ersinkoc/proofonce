@@ -8,6 +8,7 @@ macro_rules! println {
 }
 
 mod agents;
+mod diff_command;
 mod explain;
 mod json;
 mod same_command;
@@ -30,13 +31,15 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: proofonce [options] <file.ts>...
        proofonce add <file.ts>...   write contracts for functions that have none
+       proofonce diff [commit]      which functions do something else than in this commit (default: HEAD)
        proofonce same <old.ts> <new.ts>
                                     whether the functions in both files still do the same
        proofonce split <file.ts>... show rules in large functions that could be proved on their own
        proofonce init [directory]   write the runtime file proofonce.ts
        proofonce agents [directory] write instructions for AI coding tools
 
-  --strict     for CI: weak contracts and unconfirmed drafts are errors too
+  --strict     for CI: weak contracts and unconfirmed drafts are errors too;
+               with diff: also what is not certain or was not compared
   --fix        write proved fixes and missing invariants to the file; contracts stay as they are
   --no-repair  do not look for fixes or invariants
   --no-cache   ignore earlier proofs
@@ -47,6 +50,8 @@ usage: proofonce [options] <file.ts>...
 environment:
   PROOFONCE_CACHE_DIR  where proofs are remembered (default: the user cache directory)
 
+exit code of `diff`: 0 no difference was found, 1 a function does something else,
+           2 git could not be asked
 exit code of `same`: 0 no function that was compared changed, 1 one did or it is not
            certain, 2 nothing could be compared
 exit code: 0 everything with a contract is proved, 1 something is not
@@ -122,6 +127,7 @@ fn main() -> ExitCode {
         [cmd, dir] if cmd == "init" && !dir.starts_with('-') => return init(dir),
         [cmd] if cmd == "agents" => return agents::install("."),
         [cmd, dir] if cmd == "agents" && !dir.starts_with('-') => return agents::install(dir),
+        [cmd, rest @ ..] if cmd == "diff" => return diff_command::main(rest),
         [cmd, rest @ ..] if cmd == "same" => return same_command::main(rest),
         [cmd, rest @ ..] if cmd == "split" => return split_command::main(rest),
         _ => {}

@@ -21,6 +21,15 @@ const BUDGET: Duration = Duration::from_secs(10);
 pub struct Version<'a> {
     pub path: &'a Path,
     pub text: &'a str,
+    /// What this version finds around it.
+    pub files: Files,
+}
+
+impl<'a> Version<'a> {
+    /// Among the files on the disk.
+    pub fn new(path: &'a Path, text: &'a str) -> Version<'a> {
+        Version { path, text, files: Files::around(path) }
+    }
 }
 
 pub struct Compared {
@@ -72,7 +81,12 @@ pub enum End {
 }
 
 pub fn same(old: Version, new: Version, smt: &mut Smt) -> Result<Compared, (bool, Vec<Diag>)> {
-    let open = |v: &Version| add::opened(v.text, v.path).map(|o| (o, Files::around(v.path)));
+    some(old, new, &|_| true, smt)
+}
+
+/// Compares only the functions with these names.
+pub fn some(old: Version, new: Version, wanted: &dyn Fn(&str) -> bool, smt: &mut Smt) -> Result<Compared, (bool, Vec<Diag>)> {
+    let open = |v: &Version| add::opened_in(v.text, v.path, &v.files).map(|o| (o, v.files.clone()));
     let (a, files_a) = open(&old).map_err(|d| (false, d))?;
     let (b, files_b) = open(&new).map_err(|d| (true, d))?;
     let empty = Program::default();
@@ -92,6 +106,9 @@ pub fn same(old: Version, new: Version, smt: &mut Smt) -> Result<Compared, (bool
     for name in &b.names {
         if !a.names.contains(name) {
             out.added.push(name.clone());
+            continue;
+        }
+        if !wanted(name) {
             continue;
         }
         let whole = [(&a, &out.old), (&b, &out.new)].iter().any(|(o, p)| reached(p, name).iter().any(|f| o.converted.contains(f)));

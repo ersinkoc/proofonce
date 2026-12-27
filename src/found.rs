@@ -64,6 +64,7 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
         Kind::Arith(op, a, b) => Kind::Arith(*op, one(a)?, one(b)?),
         Kind::Bits(op, a, b) => Kind::Bits(*op, one(a)?, one(b)?),
         Kind::Div(op, a, b) => Kind::Div(*op, one(a)?, one(b)?),
+        Kind::Real(op, how, v) => Kind::Real(*op, how.clone(), v.iter().map(|e| replace(e, f)).collect::<Option<_>>()?),
         Kind::Cmp(op, a, b) => Kind::Cmp(*op, one(a)?, one(b)?),
         Kind::And(a, b) => Kind::And(one(a)?, one(b)?),
         Kind::Or(a, b) => Kind::Or(one(a)?, one(b)?),
@@ -154,7 +155,7 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
                     go(v, at);
                 }
             }
-            Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v, _) => v.iter_mut().for_each(|e| go(e, at)),
+            Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Real(_, _, v) | Kind::Call(_, v, _) => v.iter_mut().for_each(|e| go(e, at)),
             Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) | Kind::First(_, n, _, p) => {
                 go(n, at);
                 go(p, at);
@@ -210,7 +211,7 @@ pub fn put_in(e: &mut Expr, given: &HashMap<VarId, Expr>, places: &mut HashMap<V
                 go(v);
             }
         }
-        Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v, _) => v.iter_mut().for_each(go),
+        Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Real(_, _, v) | Kind::Call(_, v, _) => v.iter_mut().for_each(go),
         Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) | Kind::First(_, n, _, p) => {
             go(n);
             go(p);

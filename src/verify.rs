@@ -202,10 +202,31 @@ fn smaller(prog: &Program, index: usize, mut args: Vec<Value>, o: &Obligation) -
 
 /// Looks for a concrete failure of one obligation without the solver.
 fn search(prog: &Program, index: usize, o: &Obligation) -> Verdict {
-    interp::samples(prog, index, SAMPLES)
-        .into_iter()
-        .find(|a| interp::run(prog, index, a, interp::QUICK) == Err(Stop::Fail(o.fail, o.span)))
-        .map_or(Verdict::Unknown, Verdict::Refuted)
+    let samples = interp::samples(prog, index, SAMPLES);
+    let fails = |a: &Vec<Value>| interp::run(prog, index, a, interp::QUICK) == Err(Stop::Fail(o.fail, o.span));
+    if let Some(found) = samples.iter().find(|a| fails(a)) {
+        return Verdict::Refuted(found.clone());
+    }
+    // Fractions go wrong for a few numbers in between, such as 29 of 100.
+    let f = &prog.funcs[index];
+    if f.has_real() {
+        let ok = |a: &&Vec<Value>| interp::run(prog, index, a, interp::QUICK) != Err(Stop::Precondition);
+        for from in samples.iter().filter(ok).take(12) {
+            for (i, p) in f.params.iter().enumerate() {
+                if f.vars[*p].ty != Ty::Int || f.lists.iter().any(|l| l.length == *p) {
+                    continue;
+                }
+                let mut args = from.clone();
+                for n in (0..1500).flat_map(|n| [n, -n]) {
+                    args[i] = n;
+                    if fails(&args) {
+                        return Verdict::Refuted(args);
+                    }
+                }
+            }
+        }
+    }
+    Verdict::Unknown
 }
 
 /// Hints about contracts that are proved but probably not what was meant.

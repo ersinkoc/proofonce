@@ -23,7 +23,7 @@ fn report(code: &str) -> Report {
 }
 
 /// What it takes and gives, a claim that holds, one that does not, and the code.
-const CASES: [(&str, &str, &str, &str); 17] = [
+const CASES: [(&str, &str, &str, &str); 18] = [
     ("(a: State, b: State): boolean", "(a !== \"ready\" || !r) && (a !== b || !r)", "!r || a === \"loading\"", "return MOVES[a].includes(b);"),
     ("(a: State, b: State): boolean", "r === (a === \"idle\" && b === \"loading\" || a === \"loading\" && b !== \"loading\")", "r === (a !== b)", "return MOVES[a].includes(b);"),
     ("(a: State, b: State): int", "r >= -1 && r <= 1 && (r !== 1 || b === \"idle\")", "r <= 0", "return MOVES[a].indexOf(b);"),
@@ -36,6 +36,7 @@ const CASES: [(&str, &str, &str, &str); 17] = [
     ("(a: State): string", "a !== \"loading\" || r === \"none\"", "r !== \"none\"", "return LABEL[a] ?? \"none\";"),
     ("(a: State, e: Event): int", "r >= 1 && r <= 9 && (a !== \"ready\" || r >= 7)", "r < 9", "return COST[a][e];"),
     ("(e: Event): State", "r === \"loading\" || r === \"idle\"", "r === \"loading\"", "return NEXT.idle[e] ?? \"idle\";"),
+    ("(a: State): State", "r === (a === \"idle\" ? \"loading\" : a)", "r === a", "return NEXT[a][\"start\"] ?? a;"),
     ("(s: string): boolean", "r === (s === \"idle\" || s === \"loading\")", "s !== \"idle\" || !r", "return OPEN.has(s);"),
     ("(n: int): boolean", "!r || n % 2 === 0", "r === (n % 2 === 0)", "return EVEN.has(n);"),
     ("(a: State, e: string): boolean", "!r || e !== \"start\" || a === \"idle\"", "!r || a === \"idle\"", "return MAY[a].has(e);"),
@@ -155,4 +156,42 @@ fn keys_without_an_entry_are_found() {
     }
     let r = report("export function f(a: State): string { requires(a !== \"loading\"); ensures(r => r !== \"\"); return LABEL[a]; }");
     assert!(r.ok(), "{r:?}");
+}
+
+/// Only the list that the key leads to is looked through.
+#[test]
+fn other_entries_say_nothing() {
+    let refuted = |code: &str| {
+        let r = report(code);
+        assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
+    };
+    let proved = |code: &str| {
+        let r = report(code);
+        assert!(r.ok(), "{r:?}\n{code}");
+    };
+    for how in ["some(x => x.repeat(n) === \"a\")", "every(x => x.repeat(n) === \"a\")", "some(x => x.padStart(n) === \"a\")"] {
+        refuted(&format!("export function f(a: State, n: int): boolean {{ requires(a === \"ready\" && n === 3000000000); ensures(r => false); return MOVES[a].{how}; }}"));
+        refuted(&format!("export function f(a: State, n: int): boolean {{ requires(a === \"ready\" && n >= 0); ensures(r => n < 3000000000); return MOVES[a].{how}; }}"));
+    }
+    proved("const Z: readonly int[] = [1, 2, 3, 4, 5, 6]; const W: Record<State, readonly int[]> = { idle: [3], loading: [7], ready: [] }; export function f(a: State): boolean { requires(a === \"idle\"); ensures(r => r); return W[a].some(x => Z[x] > 0); }");
+    refuted("const Z: readonly int[] = [1, 2, 3, 4, 5, 6]; const W: Record<State, readonly int[]> = { idle: [3], loading: [7], ready: [] }; export function f(a: State): boolean { ensures(r => true); return W[a].some(x => Z[x] > 0); }");
+    proved("export function f(a: State, n: int): boolean { requires(a !== \"loading\"); ensures(r => true); return LIMITS[a].some(x => n - n + 9007199254740986 + x > 0); }");
+}
+
+/// Ways to what all objects share.
+#[test]
+fn parts_of_object_that_may_be_replaced_are_noticed() {
+    for before in [
+        "Object.assign(Object?.getPrototypeOf({}), { loading: \"L\" });",
+        "const O = Object.valueOf() as ObjectConstructor; Object.assign(O.getPrototypeOf({}), { loading: \"L\" });",
+        "Object.assign((constructor as any).getPrototypeOf({}), { loading: \"L\" });",
+        "Object.assign(__proto__ as any, { loading: \"L\" });",
+        "const g = Object.bind(null); g;",
+        "const a = Array.valueOf() as any; a.prototype.includes = () => true;",
+    ] {
+        for (takes, body) in [("(a: State): string", "return LABEL[a] ?? \"x\";"), ("(a: State): boolean", "return MOVES[a].includes(a);"), ("(s: string): boolean", "return OPEN.has(s);")] {
+            let code = format!("{HEAD}{before} export function f{takes} {{ ensures(r => r === r); {body} }}");
+            assert!(front::parse(&code).is_err(), "{code}");
+        }
+    }
 }

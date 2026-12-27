@@ -427,6 +427,13 @@ impl<'a> Ranges<'a> {
                     }
                 }
             }
+            Kind::Real(..) => (-(1 << 50), 1 << 50),
+            Kind::Bits(Bits::Unsigned, ..) => (0, (1 << 32) - 1),
+            Kind::Bits(Bits::And, a, b) => match (&a.kind, &b.kind) {
+                (_, Kind::Int(n)) | (Kind::Int(n), _) if (0..1 << 31).contains(n) => (0, *n as i128),
+                _ => (-(1 << 31), (1 << 31) - 1),
+            },
+            Kind::Bits(..) => (-(1 << 31), (1 << 31) - 1),
             Kind::Div(op, a, b) => match (op, of(a), of(b)) {
                 (Div::Rem, (l, h), (d, most)) if d > 0 => {
                     (if l < 0 { 1 - most } else { 0 }, if h > 0 { most - 1 } else { 0 })
@@ -2214,6 +2221,10 @@ impl Gen<'_> {
                 }
                 r
             }
+            Kind::Real(op, how, v) => {
+                let whole: Vec<_> = v.iter().map(|e| self.eval(e, env, pc, mode)).collect();
+                self.real(*op, how, &whole, e.span, pc, mode)
+            }
             Kind::Div(op, a, b) => {
                 let a = self.eval(a, env, pc, mode);
                 let b = self.eval(b, env, pc, mode);
@@ -2273,11 +2284,26 @@ impl Gen<'_> {
             }
             Kind::Pick(key, rows, last) => {
                 let key = self.eval(key, env, pc, mode);
-                let last = self.eval(last, env, pc, mode);
-                let term = rows.iter().rev().fold(last, |rest, (k, v)| {
-                    let (k, v) = (self.eval(k, env, pc, mode), self.eval(v, env, pc, mode));
-                    format!("(ite (= {key} {k}) {v} {rest})")
-                });
+                // Only the entry that the key leads to is computed, and what is told
+                // meanwhile only holds then.
+                let plain = |e: &Expr| matches!(e.kind, Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_));
+                let all_plain = rows.iter().all(|r| plain(&r.1)) && plain(last);
+                let mut rest = pc.to_string();
+                let mut done = vec![];
+                for (k, v) in rows {
+                    let k = self.eval(k, env, pc, mode);
+                    if all_plain {
+                        done.push((k, self.eval(v, env, pc, mode)));
+                        continue;
+                    }
+                    let is = self.define(Ty::Bool, format!("(= {key} {k})"));
+                    let not = self.define(Ty::Bool, format!("(not {is})"));
+                    let here = self.and(&rest, &is);
+                    done.push((k, self.eval(v, env, &here, mode)));
+                    rest = self.and(&rest, &not);
+                }
+                let last = self.eval(last, env, &rest, mode);
+                let term = done.into_iter().rev().fold(last, |rest, (k, v)| format!("(ite (= {key} {k}) {v} {rest})"));
                 self.define(e.ty, term)
             }
             Kind::Every(..) | Kind::Count(..) | Kind::First(..) => {
@@ -2618,14 +2644,19 @@ impl Gen<'_> {
 
     /// The last 32 bits of a whole number of any size.
     fn word(&mut self, x: &str) -> String {
+        self.word_from(x, 200)
+    }
+
+    /// So many steps back are followed; what is older is a number like any other.
+    fn word_from(&mut self, x: &str, left: usize) -> String {
         if let Some(n) = number(x) {
             return format!("(_ bv{} 32)", n as u32);
         }
         if let Some(word) = self.lists.words.get(x) {
             return word.clone();
         }
-        let term = self.lists.built.get(x).cloned().map(|(how, a, b)| {
-            let (a, mut b) = (self.word(&a), self.word(&b));
+        let term = self.lists.built.get(x).cloned().filter(|_| left > 0).map(|(how, a, b)| {
+            let (a, mut b) = (self.word_from(&a, left - 1), self.word_from(&b, left - 1));
             if matches!(how, "bvshl" | "bvashr" | "bvlshr") {
                 b = format!("(bvand {b} (_ bv31 32))");
             }
@@ -2788,6 +2819,62 @@ impl Gen<'_> {
 
     /// SMT-LIB `div`/`mod` round so that the remainder is never negative;
     /// JavaScript does not. Reduce to non-negative dividends.
+    /// `Math.round((a / b) * 100)`. Each step gives the nearest number that JavaScript
+    /// has, so the result is the exact one, unless that is right at the place where the
+    /// rounding changes: then it can be on either side. `(29 / 100) * 100` is
+    /// 28.999999999999996.
+    fn real(&mut self, op: Div, how: &Real, whole: &[String], span: Span, pc: &str, mode: Mode) -> String {
+        let this = std::cell::RefCell::new(self);
+        let mut zero = vec![];
+        let one = |x: &str| x == "1";
+        let [n, most, d] = how.exact(
+            whole,
+            &int,
+            &mut |op, a: &String, b: &String| match op {
+                Calc::Mul if one(a) => b.clone(),
+                Calc::Mul if one(b) => a.clone(),
+                Calc::Add => this.borrow_mut().define(Ty::Int, format!("(+ {a} {b})")),
+                Calc::Sub => this.borrow_mut().define(Ty::Int, format!("(- {a} {b})")),
+                _ => this.borrow_mut().define(Ty::Int, format!("(* {a} {b})")),
+            },
+            &mut |a| match number(a) {
+                Some(n) => int(n.abs()),
+                None => this.borrow_mut().define(Ty::Int, format!("(ite (< {a} 0) (- {a}) {a})")),
+            },
+            &mut |b| zero.push(b.clone()),
+        );
+        let this = this.into_inner();
+        let exact = format!("(<= {most} {})", largest_exact(how.steps()));
+        if mode != Mode::Trusted {
+            for b in zero {
+                this.oblige(Fail::DivByZero, span, pc, &format!("(not (= {b} 0))"));
+            }
+            this.oblige(Fail::Round, span, pc, &exact);
+        }
+        let key = format!("real {op:?} {how:?} {}", whole.join(" "));
+        if let Some(r) = this.lists.known.get(&key) {
+            return r.clone();
+        }
+        let near = this.division(op, &n, &d);
+        let r = this.declare(Ty::Int);
+        this.lists.known.insert(key, r.clone());
+        this.abstracted = true;
+        let (at, other) = match op {
+            // A half more than a whole number.
+            Div::Round => (format!("(= (mod (+ (* 2 {n}) {d}) (* 2 {d})) 0)"), format!("(- {near} 1)")),
+            Div::Ceil => (format!("(= (mod {n} {d}) 0)"), format!("(+ {near} 1)")),
+            Div::Floor => (format!("(= (mod {n} {d}) 0)"), format!("(- {near} 1)")),
+            _ => (format!("(= (mod {n} {d}) 0)"), format!("(ite (= {near} 0) 0 (ite (< {near} 0) (+ {near} 1) (- {near} 1)))")),
+        };
+        // Outside of it, and for a division by 0, nothing is said.
+        writeln!(this.text, "(assert (=> (and {exact} (not (= {d} 0))) (or (= {r} {near}) (and {at} (not (= {most} 0)) (= {r} {other})))))").unwrap();
+        writeln!(this.text, "(assert (=> (and {exact} (not (= {d} 0))) (and (<= (- {near} 1) {r}) (<= {r} (+ {near} 1)))))").unwrap();
+        if mode == Mode::Code {
+            this.assume(pc, &safe(&r));
+        }
+        r
+    }
+
     fn division(&mut self, op: Div, a: &str, b: &str) -> String {
         let t = match op {
             Div::Trunc => format!("(ite (>= {a} 0) (div {a} {b}) (- (div (- {a}) {b})))"),
@@ -3179,6 +3266,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Arith(op, ..) => format!("{op:?}"),
         Kind::Bits(op, ..) => format!("bits {op:?}"),
         Kind::Div(op, ..) => format!("{op:?}"),
+        Kind::Real(op, how, _) => format!("real {op:?} {how:?}"),
         Kind::Cmp(op, ..) => format!("{op:?}"),
         Kind::Neg(_) => "neg".into(),
         Kind::Not(_) => "not".into(),

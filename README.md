@@ -330,9 +330,9 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Statements:** `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `return`, [`throw`](#functions-that-throw), and [loops](#loops) with `while`, `for (...; ...; ...)` and `for (const item of list)`, with `break` and `continue` but without labels. `do { ... } while (...)` works without `break` and `continue`; its `invariant` only has to hold once the body ran. `const [a, b] = list` needs a list that has these items.
 
-**Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`. [`& | ^ ~ << >> >>>`](#bits). `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
+**Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b` and of [other sums with fractions](#percentages-and-other-fractions). [`& | ^ ~ << >> >>>`](#bits). `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
 
-Not yet: `Map`, and `Set` except for [constant ones](#states-and-permissions), lists in lists, lists that may be missing, regular expressions, `try`, fractions, and recursion.
+Not yet: `Map`, and `Set` except for [constant ones](#states-and-permissions), lists in lists, lists that may be missing, regular expressions, `try`, fractions that are not rounded, and recursion.
 
 ### Calls
 
@@ -396,6 +396,36 @@ export function pieces(unit: Unit): int {
 - Where TypeScript refuses `unit !== 5` because no unit is 5, `add` writes `unit < 5 || unit > 5`. It does not know everything that TypeScript finds out about such types, so run `tsc` after `add` and `--fix`.
 - Not yet: other computed values, an `enum` with numbers and texts, and `declare enum`.
 - Node does not run files with an `enum` by itself; they have to be compiled first, for example with `tsc`.
+
+### Percentages and other fractions
+
+A fraction can be used inside of `Math.round`, `floor`, `ceil` or `trunc`, where it becomes a whole number again:
+
+```ts
+import { type int, requires, ensures } from "proofonce";
+
+export function percentOf(part: int, all: int): int {
+  requires(part >= 0 && part <= all && all < 1_000_000);
+  ensures(r => r >= 0 && r <= 100);
+  return all === 0 ? 0 : Math.round((part / all) * 100);
+}
+
+export function withDiscount(cents: int, percent: int): int {
+  requires(cents >= 0 && cents < 1_000_000_000 && percent >= 0 && percent <= 100);
+  ensures(r => r >= 0 && r <= cents);
+  return Math.round(cents * (1 - percent / 100));
+}
+```
+
+JavaScript rounds every step of such a calculation, and proofonce takes that into account. `Math.floor((n / 100) * 100)` looks like `n`, but it is 28 for 29, and proofonce finds that:
+
+```text
+      counterexample (executed): n = 29  ->  returns 28
+```
+
+- Fractions are written like `0.2`, with at most 12 digits. `+ - * /` can be used, up to 16 steps. What is divided by can be a number or a product, but not a sum with fractions.
+- The numbers have to be small enough for the result to be exact, except at the place where the rounding changes. Give them a limit in `requires`.
+- `a * 20 / 100` and `a * 0.2` can differ by one where the exact result is right in the middle. Prefer whole numbers up to one last division, as in `Math.round(a * 20 / 100)`.
 
 ### Bits
 
@@ -486,7 +516,7 @@ export function mayEdit(role: Role, state: State): boolean {
 ```
 
 - `ALLOWED[role]` can be asked with `includes`, `indexOf`, `some`, `every` and `length`.
-- Of `new Set([...])` with constants in it, only `has` is supported, and nothing else in the file may use the set in another way. With `export`, it needs the type `ReadonlySet<...>`.
+- Of `new Set([...])` with constants in it, only `has` is supported, and nothing else in the file may use the set in another way. With `export`, it needs the type `ReadonlySet<...>`, with which TypeScript refuses changes in other files, but not through another name or `any`.
 - A `switch`, [unions with a `kind`](#unions-with-a-kind) and [bit masks](#bits) work as well.
 
 ### Functions in a function

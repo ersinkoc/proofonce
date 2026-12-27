@@ -1949,7 +1949,7 @@ fn mark(e: &mut Expr, new: &mut dyn FnMut() -> u32) {
 fn can_fail(k: &Kind) -> Option<Failing> {
     Some(match k {
         Kind::Arith(..) => Failing::Arith,
-        Kind::Div(..) => Failing::Div,
+        Kind::Div(..) | Kind::Real(..) => Failing::Div,
         Kind::Item(..) | Kind::Upto(..) => Failing::Place,
         Kind::Needs(there, _) if marked(there).is_none() => Failing::Missing,
         Kind::Place(..) | Kind::Letter(Outside::Fails, ..) | Kind::Repeat(..) => Failing::Missing,
@@ -2222,7 +2222,7 @@ fn always(e: &Expr, part: &str) -> bool {
         Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Swap(_, a, ..) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
         Kind::Slice(a, from, to) => one(a) || one(from) || to.as_ref().is_some_and(|e| one(e)),
         Kind::Arith(_, a, b) | Kind::Bits(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::IndexOf(a, b) | Kind::Repeat(a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
-        Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
+        Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Real(_, _, all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
     }
 }
@@ -5261,7 +5261,8 @@ impl Lower<'_> {
     fn looked_up(&mut self, m: &js::ComputedMemberExpression) -> Res<Option<Bound>> {
         // Every object has these.
         const OF_ALL: &str = "`constructor`, `toString` and the like are there in every object, so they are not supported as keys that may be missing";
-        if m.optional || !matches!(table::index(m.expression.bare()), Step::Any) || self.table(&m.object)?.is_none() {
+        let is_place = matches!(m.expression.bare(), js::Expression::NumericLiteral(_));
+        if m.optional || is_place || self.table(&m.object)?.is_none() {
             return Ok(None);
         }
         let before = self.computed.len();
@@ -5284,7 +5285,7 @@ impl Lower<'_> {
         let full = rows.iter().all(|r| texts.iter().all(|t| there(&r.1, t).is_some()));
         let some = rows.iter().find_map(|r| texts.iter().find_map(|t| there(&r.1, t)));
         let Some(some) = some.filter(|_| first.is_some() || !full) else { return nothing(self) };
-        if !full && texts.iter().any(|t| t.starts_with("__") || ["constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"].contains(&&**t)) {
+        if !full && texts.iter().any(|t| table::OF_ALL.contains(&&**t)) {
             return err(m.expression.span(), OF_ALL);
         }
         let end = Span::new(m.span.end, m.span.end);
@@ -8101,6 +8102,42 @@ impl Lower<'_> {
         Ok(all)
     }
 
+    /// What is computed with fractions before it is rounded.
+    fn real(&mut self, e: &js::Expression, whole: &mut Vec<Expr>) -> Res<ast::Real> {
+        use ast::{Calc, Real};
+        let e = e.bare();
+        if !is_real(e) {
+            whole.push(self.typed(e, Ty::Int)?);
+            return Ok(Real::Whole(whole.len() - 1));
+        }
+        match e {
+            js::Expression::NumericLiteral(n) => fraction(n).ok_or(()).or_else(|()| err(n.span, "a fraction has to be written with at most 12 digits here, such as `0.2`")),
+            js::Expression::BinaryExpression(b) => {
+                let op = match b.operator {
+                    BinaryOperator::Addition => Calc::Add,
+                    BinaryOperator::Subtraction => Calc::Sub,
+                    BinaryOperator::Multiplication => Calc::Mul,
+                    _ => Calc::Div,
+                };
+                let left = self.real(&b.left, whole)?;
+                let right = self.real(&b.right, whole)?;
+                // How far a difference is off says little about what is divided by it.
+                fn has_sum(r: &Real) -> bool {
+                    matches!(r, Real::Step(op, a, b) if matches!(op, Calc::Add | Calc::Sub) || has_sum(a) || has_sum(b))
+                }
+                if op == Calc::Div && has_sum(&right) {
+                    return err(b.right.span(), "a sum with fractions cannot be what is divided by here");
+                }
+                Ok(Real::Step(op, Box::new(left), Box::new(right)))
+            }
+            js::Expression::UnaryExpression(u) => Ok(match self.real(&u.argument, whole)? {
+                Real::Number(n, top, bottom) => Real::Number(-n, -top, bottom),
+                other => Real::Step(Calc::Mul, Box::new(other), Box::new(Real::Number(-1.0, -1, 1))),
+            }),
+            _ => unreachable!("asked before"),
+        }
+    }
+
     fn math(&mut self, name: &str, c: &js::CallExpression) -> Res<Expr> {
         let kind = match name {
             "min" | "max" => {
@@ -8119,19 +8156,28 @@ impl Lower<'_> {
                 // integers the double quotient never crosses an integer boundary, and
                 // for dividends up to 2^52 it never gets to a half either.
                 let [a] = c.arguments.as_slice() else { return err(c.span, "exactly one value is required") };
-                let js::Expression::BinaryExpression(b) = argument(a)?.bare() else {
-                    return err(c.span, format!("`Math.{name}` is only supported as `Math.{name}(a / b)`"));
-                };
-                if b.operator != BinaryOperator::Division {
-                    return err(c.span, format!("`Math.{name}` is only supported as `Math.{name}(a / b)`"));
-                }
                 let op = match name {
                     "trunc" => Div::Trunc,
                     "floor" => Div::Floor,
                     "round" => Div::Round,
                     _ => Div::Ceil,
                 };
-                Kind::Div(op, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?)
+                let a = argument(a)?.bare();
+                match a {
+                    js::Expression::BinaryExpression(b) if b.operator == BinaryOperator::Division && !is_real(&b.left) && !is_real(&b.right) => {
+                        Kind::Div(op, self.boxed(&b.left, Ty::Int)?, self.boxed(&b.right, Ty::Int)?)
+                    }
+                    a if is_real(a) => {
+                        let mut whole = vec![];
+                        let real = self.real(a, &mut whole)?;
+                        if real.steps() > ast::MOST_STEPS {
+                            return err(c.span, "too much is computed with fractions here; round a part of it first");
+                        }
+                        Kind::Real(op, Rc::new(real), whole)
+                    }
+                    // It is whole already.
+                    a => return self.typed(a, Ty::Int),
+                }
             }
             "sign" => {
                 let [a] = c.arguments.as_slice() else { return err(c.span, "exactly one value is required") };
@@ -8146,6 +8192,38 @@ impl Lower<'_> {
         };
         Ok(Expr { kind, ty: Ty::Int, span: c.span })
     }
+}
+
+/// Whether this can be a fraction: `a / b`, `0.2`, and sums and products of these.
+fn is_real(e: &js::Expression) -> bool {
+    use BinaryOperator as Op;
+    match e.bare() {
+        js::Expression::NumericLiteral(n) => n.value.fract() != 0.0,
+        js::Expression::UnaryExpression(u) => u.operator == UnaryOperator::UnaryNegation && is_real(&u.argument),
+        js::Expression::BinaryExpression(b) => match b.operator {
+            Op::Division => true,
+            Op::Addition | Op::Subtraction | Op::Multiplication => is_real(&b.left) || is_real(&b.right),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `0.2` as 2 of 10.
+fn fraction(n: &js::NumericLiteral) -> Option<ast::Real> {
+    let raw = n.raw.as_ref()?.as_str();
+    let (whole, part) = raw.split_once('.')?;
+    let digits = format!("{whole}{part}");
+    if digits.len() > 12 || part.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (mut top, mut bottom) = (digits.parse::<i64>().ok()?, 10i64.pow(part.len() as u32));
+    for by in [2, 5] {
+        while top % by == 0 && bottom % by == 0 {
+            (top, bottom) = (top / by, bottom / by);
+        }
+    }
+    Some(ast::Real::Number(n.value, top, bottom))
 }
 
 /// Whether nothing after this statement in its list can run.

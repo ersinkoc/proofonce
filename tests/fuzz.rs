@@ -2580,3 +2580,49 @@ fn bits_agree_with_node() {
 fn proofs_about_bits_survive_execution() {
     soundness(3404, 80, bitwise);
 }
+
+/// Fractions that are rounded in the end: `Math.round((a / 100) * 7)`.
+fn fractions(r: &mut Rng, name: &str) -> String {
+    fn real(r: &mut Rng, depth: usize) -> String {
+        if depth == 0 {
+            return r.pick(&["a", "a", "a", "s.length", "0.1", "0.29", "1.2", "0.5", "1.005", "3", "100", "7", "-0.3"]).to_string();
+        }
+        let d = depth - 1;
+        match r.below(6) {
+            0 | 1 => format!("({} / {})", real(r, d), r.pick(&["100", "3", "7", "8", "(t.length + 1)", "0.7", "-9"])),
+            2 => format!("({} {} {})", real(r, d), r.pick(&["+", "-"]), real(r, d)),
+            _ => format!("({} * {})", real(r, d), real(r, r_low(d))),
+        }
+    }
+    fn r_low(d: usize) -> usize {
+        d.saturating_sub(1)
+    }
+    let round = |r: &mut Rng, d: usize| {
+        let how = r.pick(&["round", "round", "floor", "ceil", "trunc"]);
+        format!("Math.{how}({})", real(r, d))
+    };
+    let (x, y) = (round(r, 3), round(r, 2));
+    let body = match r.below(3) {
+        0 => format!("  const n = {x};\n  return String(n + {y});\n"),
+        1 => format!("  return {x} > {} ? \"more\" : String({y});\n", r.pick(&["0", "a", "10", "-1"])),
+        _ => format!("  return String({x});\n"),
+    };
+    let claim = match r.below(4) {
+        0 => format!("r === String({x})"),
+        1 => format!("{x} {} {}", r.pick(&["<=", ">=", "===", "!=="]), r.pick(&["a", "0", "a * 2", "100"])),
+        2 => format!("{y} - {x} {} {}", r.pick(&["<=", ">="]), r.pick(&["0", "a", "-5"])),
+        _ => format!("Math.floor(a * 0.5) <= {}", r.pick(&["a", "Math.round(a * 0.5)", "Math.ceil(a / 2)"])),
+    };
+    let given = r.pick(&["a >= 0 && a <= 100", "a >= 0 && a < 1000", "a > -50 && a < 50", "a >= 0 && a < 1000000000", "a === a"]);
+    format!("export function {name}(s: string, t: string, a: int, xs: string[], k: \"b\" | \"c\"): string {{\n  requires({given} && s.length < 9 && t.length < 9);\n  ensures(r => {claim});\n{body}}}\n")
+}
+
+#[test]
+fn fractions_agree_with_node() {
+    texts_agree_with_node("fractions", 505, fractions);
+}
+
+#[test]
+fn proofs_about_fractions_survive_execution() {
+    soundness(3505, 80, fractions);
+}

@@ -97,3 +97,16 @@ fn numbers_are_cut_to_32_bits() {
         assert_eq!(op.of(a, b), want);
     }
 }
+
+/// What is known about a number is only followed so far.
+#[test]
+fn long_chains_do_not_overflow_the_stack() {
+    let r = report(&format!("export function f(a: int, b: int): int {{ ensures(r => true); let x = a & b; {} return x; }}", "x = x ^ 1; ".repeat(3000)));
+    assert!(r.ok(), "{r:?}");
+}
+
+#[test]
+fn sums_of_masked_items_stay_in_range() {
+    let r = report("export function f(xs: int[]): int { requires(xs.length < 5); ensures(r => r >= 0 && r <= 28); return xs.reduce((s, x) => s + (x & 7), 0); }");
+    assert!(r.ok(), "{r:?}");
+}

@@ -340,6 +340,34 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
             }
             r
         }
+        Kind::Real(op, how, v) => {
+            let whole = v.iter().map(&ev).collect::<Result<Vec<_>, _>>()?;
+            let (mut zero, mut big) = (false, false);
+            let mut step = |op: Calc, a: &Value, b: &Value| {
+                let r = match op {
+                    Calc::Add => a.checked_add(*b),
+                    Calc::Sub => a.checked_sub(*b),
+                    _ => a.checked_mul(*b),
+                };
+                big |= r.is_none();
+                r.unwrap_or(0)
+            };
+            let [_, most, _] = how.exact(&whole, &|n| n as Value, &mut step, &mut |n| n.abs(), &mut |n| zero |= *n == 0);
+            if zero && !big {
+                return Err(Stop::Fail(Fail::DivByZero, e.span));
+            }
+            if big || most > largest_exact(how.steps()) as Value {
+                return Err(Stop::Fail(Fail::Round, e.span));
+            }
+            let floats: Vec<f64> = whole.iter().map(|n| *n as f64).collect();
+            let x = how.value(&floats);
+            (match op {
+                Div::Floor => x.floor(),
+                Div::Ceil => x.ceil(),
+                Div::Round => x.floor() + if x - x.floor() >= 0.5 { 1.0 } else { 0.0 },
+                _ => x.trunc(),
+            }) as Value
+        }
         Kind::Div(op, a, b) => {
             let (a, b) = (ev(a)?, ev(b)?);
             if b == 0 {

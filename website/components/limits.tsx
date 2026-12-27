@@ -9,7 +9,7 @@ const limits = [
   },
   {
     title: "What does not work yet",
-    text: "Fractions, Map, most uses of Set, lists in lists, try, recursion, regular expressions, and anything that waits or talks to the outside. Keep that code in functions without a contract. Amounts of money work if you keep them in cents.",
+    text: "Fractions that are not rounded, Map, most uses of Set, lists in lists, try, recursion, regular expressions, and anything that waits or talks to the outside. Keep that code in functions without a contract. Amounts of money work if you keep them in cents.",
   },
   {
     title: "What it does for code you already have",

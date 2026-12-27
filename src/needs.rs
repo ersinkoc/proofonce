@@ -99,6 +99,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Arith(op, a, b) => Kind::Arith(*op, sub(a)?, sub(b)?),
         Kind::Bits(op, a, b) => Kind::Bits(*op, sub(a)?, sub(b)?),
         Kind::Div(op, a, b) => Kind::Div(*op, sub(a)?, sub(b)?),
+        Kind::Real(op, how, v) => Kind::Real(*op, how.clone(), v.iter().map(|e| substitute(e, env)).collect::<Option<_>>()?),
         Kind::Cmp(op, a, b) => Kind::Cmp(*op, sub(a)?, sub(b)?),
         Kind::Needs(_, a) | Kind::Place(a, _) => return substitute(a, env),
         Kind::And(a, b) => Kind::And(sub(a)?, sub(b)?),
@@ -177,6 +178,25 @@ impl Walk<'_> {
                         boolean(Kind::IsInt(vec![Expr { kind: twice, ty: Ty::Int, span: Span::default() }]))
                     });
                     self.need(Fail::Round, e.span, guard, goal);
+                }
+            }
+            Kind::Real(_, how, v) => {
+                // What is divided by, if it is one number.
+                fn divisors(r: &Real, out: &mut Vec<usize>) {
+                    if let Real::Step(op, a, b) = r {
+                        divisors(a, out);
+                        divisors(b, out);
+                        if let (Calc::Div, Real::Whole(i)) = (op, &**b) {
+                            out.push(*i);
+                        }
+                    }
+                }
+                let mut all = vec![];
+                divisors(how, &mut all);
+                for i in all {
+                    let zero = Expr { kind: Kind::Int(0), ty: Ty::Int, span: Span::default() };
+                    let goal = substitute(&v[i], env).map(|b| boolean(Kind::Cmp(Cmp::Ne, Box::new(b), Box::new(zero))));
+                    self.need(Fail::DivByZero, e.span, guard, goal);
                 }
             }
             Kind::Needs(there, _) => self.need(Fail::Missing, e.span, guard, substitute(there, env)),
@@ -437,6 +457,16 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
                 _ => "trunc",
             };
             (9, format!("Math.{name}({} / {})", text(f, a, 6), text(f, b, 7)))
+        }
+        Kind::Real(op, how, v) => {
+            let name = match op {
+                Div::Floor => "floor",
+                Div::Ceil => "ceil",
+                Div::Round => "round",
+                _ => "trunc",
+            };
+            let whole: Vec<_> = v.iter().map(|e| text(f, e, 8)).collect();
+            (9, format!("Math.{name}{}", how.text(&whole)))
         }
         Kind::Min(v) => (9, format!("Math.min({})", list(v))),
         Kind::Max(v) => (9, format!("Math.max({})", list(v))),

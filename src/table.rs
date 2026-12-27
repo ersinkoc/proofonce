@@ -259,6 +259,24 @@ fn leads_on(name: &str) -> bool {
     is_builtin(name) || GLOBAL.contains(&name) || ["eval", "Function", "Reflect"].contains(&name)
 }
 
+/// Names that every object has. As a global name, two of them lead to what all
+/// objects share.
+pub(crate) const OF_ALL: [&str; 12] = [
+    "constructor", "__proto__", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable",
+    "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+];
+
+/// Functions of `Object`, `Array`, `String`, `Number` and `Boolean` that neither give
+/// these out nor change them, as `Object.valueOf()` does.
+fn keeps(name: &str) -> bool {
+    [
+        "keys", "values", "entries", "assign", "freeze", "is", "fromEntries", "create", "hasOwn", "isFrozen", "seal", "isSealed", "preventExtensions", "isExtensible",
+        "defineProperty", "defineProperties", "getOwnPropertyNames", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertySymbols", "groupBy",
+        "isArray", "from", "of", "fromAsync", "fromCharCode", "fromCodePoint", "raw", "isInteger", "isSafeInteger", "isFinite", "isNaN", "parseInt", "parseFloat",
+    ]
+    .contains(&name)
+}
+
 /// What turns values into texts and numbers.
 fn converts(name: &str) -> bool {
     matches!(name, "String" | "Number" | "Boolean")
@@ -330,7 +348,10 @@ fn only_reads(node: &Node, steps: &[Step]) -> bool {
         Step::Entry(name) => match node.entry(name) {
             Some(e) => only_reads(&e, rest),
             // `LIST[7]` beyond the end is nothing, but `LIST.push` is something.
-            None => matches!(node, Node::List(_)) && name.bytes().all(|b| b.is_ascii_digit()),
+            None => match node {
+                Node::List(_) => name.bytes().all(|b| b.is_ascii_digit()),
+                _ => rest.is_empty() && !OF_ALL.contains(&&**name),
+            },
         },
     }
 }
@@ -395,7 +416,7 @@ impl Uses {
     pub fn name(&mut self, id: &js::IdentifierReference) {
         // What `eval` runs can use every name.
         let given = is_builtin(&id.name) || id.name == "globalThis";
-        self.patched |= given && !self.plain.contains(&id.span) || ["eval", "Function", "Reflect"].contains(&&*id.name);
+        self.patched |= given && !self.plain.contains(&id.span) || ["eval", "Function", "Reflect", "constructor", "__proto__"].contains(&&*id.name);
         self.given |= converts(&id.name) && !self.plain.contains(&id.span);
         // Whoever gets the global object can replace everything in it.
         self.global(id, GLOBAL[1..].contains(&&*id.name) && !self.plain.contains(&id.span));
@@ -503,7 +524,10 @@ impl Uses {
         self.patched |= matches!(of_object(&c.callee), Some("getPrototypeOf" | "setPrototypeOf"));
         self.plain(&c.callee);
         if let js::Expression::StaticMemberExpression(m) = &c.callee {
-            self.plain(&m.object);
+            let builtin = matches!(&m.object, js::Expression::Identifier(id) if is_builtin(&id.name) || converts(&id.name));
+            if !builtin || !m.optional && keeps(&m.property.name) {
+                self.plain(&m.object);
+            }
             // `list.map(Number)`. Should `map` be a function of the file instead, what
             // it does to `prototype` or `toString` is noticed there.
             if ["map", "flatMap", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex"].contains(&m.property.name.as_str())

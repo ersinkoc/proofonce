@@ -238,7 +238,7 @@ fn returned_variables(stmts: &[Stmt], out: &mut Vec<VarId>) {
 fn can_be_written(e: &Expr) -> bool {
     let mut ok = true;
     e.walk(&mut |e| {
-        let no = matches!(e.kind, Kind::At(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Letter(Outside::Fails, ..) | Kind::Call(..));
+        let no = matches!(e.kind, Kind::At(..) | Kind::Item(..) | Kind::Upto(..) | Kind::Letter(Outside::Fails, ..) | Kind::Call(..) | Kind::Pick(..));
         ok &= !no && e.kind.goes_through().is_none();
     });
     ok

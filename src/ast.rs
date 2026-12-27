@@ -147,6 +147,109 @@ pub enum Div {
     Rem,
 }
 
+/// A number that need not be whole, as JavaScript computes it: each step gives the
+/// nearest number that it has.
+#[derive(Clone, Debug)]
+pub enum Real {
+    /// One of the whole numbers that belong to it.
+    Whole(usize),
+    /// `0.2` is 2 of 10. The first is what JavaScript makes of it.
+    Number(f64, i64, i64),
+    Step(Calc, Box<Real>, Box<Real>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Calc {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// More steps are not followed.
+pub const MOST_STEPS: i64 = 16;
+
+impl Real {
+    /// How often something may be rounded in it.
+    pub fn steps(&self) -> i64 {
+        match self {
+            Real::Whole(_) => 0,
+            Real::Number(..) => 1,
+            Real::Step(_, a, b) => 1 + a.steps() + b.steps(),
+        }
+    }
+
+    pub fn value(&self, whole: &[f64]) -> f64 {
+        match self {
+            Real::Whole(i) => whole[*i],
+            Real::Number(n, ..) => *n,
+            Real::Step(op, a, b) => {
+                let (a, b) = (a.value(whole), b.value(whole));
+                match op {
+                    Calc::Add => a + b,
+                    Calc::Sub => a - b,
+                    Calc::Mul => a * b,
+                    Calc::Div => a / b,
+                }
+            }
+        }
+    }
+
+    /// The exact value as a fraction, with some type of numbers `N`. The second one is
+    /// the first with all parts taken as positive ones: by how much the steps can be
+    /// off depends on it. `zero` gets what is divided by.
+    pub fn exact<N: Clone>(&self, whole: &[N], int: &dyn Fn(i64) -> N, op: &mut dyn FnMut(Calc, &N, &N) -> N, abs: &mut dyn FnMut(&N) -> N, zero: &mut dyn FnMut(&N)) -> [N; 3] {
+        match self {
+            Real::Whole(i) => [whole[*i].clone(), abs(&whole[*i]), int(1)],
+            Real::Number(_, n, d) => [int(*n), int(n.abs()), int(*d)],
+            Real::Step(step, a, b) => {
+                let [n, m, d] = a.exact(whole, int, op, abs, zero);
+                let [k, l, e] = b.exact(whole, int, op, abs, zero);
+                match step {
+                    Calc::Mul => [op(Calc::Mul, &n, &k), op(Calc::Mul, &m, &l), op(Calc::Mul, &d, &e)],
+                    Calc::Div => {
+                        zero(&k);
+                        [op(Calc::Mul, &n, &e), {
+                            let e = abs(&e);
+                            op(Calc::Mul, &m, &e)
+                        }, op(Calc::Mul, &d, &k)]
+                    }
+                    Calc::Add | Calc::Sub => {
+                        let (x, y) = (op(Calc::Mul, &n, &e), op(Calc::Mul, &k, &d));
+                        let (d1, e1) = (abs(&d), abs(&e));
+                        let (p, q) = (op(Calc::Mul, &m, &e1), op(Calc::Mul, &l, &d1));
+                        [op(*step, &x, &y), op(Calc::Add, &p, &q), op(Calc::Mul, &d, &e)]
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn text(&self, whole: &[String]) -> String {
+        match self {
+            Real::Whole(i) => whole[*i].clone(),
+            Real::Number(n, ..) if *n < 0.0 => format!("({n})"),
+            Real::Number(n, ..) => n.to_string(),
+            Real::Step(op, a, b) => {
+                let op = match op {
+                    Calc::Add => "+",
+                    Calc::Sub => "-",
+                    Calc::Mul => "*",
+                    Calc::Div => "/",
+                };
+                format!("({} {op} {})", a.text(whole), b.text(whole))
+            }
+        }
+    }
+}
+
+/// The largest numerator for which the steps cannot pass a whole number or a half that
+/// they do not hit exactly: such places are at least 1 / (2 * denominator) away, and
+/// each step is off by less than a part of 2^52.
+pub fn largest_exact(steps: i64) -> i64 {
+    (1 << 50) / steps.max(1)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bits {
     And,
@@ -203,6 +306,9 @@ pub enum Kind {
     Not(Box<Expr>),
     Arith(Arith, Box<Expr>, Box<Expr>),
     Div(Div, Box<Expr>, Box<Expr>),
+    /// `Math.round((a / b) * 100)`: what is computed with fractions, and the whole
+    /// numbers in it.
+    Real(Div, Rc<Real>, Vec<Expr>),
     /// `a & b` and the like, which JavaScript does with 32 bits.
     Bits(Bits, Box<Expr>, Box<Expr>),
     Cmp(Cmp, Box<Expr>, Box<Expr>),
@@ -762,7 +868,7 @@ impl Expects {
         match &e.kind {
             Kind::Int(n) => !numbers.contains(n),
             Kind::Ite(_, a, b) => self.wrong(a) || self.wrong(b),
-            Kind::Arith(..) | Kind::Div(..) | Kind::Bits(..) | Kind::Neg(_) | Kind::Abs(_) | Kind::Min(_) | Kind::Max(_) => *sure,
+            Kind::Arith(..) | Kind::Div(..) | Kind::Real(..) | Kind::Bits(..) | Kind::Neg(_) | Kind::Abs(_) | Kind::Min(_) | Kind::Max(_) => *sure,
             // A plain `int` fits an `enum`, but not `1 | 2`.
             Kind::Var(_) => match self.of(e) {
                 Some(given) => given.iter().any(|n| !numbers.contains(n)),
@@ -835,6 +941,17 @@ pub enum Fail {
     DecreasesStep,
 }
 
+impl Func {
+    /// Whether it rounds something that JavaScript computes with fractions.
+    pub fn has_real(&self) -> bool {
+        let mut found = false;
+        let mut look = |e: &Expr| found |= matches!(e.kind, Kind::Real(..));
+        walk_stmts(&self.body, &mut look);
+        self.requires.iter().chain(self.ensures.iter().map(|e| &e.pred)).for_each(|e| e.walk(&mut look));
+        found
+    }
+}
+
 impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         match &self.kind {
@@ -864,7 +981,7 @@ impl Expr {
                 let rows = rows.iter().flat_map(|(k, v)| [k, v]);
                 [&**key].into_iter().chain(rows).chain([&**last]).collect()
             }
-            Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v, _) => v.iter().collect(),
+            Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Real(_, _, v) | Kind::Call(_, v, _) => v.iter().collect(),
         }
     }
 
@@ -900,7 +1017,7 @@ impl Expr {
                 let rows = rows.iter_mut().flat_map(|(k, v)| [k, v]);
                 [&mut **key].into_iter().chain(rows).chain([&mut **last]).collect()
             }
-            Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Call(_, v, _) => v.iter_mut().collect(),
+            Kind::Min(v) | Kind::Max(v) | Kind::IsInt(v) | Kind::Real(_, _, v) | Kind::Call(_, v, _) => v.iter_mut().collect(),
         }
     }
 

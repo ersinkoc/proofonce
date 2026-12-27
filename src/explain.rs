@@ -10,15 +10,20 @@ use proofonce::verify::{Problem, Report};
 
 /// Why there may be no proof for something that was not seen to fail.
 pub fn not_ruled_out(prog: &Program, f: &Func) -> &'static str {
-    let (mut calls, mut texts) = (false, false);
+    let (mut calls, mut texts, mut bits) = (false, false, false);
     walk_stmts(&f.body, &mut |e| {
         calls |= matches!(e.kind, Kind::Call(..));
+        bits |= matches!(e.kind, Kind::Bits(..));
         texts |= matches!(e.kind, Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Glue(_) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..));
     });
-    if calls {
+    if f.has_real() {
+        "JavaScript rounds fractions such as `29 / 100` in every step; the result may be off by one where the exact one is right at the edge"
+    } else if calls {
         "the `ensures` of a function it calls is too weak to rule this out"
     } else if texts && prog.measures() {
         "not everything about what is in a text is known here, so this is not ruled out"
+    } else if bits && f.lists.is_empty() {
+        "not everything about the bits of its numbers is known here, so this is not ruled out"
     } else {
         "what is known about its lists is too little to rule this out"
     }
@@ -32,7 +37,7 @@ pub fn problem(src: &str, prog: &Program, index: usize, p: &Problem) -> String {
         Fail::DivByZero => "division by zero".to_string(),
         Fail::Overflow => "the result may leave the safe integer range (±(2^53 - 1))".to_string(),
         Fail::Repeat => "`repeat` throws for a number below 0".to_string(),
-        Fail::Round => "`Math.round(a / b)` can be off by one if `a` is beyond ±2^52".to_string(),
+        Fail::Round => "the numbers can be too large here to be rounded exactly, as with `Math.round(a / b)` for `a` beyond ±2^52".to_string(),
         Fail::CallRequires(c, n) => {
             let c = &prog.funcs[c];
             let src = c.source.as_ref().map_or(src, |s| &s.text);

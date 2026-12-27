@@ -129,3 +129,15 @@ fn refused(code: &str) {
     let code = format!("import {{ ensures }} from \"./proofonce.ts\";\n{code}");
     assert!(front::parse(&code).is_err(), "{code}");
 }
+
+/// Each list has twice as many places as the one before.
+#[test]
+fn lists_that_double_again_and_again_come_to_an_end() {
+    let lines: String = (1..=16).map(|i| format!("const a{i} = [...a{0}, ...a{0}]; ", i - 1)).collect();
+    let start = std::time::Instant::now();
+    let r = report(&format!("export function f(s: string): int {{ ensures(r => r === 131072); const a0 = [s, \"b\"]; {lines} return a16.length; }}"));
+    assert!(r.ok(), "{r:?}");
+    let r = report(&format!("export function f(s: string): string {{ ensures(r => r === \"q\"); const a0 = [s, \"b\"]; {lines} return a16.join(\"-\"); }}"));
+    assert!(!r.ok());
+    assert!(start.elapsed().as_secs() < 30);
+}

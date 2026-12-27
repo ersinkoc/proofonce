@@ -2538,3 +2538,45 @@ fn scopes_agree_with_node() {
     println!("{} cases, {replaced} replace the function, {accepted} are accepted", cases.len());
     assert!(replaced > 100 && accepted > 100);
 }
+
+/// `&`, `|`, `^`, `~` and shifts, also of numbers that have more than 32 bits.
+fn bitwise(r: &mut Rng, name: &str) -> String {
+    fn int(r: &mut Rng, depth: usize) -> String {
+        if depth == 0 || r.below(5) == 0 {
+            return r.pick(&["a", "a", "s.length", "xs.length", "1", "2", "5", "6", "255", "-1", "-6", "4294967295", "2147483648", "4294967301"]).to_string();
+        }
+        let d = depth - 1;
+        match r.below(8) {
+            0 => format!("(~{})", int(r, d)),
+            1 => format!("({} {} {})", int(r, d), r.pick(&["<<", ">>", ">>>"]), r.pick(&["1", "3", "31", "s.length", "33", "0", "xs.length"])),
+            2 => format!("(a > 0 ? {} : {})", int(r, d), int(r, d)),
+            _ => format!("({} {} {})", int(r, d), r.pick(&["&", "|", "^", "&", "|"]), int(r, d)),
+        }
+    }
+    let body = match r.below(3) {
+        0 => format!("  let m = {};\n  m {} {};\n  return String(m);\n", int(r, 2), r.pick(&["|=", "&=", "^=", "<<=", ">>=", ">>>="]), int(r, 1)),
+        1 => format!("  const p = {};\n  return ({} {} {}) === 0 ? \"no\" : String(p);\n", int(r, 1), r.pick(&["p", "p", "a"]), r.pick(&["&", "|", "^"]), int(r, 1)),
+        _ => format!("  return String({});\n", int(r, 3)),
+    };
+    let (x, y) = (int(r, 1), int(r, 1));
+    let claim = match r.below(6) {
+        0 => format!("r === String({})", int(r, 2)),
+        1 => format!("r === \"no\" || r !== \"{}\"", r.pick(&["0", "1", "-1", "7"])),
+        2 => format!("(({x} | {y}) & {x}) === ({x} | 0)"),
+        3 => format!("(({x} ^ {y}) ^ {y}) === ({x} | 0) || a > 9"),
+        4 => format!("({x} & {y}) <= {} || r === \"0\"", r.pick(&["255", "a", "2147483647"])),
+        _ => format!("({x} & {}) {} {}", r.pick(&["7", "1", "-2", "a"]), r.pick(&["<=", ">=", "==="]), r.pick(&["7", "0", "1"])),
+    };
+    let given = r.pick(&["a >= 0 && a < 100", "a > -9 && a < 9", "a === a", "a > 4294967290 && a < 4294967400", "(a & 4) !== 0"]);
+    format!("export function {name}(s: string, t: string, a: int, xs: string[], k: \"b\" | \"c\"): string {{\n  requires({given} && s.length < 9 && xs.length < 5);\n  ensures(r => {claim});\n{body}}}\n")
+}
+
+#[test]
+fn bits_agree_with_node() {
+    texts_agree_with_node("bits", 404, bitwise);
+}
+
+#[test]
+fn proofs_about_bits_survive_execution() {
+    soundness(3404, 80, bitwise);
+}

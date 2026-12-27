@@ -154,6 +154,17 @@ struct Lists {
     asked: Vec<(Where, String, usize)>,
     /// Parts that were asked for, each with its text if that is written there.
     parts: Vec<(Where, (Option<usize>, String))>,
+    /// `a & b` and the like, by their names.
+    bits: Vec<(String, Bits, String, String)>,
+    /// The last 32 bits of numbers, as Z3 has them, and what numbers are made of.
+    words: HashMap<String, String>,
+    built: HashMap<String, (&'static str, String, String)>,
+    /// Numbers that were compared. Nothing is told about their bits before two
+    /// numbers that are not known meet in `a & b`: Z3 is slower with both.
+    ordered: Vec<(Cmp, String, String)>,
+    bitwise: bool,
+    /// How many of the last bits of a number are 0, as far as that can be seen.
+    zeros: HashMap<String, u32>,
     /// `text.split(between)`: the number of items, their column, how many are after the
     /// first one, the text and what is between them.
     splits: Vec<Rc<Split>>,
@@ -228,6 +239,9 @@ struct Parts {
     pieces: Vec<(String, Part)>,
     pc: String,
 }
+
+/// So many places in lists are followed to the lists that these are made of.
+const MOST_DERIVED: usize = 1000;
 
 enum Part {
     /// Whether it is there, and what is in each column.
@@ -1030,7 +1044,9 @@ impl Gen<'_> {
     }
 
     fn tell_joined(&mut self, j: &Parts, list: &str, place: &str) {
-        if self.lists.derived.contains(&(j.to.clone(), place.to_string())) {
+        // A list that is made of itself twice has twice as many places each time. What
+        // is not told is only not known.
+        if self.lists.derived.len() > MOST_DERIVED || self.lists.derived.contains(&(j.to.clone(), place.to_string())) {
             return;
         }
         for (start, part) in &j.pieces {
@@ -1804,7 +1820,8 @@ impl Gen<'_> {
         count
     }
 
-    /// All items of a list that was put together one by one, also with `push`.
+    /// All items of a list that was put together one by one, also with `push`, if they
+    /// are not many.
     fn items_of(&self, list: &str, column: &str) -> Option<Vec<String>> {
         let made = self.lists.joined.iter().find(|j| j.to == list)?;
         let at = made.columns.iter().position(|c| *c == column)?;
@@ -1814,6 +1831,9 @@ impl Gen<'_> {
                 Part::One(only, all) if only == "true" => items.push(all[at].clone()),
                 Part::Of { list, columns, from, upto } if from == "0" && upto == list => items.extend(self.items_of(list, &columns[at])?),
                 _ => return None,
+            }
+            if items.len() > 16 {
+                return None;
             }
         }
         Some(items)
@@ -1832,7 +1852,7 @@ impl Gen<'_> {
         }
         // `[a, b].join(" ")` is `a + " " + b`.
         if let Some(items) = self.items_of(&list, &column)
-            && (1..=16).contains(&items.len())
+            && !items.is_empty()
         {
             let known = |t: String| (t.parse::<usize>().ok(), t);
             let mut items = items.into_iter().map(known);
@@ -2151,19 +2171,46 @@ impl Gen<'_> {
                 };
                 let r = if let Some((from, far)) = far {
                     let from = self.eval(from, env, pc, mode);
-                    self.away(from, far)
+                    let r = self.away(from.clone(), far);
+                    self.consists(&r, "bvadd", &from, &int(far as i64));
+                    r
                 } else {
                     let a = self.eval(a, env, pc, mode);
                     let b = self.eval(b, env, pc, mode);
-                    let op = match op {
-                        Arith::Add => "+",
-                        Arith::Sub => "-",
-                        Arith::Mul => "*",
+                    let (op, how) = match op {
+                        Arith::Add => ("+", "bvadd"),
+                        Arith::Sub => ("-", "bvsub"),
+                        Arith::Mul => ("*", "bvmul"),
                     };
-                    self.define(Ty::Int, format!("({op} {a} {b})"))
+                    let r = self.define(Ty::Int, format!("({op} {a} {b})"));
+                    self.consists(&r, how, &a, &b);
+                    r
                 };
                 if mode == Mode::Code {
                     self.oblige(Fail::Overflow, e.span, pc, &safe(&r));
+                }
+                r
+            }
+            Kind::Bits(op, a, b) => {
+                let known = |e: &Expr| crate::ast::place_in_source(e);
+                let (m, n) = (known(a), known(b));
+                let (a, b) = (self.eval(a, env, pc, mode), self.eval(b, env, pc, mode));
+                let (x, y) = (a.clone(), b.clone());
+                let r = self.bits(*op, (m, a), (n, b));
+                let how = match op {
+                    Bits::And => "bvand",
+                    Bits::Or => "bvor",
+                    Bits::Xor => "bvxor",
+                    Bits::Left => "bvshl",
+                    Bits::Right => "bvashr",
+                    Bits::Unsigned => "bvlshr",
+                };
+                self.consists(&r, how, &x, &y);
+                if (m.is_none() && n.is_none() || matches!(op, Bits::Left | Bits::Right | Bits::Unsigned) && n.is_none()) && !self.lists.bitwise {
+                    self.lists.bitwise = true;
+                    for (op, a, b) in std::mem::take(&mut self.lists.ordered) {
+                        self.compare_words(op, &a, &b);
+                    }
                 }
                 r
             }
@@ -2185,8 +2232,14 @@ impl Gen<'_> {
                 r
             }
             Kind::Cmp(op, a, b) => {
+                let whole = a.ty == Ty::Int && b.ty == Ty::Int;
                 let a = self.eval(a, env, pc, mode);
                 let b = self.eval(b, env, pc, mode);
+                if whole && self.lists.bitwise {
+                    self.compare_words(*op, &a, &b);
+                } else if whole {
+                    self.lists.ordered.push((*op, a.clone(), b.clone()));
+                }
                 let t = match op {
                     Cmp::Eq => format!("(= {a} {b})"),
                     Cmp::Ne => format!("(not (= {a} {b}))"),
@@ -2552,6 +2605,185 @@ impl Gen<'_> {
             self.assume(&pc, &t);
         }
         results
+    }
+
+    /// Remembers how a number is made, for [`Self::word`]. What it is made of has to
+    /// be older: `x + 1 - 1` is `x` again.
+    fn consists(&mut self, r: &str, how: &'static str, a: &str, b: &str) {
+        let age = |x: &str| x.strip_prefix('v').and_then(|n| n.parse::<usize>().ok());
+        if age(r).is_some_and(|new| [a, b].iter().all(|x| age(x).is_none_or(|old| old < new))) {
+            self.lists.built.entry(r.to_string()).or_insert_with(|| (how, a.to_string(), b.to_string()));
+        }
+    }
+
+    /// The last 32 bits of a whole number of any size.
+    fn word(&mut self, x: &str) -> String {
+        if let Some(n) = number(x) {
+            return format!("(_ bv{} 32)", n as u32);
+        }
+        if let Some(word) = self.lists.words.get(x) {
+            return word.clone();
+        }
+        let term = self.lists.built.get(x).cloned().map(|(how, a, b)| {
+            let (a, mut b) = (self.word(&a), self.word(&b));
+            if matches!(how, "bvshl" | "bvashr" | "bvlshr") {
+                b = format!("(bvand {b} (_ bv31 32))");
+            }
+            format!("({how} {a} {b})")
+        });
+        let name = format!("w{}", self.next);
+        self.next += 1;
+        writeln!(self.text, "(declare-const {name} (_ BitVec 32))").unwrap();
+        if let Some(term) = term {
+            writeln!(self.text, "(assert (= {name} {term}))").unwrap();
+        }
+        self.lists.words.insert(x.to_string(), name.clone());
+        name
+    }
+
+    /// Two numbers compare as their last 32 bits do, if they have no more than these.
+    fn compare_words(&mut self, op: Cmp, a: &str, b: &str) {
+        const HALF: i64 = 1 << 31;
+        let (x, y) = (self.word(a), self.word(b));
+        let fit = format!("(<= (- {HALF}) {a}) (< {a} {HALF}) (<= (- {HALF}) {b}) (< {b} {HALF})");
+        let (same, how) = match op {
+            Cmp::Eq | Cmp::Ne => {
+                writeln!(self.text, "(assert (=> (= {a} {b}) (= {x} {y})))").unwrap();
+                ("=", "=")
+            }
+            Cmp::Lt => ("<", "bvslt"),
+            Cmp::Le => ("<=", "bvsle"),
+            Cmp::Gt => (">", "bvsgt"),
+            Cmp::Ge => (">=", "bvsge"),
+        };
+        writeln!(self.text, "(assert (=> (and {fit}) (= ({same} {a} {b}) ({how} {x} {y}))))").unwrap();
+    }
+
+    /// `a & b` and the like. A division that rounds down gives the bits of negative
+    /// numbers as well, as JavaScript has them.
+    fn bits(&mut self, op: Bits, a: (Option<i64>, String), b: (Option<i64>, String)) -> String {
+        const HALF: i64 = 1 << 31;
+        let low = |g: &mut Self, x: &str| {
+            let whole = HALF * 2;
+            g.define(Ty::Int, format!("(ite (and (<= (- {HALF}) {x}) (< {x} {HALF})) {x} (- (mod (+ {x} {HALF}) {whole}) {HALF}))"))
+        };
+        // The number that has only these bits of `x`, none of them the sign: one part
+        // for all that are side by side.
+        let masked = |x: &str, bits: i64| {
+            let mut parts = vec!["0".to_string()];
+            let mut at = 0;
+            while bits >> at != 0 {
+                let from = at + (bits >> at).trailing_zeros();
+                let many = (bits >> from).trailing_ones();
+                parts.push(format!("(* {} (mod (div {x} {}) {}))", 1i64 << from, 1i64 << from, 1i64 << many));
+                at = from + many;
+            }
+            format!("(+ {})", parts.join(" "))
+        };
+        // The one that is written there comes second, if it does not matter.
+        let (a, b) = if matches!(op, Bits::And | Bits::Or | Bits::Xor) && a.0.is_some() { (b, a) } else { (a, b) };
+        let (x, y) = (a.1, b.1);
+        if let Bits::Left | Bits::Right | Bits::Unsigned = op {
+            let shifted = |g: &mut Self, far: i64| {
+                let by = 1i64 << far;
+                match op {
+                    Bits::Left => {
+                        let term = g.define(Ty::Int, format!("(* {x} {by})"));
+                        low(g, &term)
+                    }
+                    Bits::Right => {
+                        let x = low(g, &x);
+                        g.define(Ty::Int, format!("(div {x} {by})"))
+                    }
+                    _ => g.define(Ty::Int, format!("(div (mod {x} {}) {by})", HALF * 2)),
+                }
+            };
+            if let Some(far) = b.0 {
+                let r = shifted(self, far & 31);
+                if op == Bits::Left {
+                    let zeros = self.lists.zeros.get(&x).copied().unwrap_or(0) + (far & 31) as u32;
+                    self.lists.zeros.insert(r.clone(), zeros.min(31));
+                }
+                return r;
+            }
+            let key = format!("bits {op:?} {x} {y}");
+            if let Some(name) = self.lists.known.get(&key) {
+                return name.clone();
+            }
+            let r = self.fresh(Ty::Int);
+            self.lists.known.insert(key, r.clone());
+            for far in 0..32 {
+                let is = shifted(self, far);
+                writeln!(self.text, "(assert (=> (= {y} {far}) (= {r} {is})))").unwrap();
+            }
+            writeln!(self.text, "(assert (and (<= (- {HALF}) {r}) (< {r} {})))", HALF * 2).unwrap();
+            self.abstracted = true;
+            return r;
+        }
+        let left = low(self, &x);
+        if let Some(c) = b.0 {
+            let c = c as i32 as i64;
+            let term = match op {
+                Bits::And if c >= 0 => masked(&x, c),
+                Bits::And => format!("(- {left} {})", masked(&x, !c)),
+                Bits::Or if c >= 0 => format!("(- (+ {left} {c}) {})", masked(&x, c)),
+                Bits::Or => format!("(+ {} {})", int(c), masked(&x, !c)),
+                _ if c >= 0 => format!("(- (+ {left} {c}) (* 2 {}))", masked(&x, c)),
+                _ => format!("(- (+ {} (* 2 {})) {left})", int(c), masked(&x, !c)),
+            };
+            let r = self.define(Ty::Int, term);
+            self.lists.bits.push((r.clone(), op, x, y));
+            return r;
+        }
+        self.abstracted = true;
+        let right = low(self, &y);
+        let (one, two) = if x <= y { (&x, &y) } else { (&y, &x) };
+        let key = format!("bits {one} {two}");
+        // The others follow from this one: `a + b` counts twice what both have.
+        let both = match self.lists.known.get(&key) {
+            Some(name) => name.clone(),
+            None => {
+                let both = self.fresh(Ty::Int);
+                self.lists.known.insert(key, both.clone());
+                writeln!(self.text, "(assert (and (<= (- {HALF}) {both}) (<= {both} (ite (< {left} 0) (ite (< {right} 0) (ite (< {left} {right}) {left} {right}) {right}) (ite (< {right} 0) {left} (ite (< {left} {right}) {left} {right})))) (=> (or (<= 0 {left}) (<= 0 {right})) (<= 0 {both}))))").unwrap();
+                writeln!(self.text, "(assert (and (=> (= {left} {right}) (= {both} {left})) (=> (= {left} (- 1)) (= {both} {right})) (=> (= {right} (- 1)) (= {both} {left}))))").unwrap();
+                // One ends where the other begins, as in `r << 8 | g`.
+                for (high, low) in [(&x, &right), (&y, &left)] {
+                    if let Some(zeros) = self.lists.zeros.get(high) {
+                        writeln!(self.text, "(assert (=> (and (<= 0 {low}) (< {low} {})) (= {both} 0)))", 1i64 << zeros).unwrap();
+                    }
+                }
+                // What is made of one of them and something else.
+                for (made, how, p, q) in self.lists.bits.clone() {
+                    for (whole, other, value) in [(&x, &y, &right), (&y, &x, &left)] {
+                        if made != *whole {
+                            continue;
+                        }
+                        let has = p == *other || q == *other;
+                        let without = |name: &str| self.lists.bits.iter().any(|b| b.0 == name && b.1 == Bits::Xor && b.2 == *other && b.3 == "(- 1)");
+                        match how {
+                            Bits::Or if has => writeln!(self.text, "(assert (= {both} {value}))").unwrap(),
+                            Bits::And if has => writeln!(self.text, "(assert (= {both} {made}))").unwrap(),
+                            Bits::And if without(&p) || without(&q) => writeln!(self.text, "(assert (= {both} 0))").unwrap(),
+                            _ => {}
+                        }
+                    }
+                }
+                both
+            }
+        };
+        let r = match op {
+            Bits::And => both,
+            Bits::Or => self.define(Ty::Int, format!("(- (+ {left} {right}) {both})")),
+            _ => self.define(Ty::Int, format!("(- (+ {left} {right}) (* 2 {both}))")),
+        };
+        writeln!(self.text, "(assert (and (<= (- {HALF}) {r}) (< {r} {HALF})))").unwrap();
+        if let (Some(m), Some(n)) = (self.lists.zeros.get(&x), self.lists.zeros.get(&y)) {
+            let zeros = *m.min(n);
+            self.lists.zeros.insert(r.clone(), zeros);
+        }
+        self.lists.bits.push((r.clone(), op, x, y));
+        r
     }
 
     /// SMT-LIB `div`/`mod` round so that the remainder is never negative;
@@ -2945,6 +3177,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Bool(b) => b.to_string(),
         Kind::Text(i, _) => format!("text {i}"),
         Kind::Arith(op, ..) => format!("{op:?}"),
+        Kind::Bits(op, ..) => format!("bits {op:?}"),
         Kind::Div(op, ..) => format!("{op:?}"),
         Kind::Cmp(op, ..) => format!("{op:?}"),
         Kind::Neg(_) => "neg".into(),
@@ -2985,4 +3218,12 @@ fn big(n: i128) -> String {
 
 fn safe(t: &str) -> String {
     format!("(and (<= (- {MAX_SAFE}) {t}) (<= {t} {MAX_SAFE}))")
+}
+
+/// The number that is written there, as [`int`] writes them.
+fn number(x: &str) -> Option<i64> {
+    match x.strip_prefix("(- ") {
+        Some(n) => n.strip_suffix(')')?.parse().ok().map(|n: i64| -n),
+        None => x.parse().ok(),
+    }
 }

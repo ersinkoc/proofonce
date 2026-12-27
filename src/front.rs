@@ -1448,6 +1448,7 @@ fn constant(e: &js::Expression, known: &Constants, types: &Types) -> Option<Kind
             n.value as i64
         }
         js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => -int(&u.argument)?,
+        js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::BitwiseNot => ast::Bits::Xor.of(int(&u.argument)?.into(), -1),
         js::Expression::TemplateLiteral(t) => {
             let mut all = String::new();
             for (n, part) in t.quasis.iter().enumerate() {
@@ -1473,12 +1474,24 @@ fn constant(e: &js::Expression, known: &Constants, types: &Types) -> Option<Kind
             match b.operator {
                 BinaryOperator::Subtraction => x.checked_sub(y)?,
                 BinaryOperator::Multiplication => x.checked_mul(y)?,
-                _ => return None,
+                op => bits(op)?.of(x.into(), y.into()),
             }
         }
         _ => return None,
     };
     (-MAX_SAFE..=MAX_SAFE).contains(&n).then_some(Kind::Int(n))
+}
+
+fn bits(op: BinaryOperator) -> Option<ast::Bits> {
+    Some(match op {
+        BinaryOperator::BitwiseAnd => ast::Bits::And,
+        BinaryOperator::BitwiseOR => ast::Bits::Or,
+        BinaryOperator::BitwiseXOR => ast::Bits::Xor,
+        BinaryOperator::ShiftLeft => ast::Bits::Left,
+        BinaryOperator::ShiftRight => ast::Bits::Right,
+        BinaryOperator::ShiftRightZeroFill => ast::Bits::Unsigned,
+        _ => return None,
+    })
 }
 
 /// What a constant is as a part of a text.
@@ -2176,7 +2189,7 @@ fn always(e: &Expr, part: &str) -> bool {
     match &e.kind {
         Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Swap(_, a, ..) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
         Kind::Slice(a, from, to) => one(a) || one(from) || to.as_ref().is_some_and(|e| one(e)),
-        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::IndexOf(a, b) | Kind::Repeat(a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
+        Kind::Arith(_, a, b) | Kind::Bits(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::IndexOf(a, b) | Kind::Repeat(a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
     }
@@ -6627,6 +6640,12 @@ impl Lower<'_> {
                         out.push(Stmt::Set(var, rhs));
                         return Ok(());
                     }
+                    AssignmentOperator::BitwiseAnd
+                    | AssignmentOperator::BitwiseOR
+                    | AssignmentOperator::BitwiseXOR
+                    | AssignmentOperator::ShiftLeft
+                    | AssignmentOperator::ShiftRight
+                    | AssignmentOperator::ShiftRightZeroFill => None,
                     AssignmentOperator::Addition => Some(Arith::Add),
                     AssignmentOperator::Subtraction => Some(Arith::Sub),
                     AssignmentOperator::Multiplication => Some(Arith::Mul),
@@ -6638,7 +6657,15 @@ impl Lower<'_> {
                 let lhs = Box::new(lhs);
                 let kind = match op {
                     Some(op) => Kind::Arith(op, lhs, Box::new(rhs)),
-                    None => Kind::Div(Div::Rem, lhs, Box::new(rhs)),
+                    None => match a.operator {
+                        AssignmentOperator::BitwiseAnd => Kind::Bits(ast::Bits::And, lhs, Box::new(rhs)),
+                        AssignmentOperator::BitwiseOR => Kind::Bits(ast::Bits::Or, lhs, Box::new(rhs)),
+                        AssignmentOperator::BitwiseXOR => Kind::Bits(ast::Bits::Xor, lhs, Box::new(rhs)),
+                        AssignmentOperator::ShiftLeft => Kind::Bits(ast::Bits::Left, lhs, Box::new(rhs)),
+                        AssignmentOperator::ShiftRight => Kind::Bits(ast::Bits::Right, lhs, Box::new(rhs)),
+                        AssignmentOperator::ShiftRightZeroFill => Kind::Bits(ast::Bits::Unsigned, lhs, Box::new(rhs)),
+                        _ => Kind::Div(Div::Rem, lhs, Box::new(rhs)),
+                    },
                 };
                 out.push(Stmt::Set(var, Expr { kind, ty: Ty::Int, span: a.span }));
             }
@@ -7020,6 +7047,16 @@ impl Lower<'_> {
                     }
                 }
                 UnaryOperator::LogicalNot => boolean(Kind::Not(Box::new(self.test(&u.argument)?))),
+                UnaryOperator::BitwiseNot => {
+                    let a = self.typed(&u.argument, Ty::Int)?;
+                    match a.kind {
+                        Kind::Int(n) => int(Kind::Int(ast::Bits::Xor.of(n.into(), -1))),
+                        _ => {
+                            let all = Expr { kind: Kind::Int(-1), ty: Ty::Int, span: Span::new(span.end, span.end) };
+                            int(Kind::Bits(ast::Bits::Xor, Box::new(a), Box::new(all)))
+                        }
+                    }
+                }
                 _ => err(span, "this unary operator is not supported"),
             },
             js::Expression::LogicalExpression(l) if l.operator == LogicalOperator::Coalesce => {
@@ -7526,6 +7563,14 @@ impl Lower<'_> {
             let r = self.expr(&b.right)?;
             self.comparable(&l, &r)?;
             return Ok(Expr { kind: Kind::Cmp(op, Box::new(l), Box::new(r)), ty: Ty::Bool, span: b.span });
+        }
+        if let Some(op) = bits(b.operator) {
+            let (x, y) = (self.typed(&b.left, Ty::Int)?, self.typed(&b.right, Ty::Int)?);
+            let kind = match (&x.kind, &y.kind) {
+                (Kind::Int(x), Kind::Int(y)) => Kind::Int(op.of((*x).into(), (*y).into())),
+                _ => Kind::Bits(op, Box::new(x), Box::new(y)),
+            };
+            return Ok(Expr { kind, ty: Ty::Int, span: b.span });
         }
         err(
             b.span,

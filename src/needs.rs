@@ -97,6 +97,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Repeat(a, b) => Kind::Repeat(sub(a)?, sub(b)?),
         Kind::Swap(all, a, old, new) => Kind::Swap(*all, sub(a)?, old.clone(), new.clone()),
         Kind::Arith(op, a, b) => Kind::Arith(*op, sub(a)?, sub(b)?),
+        Kind::Bits(op, a, b) => Kind::Bits(*op, sub(a)?, sub(b)?),
         Kind::Div(op, a, b) => Kind::Div(*op, sub(a)?, sub(b)?),
         Kind::Cmp(op, a, b) => Kind::Cmp(*op, sub(a)?, sub(b)?),
         Kind::Needs(_, a) | Kind::Place(a, _) => return substitute(a, env),
@@ -420,6 +421,8 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::Cmp(op, a, b) => binary(op.text(), 4, a, b),
         Kind::Digits(a) => (9, format!("`${{{}}}`", text(f, a, 0))),
         Kind::Concat(a, b) => binary("+", 5, a, b),
+        // Always in brackets: few people know what comes first.
+        Kind::Bits(op, a, b) => (9, format!("({} {} {})", text(f, a, 9), op.text(), text(f, b, 9))),
         Kind::Arith(Arith::Add, a, b) => binary("+", 5, a, b),
         Kind::Arith(Arith::Sub, a, b) => binary("-", 5, a, b),
         Kind::Arith(Arith::Mul, a, b) => binary("*", 6, a, b),

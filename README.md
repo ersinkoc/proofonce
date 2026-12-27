@@ -330,9 +330,9 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Statements:** `let`, `const`, assignment, `if`, [`switch`](#texts-and-switch), `return`, [`throw`](#functions-that-throw), and [loops](#loops) with `while`, `for (...; ...; ...)` and `for (const item of list)`, with `break` and `continue` but without labels. `do { ... } while (...)` works without `break` and `continue`; its `invariant` only has to hold once the body ran. `const [a, b] = list` needs a list that has these items.
 
-**Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`. `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
+**Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`. [`& | ^ ~ << >> >>>`](#bits). `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
 
-Not yet: `Map` and `Set`, lists in lists, lists that may be missing, regular expressions, bit operators, `try`, fractions, and recursion.
+Not yet: `Map` and `Set`, lists in lists, lists that may be missing, regular expressions, `try`, fractions, and recursion.
 
 ### Calls
 
@@ -391,11 +391,35 @@ export function pieces(unit: Unit): int {
 - `rate: 7 | 19` is an `int` with a contract: the body can rely on it, and every verified call has to prove it. As a return type, it is proved like an `ensures`. The function still needs a `requires` or `ensures` of its own, because functions without one are not checked at all. This holds for parameters, results and the fields of objects in them. In lists, unions, values that may be missing and parameters that are taken apart, it is only an `int`.
 - An `enum` with numbers is an `int` as well, and nothing more is known about it, because TypeScript lets every `number` be one. Write `default` in a `switch`, or `requires` if other numbers must not come in.
 - An `enum` with texts, such as `enum Mode { On = "on", Off = "off" }`, is like `"on" | "off"`.
-- The values have to be written there, as texts or whole numbers, also as `1 << 2` and `Read | Write`, or left out. `Unit.Box`, `Unit[10]`, the type `Unit.Box`, `const enum` and an `enum` from another file work too.
+- The values have to be written there, as texts or whole numbers, also as `1 << 2`, `Read | Write` and `All & ~Admin`, or left out. `Unit.Box`, `Unit[10]`, the type `Unit.Box`, `const enum` and an `enum` from another file work too.
 - `Unit[unit]` gives the name, if the number is proved to be one of the `enum`: `requires(unit === Unit.Box || unit === Unit.Pallet)`.
 - Where TypeScript refuses `unit !== 5` because no unit is 5, `add` writes `unit < 5 || unit > 5`. It does not know everything that TypeScript finds out about such types, so run `tsc` after `add` and `--fix`.
 - Not yet: other computed values, an `enum` with numbers and texts, and `declare enum`.
 - Node does not run files with an `enum` by itself; they have to be compiled first, for example with `tsc`.
+
+### Bits
+
+`&`, `|`, `^`, `~`, `<<`, `>>` and `>>>` work as in JavaScript, which only looks at the last 32 bits of each number. So rules about permissions can be proved for every combination:
+
+```ts
+import { type int, requires, ensures } from "proofonce";
+
+const WRITE = 1 << 1;
+const ADMIN = 1 << 3;
+
+export function revoke(mask: int, what: int): int {
+  ensures(r => (r & what) === 0);
+  return mask & ~what;
+}
+
+export function mayDelete(mask: int, own: boolean): boolean {
+  ensures(r => !r || (mask & ADMIN) !== 0 || own);
+  return (mask & ADMIN) !== 0 || (own && (mask & WRITE) !== 0);
+}
+```
+
+- `mask | what` can be a negative number, and does not keep what a larger number has beyond 32 bits. If the result has to stay in a range, say so for what comes in: `requires(mask >= 0 && mask < 16)`.
+- `|=`, `&=`, `<<=` and the like work too.
 
 ### Constant objects and lists
 

@@ -147,6 +147,44 @@ pub enum Div {
     Rem,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bits {
+    And,
+    Or,
+    Xor,
+    Left,
+    Right,
+    /// `>>>`, which gives no negative number.
+    Unsigned,
+}
+
+impl Bits {
+    pub fn text(self) -> &'static str {
+        match self {
+            Bits::And => "&",
+            Bits::Or => "|",
+            Bits::Xor => "^",
+            Bits::Left => "<<",
+            Bits::Right => ">>",
+            Bits::Unsigned => ">>>",
+        }
+    }
+
+    /// What JavaScript makes of two whole numbers: only their last 32 bits count.
+    pub fn of(self, a: i128, b: i128) -> i64 {
+        let (a, b) = (a as i32, b as i32);
+        let far = b as u32 & 31;
+        match self {
+            Bits::And => (a & b).into(),
+            Bits::Or => (a | b).into(),
+            Bits::Xor => (a ^ b).into(),
+            Bits::Left => a.wrapping_shl(far).into(),
+            Bits::Right => (a >> far).into(),
+            Bits::Unsigned => (a as u32 >> far).into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Expr {
     pub kind: Kind,
@@ -165,6 +203,8 @@ pub enum Kind {
     Not(Box<Expr>),
     Arith(Arith, Box<Expr>, Box<Expr>),
     Div(Div, Box<Expr>, Box<Expr>),
+    /// `a & b` and the like, which JavaScript does with 32 bits.
+    Bits(Bits, Box<Expr>, Box<Expr>),
     Cmp(Cmp, Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
@@ -718,7 +758,7 @@ impl Expects {
         match &e.kind {
             Kind::Int(n) => !numbers.contains(n),
             Kind::Ite(_, a, b) => self.wrong(a) || self.wrong(b),
-            Kind::Arith(..) | Kind::Div(..) | Kind::Neg(_) | Kind::Abs(_) | Kind::Min(_) | Kind::Max(_) => *sure,
+            Kind::Arith(..) | Kind::Div(..) | Kind::Bits(..) | Kind::Neg(_) | Kind::Abs(_) | Kind::Min(_) | Kind::Max(_) => *sure,
             // A plain `int` fits an `enum`, but not `1 | 2`.
             Kind::Var(_) => match self.of(e) {
                 Some(given) => given.iter().any(|n| !numbers.contains(n)),
@@ -802,6 +842,7 @@ impl Expr {
             },
             Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Swap(_, a, ..) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
+            | Kind::Bits(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
             | Kind::IndexOf(a, b)
@@ -837,6 +878,7 @@ impl Expr {
             }
             Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Swap(_, a, ..) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => vec![a],
             Kind::Arith(_, a, b)
+            | Kind::Bits(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
             | Kind::IndexOf(a, b)

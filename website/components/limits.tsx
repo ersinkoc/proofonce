@@ -5,7 +5,7 @@ import { Accordion } from "radix-ui";
 const limits = [
   {
     title: "Which TypeScript works",
-    text: "Pure functions over whole numbers, booleans, texts, objects, unions and lists: conditions, loops, switch, optional values, map, filter, reduce, sorting, and calls to other functions with a contract, also in other files. Code outside of that is an error, never silently skipped.",
+    text: "Pure functions over whole numbers, bit masks, booleans, texts, objects, unions and lists: conditions, loops, switch, optional values, map, filter, reduce, sorting, and calls to other functions with a contract, also in other files. Code outside of that is an error, never silently skipped.",
   },
   {
     title: "What does not work yet",

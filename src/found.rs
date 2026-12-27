@@ -62,6 +62,7 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
         Kind::Repeat(a, b) => Kind::Repeat(one(a)?, one(b)?),
         Kind::Swap(all, a, old, new) => Kind::Swap(*all, one(a)?, old.clone(), new.clone()),
         Kind::Arith(op, a, b) => Kind::Arith(*op, one(a)?, one(b)?),
+        Kind::Bits(op, a, b) => Kind::Bits(*op, one(a)?, one(b)?),
         Kind::Div(op, a, b) => Kind::Div(*op, one(a)?, one(b)?),
         Kind::Cmp(op, a, b) => Kind::Cmp(*op, one(a)?, one(b)?),
         Kind::And(a, b) => Kind::And(one(a)?, one(b)?),
@@ -139,7 +140,7 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
         match &mut e.kind {
             Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) | Kind::Glue(_) => {}
             Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Swap(_, a, ..) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => go(a, at),
-            Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::IndexOf(a, b) | Kind::Repeat(a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
+            Kind::Arith(_, a, b) | Kind::Bits(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::IndexOf(a, b) | Kind::Repeat(a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
                 go(a, at);
                 go(b, at);
             }
@@ -195,7 +196,7 @@ pub fn put_in(e: &mut Expr, given: &HashMap<VarId, Expr>, places: &mut HashMap<V
         Kind::At(_, p) => *p = places.get(p).copied().unwrap_or(*p),
         Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Glue(_) => {}
         Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::Swap(_, a, ..) | Kind::Item(_, _, a) | Kind::Upto(_, a) | Kind::Place(a, _) => go(a),
-        Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::IndexOf(a, b) | Kind::Repeat(a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
+        Kind::Arith(_, a, b) | Kind::Bits(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::IndexOf(a, b) | Kind::Repeat(a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) | Kind::And(a, b) | Kind::Or(a, b) | Kind::Needs(a, b) => {
             go(a);
             go(b);
         }

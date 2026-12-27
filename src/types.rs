@@ -213,6 +213,10 @@ fn member_value(e: &js::Expression, known: &[(String, Shape)]) -> Option<f64> {
     match e.without_parentheses() {
         js::Expression::NumericLiteral(n) => Some(n.value),
         js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => Some(-member_value(&u.argument, known)?),
+        js::Expression::UnaryExpression(u) if u.operator == UnaryOperator::BitwiseNot => {
+            let n = member_value(&u.argument, known).filter(|n| n.fract() == 0.0 && *n >= i32::MIN as f64 && *n <= i32::MAX as f64)?;
+            Some(!(n as i32) as f64)
+        }
         js::Expression::Identifier(id) => match known.iter().find(|m| m.0 == id.name.as_str())?.1 {
             Shape::Digit(n) => Some(n as f64),
             _ => None,
@@ -224,6 +228,8 @@ fn member_value(e: &js::Expression, known: &[(String, Shape)]) -> Option<f64> {
             match b.operator {
                 Op::ShiftLeft if (0..32).contains(&y) => Some((x << y) as f64),
                 Op::BitwiseOR => Some((x | y) as f64),
+                Op::BitwiseAnd => Some((x & y) as f64),
+                Op::BitwiseXOR => Some((x ^ y) as f64),
                 _ => None,
             }
         }

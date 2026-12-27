@@ -326,6 +326,7 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
         Kind::Var(v) => env[*v],
         Kind::Neg(a) => ev(a)?.checked_neg().ok_or(Stop::TooBig)?,
         Kind::Not(a) => (ev(a)? == 0) as Value,
+        Kind::Bits(op, a, b) => op.of(ev(a)?, ev(b)?) as Value,
         Kind::Arith(op, a, b) => {
             let (a, b) = (ev(a)?, ev(b)?);
             let r = match op {

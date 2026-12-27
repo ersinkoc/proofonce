@@ -4444,7 +4444,7 @@ impl Lower<'_> {
     /// A name can stand for a question about a list, which is asked where the name
     /// is used.
     fn not_too_deep(&self, e: &Expr, one: bool, at: Span) -> Res<()> {
-        let asks = |e: &Expr| matches!(e.kind, Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_));
+        let asks = |e: &Expr| e.kind.goes_through().is_some();
         let mut wrong = false;
         e.walk(&mut |e| {
             if asks(e) {
@@ -6334,16 +6334,12 @@ impl Lower<'_> {
         for e in parts {
             e.walk(&mut |e| {
                 let list = match &e.kind {
-                    Kind::Every(l, ..) | Kind::Count(l, ..) | Kind::First(l, ..) => {
-                        asks = true;
-                        *l
-                    }
-                    Kind::Sum(s) => {
-                        asks = true;
-                        s.list
-                    }
                     Kind::Var(l) | Kind::Item(l, ..) | Kind::Upto(l, _) => *l,
-                    _ => return,
+                    kind => {
+                        let Some(l) = kind.goes_through() else { return };
+                        asks = true;
+                        l
+                    }
                 };
                 // It knows the list as it is now, so `push` cannot change that later.
                 if self.fresh.contains_key(&list) {
@@ -6480,7 +6476,7 @@ impl Lower<'_> {
             let mut n = 0;
             a.walk(&mut |e| {
                 n += 1;
-                asks |= matches!(e.kind, Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_));
+                asks |= e.kind.goes_through().is_some();
             });
             n
         })).collect();

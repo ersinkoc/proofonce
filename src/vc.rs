@@ -1148,7 +1148,7 @@ impl Gen<'_> {
             let pairs: Vec<_> = [(&a.holds, &b.holds)].into_iter().chain(old.values.iter().zip(&new.values)).chain(keys).collect();
             // The answers to questions in there may be unknown, which is no difference.
             let mut asks = false;
-            pairs.iter().for_each(|(x, y)| [x, y].iter().for_each(|e| e.walk(&mut |e| asks |= matches!(e.kind, Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) | Kind::Call(..)))));
+            pairs.iter().for_each(|(x, y)| [x, y].iter().for_each(|e| e.walk(&mut |e| asks |= e.kind.goes_through().is_some() || matches!(e.kind, Kind::Call(..)))));
             if asks || pairs.iter().any(|(x, y)| x.ty.or(y.ty).is_none()) {
                 continue;
             }
@@ -1804,6 +1804,21 @@ impl Gen<'_> {
         count
     }
 
+    /// All items of a list that was put together one by one, also with `push`.
+    fn items_of(&self, list: &str, column: &str) -> Option<Vec<String>> {
+        let made = self.lists.joined.iter().find(|j| j.to == list)?;
+        let at = made.columns.iter().position(|c| *c == column)?;
+        let mut items = vec![];
+        for p in &made.pieces {
+            match &p.1 {
+                Part::One(only, all) if only == "true" => items.push(all[at].clone()),
+                Part::Of { list, columns, from, upto } if from == "0" && upto == list => items.extend(self.items_of(list, &columns[at])?),
+                _ => return None,
+            }
+        }
+        Some(items)
+    }
+
     /// `list.join(between)`, and how long that is.
     fn glue(&mut self, g: &Glue, env: &Env) -> (String, String) {
         let (list, column) = (env[g.list].clone(), env[g.column].clone());
@@ -1816,13 +1831,8 @@ impl Gen<'_> {
             return self.swapped(true, s.text.clone(), &s.between, &g.between);
         }
         // `[a, b].join(" ")` is `a + " " + b`.
-        let made = self.lists.joined.iter().find(|j| j.to == list && !j.pieces.is_empty() && j.pieces.len() <= 16).cloned();
-        if let Some(made) = made
-            && let Some(at) = made.columns.iter().position(|c| *c == column)
-            && let Some(items) = made.pieces.iter().map(|p| match &p.1 {
-                Part::One(only, all) if only == "true" => Some(all[at].clone()),
-                _ => None,
-            }).collect::<Option<Vec<_>>>()
+        if let Some(items) = self.items_of(&list, &column)
+            && (1..=16).contains(&items.len())
         {
             let known = |t: String| (t.parse::<usize>().ok(), t);
             let mut items = items.into_iter().map(known);

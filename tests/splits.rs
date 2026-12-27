@@ -100,3 +100,32 @@ fn every_round_of_a_loop_makes_its_own_lists() {
         assert!(r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{made}");
     }
 }
+
+/// A small function that knows a list as it is now is never used with a list that has
+/// changed.
+#[test]
+fn functions_in_a_function_do_not_keep_old_lists() {
+    for (made, changed) in [
+        ("[s]", "o.push(\"y\");"),
+        ("s.split(\",\")", "o.push(\"y\");"),
+        ("[s]", "if (s === \"a\") { o.push(\"y\"); }"),
+        ("[s, \"b\"]", "o.reverse();"),
+        ("[s, \"b\"]", "o.sort((a, b) => a.length - b.length);"),
+    ] {
+        for asked in ["o.join(\"-\")", "String(o.join(\"-\").length)"] {
+            refused(&format!("export function f(s: string): string {{ ensures(r => r === s); const o = {made}; const g = (): string => {asked}; {changed} return g(); }}"));
+        }
+    }
+    let r = report("export function f(s: string): string { requires(s.length < 99); ensures(r => r.length === s.length + 2); const o = [s]; o.push(\"y\"); const g = (): string => o.join(\"-\"); return g(); }");
+    assert!(r.ok(), "{r:?}");
+    let r = report("export function f(s: string, t: string): string { ensures(r => r === s + \"-\" + t); const o = [s]; o.push(t); return o.join(\"-\"); }");
+    assert!(r.ok(), "{r:?}");
+    let r = report("export function f(s: string, t: string): string { ensures(r => r === s + \"-\" + t); const o = [s]; o.push(t); o.push(s); return o.join(\"-\"); }");
+    assert!(matches!(r.problems[0].verdict, Verdict::Refuted(_)), "{r:?}");
+    refused("export function f(xs: string[], ys: string[]): boolean { ensures(r => r); const g = (): string => ys.join(\"-\"); return xs.every(x => x !== g()); }");
+}
+
+fn refused(code: &str) {
+    let code = format!("import {{ ensures }} from \"./proofonce.ts\";\n{code}");
+    assert!(front::parse(&code).is_err(), "{code}");
+}

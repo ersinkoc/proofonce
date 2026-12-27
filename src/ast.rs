@@ -563,6 +563,19 @@ pub struct Kinds {
     pub texts: Vec<Rc<str>>,
 }
 
+impl Kind {
+    /// The list that this goes through, item by item. Each new kind that does so has to
+    /// be named here.
+    pub fn goes_through(&self) -> Option<VarId> {
+        match self {
+            Kind::Every(l, ..) | Kind::Count(l, ..) | Kind::First(l, ..) => Some(*l),
+            Kind::Sum(s) => Some(s.list),
+            Kind::Glue(g) => Some(g.list),
+            _ => None,
+        }
+    }
+}
+
 impl Kinds {
     /// Texts are places in [`Program::texts`], and booleans 0 or 1.
     pub fn has(&self, value: i128) -> bool {

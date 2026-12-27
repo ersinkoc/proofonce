@@ -323,7 +323,7 @@ impl Inline<'_> {
         Ok(match first {
             Stmt::Return(all, _) => {
                 let mut asks = false;
-                all[n].walk(&mut |e| asks |= matches!(e.kind, Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) | Kind::Item(..) | Kind::Glue(_)));
+                all[n].walk(&mut |e| asks |= e.kind.goes_through().is_some() || matches!(e.kind, Kind::Item(..)));
                 (!asks).then(|| all[n].clone())
             }
             Stmt::Block(b) => self.value(&then(b, rest).iter().collect::<Vec<_>>(), n)?,

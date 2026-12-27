@@ -180,6 +180,7 @@ pub fn put_in(e: &mut Expr, given: &HashMap<VarId, Expr>, places: &mut HashMap<V
                 own(&mut step.sum, places);
             }
         }
+        Kind::Glue(g) => own(&mut g.place, places),
         _ => {}
     }
     let mut go = |e: &mut Expr| put_in(e, given, places, new);

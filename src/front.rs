@@ -1946,7 +1946,7 @@ fn makes_list(e: &js::Expression) -> Option<bool> {
                     // The same list as before, which has to be a new one.
                     Some((list, true)) => makes_list(list),
                     Some(_) => Some(false),
-                    None => ["map", "filter", "concat", "slice"].contains(&m.property.name.as_str()).then_some(false),
+                    None => ["map", "filter", "concat", "slice", "split"].contains(&m.property.name.as_str()).then_some(false),
                 }
             }
             _ => None,
@@ -1963,6 +1963,12 @@ fn reorders<'e, 'a>(c: &'e js::CallExpression<'a>) -> Option<(&'e js::Expression
         "sort" | "reverse" => Some((&m.object, true)),
         _ => None,
     }
+}
+
+/// `text.split(...)`: the text.
+fn splits<'e, 'a>(c: &'e js::CallExpression<'a>) -> Option<&'e js::Expression<'a>> {
+    let js::Expression::StaticMemberExpression(m) = &c.callee else { return None };
+    (m.property.name == "split").then_some(&m.object)
 }
 
 /// `out.push(...)`: the name of the list, and the call.
@@ -3043,6 +3049,7 @@ impl Lower<'_> {
         let name = m.property.name.as_str();
         // `list.filter(...).reduce(...)`: see [`Self::callback`] for the conditions.
         if let js::Expression::CallExpression(part) = m.object.bare()
+            && !self.unnamed.contains_key(&part.span)
             && part.callee.as_member_expression().is_some_and(|m| matches!(m.static_property_name(), Some("filter" | "map")))
             && let Some((before @ ("filter" | "map"), list, upto)) = self.on_list(part)?
         {
@@ -3641,6 +3648,14 @@ impl Lower<'_> {
                     None => err(c.span, NAME_LIST),
                 }
             }
+            js::Expression::CallExpression(c) if self.unnamed.contains_key(&c.span) => {
+                let bound = self.unnamed[&c.span].clone();
+                Ok(self.copy(&bound, c.span))
+            }
+            js::Expression::CallExpression(c) if splits(c).is_some() => match out {
+                Some(out) => self.split(c, out),
+                None => err(c.span, "give the new list a name first: `const parts = text.split(...)`"),
+            },
             js::Expression::CallExpression(c) if self.gives_object(c).is_some() => {
                 let Some(out) = out else {
                     return match self.given(c)? {
@@ -3864,6 +3879,61 @@ impl Lower<'_> {
         Ok(self.copy(&bound, span))
     }
 
+    /// `const parts = text.split(",")`
+    fn split(&mut self, c: &js::CallExpression, out: &mut Vec<Stmt>) -> Res<Tree> {
+        if self.for_item || self.in_contract {
+            return err(c.span, "a new list is not supported here");
+        }
+        let js::Expression::StaticMemberExpression(m) = &c.callee else { unreachable!("asked before") };
+        if c.optional || m.optional || c.type_arguments.is_some() {
+            return err(c.span, "this form of call is not supported");
+        }
+        let Some(text) = self.text(&m.object) else { return err(m.object.span(), "only a text can be split") };
+        self.by_method("split", c.span)?;
+        self.unpatched(c.span)?;
+        let between = self.between(c)?;
+        if between.1.is_empty() {
+            return err(c.span, "splitting a text into its letters is not supported; use `text[i]` in a loop");
+        }
+        let mut new = vec![];
+        let bound = self.parameter("the list", &Type::List(Box::new(Type::Plain(ANY_TEXT))), &mut new);
+        out.push(Stmt::Join(Box::new(Joined { new, pieces: vec![Piece::Split(text, between)], span: c.span })));
+        Ok(self.copy(&bound, c.span))
+    }
+
+    /// The text in `split(",")` and `join(",")`, which has to be written there.
+    fn between(&mut self, c: &js::CallExpression) -> Res<(usize, Rc<str>)> {
+        const FORM: &str = "only one text that is written here is supported, as in `\", \"`";
+        // Others are never empty.
+        if self.types.text("").is_none() {
+            return err(c.span, types::TOO_MANY_TEXTS);
+        }
+        let [a] = c.arguments.as_slice() else { return err(c.span, FORM) };
+        match self.expr(argument(a)?).map(|e| e.kind) {
+            Ok(Kind::Text(i, t)) => Ok((i, t)),
+            _ => err(a.span(), FORM),
+        }
+    }
+
+    /// `list.join(", ")`
+    fn glue(&mut self, list: &Bound, upto: &Expr, c: &js::CallExpression) -> Res<Expr> {
+        if c.optional || c.type_arguments.is_some() {
+            return err(c.span, "this form of call is not supported");
+        }
+        let Bound::List(length, item) = list else { unreachable!("asked before") };
+        if self.for_item || !matches!(upto.kind, Kind::Var(_)) {
+            return err(c.span, "`join` is not supported here; give the list a name first");
+        }
+        let column = match **item {
+            Bound::Var(v) if matches!(self.vars[v].ty, Ty::Column(Item::Text(_))) => v,
+            _ => return err(c.span, "only a list of texts can be joined; make texts of the items first: `list.map(x => String(x)).join(\", \")`"),
+        };
+        self.by_method("join", c.span)?;
+        let between = self.between(c)?;
+        let place = self.variable(" place".into(), Ty::Int, false);
+        Ok(Expr { kind: Kind::Glue(Box::new(ast::Glue { list: *length, column, place, between })), ty: ANY_TEXT, span: c.span })
+    }
+
     /// A list that can get more items here: it was made by the function, has no
     /// other name, and is declared in the block that this is directly in, so that
     /// it always gets them.
@@ -3899,10 +3969,28 @@ impl Lower<'_> {
             js::Expression::CallExpression(c) => {
                 if let js::Expression::StaticMemberExpression(m) = &c.callee {
                     self.unnamed_list(&m.object, out)?;
+                    // `[a, b].join(" ")`
+                    if m.property.name == "join"
+                        && let js::Expression::ArrayExpression(list) = m.object.bare()
+                        && !list.elements.is_empty()
+                        && let Tree::List(length, item) = self.written_list(list, out)?
+                    {
+                        self.unnamed.insert(list.span, Bound::List(length, item));
+                    }
+                    // `list.map(...).join(", ")`
+                    if m.property.name == "join"
+                        && let js::Expression::CallExpression(list) = m.object.bare()
+                        && !self.unnamed.contains_key(&list.span)
+                        && matches!(self.on_list(list)?, Some(("map" | "filter" | "slice" | "concat", ..)))
+                        && let Tree::List(length, item) = self.tree(m.object.bare(), Some(&mut *out))?
+                    {
+                        self.unnamed.insert(list.span, Bound::List(length, item));
+                    }
                 }
                 c.arguments.iter().filter_map(|a| a.as_expression()).try_for_each(|a| self.unnamed_lists(a, out))
             }
             js::Expression::UnaryExpression(u) => self.unnamed_lists(&u.argument, out),
+            js::Expression::TSNonNullExpression(n) => self.unnamed_lists(&n.expression, out),
             js::Expression::BinaryExpression(b) => {
                 self.unnamed_lists(&b.left, out)?;
                 self.unnamed_lists(&b.right, out)
@@ -3917,7 +4005,7 @@ impl Lower<'_> {
     fn unnamed_list(&mut self, of: &js::Expression, out: &mut Vec<Stmt>) -> Res<()> {
         let of = of.bare();
         if let js::Expression::CallExpression(c) = of
-            && reorders(c).is_some()
+            && (reorders(c).is_some() || splits(c).is_some())
         {
             self.unnamed_lists(of, out)?;
             if let Tree::List(length, item) = self.tree(of, Some(out))? {
@@ -5006,6 +5094,9 @@ impl Lower<'_> {
                 None => Ok(None),
             },
             js::Expression::Identifier(id) => self.lookup(id.name.as_str(), id.span),
+            js::Expression::CallExpression(c) if self.unnamed.contains_key(&c.span) => Ok(self.unnamed.get(&c.span).cloned()),
+            js::Expression::ArrayExpression(a) if self.unnamed.contains_key(&a.span) => Ok(self.unnamed.get(&a.span).cloned()),
+            js::Expression::CallExpression(c) if splits(c).is_some() => Ok(None),
             js::Expression::CallExpression(c) if reorders(c).is_some() => match self.unnamed.get(&c.span) {
                 Some(b) => Ok(Some(b.clone())),
                 None if reorders(c).is_some_and(|(list, changes)| changes && makes_list(list).is_none()) => err(c.span, CHANGES),
@@ -5510,7 +5601,10 @@ impl Lower<'_> {
                 (None, false) => return err(c.span, "`continue` is only possible in a loop"),
                 _ => return err(c.span, LABEL),
             },
-            js::Statement::ForOfStatement(f) => out.push(self.for_of(f)?),
+            js::Statement::ForOfStatement(f) => {
+                let one = self.for_of(f, out)?;
+                out.push(one);
+            }
             js::Statement::DoWhileStatement(w) => self.do_while(w, out)?,
             js::Statement::ForInStatement(_) => {
                 return err(s.span(), "only `while`, `do ... while`, `for (...; ...; ...)` and `for (... of list)` loops are supported so far");
@@ -5742,7 +5836,7 @@ impl Lower<'_> {
 
     /// Becomes a `while` loop over the places of the list. A list never changes
     /// here, so the loop ends.
-    fn for_of(&mut self, f: &js::ForOfStatement) -> Res<Stmt> {
+    fn for_of(&mut self, f: &js::ForOfStatement, before: &mut Vec<Stmt>) -> Res<Stmt> {
         let head = Span::new(f.span.start, f.body.span().start);
         let js::ForStatementLeft::VariableDeclaration(v) = &f.left else {
             return err(f.left.span(), "declare the variable with `const` here");
@@ -5754,6 +5848,15 @@ impl Lower<'_> {
         let at_head = Span::new(head.end, head.end);
         // `xs` in `of xs` is the variable of the loop already, if that is its name.
         self.hoist([&**v])?;
+        // `of text.split(",")` or `of list.filter(...)` makes one first.
+        if let js::Expression::CallExpression(c) = f.right.bare()
+            && makes_list(&f.right).is_some()
+        {
+            self.unnamed_lists(&f.right, before)?;
+            if let Tree::List(length, item) = self.tree(&f.right, Some(before))? {
+                self.unnamed.insert(c.span, Bound::List(length, item));
+            }
+        }
         let Some(Bound::List(list, item)) = self.place(&f.right)? else {
             return err(f.right.span(), "only a list that is a parameter, or a field of one, can be used here");
         };
@@ -7457,6 +7560,7 @@ impl Lower<'_> {
             if let Some((name, list, upto)) = self.on_list(c)? {
                 let negated = match name {
                     "reduce" => return self.reduce(&list, upto, c),
+                    "join" => return self.glue(&list, &upto, c),
                     "every" => false,
                     "some" => true,
                     "findIndex" | "indexOf" => return self.first(name, &list, upto, c),
@@ -7615,6 +7719,10 @@ impl Lower<'_> {
             }
             if self.table(&m.object)?.is_some() && !m.optional {
                 return self.search(&m.object, m.property.name.as_str(), c);
+            }
+            let split = |e: &js::Expression| matches!(e.bare(), js::Expression::CallExpression(c) if splits(c).is_some());
+            if splits(c).is_some() || split(&m.object) {
+                return err(c.span, "give the new list a name first: `const parts = text.split(...)`");
             }
             return err(c.span, "this method is not supported here");
         }

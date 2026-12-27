@@ -111,7 +111,7 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Max(v) => Kind::Max(all(v)?),
         Kind::IsInt(v) => Kind::IsInt(all(v)?),
         // The names in there are only for the list.
-        Kind::Call(..) | Kind::At(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => return None,
+        Kind::Call(..) | Kind::At(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) | Kind::Glue(_) => return None,
         Kind::Item(..) | Kind::Upto(..) | Kind::Letter(Outside::Fails, ..) => return None,
         Kind::Pad(at, a, n, fill) => Kind::Pad(*at, sub(a)?, sub(n)?, fill.clone()),
         Kind::Letter(o, a, i) => Kind::Letter(*o, sub(a)?, sub(i)?),
@@ -454,7 +454,7 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
         Kind::IsInt(v) => (9, format!("isInt({})", list(v))),
         Kind::Needs(_, a) | Kind::Place(a, _) => return text(f, a, min),
         Kind::Call(..) => unreachable!("contracts do not contain calls"),
-        Kind::At(..) | Kind::Letter(Outside::Fails, ..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) => unreachable!("never part of a condition that is found"),
+        Kind::At(..) | Kind::Letter(Outside::Fails, ..) | Kind::Item(..) | Kind::Upto(..) | Kind::Every(..) | Kind::First(..) | Kind::Count(..) | Kind::Sum(_) | Kind::Glue(_) => unreachable!("never part of a condition that is found"),
     };
     if level < min { format!("({s})") } else { s }
 }

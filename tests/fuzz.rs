@@ -1198,6 +1198,58 @@ fn proofs_about_lengths_of_texts_survive_execution() {
     soundness(1833, 60, measured);
 }
 
+/// `split` and `join`.
+fn apart(r: &mut Rng, name: &str) -> String {
+    const BETWEEN: [&str; 6] = ["\"a\"", "\" \"", "\"aa\"", "\"ab\"", "\"😀\"", "\"b\""];
+    let text = |r: &mut Rng| r.pick(&["s", "(s + t)", "(s + \"a\" + t)", "k", "\"a aab\"", "s.trim()", "s.replaceAll(\"b\", \"a\")", "xs.join(\"a\")", "t.repeat(2)", "s.slice(1)"]);
+    let (one, two) = (text(r), text(r));
+    let (p, q) = (r.pick(&BETWEEN), r.pick(&BETWEEN));
+    let start = format!("  const p = {one}.split({p});\n");
+    let form = r.below(9);
+    let body = match form {
+        0 => format!("{start}  return p.join({q});\n"),
+        1 => format!("{start}  return p[0]! + String(p.length);\n"),
+        2 => format!("{start}  return p.length > 1 ? p[1]! : {two};\n"),
+        3 => format!("{start}  const w = p.map(x => x + \"b\");\n  return w.join({q});\n"),
+        4 => format!("{start}  const w = p.filter(x => x !== \"\");\n  return w.join({q});\n"),
+        5 => format!("{start}  return p[p.length - 1]!;\n"),
+        6 => format!("  let n = 0;\n  for (const x of {one}.split({p})) {{ if (x.includes({q})) n = n + 1; }}\n  return String(n);\n"),
+        7 => format!("  const w = [s, {two}, t];\n  return w.join({q});\n"),
+        _ => format!("  return xs.join({p}) + {one}.split({q}).join({});\n", r.pick(&["\"\"", "\"x\"", "\"aa\"", "\"a\""])),
+    };
+    // Half of them are about this code, and often true.
+    let fits = match form {
+        0 => format!("r === {one}.replaceAll({p}, {q})"),
+        1 => "r.length >= 1".to_string(),
+        2 => format!("!{one}.includes({p}) || !r.includes({p})"),
+        3 => format!("r.endsWith(\"b\") || r.includes({p})"),
+        4 => format!("r.length <= {one}.length || !{one}.includes({p})"),
+        5 => format!("{one}.endsWith(r) && !r.includes({p})"),
+        6 => "r !== \"\" && r !== \"-1\"".to_string(),
+        7 => "r.startsWith(s) && r.endsWith(t) && r.length > s.length + t.length".to_string(),
+        _ => "xs.length === 0 || r.startsWith(xs[0]!)".to_string(),
+    };
+    let claim = match r.below(8) {
+        4.. => fits,
+        0 => format!("r === {}", r.pick(&["s", "s.replaceAll(\"a\", \"\")", "s.replaceAll(\"ab\", \"b\")", "xs.join(\"b\")", "\"\"", "s + \"a\" + t"])),
+        1 => format!("{}r.includes({})", r.pick(&["", "!"]), r.pick(&BETWEEN)),
+        2 => r.pick(&["s.startsWith(r)", "s.endsWith(r)", "s.includes(r)", "r.startsWith(s)", "xs.every(x => r.includes(x))", "xs.length === 0 || r.startsWith(xs[0]!)"]).to_string(),
+        _ => format!("r.length {} {}", r.pick(&["<=", ">=", "===", "<"]), r.pick(&["s.length", "s.length + t.length", "1", "s.length + 1", "xs.length", "4"])),
+    };
+    let given = r.pick(&["", "  requires(!s.includes(\"a\"));\n", "  requires(s.includes(\"ab\"));\n", "  requires(xs.length > 0 && t === \"a\");\n", "  requires(s !== \"\" && t !== \"\");\n"]);
+    format!("export function {name}(s: string, t: string, a: int, xs: string[], k: \"b\" | \" a\"): string {{\n  requires(a > -9 && a < 9 && xs.length < 5 && s.length < 9 && t.length < 9 && xs.every(x => x.length < 9));\n{given}  ensures(r => {claim});\n{body}}}\n")
+}
+
+#[test]
+fn split_texts_agree_with_node() {
+    texts_agree_with_node("split_texts", 303, apart);
+}
+
+#[test]
+fn proofs_about_split_texts_survive_execution() {
+    soundness(3303, 60, apart);
+}
+
 /// Functions that throw on purpose, and others that call them.
 fn throwing(r: &mut Rng, name: &str) -> String {
     let test = |r: &mut Rng| format!("{} {} {}", r.pick(&["a", "b", "a - b", "xs.length", "s.length"]), r.pick(&["<", ">", "===", "!==", "<="]), r.pick(&["0", "b", "2", "-1"]));

@@ -211,6 +211,8 @@ pub enum Kind {
     /// are written there, with their places in [`Program::texts`], and the old one is
     /// not empty.
     Swap(bool, Box<Expr>, (usize, Rc<str>), (usize, Rc<str>)),
+    /// `list.join(", ")`
+    Glue(Box<Glue>),
     /// `text.trim()` and the like.
     Changed(Change, Box<Expr>),
     /// `text[i]`, where the place has to be in the text, or `text.charAt(i)`, which
@@ -349,6 +351,16 @@ pub fn letter(text: &str, place: i128) -> Option<String> {
     char::from_u32(unit.into()).map(String::from)
 }
 
+/// All texts of a list, with one between them that is written in the source.
+#[derive(Clone, Debug)]
+pub struct Glue {
+    pub list: VarId,
+    pub column: VarId,
+    /// Stands for the place of an item.
+    pub place: VarId,
+    pub between: (usize, Rc<str>),
+}
+
 /// The sum of something over the items of a list before a place.
 #[derive(Clone, Debug)]
 pub struct Sum {
@@ -425,6 +437,9 @@ pub enum Piece {
     /// The items of a list from one place up to another one, by its length and the
     /// columns that are taken.
     Part { list: Expr, columns: Vec<Expr>, from: Expr, upto: Expr },
+    /// `text.split(",")`, which is never beside others. What is between the items is
+    /// written there, and not empty.
+    Split(Expr, (usize, Rc<str>)),
 }
 
 #[derive(Clone, Debug)]
@@ -454,6 +469,7 @@ impl Piece {
         match self {
             Piece::One(only, all) => only.iter().chain(all).collect(),
             Piece::Part { list, columns, from, upto } => [list, from, upto].into_iter().chain(columns).collect(),
+            Piece::Split(text, _) => vec![text],
         }
     }
 }
@@ -765,7 +781,7 @@ pub enum Fail {
 impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         match &self.kind {
-            Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => vec![],
+            Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) | Kind::Glue(_) => vec![],
             Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) | Kind::First(_, n, _, p) => vec![n, p],
             Kind::Sum(s) => match &s.step {
                 Some(step) => vec![&s.upto, &step.start, &step.value],
@@ -796,7 +812,7 @@ impl Expr {
 
     pub fn children_mut(&mut self) -> Vec<&mut Expr> {
         match &mut self.kind {
-            Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) => vec![],
+            Kind::Int(_) | Kind::Bool(_) | Kind::Text(..) | Kind::Var(_) | Kind::At(..) | Kind::Glue(_) => vec![],
             Kind::Every(_, n, _, p) | Kind::Count(_, n, _, p) | Kind::First(_, n, _, p) => vec![n, p],
             Kind::Sum(s) => {
                 let s = &mut **s;
@@ -997,15 +1013,15 @@ impl Program {
 
     /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
-        let mut found = self.measured;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
+        let mut found = self.measured || !self.splits().is_empty();
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Glue(_) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
         found
     }
 
     /// Whether it is asked what is in a text.
     pub fn looks_into_texts(&self) -> bool {
-        let mut found = false;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
+        let mut found = !self.splits().is_empty();
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Glue(_) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
         found
     }
 
@@ -1037,7 +1053,7 @@ impl Program {
 
     /// The texts that are looked for in others.
     pub fn parts_asked_for(&self) -> Vec<Rc<str>> {
-        let mut found: Vec<Rc<str>> = vec![];
+        let mut found: Vec<Rc<str>> = self.splits();
         self.each(&mut |e| {
             if let Kind::Swap(_, _, (_, t), _) = &e.kind
                 && !found.contains(t)
@@ -1053,6 +1069,33 @@ impl Program {
             }
         });
         found
+    }
+
+    /// Every text that is taken apart, with what is between its parts.
+    fn splits(&self) -> Vec<Rc<str>> {
+        fn go(stmts: &[Stmt], out: &mut Vec<Rc<str>>) {
+            for s in stmts {
+                match s {
+                    Stmt::Join(j) => out.extend(j.pieces.iter().filter_map(|p| match p {
+                        Piece::Split(_, (_, t)) => Some(t.clone()),
+                        _ => None,
+                    })),
+                    Stmt::If(_, a, b, _) => {
+                        go(a, out);
+                        go(b.as_deref().unwrap_or_default(), out);
+                    }
+                    Stmt::Block(b) => go(b, out),
+                    Stmt::While(w) => {
+                        go(&w.body, out);
+                        go(&w.update, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = vec![];
+        self.funcs.iter().for_each(|f| go(&f.body, &mut out));
+        out
     }
 
     /// Every expression, with those in it.
@@ -1142,6 +1185,7 @@ impl Program {
                 match &e.kind {
                     Kind::Item(list, column, _) => (read[*list], read[*column]) = (true, true),
                     Kind::Upto(list, _) => read[*list] = true,
+                    Kind::Glue(g) => (read[g.list], read[g.column]) = (true, true),
                     _ => {}
                 }
                 e.children().into_iter().for_each(|c| self.reads(c, read, known));

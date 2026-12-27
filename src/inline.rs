@@ -118,6 +118,7 @@ impl Inline<'_> {
                                 *from = self.expr(from, &mut out)?;
                                 *upto = self.expr(upto, &mut out)?;
                             }
+                            Piece::Split(text, _) => *text = self.expr(text, &mut out)?,
                         }
                     }
                     Stmt::Join(j)
@@ -322,7 +323,7 @@ impl Inline<'_> {
         Ok(match first {
             Stmt::Return(all, _) => {
                 let mut asks = false;
-                all[n].walk(&mut |e| asks |= matches!(e.kind, Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) | Kind::Item(..)));
+                all[n].walk(&mut |e| asks |= matches!(e.kind, Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) | Kind::Item(..) | Kind::Glue(_)));
                 (!asks).then(|| all[n].clone())
             }
             Stmt::Block(b) => self.value(&then(b, rest).iter().collect::<Vec<_>>(), n)?,
@@ -461,6 +462,7 @@ fn renamed(stmts: &mut [Stmt], to: &[VarId]) {
                     match p {
                         Piece::One(only, es) => only.iter_mut().chain(es).for_each(|e| rename(e, to)),
                         Piece::Part { list, columns, from, upto } => [list, from, upto].into_iter().chain(columns).for_each(|e| rename(e, to)),
+                        Piece::Split(text, _) => rename(text, to),
                     }
                 }
             }
@@ -488,6 +490,7 @@ fn rename(e: &mut Expr, to: &[VarId]) {
     match &mut e.kind {
         Kind::Var(v) | Kind::Upto(v, _) => *v = to[*v],
         Kind::At(a, b) | Kind::Item(a, b, _) | Kind::Every(a, _, b, _) | Kind::Count(a, _, b, _) | Kind::First(a, _, b, _) => (*a, *b) = (to[*a], to[*b]),
+        Kind::Glue(g) => (g.list, g.column, g.place) = (to[g.list], to[g.column], to[g.place]),
         Kind::Sum(s) => {
             (s.list, s.place) = (to[s.list], to[s.place]);
             if let Some(step) = &mut s.step {

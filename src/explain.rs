@@ -13,7 +13,7 @@ pub fn not_ruled_out(prog: &Program, f: &Func) -> &'static str {
     let (mut calls, mut texts) = (false, false);
     walk_stmts(&f.body, &mut |e| {
         calls |= matches!(e.kind, Kind::Call(..));
-        texts |= matches!(e.kind, Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..));
+        texts |= matches!(e.kind, Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Repeat(..) | Kind::Swap(..) | Kind::Glue(_) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..));
     });
     if calls {
         "the `ensures` of a function it calls is too weak to rule this out"

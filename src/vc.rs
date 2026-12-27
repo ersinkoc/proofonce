@@ -154,6 +154,11 @@ struct Lists {
     asked: Vec<(Where, String, usize)>,
     /// Parts that were asked for, each with its text if that is written there.
     parts: Vec<(Where, (Option<usize>, String))>,
+    /// `text.split(between)`: the number of items, their column, how many are after the
+    /// first one, the text and what is between them.
+    splits: Vec<Rc<Split>>,
+    /// `list.join(between)`: its name, the list, the column, and that it is not too long.
+    glued: Vec<(String, String, String, String)>,
     /// `text.slice(from, to)`: its name, the text, and the two places in it.
     slices: Vec<(String, (Option<usize>, String), String, String)>,
     /// `text[i]`: its name, the text and the place.
@@ -205,6 +210,14 @@ struct Made {
     only: Option<Only>,
     /// See [`Mapped::by`]. Then all items are taken.
     by: Option<Order>,
+}
+
+struct Split {
+    count: String,
+    column: String,
+    more: String,
+    text: (Option<usize>, String),
+    between: (usize, Rc<str>),
 }
 
 /// A [`Joined`] list, by its length.
@@ -999,6 +1012,16 @@ impl Gen<'_> {
                 }
             }
         }
+        for s in self.lists.splits.clone() {
+            if s.count == list {
+                self.tell_split(&s, place);
+            }
+        }
+        for (glued, of, column, fits) in self.lists.glued.clone() {
+            if of == list {
+                writeln!(self.text, "(assert (=> (and {fits} {}) (inside ({column} {place}) {glued})))", below(place, list)).unwrap();
+            }
+        }
         for j in self.lists.joined.clone() {
             if j.to == list || j.pieces.iter().any(|p| matches!(&p.1, Part::Of { list: of, .. } if of == list)) {
                 self.tell_joined(&j, list, place);
@@ -1045,11 +1068,18 @@ impl Gen<'_> {
 
     fn lay_out(&mut self, j: &Joined, env: &mut Env, pc: &str) {
         self.abstracted = true;
+        if let [Piece::Split(text, between)] = j.pieces.as_slice() {
+            let x = self.eval(text, env, pc, Mode::Code);
+            let s = self.split((known_text(text), x), between, pc);
+            store(env, &j.new, &[s.count.clone(), s.column.clone()]);
+            return;
+        }
         let mut length = "0".to_string();
         let mut pieces = vec![];
         for p in &j.pieces {
             let start = length.clone();
             let (size, part) = match p {
+                Piece::Split(..) => unreachable!("never beside others"),
                 Piece::One(only, all) => {
                     let (only, pc) = match only {
                         None => ("true".to_string(), pc.to_string()),
@@ -1713,6 +1743,130 @@ impl Gen<'_> {
         (r, all)
     }
 
+    /// `text.split(between)`. The same text gives the same list.
+    fn split(&mut self, text: (Option<usize>, String), between: &(usize, Rc<str>), pc: &str) -> Rc<Split> {
+        let known = self.lists.splits.iter().find(|s| s.text.1 == text.1 && s.between.0 == between.0).cloned();
+        if let Some(s) = known {
+            return s;
+        }
+        let prog = self.prog;
+        let x = text.1.clone();
+        let part = (Some(between.0), between.0.to_string());
+        let there = self.within(Where::Anywhere, text.clone(), part.clone());
+        let long = self.length(&x, false);
+        let more = self.occurrences(&x, between, &there, &long);
+        let count = self.define(Ty::Int, format!("(+ {more} 1)"));
+        let column = self.declare(Ty::Column(Item::Text(u128::MAX)));
+        let s = Rc::new(Split { count: count.clone(), column: column.clone(), more: more.clone(), text: text.clone(), between: between.clone() });
+        self.lists.splits.push(s.clone());
+        // The first item is what comes before the first one of these.
+        let place = self.index_of(text.clone(), part);
+        let first = self.slice(text.clone(), (Some(0), "0".into()), Some((None, place.clone())));
+        let start = self.define(Ty::Int, format!("(+ {place} {})", length_of(&between.1)));
+        let rest = self.slice(text.clone(), (None, start), None);
+        writeln!(self.text, "(assert (= ({column} 0) (ite {there} {first} {x})))").unwrap();
+        writeln!(self.text, "(assert (=> (= {more} 1) (= ({column} 1) {rest})))").unwrap();
+        writeln!(self.text, "(assert (and (starts ({column} 0) {x}) (ends ({column} {more}) {x})))").unwrap();
+        for t in text.0.map_or(self.whole.clone(), |t| vec![t]) {
+            let parts: Vec<_> = prog.texts[t].split(&*between.1).collect();
+            let mut is = format!("(= {count} {})", parts.len());
+            for (n, p) in parts.iter().enumerate().take(16) {
+                match prog.texts.iter().position(|t| **t == **p) {
+                    Some(i) => write!(is, " (= ({column} {n}) {i})").unwrap(),
+                    None => write!(is, " (<= {MAX_TEXTS} ({column} {n}))").unwrap(),
+                }
+            }
+            writeln!(self.text, "(assert (=> (= {x} {t}) (and {is})))").unwrap();
+        }
+        self.list(&count, &[column], pc);
+        self.add_example(&count, &more);
+        s
+    }
+
+    /// What is known about an item of a text that was split.
+    fn tell_split(&mut self, s: &Split, place: &str) {
+        let item = self.define(ANY_TEXT, format!("({} {place})", s.column));
+        self.typed(&item, ANY_TEXT);
+        let (mine, long) = (self.length(&item, true), self.length(&s.text.1, false));
+        let has = self.within(Where::Anywhere, (None, item.clone()), (Some(s.between.0), s.between.0.to_string()));
+        let used = length_of(&s.between.1);
+        writeln!(self.text, "(assert (=> {} (and (not {has}) (inside {item} {}) (<= (+ {mine} (* {used} {})) {long}))))", below(place, &s.count), s.text.1, s.more).unwrap();
+    }
+
+    /// How often a text is in another one, from left to right and not over each other.
+    fn occurrences(&mut self, x: &str, part: &(usize, Rc<str>), there: &str, long: &str) -> String {
+        let term = format!("(swaps {x} {})", part.0);
+        let new = !self.lists.terms.contains_key(&term);
+        let count = self.define(Ty::Int, term);
+        if new {
+            writeln!(self.text, "(assert (and (<= 0 {count}) (<= (* {} {count}) {long}) (= (< 0 {count}) {there})))", length_of(&part.1)).unwrap();
+        }
+        count
+    }
+
+    /// `list.join(between)`, and how long that is.
+    fn glue(&mut self, g: &Glue, env: &Env) -> (String, String) {
+        let (list, column) = (env[g.list].clone(), env[g.column].clone());
+        // The parts of a text together again, maybe with something else between them.
+        if let Some(s) = self.lists.splits.iter().find(|s| s.count == list && s.column == column).cloned() {
+            if s.between.0 == g.between.0 {
+                let long = self.length(&s.text.1, false);
+                return (s.text.1.clone(), long);
+            }
+            return self.swapped(true, s.text.clone(), &s.between, &g.between);
+        }
+        // `[a, b].join(" ")` is `a + " " + b`.
+        let made = self.lists.joined.iter().find(|j| j.to == list && !j.pieces.is_empty() && j.pieces.len() <= 16).cloned();
+        if let Some(made) = made
+            && let Some(at) = made.columns.iter().position(|c| *c == column)
+            && let Some(items) = made.pieces.iter().map(|p| match &p.1 {
+                Part::One(only, all) if only == "true" => Some(all[at].clone()),
+                _ => None,
+            }).collect::<Option<Vec<_>>>()
+        {
+            let known = |t: String| (t.parse::<usize>().ok(), t);
+            let mut items = items.into_iter().map(known);
+            let mut whole = items.next().expect("asked before");
+            let mut long = self.length(&whole.1, false);
+            for item in items {
+                for next in [known(g.between.0.to_string()), item] {
+                    if next.0.is_some_and(|t| self.prog.texts[t].is_empty()) {
+                        continue;
+                    }
+                    let (both, all) = self.concat(whole, next);
+                    (whole, long) = ((None, both), all);
+                }
+            }
+            return (whole.1, long);
+        }
+        let int = |kind| Expr { kind, ty: Ty::Int, span: Span::default() };
+        let item = Expr { kind: Kind::At(g.column, g.place), ty: ANY_TEXT, span: Span::default() };
+        let items = self.sum(&list, &list, g.place, &int(Kind::Length(Box::new(item))), env);
+        let used = length_of(&g.between.1);
+        let all = self.define(Ty::Int, format!("(+ {items} (ite (< 0 {list}) (* {used} (- {list} 1)) 0))"));
+        let key = format!("glue {list} {column} {}", g.between.0);
+        if let Some(name) = self.lists.known.get(&key) {
+            return (name.clone(), all);
+        }
+        let r = self.fresh(ANY_TEXT);
+        self.lists.known.insert(key, r.clone());
+        let long = self.length(&r, true);
+        // Nothing is said about longer ones, which make the code stop.
+        let fits = self.define(Ty::Bool, format!("(<= {all} {MAX_TEXT})"));
+        writeln!(self.text, "(assert (=> {fits} (= {long} {all})))").unwrap();
+        writeln!(self.text, "(assert (=> (= {list} 1) (= {r} ({column} 0))))").unwrap();
+        writeln!(self.text, "(assert (=> (and {fits} (< 0 {list})) (and (starts ({column} 0) {r}) (ends ({column} (- {list} 1)) {r}))))").unwrap();
+        writeln!(self.text, "(assert (=> (and {fits} (< 1 {list})) (inside {} {r})))", g.between.0).unwrap();
+        self.lists.glued.push((r.clone(), list.clone(), column.clone(), fits.clone()));
+        for p in self.lists.places.clone() {
+            if p.0 == list {
+                writeln!(self.text, "(assert (=> (and {fits} {}) (inside ({column} {}) {r})))", below(&p.1, &list), p.1).unwrap();
+            }
+        }
+        self.add_example(&list, "0");
+        (r, all)
+    }
+
     /// `text.repeat(n)`, and how long that is.
     fn repeat(&mut self, whole: (Option<usize>, String), n: &str) -> (String, String) {
         let prog = self.prog;
@@ -1758,12 +1912,12 @@ impl Gen<'_> {
             let known = format!("(swap {x} {} {})", old.0, new.0);
             let first = !self.lists.terms.contains_key(&known);
             let r = self.define(ANY_TEXT, known);
-            let count = self.define(Ty::Int, format!("(swaps {x} {})", old.0));
+            let count = self.occurrences(&x, old, &there, &long);
             let all = format!("(+ {long} (* {} {count}))", int(more));
             if first {
                 self.typed(&r, ANY_TEXT);
                 let after = self.length(&r, true);
-                writeln!(self.text, "(assert (and (<= 0 {count}) (<= (* {short} {count}) {long}) (= (< 0 {count}) {there}) (=> (not {there}) (= {r} {x})) (=> (<= {all} {MAX_TEXT}) (= {after} {all}))))").unwrap();
+                writeln!(self.text, "(assert (and (=> (not {there}) (= {r} {x})) (=> (<= {all} {MAX_TEXT}) (= {after} {all}))))").unwrap();
                 let made = (Some(new.0), new.0.to_string());
                 let has = self.within(Where::Anywhere, (None, r.clone()), made);
                 writeln!(self.text, "(assert (=> (and {there} (<= {all} {MAX_TEXT})) {has}))").unwrap();
@@ -2202,6 +2356,14 @@ impl Gen<'_> {
                     self.oblige(Fail::Repeat, e.span, pc, &format!("(<= 0 {n})"));
                 }
                 let (r, all) = self.repeat((known_text(a), x), &n);
+                if mode == Mode::Code {
+                    self.assume(pc, &format!("(<= {all} {MAX_TEXT})"));
+                }
+                r
+            }
+            Kind::Glue(g) => {
+                self.abstracted = true;
+                let (r, all) = self.glue(g, env);
                 if mode == Mode::Code {
                     self.assume(pc, &format!("(<= {all} {MAX_TEXT})"));
                 }
@@ -2756,6 +2918,9 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Some(n) => format!("#{n}"),
         None => env[*v].clone(),
     };
+    if let Kind::Glue(g) = &e.kind {
+        return format!("(glue {} {} {})", env[g.list], env[g.column], g.between.0);
+    }
     if let Kind::Every(list, upto, place, holds) = &e.kind {
         let inner = [places, &[*place]].concat();
         return format!("(every {} {} {})", env[*list], asked(upto, env, places), asked(holds, env, &inner));
@@ -2794,7 +2959,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Digits(_) => "digits".into(),
         Kind::IsInt(_) => "isint".into(),
         Kind::Call(i, _, n) => format!("call {i} {n}"),
-        Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) => unreachable!("refused for items"),
+        Kind::Every(..) | Kind::Count(..) | Kind::First(..) | Kind::Sum(_) | Kind::Glue(_) => unreachable!("refused for items"),
     };
     let inside: Vec<_> = e.children().into_iter().map(|c| asked(c, env, places)).collect();
     format!("({what} {})", inside.join(" "))

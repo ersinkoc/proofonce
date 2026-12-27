@@ -243,6 +243,11 @@ fn exec(m: &Machine, stmts: &[Stmt], env: &mut Vec<Value>) -> Res<Flow> {
                                 c.push(eval(m, e, env, Mode::Code)?);
                             }
                         }
+                        Piece::Split(text, (_, between)) => {
+                            let text = content(m.prog, eval(m, text, env, Mode::Code)?).ok_or(Stop::TooBig)?;
+                            m.look(text.len() as Value)?;
+                            columns[0].extend(text.split(&**between).map(|t| number_of(m.prog, t)));
+                        }
                         Piece::Part { columns: of, from, upto, .. } => {
                             let (from, upto) = (eval(m, from, env, Mode::Code)?, eval(m, upto, env, Mode::Code)?);
                             m.look(upto - from)?;
@@ -524,6 +529,20 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
                 (Some(a), Some(b)) => at.holds(&a, &b) as Value,
                 _ => return Err(Stop::TooBig),
             }
+        }
+        Kind::Glue(g) => {
+            m.look(env[g.list])?;
+            let mut out = String::new();
+            for i in 0..env[g.list] as usize {
+                if i > 0 {
+                    out += &g.between.1;
+                }
+                out += &content(m.prog, item(env[g.column], i)).ok_or(Stop::TooBig)?;
+                if out.len() > LONGEST {
+                    return Err(Stop::TooBig);
+                }
+            }
+            number_of(m.prog, &out)
         }
         Kind::Repeat(a, n) => {
             let (a, n) = (content(m.prog, ev(a)?), ev(n)?);

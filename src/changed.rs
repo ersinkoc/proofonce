@@ -16,6 +16,8 @@ pub struct Source {
     /// From the root of the file system, so that imports can be followed.
     pub path: PathBuf,
     pub text: String,
+    /// Whether it only tests the others.
+    pub test: bool,
     pub before: Before,
 }
 
@@ -35,7 +37,9 @@ pub struct Project {
     pub files: Vec<Source>,
     /// `None` if the file has a syntax error.
     outlines: Vec<Option<Outline>>,
-    places: HashMap<PathBuf, usize>,
+    stems: Stems,
+    /// Files that are found now where another one was found before.
+    pub swapped: HashSet<usize>,
     /// Who uses a name.
     users: HashMap<Name, Vec<Name>>,
 }
@@ -50,15 +54,25 @@ pub struct Changed {
     pub others: Vec<String>,
     pub gone: Vec<String>,
     pub added: Vec<String>,
+    /// Names that lead somewhere else than before, or were not there: new imports, and
+    /// what is exported under a name.
+    pub leading: Vec<String>,
     /// Whether code changed that is run when the file is loaded.
     pub outside: bool,
 }
 
+impl Changed {
+    /// All names that may stand for something else now.
+    pub fn names(&self) -> impl Iterator<Item = String> {
+        [&self.functions, &self.others, &self.gone, &self.added, &self.leading].into_iter().flatten().cloned()
+    }
+}
+
 #[derive(Default)]
-struct Outline {
+pub(crate) struct Outline {
     declared: Vec<Declared>,
     /// By the name in this file.
-    imports: HashMap<String, (String, Taken)>,
+    pub imports: HashMap<String, (String, Taken)>,
     exports: HashMap<String, Export>,
     stars: Vec<String>,
 }
@@ -72,18 +86,19 @@ struct Declared {
 }
 
 #[derive(Clone, PartialEq)]
-enum Taken {
+pub(crate) enum Taken {
     Name(String),
     All,
 }
 
+#[derive(PartialEq)]
 enum Export {
     Own(String),
     From(String, Taken),
 }
 
 /// Something with a name, as it is written.
-enum Piece<'a, 'b> {
+pub(crate) enum Piece<'a, 'b> {
     Function(&'b Function<'a>),
     Variable(&'b VariableDeclarator<'a>),
     Class(&'b Class<'a>),
@@ -118,7 +133,7 @@ impl<'a> Piece<'a, '_> {
         }
     }
 
-    fn erased(&self) -> bool {
+    pub fn erased(&self) -> bool {
         matches!(self, Piece::Other(Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_)))
     }
 
@@ -143,24 +158,32 @@ impl<'a> Piece<'a, '_> {
 
 /// Every name that is mentioned. A parameter with the name of something in the file
 /// counts as well: too much is looked at rather than too little.
-struct Uses<'n>(&'n mut HashSet<String>);
+pub(crate) struct Uses<'n>(pub &'n mut HashSet<String>);
 
 impl<'a> Visit<'a> for Uses<'_> {
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
         self.0.insert(id.name.to_string());
         walk::walk_identifier_reference(self, id);
     }
+
+    // Types do nothing when the code runs.
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+    fn visit_ts_type_parameter_instantiation(&mut self, _: &TSTypeParameterInstantiation<'a>) {}
+    fn visit_ts_type_parameter_declaration(&mut self, _: &TSTypeParameterDeclaration<'a>) {}
+    fn visit_ts_class_implements(&mut self, _: &TSClassImplements<'a>) {}
+    fn visit_ts_type_alias_declaration(&mut self, _: &TSTypeAliasDeclaration<'a>) {}
+    fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
 }
 
 /// All pieces of a file, those with one name together.
-struct Pieces<'a, 'b> {
-    named: Vec<(String, Vec<Piece<'a, 'b>>)>,
+pub(crate) struct Pieces<'a, 'b> {
+    pub named: Vec<(String, Vec<Piece<'a, 'b>>)>,
     loose: Vec<&'b Statement<'a>>,
-    outline: Outline,
+    pub outline: Outline,
 }
 
 impl<'a, 'b> Pieces<'a, 'b> {
-    fn of(program: &'b Program<'a>) -> Self {
+    pub fn of(program: &'b Program<'a>) -> Self {
         let mut p = Pieces { named: vec![], loose: vec![], outline: Outline::default() };
         program.body.iter().for_each(|s| p.statement(s));
         for s in std::mem::take(&mut p.loose) {
@@ -295,8 +318,81 @@ fn stem(path: &Path) -> String {
     text.strip_suffix("/index").unwrap_or(text).into()
 }
 
+/// All files by their paths without endings.
+pub(crate) struct Stems(HashMap<String, usize>);
+
+impl Stems {
+    pub fn new<'p>(paths: impl Iterator<Item = (usize, &'p Path)>) -> Stems {
+        let mut all = HashMap::new();
+        for (i, path) in paths {
+            // `a.ts` goes before `a/index.ts`.
+            let folder = path.file_stem().is_some_and(|s| s == "index");
+            match folder {
+                true => _ = all.entry(stem(path)).or_insert(i),
+                false => _ = all.insert(stem(path), i),
+            }
+        }
+        Stems(all)
+    }
+
+    /// The file that is imported. `@/` and `~/` are taken for the folder of the project
+    /// or its `src`, if there is only one such file.
+    pub fn find(&self, by: &Path, from: &str) -> Option<usize> {
+        let dir = by.parent()?;
+        if from.starts_with('.') {
+            return self.0.get(&stem(&dir.join(from))).copied();
+        }
+        let rest = from.strip_prefix("@/").or_else(|| from.strip_prefix("~/"))?;
+        let found: HashSet<usize> = dir.ancestors().flat_map(|d| [d.join("src").join(rest), d.join(rest)]).filter_map(|p| self.0.get(&stem(&p)).copied()).collect();
+        found.iter().next().copied().filter(|_| found.len() == 1)
+    }
+}
+
+/// Where a name that a file exports is declared, over all files that pass it on, which
+/// are noted in `through`.
+pub(crate) fn follow<'o>(at: usize, taken: &Taken, outline: &dyn Fn(usize) -> Option<&'o Outline>, place: &dyn Fn(usize, &str) -> Option<usize>, through: &mut HashSet<Name>) -> Vec<Name> {
+    let Some(o) = outline(at) else { return vec![] };
+    let name = match taken {
+        Taken::Name(name) => Some(name),
+        Taken::All => None,
+    };
+    if !through.insert((at, exported(name))) {
+        return vec![];
+    }
+    let mut out = vec![];
+    for (_, e) in o.exports.iter().filter(|e| name.is_none_or(|n| n == e.0)) {
+        let (from, taken) = match e {
+            Export::Own(own) => match o.imports.get(own) {
+                Some((from, taken)) => (from, taken),
+                None => {
+                    out.push((at, own.clone()));
+                    continue;
+                }
+            },
+            Export::From(from, taken) => (from, taken),
+        };
+        if let Some(next) = place(at, from) {
+            out.extend(follow(next, taken, outline, place, through));
+        }
+    }
+    if out.is_empty() || name.is_none() {
+        // Whatever is passed on as a whole may have the name some day.
+        through.insert((at, exported(None)));
+        for next in o.stars.iter().filter_map(|from| place(at, from)) {
+            out.extend(follow(next, taken, outline, place, through));
+        }
+    }
+    out
+}
+
+/// How a name that is exported is called among the names of a file.
+fn exported(name: Option<&String>) -> String {
+    format!("export {}", name.map_or("*", |n| n))
+}
+
 impl Project {
-    pub fn new(files: Vec<Source>) -> Project {
+    /// `gone` are files that are not there any more.
+    pub fn new(files: Vec<Source>, gone: &[PathBuf]) -> Project {
         let outlines: Vec<_> = files
             .iter()
             .map(|f| {
@@ -304,8 +400,20 @@ impl Project {
                 parsed(&alloc, &f.text, &f.path).map(|ret| Pieces::of(&ret.program).outline)
             })
             .collect();
-        let places = files.iter().enumerate().map(|(i, f)| (types::real(&f.path), i)).collect();
-        let mut p = Project { files, outlines, places, users: HashMap::new() };
+        let stems = Stems::new(files.iter().enumerate().map(|(i, f)| (i, f.path.as_path())));
+        let old: Vec<Option<&Path>> = files
+            .iter()
+            .map(|f| match &f.before {
+                Before::Same => Some(f.path.as_path()),
+                Before::Was(path, _) => Some(path.as_path()),
+                Before::New => None,
+            })
+            .chain(gone.iter().map(|p| Some(p.as_path())))
+            .collect();
+        let before = Stems::new(old.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)?))));
+        // A file that only moved is another one here as well, if one is there already.
+        let swapped = stems.0.iter().filter(|(stem, i)| before.0.get(*stem).is_some_and(|was| was != *i)).map(|s| *s.1).collect();
+        let mut p = Project { files, outlines, stems, swapped, users: HashMap::new() };
         let mut users: HashMap<Name, Vec<Name>> = HashMap::new();
         for (i, o) in p.outlines.iter().enumerate().filter_map(|(i, o)| Some((i, o.as_ref()?))) {
             for d in o.declared.iter().filter(|d| !d.erased) {
@@ -316,7 +424,10 @@ impl Project {
                 }
             }
             for (name, (from, taken)) in &o.imports {
-                for target in p.taken(i, from, taken, &mut HashSet::new()) {
+                let Some(at) = p.place(i, from) else { continue };
+                let mut through = HashSet::new();
+                let targets = follow(at, taken, &|i| p.outlines[i].as_ref(), &|by, from| p.place(by, from), &mut through);
+                for target in targets.into_iter().chain(through) {
                     users.entry(target).or_default().push((i, name.clone()));
                 }
             }
@@ -326,34 +437,7 @@ impl Project {
     }
 
     fn place(&self, by: usize, from: &str) -> Option<usize> {
-        self.places.get(&types::module(&self.files[by].path, from)?).copied()
-    }
-
-    /// Where something is declared that another file exports.
-    fn taken(&self, by: usize, from: &str, taken: &Taken, seen: &mut HashSet<(usize, Option<String>)>) -> Vec<Name> {
-        let Some(at) = self.place(by, from) else { return vec![] };
-        let Some(o) = &self.outlines[at] else { return vec![] };
-        let name = match taken {
-            Taken::Name(name) => Some(name),
-            Taken::All => None,
-        };
-        if !seen.insert((at, name.cloned())) {
-            return vec![];
-        }
-        let mut out = vec![];
-        for (_, e) in o.exports.iter().filter(|e| name.is_none_or(|n| n == e.0)) {
-            match e {
-                Export::Own(own) => match o.imports.get(own) {
-                    Some((from, taken)) => out.extend(self.taken(at, from, taken, seen)),
-                    None => out.push((at, own.clone())),
-                },
-                Export::From(from, taken) => out.extend(self.taken(at, from, taken, seen)),
-            }
-        }
-        if out.is_empty() || name.is_none() {
-            o.stars.iter().for_each(|from| out.extend(self.taken(at, from, taken, seen)));
-        }
-        out
+        self.stems.find(&self.files[by].path, from)
     }
 
     /// What changed in a file that both versions have, or which of them has a syntax
@@ -382,7 +466,19 @@ impl Project {
         }
         let mut imports: Vec<_> = b.outline.imports.iter().filter(|(name, now)| !a.outline.imports.get(*name).is_some_and(|was| self.moved(i, old_path, was, now))).map(|i| i.0.clone()).collect();
         imports.sort();
-        out.others.extend(imports.into_iter().filter(|n| a.outline.imports.contains_key(n) || a.named.iter().any(|a| a.0 == *n)));
+        out.others.extend(imports.iter().filter(|n| a.outline.imports.contains_key(*n) || a.named.iter().any(|a| a.0 == **n)).cloned());
+        out.leading = imports.iter().filter(|n| !out.others.contains(n)).cloned().collect();
+        let (was, now) = (&a.outline, &b.outline);
+        let same = |x: Option<&Export>, y: Option<&Export>| match (x, y) {
+            (Some(Export::From(a, x)), Some(Export::From(b, y))) => self.moved(i, old_path, &(a.clone(), x.clone()), &(b.clone(), y.clone())),
+            (x, y) => x == y,
+        };
+        let names: BTreeSet<&String> = was.exports.keys().chain(now.exports.keys()).collect();
+        out.leading.extend(names.into_iter().filter(|n| !same(was.exports.get(*n), now.exports.get(*n))).map(|n| exported(Some(n))));
+        let all = Taken::All;
+        if was.stars.len() != now.stars.len() || was.stars.iter().zip(&now.stars).any(|(a, b)| !self.moved(i, old_path, &(a.clone(), all.clone()), &(b.clone(), all.clone()))) {
+            out.leading.push(exported(None));
+        }
         out.outside = a.loose.len() != b.loose.len() || a.loose.iter().zip(&b.loose).any(|(a, b)| !a.content_eq(b));
         Ok(out)
     }
@@ -393,11 +489,26 @@ impl Project {
             return false;
         }
         let Some(at) = self.place(by, &now.0) else { return was.0 == now.0 };
+        if !was.0.starts_with('.') {
+            return was.0 == now.0;
+        }
         let before = match &self.files[at].before {
             Before::Was(path, _) => path,
             _ => &self.files[at].path,
         };
-        was.0.starts_with('.') && stem(&old_by.parent().unwrap_or(Path::new("")).join(&was.0)) == stem(before)
+        stem(&old_by.parent().unwrap_or(Path::new("")).join(&was.0)) == stem(before)
+    }
+
+    /// Whether something that this file imports may be another file than before.
+    pub fn unsure(&self, i: usize) -> bool {
+        !self.swapped.is_empty() && self.outlines[i].as_ref().is_none_or(|o| !o.imports.is_empty())
+    }
+
+    /// Everything in a file that something else can lead to.
+    pub fn names(&self, i: usize) -> Vec<Name> {
+        let Some(o) = &self.outlines[i] else { return vec![] };
+        let exports = o.exports.keys().map(|n| exported(Some(n))).chain([exported(None)]);
+        o.declared.iter().map(|d| d.name.clone()).chain(exports).map(|n| (i, n)).collect()
     }
 
     pub fn is_function(&self, name: &Name) -> bool {

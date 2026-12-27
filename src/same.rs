@@ -52,6 +52,8 @@ pub struct Function {
     pub left_out: Option<(Vec<Value>, Fail)>,
     /// Set if there may be such inputs, but none was found.
     pub may_leave_out: Option<Fail>,
+    /// Whether something is or may be left out for another reason than large numbers.
+    pub gaps: bool,
     /// The place among the parameters of the older version, for each of the newer one.
     pub from: Vec<usize>,
     /// Whether any of them throws. What is thrown is not compared.
@@ -113,7 +115,7 @@ pub fn some(old: Version, new: Version, wanted: &dyn Fn(&str) -> bool, smt: &mut
         }
         let whole = [(&a, &out.old), (&b, &out.new)].iter().any(|(o, p)| reached(p, name).iter().any(|f| o.converted.contains(f)));
         let why = |o: &add::Opened, which: &str| o.skipped.iter().find(|s| s.0 == *name).map(|s| format!("{which}: {}", s.1));
-        let mut f = Function { name: name.clone(), outcome: Outcome::Open(0), whole, left_out: None, may_leave_out: None, from: vec![], throws: false };
+        let mut f = Function { name: name.clone(), outcome: Outcome::Open(0), whole, left_out: None, may_leave_out: None, gaps: false, from: vec![], throws: false };
         match why(&b, "now").or_else(|| why(&a, "before")) {
             Some(why) => f.outcome = Outcome::Refused(why),
             None => compare(&out.old, &out.new, &mut f, smt),
@@ -173,6 +175,7 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
                 f.throws |= end == End::Throws;
             }
             Ran::Out(fail) => {
+                f.gaps |= !size(fail);
                 f.left_out.get_or_insert((args, fail));
             }
             Ran::Unclear => {}
@@ -222,6 +225,7 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
         return;
     }
     f.outcome = Outcome::Same;
+    f.gaps = f.gaps || limited.iter().any(|o| !size(o.fail) && (Instant::now() > deadline || smt.check(&o.query, FULL) != Answer::Unsat));
     // Whether that is about every input.
     for o in &limited {
         if f.left_out.is_some() {
@@ -239,6 +243,11 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
             f.left_out = Some((args, fail));
         }
     }
+}
+
+/// Whether only numbers that are too large to be exact lead to this.
+fn size(fail: Fail) -> bool {
+    matches!(fail, Fail::Overflow | Fail::Round)
 }
 
 /// The program where the `requires` of this function are code that throws, as they are

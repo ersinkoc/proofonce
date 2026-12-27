@@ -31,7 +31,7 @@ pub fn main(args: &[String]) -> ExitCode {
         _ => return usage(),
     };
     let mut smt = Smt::new(cache);
-    let found = look(commit).map(|l| (l.sha, compare(l.project, &l.root, l.removed, &mut smt)));
+    let found = look(commit).map(|l| (l.sha, compare(l.project, &l.root, l.removed, l.unread, &mut smt)));
     if let Err(e) = smt.save() {
         eprintln!("warning: could not write the cache: {e}");
     }
@@ -72,14 +72,17 @@ fn paths(out: Vec<u8>) -> Vec<String> {
     String::from_utf8_lossy(&out).split('\0').filter(|p| !p.is_empty()).map(String::from).collect()
 }
 
-/// TypeScript that is part of the program: tests are not compared, and files that only
-/// declare do nothing.
+/// TypeScript that is run. Files that only declare do nothing.
 fn looked_at(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let code = [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| name.ends_with(e));
     code && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e))
-        && ![".test.", ".spec."].iter().any(|t| name.contains(t))
-        && !path.split('/').any(|dir| dir == "__tests__" || dir == "node_modules")
+        && !path.split('/').any(|dir| dir == "node_modules")
+}
+
+fn is_test(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    [".test.", ".spec."].iter().any(|t| name.contains(t)) || path.split('/').any(|dir| dir == "__tests__")
 }
 
 /// Line ends mean the same in the language, also inside of templates.
@@ -93,6 +96,8 @@ struct Look {
     project: Project,
     /// Files that are not there any more, also under no other name.
     removed: Vec<String>,
+    /// Files that cannot be compared, and why.
+    unread: Vec<(String, String)>,
 }
 
 fn look(commit: &str) -> Result<Look, String> {
@@ -101,7 +106,7 @@ fn look(commit: &str) -> Result<Look, String> {
     let root = PathBuf::from(text(git(here, &["rev-parse", "--show-toplevel"])?));
     let sha = git(here, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{commit}^{{commit}}")]).map(text).map_err(|_| format!("git knows no commit `{commit}`"))?;
     let mut before: HashMap<String, Option<String>> = HashMap::new();
-    let mut removed = vec![];
+    let (mut removed, mut unread) = (vec![], vec![]);
     let status = paths(git(&root, &["diff", "--name-status", "-z", "-M", "--no-relative", "--no-ext-diff", &sha, "--"])?);
     let mut status = status.into_iter();
     while let (Some(kind), Some(path)) = (status.next(), status.next()) {
@@ -123,19 +128,35 @@ fn look(commit: &str) -> Result<Look, String> {
     all.dedup();
     let mut files = vec![];
     for path in all {
-        // One that is not there any more, or is no text.
-        let Some(text) = std::fs::read(root.join(&path)).ok().and_then(lines) else { continue };
+        let text = match std::fs::read(root.join(&path)) {
+            Ok(text) => lines(text).ok_or("it is not written in UTF-8".to_string()),
+            // Removed, but git still knows it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(format!("cannot read the file: {e}")),
+        };
+        let text = match text {
+            Ok(text) => text,
+            Err(why) => {
+                unread.push((path, why));
+                continue;
+            }
+        };
         let before = match before.get(&path) {
             None => Before::Same,
             Some(None) => Before::New,
-            Some(Some(old)) => match git(&root, &["show", &format!("{sha}:{old}")]).ok().and_then(lines) {
-                Some(text) => Before::Was(root.join(old), text),
-                None => Before::New,
+            Some(Some(old)) => match git(&root, &["show", &format!("{sha}:{old}")]).and_then(|t| lines(t).ok_or("it was not written in UTF-8".into())) {
+                Ok(text) => Before::Was(root.join(old), text),
+                Err(why) => {
+                    unread.push((path, why));
+                    continue;
+                }
             },
         };
-        files.push(Source { path: root.join(path), text, before });
+        files.push(Source { test: is_test(&path), path: root.join(path), text, before });
     }
-    Ok(Look { sha, root, project: Project::new(files), removed })
+    let gone: Vec<PathBuf> = removed.iter().map(|p| root.join(p)).collect();
+    removed.retain(|p| !is_test(p));
+    Ok(Look { sha, root, project: Project::new(files, &gone), removed, unread })
 }
 
 /// What came out for one file.
@@ -164,15 +185,20 @@ impl All {
 
     fn code(&self, strict: bool) -> u8 {
         let different = self.outcomes().any(|o| matches!(o, Outcome::Different { .. }));
+        let functions = || self.files.iter().flat_map(|f| &f.compared).flat_map(|c| &c.functions);
         let unclear = !self.users.is_empty()
-            || self.outcomes().any(|o| matches!(o, Outcome::Open(_) | Outcome::Refused(_)))
-            || self.files.iter().any(|f| f.error.is_some() || !f.not.is_empty() || f.changed.outside);
+            || !self.removed.is_empty()
+            || functions().any(|f| matches!(f.outcome, Outcome::Open(_) | Outcome::Refused(_)) || f.gaps)
+            || self.files.iter().any(|f| f.error.is_some() || !f.not.is_empty() || f.changed.outside || !f.changed.others.is_empty() || !f.changed.gone.is_empty());
         (different || (strict && unclear)) as u8
     }
 }
 
 /// Compares these functions of one file, with all other files as they were and as they are.
 fn versions(p: &Project, i: usize, root: &Path, wanted: &HashSet<String>, smt: &mut Smt) -> Result<Compared, String> {
+    if p.unsure(i) {
+        return Err("an import may lead to another file than before".into());
+    }
     let f = &p.files[i];
     let (path, old) = match &f.before {
         Before::Was(path, text) => (path, text),
@@ -202,9 +228,10 @@ fn versions(p: &Project, i: usize, root: &Path, wanted: &HashSet<String>, smt: &
     })
 }
 
-fn compare(p: Project, root: &Path, removed: Vec<String>, smt: &mut Smt) -> All {
+fn compare(p: Project, root: &Path, removed: Vec<String>, unread: Vec<(String, String)>, smt: &mut Smt) -> All {
     let name = |path: &Path| shown(path.strip_prefix(root).unwrap_or(path));
     let mut files: BTreeMap<usize, File> = BTreeMap::new();
+    let unread: Vec<_> = unread.into_iter().map(|(path, why)| File { path, was: None, changed: Changed::default(), error: Some(why), compared: vec![], not: vec![] }).collect();
     // What may do something else now, and what certainly does not.
     let (mut roots, mut settled): (Vec<Name>, HashSet<Name>) = (vec![], HashSet::new());
     let empty = |i: usize| File { path: name(&p.files[i].path), was: None, changed: Changed::default(), error: None, compared: vec![], not: vec![] };
@@ -217,7 +244,8 @@ fn compare(p: Project, root: &Path, removed: Vec<String>, smt: &mut Smt) -> All 
         let mut c = c;
         c.functions.retain(|f| {
             let same = matches!(f.outcome, Outcome::Same | Outcome::Unchanged);
-            if same {
+            // Nothing is known about inputs that were left out, such as a division by zero.
+            if same && !f.gaps {
                 settled.insert((i, f.name.clone()));
             }
             if let (Outcome::Refused(why), false) = (&f.outcome, all) {
@@ -231,7 +259,16 @@ fn compare(p: Project, root: &Path, removed: Vec<String>, smt: &mut Smt) -> All 
         not
     };
     for i in 0..p.files.len() {
+        if p.swapped.contains(&i) {
+            roots.extend(p.names(i));
+        }
         let Before::Was(old, _) = &p.files[i].before else { continue };
+        if p.files[i].test {
+            // Nobody asks about it, but something else may use it.
+            let changed = p.changed(i).unwrap_or_default();
+            roots.extend(changed.names().map(|n| (i, n)));
+            continue;
+        }
         let mut file = empty(i);
         file.was = (*old != p.files[i].path).then(|| name(old));
         match p.changed(i) {
@@ -242,7 +279,7 @@ fn compare(p: Project, root: &Path, removed: Vec<String>, smt: &mut Smt) -> All 
                     file.not = take(i, &wanted, &mut file, &mut settled, true);
                     file.not.sort_by_key(|n| changed.functions.iter().position(|f| *f == n.0));
                 }
-                roots.extend(changed.functions.iter().chain(&changed.others).chain(&changed.gone).map(|n| (i, n.clone())).filter(|n| !settled.contains(n)));
+                roots.extend(changed.names().map(|n| (i, n)).filter(|n| !settled.contains(n)));
                 file.changed = changed;
             }
         }
@@ -253,7 +290,7 @@ fn compare(p: Project, root: &Path, removed: Vec<String>, smt: &mut Smt) -> All 
     let stop = settled.clone();
     let mut by_file: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
     for (i, name) in p.users(&roots, &stop) {
-        if !direct.contains(&(i, name.clone())) {
+        if !p.files[i].test && !direct.contains(&(i, name.clone())) {
             by_file.entry(i).or_default().insert(name);
         }
     }
@@ -270,7 +307,7 @@ fn compare(p: Project, root: &Path, removed: Vec<String>, smt: &mut Smt) -> All 
         users.entry(name(&p.files[n.0].path)).or_default().push(n.1);
     }
     let shown = |f: &File| f.error.is_some() || !f.compared.is_empty() || !f.not.is_empty() || f.changed != Changed::default();
-    All { files: files.into_values().filter(shown).collect(), removed, users }
+    All { files: files.into_values().filter(shown).chain(unread).collect(), removed, users }
 }
 
 fn some(names: &[String]) -> String {

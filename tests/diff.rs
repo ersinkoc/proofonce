@@ -160,3 +160,62 @@ fn what_cannot_be_read_is_said() {
     let (code, text) = run(&dir, &["nothing-like-this"]);
     assert_eq!((code, text.trim()), (2, "! git knows no commit `nothing-like-this`"));
 }
+
+#[test]
+fn other_ways_to_something_else_count() {
+    let dir = repository("ways", &[
+        ("a.ts", "export function one(n: number): number { return n + 1; }\nexport function two(n: number): number { return n + 2; }\nexport { one as pick };\nexport default one;\n"),
+        ("b.ts", "export * from \"./a\";\n"),
+        ("c.ts", "import { pick } from \"./b\";\nimport first from \"./a\";\nexport async function chosen(n: number) { return pick(n); }\nexport async function main(n: number) { return first(n); }\n"),
+        ("d.ts", "export async function whole(n: number) { return parseInt(String(n)); }\nexport const plain = async (n: number) => n;\n"),
+    ]);
+    let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+    write(&dir, &[
+        ("a.ts", &read("a.ts").replace("one as pick", "two as pick").replace("default one", "default two")),
+        ("d.ts", &(read("d.ts") + "function parseInt(s: string): number { return s.length; }\n")),
+    ]);
+    let all = json(&dir, &["--strict"]);
+    assert_eq!(users(&all), ["c.ts [chosen,main]", "d.ts [whole]"], "{all:#}");
+    assert_eq!(all["exit_code"], 1);
+}
+
+#[test]
+fn strict_wants_everything_to_be_known() {
+    let dir = repository("strict", &[
+        ("a.ts", "export function f(a: number, b: number): number { return Math.floor(a / b); }\nexport async function g(a: number) { return f(a, a); }\n"),
+        ("b.ts", "export class Box { size = 1; }\n"),
+        ("c.ts", "export const NAME = 1;\n"),
+    ]);
+    let codes = || [json(&dir, &[])["exit_code"].as_i64().unwrap(), json(&dir, &["--strict"])["exit_code"].as_i64().unwrap()];
+    assert_eq!(codes(), [0, 0]);
+    // The same, but not for a division by zero.
+    write(&dir, &[("a.ts", "export function f(a: number, b: number): number { const c = b; return Math.floor(a / c); }\nexport async function g(a: number) { return f(a, a); }\n")]);
+    assert_eq!(codes(), [0, 1]);
+    assert_eq!(users(&json(&dir, &[])), ["a.ts [g]"]);
+    git(&dir, &["checkout", "-q", "."]);
+    write(&dir, &[("b.ts", "export class Box { size = 2; }\n")]);
+    assert_eq!(codes(), [0, 1]);
+    git(&dir, &["checkout", "-q", "."]);
+    std::fs::write(dir.join("c.ts"), [0xff, 0xfe, b'x']).unwrap();
+    assert_eq!(codes(), [0, 1]);
+    assert_eq!(json(&dir, &[])["files"][0]["error"], "it is not written in UTF-8");
+    std::fs::remove_file(dir.join("c.ts")).unwrap();
+    assert_eq!(codes(), [0, 1]);
+}
+
+#[test]
+fn a_file_that_takes_the_place_of_another_counts() {
+    let dir = repository("places", &[
+        ("a/index.ts", "export function f(n: number): number { return n; }\n"),
+        ("b.ts", "import { f } from \"./a\";\nexport function g(n: number): number { return f(n); }\n"),
+        ("help.test.ts", "export const SIZE = 1;\n"),
+        ("c.ts", "import { SIZE } from \"./help.test\";\nexport async function h() { return SIZE; }\n"),
+    ]);
+    write(&dir, &[("a.ts", "export function f(n: number): number { return n + 1; }\n")]);
+    assert_eq!(users(&json(&dir, &[])), ["b.ts [g]"]);
+    std::fs::remove_file(dir.join("a.ts")).unwrap();
+    // Nobody asks about tests, but other files may use them.
+    write(&dir, &[("help.test.ts", "export const SIZE = 2;\n")]);
+    let all = json(&dir, &[]);
+    assert_eq!((statuses(&all).len(), users(&all)), (0, vec!["c.ts [h]".to_string()]));
+}

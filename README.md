@@ -236,22 +236,24 @@ The exit code is 0 if everything that was compared is the same, 1 if something i
 `proofonce diff` looks at every function that changed since the last commit, or since another one, as in `proofonce diff main`. It needs no contracts, and it also says something about functions that cannot be proved:
 
 ```
-since HEAD (4c1d07ab52)
+since HEAD (3d60212265)
 
 src/price.ts
   ✓ shipping: the same for every input
   ✗ discount: not the same
-      total = 0, percent = 0  ->  before: 0, now: 1
+      total = 1, percent = 1  ->  before: 0, now: 1
   ✗ label: not the same
-      name = "", tags = new Set([])  ->  before: "", now: "-"
-      seen in 212 of 1000 trial runs
+      name = "", tags = new Set([""])  ->  before: "", now: "-"
+      seen in 355 of 1000 trial runs
   ~ initials: no difference in 1000 trial runs, which is no proof
-  - save: not compared; now: it uses `fetch`
+  - save: not compared; before: it uses `fetch`
 
 these use something that changed, and were not compared:
   src/cart.tsx: Cart
 
 functions: 2 not the same, 1 proved to be the same, 1 without a difference, but not proved, 1 not compared
+
+`number` was taken for whole numbers; fractions were only tried
 ```
 
 - **`✓`** and **`?`** mean the same as [above](#is-it-still-the-same). **`✗`** always comes with arguments for which both versions were run.

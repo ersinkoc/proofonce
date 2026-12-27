@@ -308,7 +308,7 @@ fn how_close_numbers_have_to_be() {
 fn a_loop_that_does_not_end_any_more() {
     let old = "export function f(s: string) { let n = s.length; while (n > 0) { n -= 1; } return s.trim(); }\n";
     let all = tried("endless", old, &old.replace("n -= 1", "n -= s === \"abc\" ? 0 : 1"));
-    assert_eq!(all, ["f different s = \"abc\" -> \"abc\" / not done after 1.5 seconds"]);
+    assert_eq!(all, ["f different s = \"abc\" -> \"abc\" / not done after 5 seconds"]);
 }
 
 #[test]

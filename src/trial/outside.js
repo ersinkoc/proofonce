@@ -12,7 +12,7 @@ for (const C of [Object, Function, Array, String, Number, Boolean, RegExp, Date,
   Object.freeze(C);
   if (C.prototype) Object.freeze(C.prototype);
 }
-const RUNS = 1000, AT_ONCE = 50, PATIENCE = 1500, TOTAL = 4000;
+const RUNS = 1000, AT_ONCE = 50, PATIENCE = 1500, SURE = 5000, TOTAL = 4000;
 let input = "";
 stdin.on("data", d => input += d).on("end", () => {
   let out;
@@ -27,12 +27,12 @@ function start(job, code) {
   const c = vm.createContext(Object.create(null), { microtaskMode: "afterEvaluate", codeGeneration: { strings: false, wasm: false } });
   vm.runInContext(job.inside, c);
   // As in a module, everything is strict.
-  vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: PATIENCE });
-  vm.runInContext("__load()", c, { timeout: PATIENCE });
+  vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: SURE });
+  vm.runInContext("__load()", c, { timeout: SURE });
   const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals });
   return {
-    runs(from, count = AT_ONCE) {
-      vm.runInContext(`__run(${rest}, ${from}, ${from + count})`, c, { timeout: PATIENCE });
+    runs(from, count = AT_ONCE, timeout = PATIENCE) {
+      vm.runInContext(`__run(${rest}, ${from}, ${from + count})`, c, { timeout });
       return JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
     },
     input: i => text(vm.runInContext(`__input(${rest}, ${i})`, c, { timeout: PATIENCE })),
@@ -68,9 +68,9 @@ function compare(job) {
       // One of these does not end any more.
       const fresh = start(job, job.now);
       for (let i = 0; i < AT_ONCE; i++) {
-        try { fresh.runs(from + i, 1); } catch (e) {
+        try { fresh.runs(from + i, 1, SURE); } catch (e) {
           if (!late(e)) throw e;
-          return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i), before: said(a[i], ["", "", "", ""]), now: `not done after ${PATIENCE / 1000} seconds` };
+          return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i), before: said(a[i], ["", "", "", ""]), now: `not done after ${SURE / 1000} seconds` };
         }
       }
       throw new Refused("it takes too long");

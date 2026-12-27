@@ -12,6 +12,10 @@ const limits = [
     text: "Fractions, Map and Set, lists in lists, try, recursion, slice and split of texts, and anything that waits or talks to the outside. Keep that code in functions without a contract. Amounts of money work if you keep them in cents.",
   },
   {
+    title: "What it does for code you already have",
+    text: "proofonce same compares two versions of a file without any contract, so a rewrite can be proved to change nothing. proofonce split shows rules inside of large functions, such as limits and conditions, as small functions that could be proved. Neither changes your files.",
+  },
+  {
     title: "What “proved” means",
     text: "No input that satisfies requires can break ensures, divide by zero, read a missing item or leave the range of exact whole numbers. If proofonce can neither prove nor refute something, it says so, and that never counts as proved. A proof is only as good as the contract, so it warns about contracts that say little.",
   },

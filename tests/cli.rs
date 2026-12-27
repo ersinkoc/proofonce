@@ -269,7 +269,7 @@ fn agents_installs_and_updates_without_touching_the_rest() {
 /// The instructions name fields and values; all of them must exist.
 #[test]
 fn instructions_match_the_output() {
-    let code = [include_str!("../src/json.rs"), include_str!("../src/main.rs"), include_str!("../src/same_command.rs")].concat();
+    let code = [include_str!("../src/json.rs"), include_str!("../src/main.rs"), include_str!("../src/same_command.rs"), include_str!("../src/split_command.rs")].concat();
     let skill = include_str!("../agents/SKILL.md");
     let words = skill.split('`').skip(1).step_by(2).filter(|w| {
         w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || matches!(c, '_' | '.'))
@@ -303,6 +303,26 @@ fn options_are_not_taken_for_folders() {
             assert!(!dir.join(option).exists(), "{command} {option}");
         }
     }
+}
+
+#[test]
+fn rules_in_large_functions_are_shown() {
+    let dir = folder("split");
+    let code = "export async function pay(used: number, limit: number) {\n  await go();\n  return Math.max(0, limit - used);\n}\n";
+    std::fs::write(dir.join("a.ts"), code).unwrap();
+    let (exit, text) = run(&dir, &["split", "--no-cache", "a.ts"]);
+    assert_eq!(exit, 0);
+    for part in ["3  in `pay`", "Math.max(0, limit - used)", "could be  computePay(limit, used)", "draft(r => r >= 0);", "1 suggestion; nothing was changed", "taken for whole numbers"] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    let (_, out) = run(&dir, &["split", "--no-cache", "--json", "a.ts"]);
+    let out: Value = serde_json::from_str(&out).unwrap();
+    let part = &out["files"][0]["parts"][0];
+    assert_eq!((&part["line"], &part["in"], &part["call"]), (&json!(3), &json!("pay"), &json!("computePay(limit, used)")));
+    assert_eq!(std::fs::read_to_string(dir.join("a.ts")).unwrap(), code);
+    assert_eq!(run(&dir, &["split", "none.ts"]).0, 2);
+    assert_eq!(run(&dir, &["split"]).0, 2);
+    assert_eq!(run(&dir, &["split", "--fix", "a.ts"]).0, 2);
 }
 
 #[test]

@@ -63,6 +63,7 @@ Without the `proofonce` package, `proofonce init src` writes the same functions 
 |---|---|
 | `proofonce <file.ts>...` | Prove every function with a contract. |
 | `proofonce same <old.ts> <new.ts>` | [Whether two versions do the same](#is-it-still-the-same), without contracts. |
+| `proofonce split <file.ts>...` | [Show rules in large functions](#rules-inside-of-large-functions) that could be proved on their own. |
 | `proofonce add <file.ts>...` | [Write contracts](#letting-proofonce-write-them) for functions that have none. |
 | `proofonce agents [directory]` | Write [instructions for AI coding tools](#using-it-with-ai-coding-tools). |
 | `proofonce init [directory]` | Write the runtime file `proofonce.ts`, for projects without the package. |
@@ -166,6 +167,38 @@ export function lineTotal(price: int, count: int): int {
 - `requires(isInt(...))` stops other values at the border. It is written where unverified code can call the function at that moment: when it is exported, or used by code in the file that is not verified. If you export a function later, add the line yourself. **Calls with a fraction now throw**, also from files that `add` has not seen.
 - Functions that take a list with numbers are left alone, because fractions are not followed into lists. Write `int` there yourself.
 - Amounts kept as `9.99` do not fit. Keep cents instead.
+
+### Rules inside of large functions
+
+Most functions also load, save or draw something, so they cannot be verified as a whole. The rule that matters is often one line in there. `proofonce split` finds such lines and shows the function each of them could be, with the contract that `add` would write. It changes nothing, and it reads `.tsx` as well.
+
+```sh
+npx proofonce split src/timer.tsx
+```
+
+```
+src/timer.tsx
+
+  52  in `handleModeEnd`
+      newCount > 0 && newCount % settings.longBreakInterval === 0
+      could be  checkHandleModeEnd(newCount, settings.longBreakInterval)
+
+      function checkHandleModeEnd(newCount: int, longBreakInterval: int): boolean {
+        requires(isInt(newCount, longBreakInterval));
+        requires(newCount <= 0 || longBreakInterval !== 0);
+
+        return newCount > 0 && newCount % longBreakInterval === 0;
+      }
+
+1 suggestion; nothing was changed
+`number` was taken for whole numbers; leave out what can be a fraction
+```
+
+- `requires` says what the code around it has to make sure of. It may already do that; look there before you call it a bug.
+- Give the function a better name, replace the `draft` lines with what you mean, and run `tsc`. The contract throws for fractions, where the old code went on.
+- It shows remainders, divisions by a name, limits with `Math.min` and `Math.max`, and conditions with several parts. It leaves out what is simple, what has fractions, what looks like places or colours on a screen, and what it cannot be sure about: types that the expression does not show, `?.`, `??`, and fields that are only read after a test of the object.
+- Only expressions are found, not loops or several lines together.
+- Afterwards, [`same`](#is-it-still-the-same) compares the functions around it, if they can be compared: not `async` ones and methods.
 
 ### Is it still the same?
 

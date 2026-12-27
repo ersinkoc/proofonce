@@ -9,6 +9,7 @@ pub mod needs;
 pub mod repair;
 pub mod same;
 pub mod smt;
+pub mod split;
 pub mod suggest;
 mod table;
 pub mod types;

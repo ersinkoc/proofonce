@@ -11,6 +11,7 @@ mod agents;
 mod explain;
 mod json;
 mod same_command;
+mod split_command;
 mod text;
 
 use proofonce::ast::*;
@@ -31,6 +32,7 @@ usage: proofonce [options] <file.ts>...
        proofonce add <file.ts>...   write contracts for functions that have none
        proofonce same <old.ts> <new.ts>
                                     whether the functions in both files still do the same
+       proofonce split <file.ts>... show rules in large functions that could be proved on their own
        proofonce init [directory]   write the runtime file proofonce.ts
        proofonce agents [directory] write instructions for AI coding tools
 
@@ -121,6 +123,7 @@ fn main() -> ExitCode {
         [cmd] if cmd == "agents" => return agents::install("."),
         [cmd, dir] if cmd == "agents" && !dir.starts_with('-') => return agents::install(dir),
         [cmd, rest @ ..] if cmd == "same" => return same_command::main(rest),
+        [cmd, rest @ ..] if cmd == "split" => return split_command::main(rest),
         _ => {}
     }
     let mut files = vec![];

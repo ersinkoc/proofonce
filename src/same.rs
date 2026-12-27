@@ -40,6 +40,8 @@ pub struct Function {
     /// An input that was left out, and why: the older version fails for it in a
     /// way that says nothing about JavaScript.
     pub left_out: Option<(Vec<Value>, Fail)>,
+    /// Set if there may be such inputs, but none was found.
+    pub may_leave_out: Option<Fail>,
     /// The place among the parameters of the older version, for each of the newer one.
     pub from: Vec<usize>,
     /// Whether any of them throws. What is thrown is not compared.
@@ -93,7 +95,7 @@ pub fn same(old: Version, new: Version, smt: &mut Smt) -> Result<Compared, (bool
         }
         let whole = a.converted.contains(name) || b.converted.contains(name);
         let why = |o: &add::Opened, which: &str| o.skipped.iter().find(|s| s.0 == *name).map(|s| format!("{which}: {}", s.1));
-        let mut f = Function { name: name.clone(), outcome: Outcome::Open(0), whole, left_out: None, from: vec![], throws: false };
+        let mut f = Function { name: name.clone(), outcome: Outcome::Open(0), whole, left_out: None, may_leave_out: None, from: vec![], throws: false };
         match why(&b, "now").or_else(|| why(&a, "before")) {
             Some(why) => f.outcome = Outcome::Refused(why),
             None => compare(&out.old, &out.new, &mut f, smt),
@@ -126,7 +128,8 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
     let mut types = bare(new, j);
     types.funcs[j].requires.truncate(b.given);
     types.funcs[j].body.clear();
-    let pair = Pair { old: bare(old, i), new: bare(new, j), types, i, j, from };
+    let (before, now) = (bare(old, i), bare(new, j));
+    let pair = Pair { old: running(&before, i), new: running(&now, j), types, i, j, from };
     // Also inputs that `requires` refuses.
     let open = |p: &Program, n: usize| {
         let mut p = p.clone();
@@ -134,9 +137,9 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
         p.funcs[n].requires.truncate(given);
         interp::samples(&p, n, SAMPLES)
     };
-    let mut inputs = interp::samples(&pair.new, j, SAMPLES);
-    inputs.extend(open(&pair.new, j));
-    inputs.extend(interp::samples(&pair.old, i, SAMPLES).into_iter().chain(open(&pair.old, i)).map(|a| pair.from.iter().map(|&n| a[n]).collect()));
+    let mut inputs = interp::samples(&now, j, SAMPLES);
+    inputs.extend(open(&now, j));
+    inputs.extend(interp::samples(&before, i, SAMPLES).into_iter().chain(open(&before, i)).map(|a| pair.from.iter().map(|&n| a[n]).collect()));
     let mut tried = 0;
     for args in inputs {
         match pair.run(&args, interp::QUICK) {
@@ -157,8 +160,8 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
     f.outcome = Outcome::Open(tried);
     let deadline = Instant::now() + BUDGET;
     // Invariants for loops that need some; they are proved below.
-    let (a, b) = (suggest::with_strongest(&pair.old, i, smt), suggest::with_strongest(&pair.new, j, smt));
-    let (vcs, _) = vc::compare((&a, i), (&b, j), &pair.from);
+    let (a, b) = (suggest::with_strongest(&before, i, smt), suggest::with_strongest(&now, j, smt));
+    let (vcs, limited) = vc::compare((&a, i), (&b, j), &pair.from);
     // Without any input it would be the same as everything.
     if smt.check(&vcs.feasible, FULL) != Answer::Sat {
         return;
@@ -184,9 +187,41 @@ fn compare(old: &Program, new: &Program, f: &mut Function, smt: &mut Smt) {
             Answer::Unknown => all = false,
         }
     }
-    if all {
-        f.outcome = Outcome::Same;
+    if !all {
+        return;
     }
+    f.outcome = Outcome::Same;
+    // Whether that is about every input.
+    for o in &limited {
+        if f.left_out.is_some() {
+            return;
+        }
+        let answer = if Instant::now() > deadline { Answer::Unknown } else { smt.check(&o.query, FULL) };
+        if answer == Answer::Unsat {
+            continue;
+        }
+        f.may_leave_out.get_or_insert(o.fail);
+        if answer == Answer::Sat
+            && let Some(args) = smt.model(&o.query, &names)
+            && let Ran::Out(fail) = pair.run(&args, interp::PATIENT)
+        {
+            f.left_out = Some((args, fail));
+        }
+    }
+}
+
+/// The program where the `requires` of this function are code that throws, as they are
+/// when it runs. What the types say stays.
+fn running(prog: &Program, index: usize) -> Program {
+    let mut p = prog.clone();
+    let f = &mut p.funcs[index];
+    let checks = f.requires.split_off(f.given).into_iter().map(|r| {
+        let span = r.span;
+        let not = Expr { kind: Kind::Not(Box::new(r)), ty: Ty::Bool, span };
+        Stmt::If(not, vec![Stmt::Throw(span)], None, span)
+    });
+    f.body.splice(0..0, checks);
+    p
 }
 
 /// The program where nothing is claimed about this function: only what it does counts.

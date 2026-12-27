@@ -118,6 +118,29 @@ fn functions_without_braces_are_compared() {
     assert!(matches!(c.functions[0].outcome, Outcome::Refused(_)));
 }
 
+/// `requires` runs with the numbers of JavaScript: beyond the safe ones this throws.
+#[test]
+fn requires_is_code_with_limits() {
+    let old = "(a: number, b: number): number { requires(a + b - b === a); return 1; }";
+    let new = "(a: number, b: number): number { return 1; }";
+    let one = |a: &str, b: &str| compared(&format!("function f{a}"), &format!("function f{b}")).functions.remove(0);
+    let f = one(old, new);
+    assert!(matches!(f.outcome, Outcome::Same) && matches!(f.left_out, Some((_, Fail::Overflow))));
+    // The newer one throws where the older did not.
+    assert!(matches!(one(new, old).outcome, Outcome::Different { now: End::Fails(Fail::Overflow), .. }));
+}
+
+/// "Every input" is only said if that is proved as well.
+#[test]
+fn inputs_that_are_left_out_are_never_silent() {
+    let with = |c: &str, r: &str| format!("function f(a: number, b: number): number {{ if ({c}) {{ return {r}; }} return 1; }}");
+    let (c, d) = ("a % 7919 === 5 && b % 6007 === 11 && a > 123456", "a > 123456 && b % 6007 === 11 && a % 7919 === 5");
+    let f = compared(&with(c, "a * a * a * a * a"), &with(d, "a * a * a * a * a")).functions.remove(0);
+    assert!(matches!(f.outcome, Outcome::Same) && (f.left_out.is_some() || f.may_leave_out == Some(Fail::Overflow)));
+    let f = compared(&with(c, "a % 7"), &with(d, "a % 7")).functions.remove(0);
+    assert!(matches!(f.outcome, Outcome::Same) && f.left_out.is_none() && f.may_leave_out.is_none());
+}
+
 #[test]
 fn functions_called_with_fractions_are_refused() {
     for (old, new) in [

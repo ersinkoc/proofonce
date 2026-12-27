@@ -533,8 +533,8 @@ pub fn generate(prog: &Program, index: usize) -> Vcs {
 /// the safe range. `from` gives the place among the parameters of `old` for each one
 /// of `new`; results have the same places in both. Nothing is known about calls.
 ///
-/// The second part can be satisfied if there is such an input.
-pub fn compare(old: (&Program, usize), new: (&Program, usize), from: &[usize]) -> (Vcs, String) {
+/// The second part holds if `old` stays within that for every input.
+pub fn compare(old: (&Program, usize), new: (&Program, usize), from: &[usize]) -> (Vcs, Vec<Obligation>) {
     let ((old, i), (new, j)) = (old, new);
     let (before, now) = (&old.funcs[i], &new.funcs[j]);
     let mut whole = old.whole_texts();
@@ -599,7 +599,8 @@ pub fn compare(old: (&Program, usize), new: (&Program, usize), from: &[usize]) -
         g.oblige(Fail::MissingReturn, Span::default(), &pc, "false");
     }
     // What limits the inputs is taken for granted, but not what somebody claimed.
-    g.out.retain(|o| !limits(o.fail));
+    let (limited, claimed) = std::mem::take(&mut g.out).into_iter().partition(|o| limits(o.fail));
+    g.out = claimed;
     let ends = &g.beside.as_ref().expect("just made").ends;
     let feasible = format!("{}(assert (or false {}))\n", g.text, ends.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(" "));
 
@@ -613,7 +614,7 @@ pub fn compare(old: (&Program, usize), new: (&Program, usize), from: &[usize]) -
         let end = Span::new(now.body_end, now.body_end + 1);
         g.oblige(Fail::MissingReturn, end, &pc, "false");
     }
-    (Vcs { params, obligations: g.out, feasible: feasible.clone(), branches: vec![], trivial: vec![] }, feasible)
+    (Vcs { params, obligations: g.out, feasible, branches: vec![], trivial: vec![] }, limited)
 }
 
 /// Whether this is about inputs for which JavaScript computes something else than
@@ -628,7 +629,8 @@ impl Gen<'_> {
     fn checks(&mut self, func: &Func, env: &Env) -> String {
         let mut pc = "true".to_string();
         for r in &func.requires[func.given..] {
-            let holds = self.eval(r, env, &pc, Mode::Spec);
+            // It is the running code that counts here, with its limits for numbers.
+            let holds = self.eval(r, env, &pc, Mode::Code);
             let not = self.define(Ty::Bool, format!("(not {holds})"));
             let throws = self.and(&pc, &not);
             self.ends(None, &throws, r.span);

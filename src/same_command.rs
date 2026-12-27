@@ -115,7 +115,7 @@ fn as_text(c: &Compared, old: &str, new: &str, compared: bool) {
         };
         match &f.outcome {
             Outcome::Unchanged => println!("  ✓ {name}: unchanged"),
-            Outcome::Same => println!("  ✓ {name}: the same for every input{}", if f.left_out.is_some() { " that is not left out" } else { "" }),
+            Outcome::Same => println!("  ✓ {name}: the same for every input{}", if f.left_out.is_some() || f.may_leave_out.is_some() { " that is not left out" } else { "" }),
             Outcome::Different { args, before, now } => {
                 println!("  ✗ {name}: not the same");
                 println!("      {}  ->  before: {}, now: {}", call(arguments(c, f, args)), end(&c.old, before), end(&c.new, now));
@@ -125,6 +125,9 @@ fn as_text(c: &Compared, old: &str, new: &str, compared: bool) {
         }
         if let (Some((args, fail)), false) = (&f.left_out, matches!(f.outcome, Outcome::Refused(_))) {
             println!("      left out: inputs where the old version {}, such as {}", failure(*fail), call(arguments(c, f, args)));
+        }
+        if let (Some(fail), None) = (f.may_leave_out, &f.left_out) {
+            println!("      left out: inputs where the old version {}, if there are any", failure(fail));
         }
         let shown = !matches!(f.outcome, Outcome::Refused(_));
         whole |= f.whole && shown;
@@ -173,6 +176,9 @@ fn as_json(c: &Compared, code: u8) {
         }
         if let Some((args, fail)) = &f.left_out {
             out["left_out"] = object!({ "inputs_where_the_old_version": failure(*fail), "for_example": json::values(arguments(c, f, args)) });
+        }
+        if let (Some(fail), None) = (f.may_leave_out, &f.left_out) {
+            out["left_out"] = object!({ "inputs_where_the_old_version": failure(fail) });
         }
         out
     }).collect();

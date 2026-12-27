@@ -233,7 +233,7 @@ The exit code is 0 if everything that was compared is the same, 1 if something i
 
 ### What did I change?
 
-`proofonce diff` does the same for everything that changed since the last commit, or since another one, as in `proofonce diff main`:
+`proofonce diff` looks at every function that changed since the last commit, or since another one, as in `proofonce diff main`. It needs no contracts, and it also says something about functions that cannot be proved:
 
 ```
 since HEAD (4c1d07ab52)
@@ -242,20 +242,31 @@ src/price.ts
   ✓ shipping: the same for every input
   ✗ discount: not the same
       total = 0, percent = 0  ->  before: 0, now: 1
-  - loud: not compared; now: an `async` function cannot be verified
-  - changed as well: RATE
+  ✗ label: not the same
+      name = "", tags = new Set([])  ->  before: "", now: "-"
+      seen in 212 of 1000 trial runs
+  ~ initials: no difference in 1000 trial runs, which is no proof
+  - save: not compared; now: it uses `fetch`
 
 these use something that changed, and were not compared:
-  src/cart.ts: checkout
+  src/cart.tsx: Cart
 
-functions: 1 not the same, 1 the same, 1 not compared
+functions: 2 not the same, 1 proved to be the same, 1 without a difference, but not proved, 1 not compared
 ```
 
-- Only functions whose code changed are listed, not those where only comments or the layout did. A function that did not change itself is compared too if it uses something that did, also through other files, and is listed if it does something else now.
-- Imports are followed if they are relative. Tests (`*.test.ts`, `*.spec.ts`, `__tests__`) and declaration files are left out, and so are types: they do nothing when the code runs.
-- It reads git and your files, and changes nothing.
+- **`✓`** and **`?`** mean the same as [above](#is-it-still-the-same). **`✗`** always comes with arguments for which both versions were run.
+- **`~`** is weaker than a proof: both versions were run 1000 times with arguments made from the types of the parameters and from the numbers and texts in the code, and nothing was different. A mistake that needs a rare input can still be there.
+- Only functions whose code changed are listed, not those where only comments, the layout or types did. A function that did not change itself is looked at as well if it uses something that did, also through other files. It is listed if it does something else now.
 
-The exit code is 1 if a function does something else, 2 if git could not be asked, and 0 otherwise, so also if functions could not be compared. With `--strict` those give 1 as well, and so does what is not certain.
+**Trial runs** need Node 22.13 or newer. Your modules are never loaded: the function is cut out together with the helpers, constants and classes that it needs, also from other files, and runs in a process of its own that may not read files or start programs. Functions are left alone if they use anything outside of the language, such as `fetch`, `document`, `process`, timers, packages or JSX, and also if they use `Math.random`, `this` or `yield`, return a function, or take an object of a class or of the browser. Some things to know:
+
+- The time stands still at the start of 2026, and variables of the file have their first value.
+- What is compared is the result, what happens to the arguments, and how a function among them is called. That something is thrown is compared, but not what. Fractions count as the same if they differ by less than a billionth, because `a + b + c` and `c + b + a` round in different ways.
+- The arguments fit the types, but may be ones that your program never uses, such as a negative length. Then a difference is real, but may not matter.
+
+Imports are followed if they are relative or start with `@/` or `~/`. Tests (`*.test.ts`, `*.spec.ts`, `__tests__`) and declaration files are left out. It reads git and your files, and changes nothing.
+
+The exit code is 1 if a function does something else, 2 if git could not be asked, and 0 otherwise, so also if functions could not be compared. With `--strict` it is 1 as well if anything is not proved to be the same.
 
 ### Using it with AI coding tools
 

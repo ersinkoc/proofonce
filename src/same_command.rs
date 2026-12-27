@@ -156,9 +156,9 @@ impl Notes {
         self.throws |= f.throws && shown;
     }
 
-    pub fn print(&self) {
+    pub fn print(&self, fractions: &str) {
         if self.whole {
-            println!("\n`number` was taken for whole numbers; nothing is known about fractions");
+            println!("\n`number` was taken for whole numbers; {fractions}");
         }
         if self.throws {
             println!("\nthat they throw is compared, but not what they throw");
@@ -178,7 +178,7 @@ fn as_text(c: &Compared, old: &str, new: &str, compared: bool) {
             println!("  - {which}: {}", names.join(", "));
         }
     }
-    notes.print();
+    notes.print("nothing is known about fractions");
     if !compared {
         println!("\nnothing was compared");
     }

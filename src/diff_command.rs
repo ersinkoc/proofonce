@@ -5,12 +5,15 @@ use crate::{USAGE, cache_file, json};
 use proofonce::changed::{Before, Changed, Name, Project, Source};
 use proofonce::same::{self, Compared, Outcome, Version};
 use proofonce::smt::Smt;
+use proofonce::trial::{self, Trial};
 use proofonce::types::{Files, real, shown};
 use serde_json::json as object;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+/// More functions are not run.
+const TRIED: usize = 1000;
 /// So many files and names are printed; JSON has all.
 const SHOWN: usize = 8;
 
@@ -167,8 +170,50 @@ struct File {
     changed: Changed,
     error: Option<String>,
     compared: Vec<Compared>,
-    /// Changed functions that could not be looked at, and why.
+    /// Functions that cannot be compared for all inputs, and why.
     not: Vec<(String, String)>,
+    /// What came out when functions were run.
+    trials: HashMap<String, Trial>,
+}
+
+/// What is known about one function.
+enum Found<'f> {
+    Same(&'f Compared, &'f same::Function),
+    /// By a proof or by the interpreter.
+    Different(&'f Compared, &'f same::Function),
+    /// By running it, how often, and in how many runs.
+    Seen(&'f Trial),
+    Uncertain(&'f Compared, &'f same::Function),
+    /// No difference when it was run.
+    Alike(&'f Trial),
+    Nothing(&'f str),
+}
+
+impl File {
+    /// All functions in the order of the file, and what was found out about them.
+    fn found(&self) -> Vec<(&str, Found<'_>)> {
+        let compared = self.compared.iter().flat_map(|c| c.functions.iter().map(move |f| {
+            let found = match (&f.outcome, self.trials.get(&f.name)) {
+                (Outcome::Different { .. }, _) => Found::Different(c, f),
+                (_, Some(t @ Trial::Different { .. })) => Found::Seen(t),
+                (Outcome::Same | Outcome::Unchanged, _) => Found::Same(c, f),
+                _ => Found::Uncertain(c, f),
+            };
+            (f.name.as_str(), found)
+        }));
+        let not = self.not.iter().map(|(name, why)| {
+            let found = match self.trials.get(name) {
+                Some(t @ Trial::Different { .. }) => Found::Seen(t),
+                Some(t @ Trial::Alike { .. }) => Found::Alike(t),
+                Some(Trial::Not(why)) => Found::Nothing(why),
+                None => Found::Nothing(why),
+            };
+            (name.as_str(), found)
+        });
+        let mut all: Vec<_> = compared.chain(not).collect();
+        all.sort_by_key(|f| self.changed.functions.iter().position(|n| n == f.0).unwrap_or(usize::MAX));
+        all
+    }
 }
 
 struct All {
@@ -179,17 +224,16 @@ struct All {
 }
 
 impl All {
-    fn outcomes(&self) -> impl Iterator<Item = &Outcome> {
-        self.files.iter().flat_map(|f| &f.compared).flat_map(|c| &c.functions).map(|f| &f.outcome)
-    }
-
     fn code(&self, strict: bool) -> u8 {
-        let different = self.outcomes().any(|o| matches!(o, Outcome::Different { .. }));
-        let functions = || self.files.iter().flat_map(|f| &f.compared).flat_map(|c| &c.functions);
+        let found: Vec<_> = self.files.iter().flat_map(|f| f.found()).collect();
+        let different = found.iter().any(|f| matches!(f.1, Found::Different(..) | Found::Seen(_)));
         let unclear = !self.users.is_empty()
             || !self.removed.is_empty()
-            || functions().any(|f| matches!(f.outcome, Outcome::Open(_) | Outcome::Refused(_)) || f.gaps)
-            || self.files.iter().any(|f| f.error.is_some() || !f.not.is_empty() || f.changed.outside || !f.changed.others.is_empty() || !f.changed.gone.is_empty());
+            || found.iter().any(|f| match &f.1 {
+                Found::Same(_, f) => f.gaps,
+                _ => true,
+            })
+            || self.files.iter().any(|f| f.error.is_some() || f.changed.outside || !f.changed.others.is_empty() || !f.changed.gone.is_empty());
         (different || (strict && unclear)) as u8
     }
 }
@@ -230,34 +274,12 @@ fn versions(p: &Project, i: usize, root: &Path, wanted: &HashSet<String>, smt: &
 
 fn compare(p: Project, root: &Path, removed: Vec<String>, unread: Vec<(String, String)>, smt: &mut Smt) -> All {
     let name = |path: &Path| shown(path.strip_prefix(root).unwrap_or(path));
+    let empty = |path: String| File { path, was: None, changed: Changed::default(), error: None, compared: vec![], not: vec![], trials: HashMap::new() };
     let mut files: BTreeMap<usize, File> = BTreeMap::new();
-    let unread: Vec<_> = unread.into_iter().map(|(path, why)| File { path, was: None, changed: Changed::default(), error: Some(why), compared: vec![], not: vec![] }).collect();
-    // What may do something else now, and what certainly does not.
-    let (mut roots, mut settled): (Vec<Name>, HashSet<Name>) = (vec![], HashSet::new());
-    let empty = |i: usize| File { path: name(&p.files[i].path), was: None, changed: Changed::default(), error: None, compared: vec![], not: vec![] };
-    let mut take = |i: usize, wanted: &HashSet<String>, file: &mut File, settled: &mut HashSet<Name>, all: bool| {
-        let c = match versions(&p, i, root, wanted, smt) {
-            Ok(c) => c,
-            Err(why) => return wanted.iter().map(|n| (n.clone(), why.clone())).collect(),
-        };
-        let mut not: Vec<_> = wanted.iter().filter(|n| !c.functions.iter().any(|f| f.name == **n)).map(|n| (n.clone(), "it is not a function that can be verified".to_string())).collect();
-        let mut c = c;
-        c.functions.retain(|f| {
-            let same = matches!(f.outcome, Outcome::Same | Outcome::Unchanged);
-            // Nothing is known about inputs that were left out, such as a division by zero.
-            if same && !f.gaps {
-                settled.insert((i, f.name.clone()));
-            }
-            if let (Outcome::Refused(why), false) = (&f.outcome, all) {
-                not.push((f.name.clone(), why.clone()));
-            }
-            all || !(same || matches!(f.outcome, Outcome::Refused(_)))
-        });
-        if !c.functions.is_empty() {
-            file.compared.push(c);
-        }
-        not
-    };
+    let unread: Vec<_> = unread.into_iter().map(|(path, why)| File { error: Some(why), ..empty(path) }).collect();
+    // What may do something else now.
+    let mut roots: Vec<Name> = vec![];
+    let mut wanted: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for i in 0..p.files.len() {
         if p.swapped.contains(&i) {
             roots.extend(p.names(i));
@@ -269,45 +291,101 @@ fn compare(p: Project, root: &Path, removed: Vec<String>, unread: Vec<(String, S
             roots.extend(changed.names().map(|n| (i, n)));
             continue;
         }
-        let mut file = empty(i);
+        let mut file = empty(name(&p.files[i].path));
         file.was = (*old != p.files[i].path).then(|| name(old));
         match p.changed(i) {
             Err(newer) => file.error = Some(format!("{} it has a syntax error", if newer { "now" } else { "before," })),
             Ok(changed) => {
-                let wanted: HashSet<String> = changed.functions.iter().cloned().collect();
-                if !wanted.is_empty() {
-                    file.not = take(i, &wanted, &mut file, &mut settled, true);
-                    file.not.sort_by_key(|n| changed.functions.iter().position(|f| *f == n.0));
-                }
-                roots.extend(changed.names().map(|n| (i, n)).filter(|n| !settled.contains(n)));
+                wanted.insert(i, changed.functions.clone());
+                roots.extend(changed.names().map(|n| (i, n)));
                 file.changed = changed;
             }
         }
         files.insert(i, file);
     }
+    look_at(&p, root, &wanted, &mut files, smt);
+    // What certainly does the same.
+    let settled = |files: &BTreeMap<usize, File>| -> HashSet<Name> {
+        // Nothing is known about inputs that were left out, such as a division by zero.
+        let same = |f: &(&str, Found)| matches!(&f.1, Found::Same(_, f) if !f.gaps);
+        files.iter().flat_map(|(i, f)| f.found().into_iter().filter(same).map(|f| (*i, f.0.to_string()))).collect()
+    };
+    let known = settled(&files);
+    roots.retain(|n| !known.contains(n));
     // Functions that did not change themselves, but use something that did.
     let direct: HashSet<Name> = roots.iter().cloned().collect();
-    let stop = settled.clone();
-    let mut by_file: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
-    for (i, name) in p.users(&roots, &stop) {
-        if !p.files[i].test && !direct.contains(&(i, name.clone())) {
-            by_file.entry(i).or_default().insert(name);
-        }
+    let mut wanted: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for n in p.users(&roots, &known).into_iter().filter(|n| !p.files[n.0].test && !direct.contains(n)) {
+        wanted.entry(n.0).or_default().push(n.1);
     }
-    let mut refused: HashSet<Name> = HashSet::new();
-    for (i, wanted) in &by_file {
-        let file = files.entry(*i).or_insert_with(|| empty(*i));
-        let mut here = std::mem::replace(file, empty(*i));
-        refused.extend(take(*i, wanted, &mut here, &mut settled, false).into_iter().map(|n| (*i, n.0)));
-        *file = here;
-    }
+    let mut found: BTreeMap<usize, File> = wanted.keys().map(|i| (*i, empty(name(&p.files[*i].path)))).collect();
+    look_at(&p, root, &wanted, &mut found, smt);
     // Whatever only uses functions that turned out to be the same is not concerned.
+    let known = known.into_iter().chain(settled(&found)).collect();
+    let concerned = p.users(&roots, &known);
     let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for n in p.users(&roots, &settled).into_iter().filter(|n| refused.contains(n)) {
-        users.entry(name(&p.files[n.0].path)).or_default().push(n.1);
+    for (i, mut more) in found {
+        let mut keep: Vec<String> = vec![];
+        for (name, f) in more.found() {
+            match f {
+                Found::Nothing(_) if concerned.contains(&(i, name.to_string())) => users.entry(more.path.clone()).or_default().push(name.into()),
+                Found::Same(_, f) if f.gaps => keep.push(name.into()),
+                Found::Same(..) | Found::Nothing(_) => {}
+                _ => keep.push(name.into()),
+            }
+        }
+        if keep.is_empty() {
+            continue;
+        }
+        let file = files.entry(i).or_insert_with(|| empty(more.path.clone()));
+        for mut c in more.compared {
+            c.functions.retain(|f| keep.contains(&f.name));
+            file.compared.push(c);
+        }
+        file.not.extend(more.not.into_iter().filter(|n| keep.contains(&n.0)));
+        file.trials.extend(more.trials.drain());
     }
     let shown = |f: &File| f.error.is_some() || !f.compared.is_empty() || !f.not.is_empty() || f.changed != Changed::default();
     All { files: files.into_values().filter(shown).chain(unread).collect(), removed, users }
+}
+
+/// Proves what can be proved about these functions, and runs the others.
+fn look_at(p: &Project, root: &Path, wanted: &BTreeMap<usize, Vec<String>>, files: &mut BTreeMap<usize, File>, smt: &mut Smt) {
+    for (i, names) in wanted.iter().filter(|w| !w.1.is_empty()) {
+        let file = files.get_mut(i).expect("it is there");
+        match versions(p, *i, root, &names.iter().cloned().collect(), smt) {
+            Ok(mut c) => {
+                for n in names {
+                    match c.functions.iter().find(|f| f.name == *n).map(|f| &f.outcome) {
+                        Some(Outcome::Refused(why)) => file.not.push((n.clone(), why.clone())),
+                        Some(_) => {}
+                        None => file.not.push((n.clone(), "it is not a function that can be verified".into())),
+                    }
+                }
+                c.functions.retain(|f| !matches!(f.outcome, Outcome::Refused(_)));
+                file.compared.push(c);
+            }
+            Err(why) => file.not.extend(names.iter().map(|n| (n.clone(), why.clone()))),
+        }
+    }
+    // Also those that are only the same for whole numbers, or for most inputs.
+    let open = |f: &same::Function| match f.outcome {
+        Outcome::Same | Outcome::Unchanged => f.whole || f.gaps,
+        Outcome::Open(_) => true,
+        _ => false,
+    };
+    let mut all: Vec<Name> = vec![];
+    for i in wanted.keys() {
+        let f = &files[i];
+        all.extend(f.not.iter().map(|n| n.0.clone()).chain(f.compared.iter().flat_map(|c| &c.functions).filter(|f| open(f)).map(|f| f.name.clone())).map(|n| (*i, n)));
+    }
+    let rest = all.split_off(all.len().min(TRIED));
+    for ((i, name), trial) in all.iter().zip(trial::run(p, &all)) {
+        files.get_mut(i).expect("it is there").trials.insert(name.clone(), trial);
+    }
+    for (i, name) in rest {
+        files.get_mut(&i).expect("it is there").trials.insert(name, Trial::Not("too many others are looked at".into()));
+    }
 }
 
 fn some(names: &[String]) -> String {
@@ -333,18 +411,19 @@ fn as_text(commit: &str, sha: &str, all: &All) {
         if let Some(why) = &f.error {
             println!("  ! {why}");
         }
-        for c in &f.compared {
-            for x in &c.functions {
-                function_text(c, x);
-                notes.see(x);
-            }
-        }
-        // One reason for the whole file is said once.
+        // One reason for several functions is said once.
         let mut reasons: Vec<(&str, Vec<String>)> = vec![];
-        for (name, why) in &f.not {
-            match reasons.iter_mut().find(|r| r.0 == why) {
-                Some(r) => r.1.push(name.clone()),
-                None => reasons.push((why, vec![name.clone()])),
+        for (name, found) in f.found() {
+            match found {
+                Found::Same(c, x) | Found::Different(c, x) | Found::Uncertain(c, x) => {
+                    function_text(c, x);
+                    notes.see(x);
+                }
+                Found::Seen(t) | Found::Alike(t) => trial_text(name, t),
+                Found::Nothing(why) => match reasons.iter_mut().find(|r| r.0 == why) {
+                    Some(r) => r.1.push(name.into()),
+                    None => reasons.push((why, vec![name.into()])),
+                },
             }
         }
         for (why, names) in reasons {
@@ -371,25 +450,80 @@ fn as_text(commit: &str, sha: &str, all: &All) {
             println!("  and more in {} other files", all.users.len() - SHOWN);
         }
     }
-    let count = |f: fn(&Outcome) -> bool| all.outcomes().filter(|o| f(o)).count();
-    let not = count(|o| matches!(o, Outcome::Refused(_))) + all.files.iter().map(|f| f.not.len()).sum::<usize>();
+    let found: Vec<_> = all.files.iter().flat_map(|f| f.found()).collect();
+    let count = |f: fn(&Found) -> bool| found.iter().filter(|x| f(&x.1)).count();
     let counts = [
-        (count(|o| matches!(o, Outcome::Different { .. })), "not the same"),
-        (count(|o| matches!(o, Outcome::Same | Outcome::Unchanged)), "the same"),
-        (count(|o| matches!(o, Outcome::Open(_))), "not certain"),
-        (not, "not compared"),
+        (count(|f| matches!(f, Found::Different(..) | Found::Seen(_))), "not the same"),
+        (count(|f| matches!(f, Found::Same(..))), "proved to be the same"),
+        (count(|f| matches!(f, Found::Alike(_) | Found::Uncertain(..))), "without a difference, but not proved"),
+        (count(|f| matches!(f, Found::Nothing(_))), "not compared"),
     ];
     let counts: Vec<_> = counts.iter().filter(|c| c.0 > 0).map(|c| format!("{} {}", c.0, c.1)).collect();
     if !counts.is_empty() {
         println!("\nfunctions: {}", counts.join(", "));
     }
-    notes.print();
+    notes.print("fractions were only tried");
+}
+
+fn trial_text(name: &str, t: &Trial) {
+    match t {
+        Trial::Different { input, before, now, differ, runs } => {
+            println!("  ✗ {name}: not the same");
+            let input = if input.is_empty() { "every call" } else { input };
+            let (before, now) = differing(before, now);
+            println!("      {}  ->  before: {before}, now: {now}", short(input));
+            println!("      seen in {differ} of {runs} trial runs");
+        }
+        Trial::Alike { runs, threw, constant } => {
+            let more = match (threw * 2 > *runs, constant) {
+                (true, _) => format!("; it threw in {threw} of them"),
+                (_, true) => "; it did the same in all of them".into(),
+                _ => String::new(),
+            };
+            println!("  ~ {name}: no difference in {runs} trial runs, which is no proof{more}");
+        }
+        Trial::Not(_) => {}
+    }
+}
+
+/// Of long results the part where they are not the same.
+fn differing(before: &str, now: &str) -> (String, String) {
+    let (a, b): (Vec<char>, Vec<char>) = (before.chars().collect(), now.chars().collect());
+    let same = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    let part = |all: &[char]| {
+        if all.len() <= 120 {
+            return all.iter().collect();
+        }
+        let from = same.saturating_sub(40).min(all.len());
+        let to = all.len().min(from + 120);
+        format!("{}{}{}", if from > 0 { "..." } else { "" }, all[from..to].iter().collect::<String>(), if to < all.len() { "..." } else { "" })
+    };
+    (part(&a), part(&b))
+}
+
+/// Without the middle of something long.
+fn short(text: &str) -> String {
+    let all: Vec<char> = text.chars().collect();
+    match all.len() > 200 {
+        true => format!("{} ... {}", all[..120].iter().collect::<String>(), all[all.len() - 60..].iter().collect::<String>()),
+        false => text.into(),
+    }
 }
 
 fn as_json(commit: &str, sha: &str, all: &All, code: u8) {
     let files: Vec<_> = all.files.iter().map(|f| {
-        let mut functions: Vec<_> = f.compared.iter().flat_map(|c| c.functions.iter().map(|x| function_json(c, x))).collect();
-        functions.extend(f.not.iter().map(|(name, why)| object!({ "name": name, "status": "not_compared", "reason": why })));
+        let functions: Vec<_> = f.found().into_iter().map(|(name, found)| match found {
+            Found::Same(c, x) | Found::Different(c, x) | Found::Uncertain(c, x) => function_json(c, x),
+            Found::Seen(Trial::Different { input, before, now, differ, runs }) => object!({
+                "name": name, "status": "different", "seen_in_trial_runs": differ, "trial_runs": runs,
+                "arguments": { "code": input }, "before": { "code": before }, "now": { "code": now },
+            }),
+            Found::Alike(Trial::Alike { runs, threw, constant }) => object!({
+                "name": name, "status": "no_difference_seen", "trial_runs": runs, "threw_in": threw, "always_the_same": constant,
+            }),
+            Found::Seen(_) | Found::Alike(_) => unreachable!("it was run"),
+            Found::Nothing(why) => object!({ "name": name, "status": "not_compared", "reason": why }),
+        }).collect();
         let mut out = object!({
             "path": f.path,
             "functions": functions,

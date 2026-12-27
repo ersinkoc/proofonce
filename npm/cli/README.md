@@ -8,7 +8,7 @@ npm install --save-dev @proofonce/cli
 
 npx proofonce add src/pricing.ts     # write contracts for functions that have none
 npx proofonce split src/order.ts     # rules in large functions that could be proved on their own
-npx proofonce diff                   # which functions do something else than in the last commit?
+npx proofonce diff                   # which functions do something else than in the last commit? needs no contracts
 npx proofonce same old.ts new.ts     # do both versions do the same? needs no contracts
 npx proofonce src/pricing.ts         # verify
 npx proofonce agents                 # instructions for AI coding tools

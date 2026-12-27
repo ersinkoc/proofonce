@@ -121,8 +121,7 @@ impl<'a> Piece<'a, '_> {
         }
     }
 
-    fn uses(&self, all: &mut HashSet<String>) {
-        let mut uses = Uses(all);
+    pub fn used(&self, uses: &mut Uses) {
         match self {
             Piece::Function(f) => uses.visit_function(f, ScopeFlags::Function),
             Piece::Variable(v) => uses.visit_variable_declarator(v),
@@ -188,7 +187,7 @@ impl<'a, 'b> Pieces<'a, 'b> {
         program.body.iter().for_each(|s| p.statement(s));
         for s in std::mem::take(&mut p.loose) {
             let mut uses = HashSet::new();
-            Piece::Loose(s).uses(&mut uses);
+            Piece::Loose(s).used(&mut Uses(&mut uses));
             // As in `sizes.large = 3`. A function stays the same if it is called here.
             for (_, all) in p.named.iter_mut().filter(|(name, all)| uses.contains(name) && all.iter().any(|x| matches!(x, Piece::Variable(_)) && !x.function())) {
                 all.push(Piece::Loose(s));
@@ -197,7 +196,7 @@ impl<'a, 'b> Pieces<'a, 'b> {
         }
         for (name, all) in &p.named {
             let mut uses = HashSet::new();
-            all.iter().for_each(|x| x.uses(&mut uses));
+            all.iter().for_each(|x| x.used(&mut Uses(&mut uses)));
             let erased = all.iter().all(|x| x.erased());
             p.outline.declared.push(Declared { name: name.clone(), function: all.iter().any(|x| x.function()), erased, uses });
         }
@@ -474,10 +473,17 @@ impl Project {
             (x, y) => x == y,
         };
         let names: BTreeSet<&String> = was.exports.keys().chain(now.exports.keys()).collect();
-        out.leading.extend(names.into_iter().filter(|n| !same(was.exports.get(*n), now.exports.get(*n))).map(|n| exported(Some(n))));
+        for n in names.into_iter().filter(|n| !same(was.exports.get(*n), now.exports.get(*n))) {
+            // A new one concerns nobody yet, and what was removed with its function is said there.
+            let expected = match (was.exports.get(n), now.exports.get(n)) {
+                (Some(Export::Own(own)), None) => out.gone.contains(own) || out.others.contains(own),
+                (was, _) => was.is_none(),
+            };
+            if expected { &mut out.leading } else { &mut out.others }.push(exported(Some(n)));
+        }
         let all = Taken::All;
         if was.stars.len() != now.stars.len() || was.stars.iter().zip(&now.stars).any(|(a, b)| !self.moved(i, old_path, &(a.clone(), all.clone()), &(b.clone(), all.clone()))) {
-            out.leading.push(exported(None));
+            out.others.push(exported(None));
         }
         out.outside = a.loose.len() != b.loose.len() || a.loose.iter().zip(&b.loose).any(|(a, b)| !a.content_eq(b));
         Ok(out)

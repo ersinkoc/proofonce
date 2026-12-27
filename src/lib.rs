@@ -13,6 +13,7 @@ pub mod smt;
 pub mod split;
 pub mod suggest;
 mod table;
+pub mod trial;
 pub mod types;
 pub mod vc;
 pub mod verify;

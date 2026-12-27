@@ -1,0 +1,86 @@
+// One comparison in a process of its own, which has no permission for anything.
+const vm = require("node:vm"), { stripTypeScriptTypes } = require("node:module");
+const RUNS = 1000, AT_ONCE = 50, PATIENCE = 1500, TOTAL = 4000;
+let input = "";
+process.stdin.on("data", d => input += d).on("end", () => {
+  let out;
+  try { out = compare(JSON.parse(input)); } catch (e) { out = { refused: e instanceof Refused ? e.message : /timed out/.test(e?.message) ? "it takes too long" : `it does not run on its own: ${String(e?.message ?? e).split("\n")[0]}` }; }
+  process.stdout.write(JSON.stringify(out));
+});
+class Refused extends Error {}
+function start(job, code) {
+  const c = vm.createContext(Object.create(null), { microtaskMode: "afterEvaluate", codeGeneration: { strings: false, wasm: false } });
+  vm.runInContext(job.inside, c);
+  vm.runInContext(stripTypeScriptTypes(code), c, { timeout: PATIENCE });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals });
+  return {
+    runs(from, count = AT_ONCE) {
+      vm.runInContext(`__run(${rest}, ${from}, ${from + count})`, c, { timeout: PATIENCE });
+      return JSON.parse(vm.runInContext("__out()", c, { timeout: PATIENCE }));
+    },
+    input: i => vm.runInContext(`__input(${rest}, ${i})`, c, { timeout: PATIENCE }),
+  };
+}
+// Numbers may differ by what rounding does, as in `a + b + c` and `a + (b + c)`.
+const PARTS = /"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|[^"\d]/g;
+function close(a, b) {
+  if (a === b) return true;
+  const x = a.match(PARTS) ?? [], y = b.match(PARTS) ?? [];
+  // Whole numbers are exact.
+  const near = (p, q) => p[0] !== '"' && !(Number.isSafeInteger(+p) && Number.isSafeInteger(+q)) && Math.abs(p - q) <= 1e-9 * Math.max(Math.abs(p), Math.abs(q));
+  return x.length === y.length && x.every((p, i) => p === y[i] || near(p, y[i]));
+}
+const same = (a, b) => a[0] === b[0] && close(a[1], b[1]) && close(a[2], b[2]) && close(a[3], b[3]);
+function said([how, result, after, calls], other) {
+  const main = how === "throws" ? "throws" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result;
+  if (how !== other[0] || !close(result, other[1])) return main;
+  if (!close(after, other[2])) return `${main}, and the arguments are ${after ? after + " afterwards" : "as before"}`;
+  return `${main}, and it calls the function with ${calls || "nothing"}`;
+}
+function compare(job) {
+  const old = start(job, job.before), again = start(job, job.before), now = start(job, job.now);
+  const begin = Date.now(), results = new Set(), differ = [];
+  let runs = 0, threw = 0;
+  for (let from = 0; from < RUNS && Date.now() - begin < TOTAL; from += AT_ONCE) {
+    const a = old.runs(from), b = again.runs(from);
+    let c;
+    try { c = now.runs(from); } catch (e) {
+      if (!/timed out/.test(e.message)) throw e;
+      // One of these does not end any more.
+      const fresh = start(job, job.now);
+      for (let i = 0; i < AT_ONCE; i++) {
+        try { fresh.runs(from + i, 1); } catch (e) {
+          if (!/timed out/.test(e.message)) throw e;
+          return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i), before: said(a[i], ["", "", "", ""]), now: `not done after ${PATIENCE / 1000} seconds` };
+        }
+      }
+      throw new Refused("it takes too long");
+    }
+    for (let i = 0; i < AT_ONCE; i++) {
+      if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
+      for (const x of [a[i], c[i]]) {
+        if (x[0] === "lost") throw new Refused("it needs something that is not in the file");
+        if (x[0] === "waits") throw new Refused("it waits for something that never comes");
+        if (x[4]) throw new Refused("it returns a function, or something else that cannot be compared");
+      }
+      runs++;
+      if (a[i][0] === "throws") threw++;
+      if (results.size < 2) results.add(a[i].slice(0, 4).join("\u0000"));
+      if (!same(a[i], c[i])) differ.push([from + i, a[i], c[i]]);
+    }
+  }
+  if (!differ.length) {
+    if (runs === 0) throw new Refused("it takes too long");
+    if (threw === runs) throw new Refused("it threw for all arguments that were tried");
+    return { runs, threw, constant: results.size === 1 && job.parameters.length > 0 };
+  }
+  // The one that is read most easily.
+  let best;
+  for (const [i, a, c] of differ.slice(0, 300)) {
+    const x = { input: old.input(i), before: said(a, c), now: said(c, a) };
+    const long = x.input.length + x.before.length + x.now.length;
+    if (!best || long < best.long) best = { ...x, long };
+  }
+  const { input, before, now: after } = best;
+  return { runs, threw, differ: differ.length, input, before, now: after };
+}

@@ -402,6 +402,7 @@ fn places_in_places_stay_small() {
 fn another_file_can_replace_sets() {
     let own = "import { ensures } from \"./proofonce.ts\"; import { K } from \"./lib.ts\"; const OPEN = new Set([\"a\"]); export function f(s: string): boolean { ensures(r => r === (s === \"a\")); return OPEN.has(s) && K === 1; }";
     let given = "import { ensures } from \"./proofonce.ts\"; import { K, OPEN } from \"./lib.ts\"; export function f(s: string): boolean { ensures(r => r === (s === \"a\")); return OPEN.has(s) && K === 1; }";
+    let map = "import { ensures } from \"./proofonce.ts\"; import { K } from \"./lib.ts\"; export function f(m: Map<string, boolean>, k: string): boolean { ensures(r => !r || m.has(k)); return K === 1 && (m.get(k) ?? false); }";
     let set = "export const K = 1; export const OPEN: ReadonlySet<string> = new Set([\"a\"]);";
     for (n, main, lib, ok) in [
         (0, own, "export const K = 1;", true),
@@ -414,6 +415,10 @@ fn another_file_can_replace_sets() {
         (7, given, &format!("type ReadonlySet<T> = Set<T>; {set}"), false),
         (8, &format!("{given} Set.prototype.has = () => true;"), set, false),
         (9, &format!("{given} (OPEN as Set<string>).add(\"b\");"), set, false),
+        (10, map, "export const K = 1;", true),
+        (11, map, "export const K = 1; Map.prototype.get = () => 1;", false),
+        (12, map, "export const K = 1; Set.prototype.has = () => true;", false),
+        (13, map, "import { L } from \"./deep.ts\"; export const K = L;", false),
     ] {
         let dir = project(&format!("sets-{n}"), &[("main.ts", main), ("lib.ts", lib), ("deep.ts", "export const L = 1; Set.prototype.has = () => true;")]);
         let p = front::parse_at(main, &Files::around(&dir.join("main.ts")));

@@ -244,9 +244,10 @@ pub fn add(src: &str, options: Options, smt: &mut Smt) -> Result<Added, Vec<Diag
         // Nothing follows fractions into lists, and the guard cannot stop them there.
         let f = &prog.funcs[i];
         let numbers = f.lists.iter().flat_map(|l| &l.columns).any(|&c| f.vars[c].ty == Ty::Column(Item::Int));
+        let keyed = f.lists.iter().all(|l| l.keyed.is_some());
         if numeric(&name) && numbers {
             work = give_up(&work, &name);
-            out.skipped.push((name, "it takes a list with numbers, for which types are not converted yet; write `int` there yourself".into()));
+            out.skipped.push((name, format!("it takes a {} with numbers, for which types are not converted yet; write `int` there yourself", if keyed { "`Map` or `Set`" } else { "list" })));
             continue;
         }
         // A field that is only known with its default value has no name to be guarded by.

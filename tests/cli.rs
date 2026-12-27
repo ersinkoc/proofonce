@@ -343,6 +343,10 @@ fn two_versions_are_compared() {
     let f = &out["functions"][0];
     assert_eq!((&f["status"], &f["arguments"], &f["before"]["returns"], &f["now"]["returns"]), (&json!("different"), &json!({ "m": 1 }), &json!(0), &json!(5)));
     assert_eq!(out["functions"][2]["status"], "not_compared");
+    // A field that only one of them reads is shown as well.
+    write("d.ts", "export function f(o: { p: number; q: number }): number { return o.p + o.q; }");
+    write("e.ts", "export function f(o: { p: number; q: number }): number { return o.p; }");
+    assert!(run(&dir, &["same", "--no-cache", "d.ts", "e.ts"]).1.contains("o = { p: 0, q: 1 }  ->  before: 1, now: 0"));
     assert_eq!(run(&dir, &["same", "a.ts", "a.ts"]).0, 0);
     // Nothing could be compared, or not even read.
     assert_eq!(run(&dir, &["same", "c.ts", "c.ts"]).0, 2);

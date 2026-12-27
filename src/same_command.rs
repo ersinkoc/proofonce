@@ -79,12 +79,24 @@ fn arguments(c: &Compared, f: &Function, args: &[Value]) -> Vec<(String, Shown)>
     let (mut old, i) = (c.old.clone(), of(&c.old, &f.name).0);
     let names = &of(&c.new, &f.name).1.shown;
     f.from.iter().zip(names).for_each(|(&n, name)| old.funcs[i].shown[n] = name.clone());
-    for more in explain::arguments(&old, i, &same::first(&f.from, args)) {
-        if !all.iter().any(|a| a.0 == more.0) {
-            all.push(more);
-        }
-    }
+    explain::arguments(&old, i, &same::first(&f.from, args)).into_iter().for_each(|more| merge(&mut all, more));
     all
+}
+
+/// Fields that only one version reads belong to the same object, also in lists.
+fn merge(all: &mut Vec<(String, Shown)>, more: (String, Shown)) {
+    match (all.iter_mut().find(|a| a.0 == more.0), more.1) {
+        (None, x) => all.push((more.0, x)),
+        (Some((_, a)), b) => both(a, b),
+    }
+}
+
+fn both(a: &mut Shown, b: Shown) {
+    match (a, b) {
+        (Shown::Object(a), Shown::Object(b)) => b.into_iter().for_each(|x| merge(a, x)),
+        (Shown::List(a), Shown::List(b)) => a.iter_mut().zip(b).for_each(|(a, b)| both(a, b)),
+        _ => {}
+    }
 }
 
 fn failure(fail: Fail) -> &'static str {

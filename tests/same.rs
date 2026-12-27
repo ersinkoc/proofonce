@@ -226,6 +226,45 @@ fn some_calls_are_refused() {
     }
 }
 
+/// What a function says about itself is not used, and may even be wrong. The places of
+/// the functions in the files are others, too.
+#[test]
+fn contracts_of_called_functions_are_not_used() {
+    let old = "function v(x: int): boolean { ensures(r => r === (x > 5)); return x > 5; }
+        export function f(xs: int[]): boolean { for (const x of xs) { if (v(x)) { return true; } } return false; }";
+    let new = "function w(x: int): boolean { ensures(r => r === (x > 5 && !(x > 20000 && x % 10007 === 5003))); return x > 5 && !(x > 20000 && x % 10007 === 5003); }
+        export function f(xs: int[]): boolean { for (const x of xs) { if (w(x)) { return true; } } return false; }";
+    let import = |code: &str| format!("import {{ type int, ensures }} from 'proofonce';\n{code}");
+    assert!(!matches!(all(&import(old), &import(new)).pop().unwrap().1, Outcome::Same));
+    let f = |body: &str| format!("export function f(xs: number[]): number {{ let s = 0; for (const x of xs) {{ if ({body}) {{ s += 1; }} }} return s; }}");
+    let big = "function other(x: number): number { return x; }\nfunction big(x: number): boolean { return x > 5; }\n";
+    assert!(matches!(all(&f("x > 5"), &format!("{big}{}", f("big(x)"))).pop().unwrap().1, Outcome::Same));
+}
+
+#[test]
+fn default_values_take_the_place_of_missing_ones() {
+    let f = |k: i32| format!("function h(n: number, k: number = {k}): number {{ return n + k; }}\nexport function f(n: number, o: {{ k?: number }}): number {{ return h(n, o.k); }}");
+    assert!(matches!(all(&f(3), &f(9)).pop().unwrap().1, Outcome::Different { .. }));
+    assert!(matches!(all(&f(3), &f(3)).pop().unwrap().1, Outcome::Unchanged));
+    let plain = "export function f(n: number, o: { k?: number }): number { return n + (o.k ?? 3); }";
+    assert!(matches!(all(&f(3), plain).pop().unwrap().1, Outcome::Same));
+}
+
+/// Lists after a condition that may have returned, and long chains of calls.
+#[test]
+fn called_functions_can_be_large() {
+    let h = |v: &str| format!("function h(xs: number[], n: number): number {{ let k = n; if (n > 0) {{ if (n < 9) {{ k = 1; }} else {{ return 1; }} }} const ys = xs.map(x => {v}); return ys.length + k; }}
+        export function f(xs: number[], n: number): number {{ return h(xs, n); }}");
+    assert!(matches!(all(&h("x + 1"), &h("1 + x")).pop().unwrap().1, Outcome::Same));
+    let chain = |k: i32| {
+        let mut out = format!("function g0(x: number): number {{ return x > 3 ? 1 : {k}; }}\n");
+        (1..26).for_each(|i| out += &format!("function g{i}(x: number): number {{ return g{0}(x) > 0 ? g{0}(x) : 2; }}\n", i - 1));
+        out + "export function f(x: number): number { return g25(x); }"
+    };
+    assert!(matches!(all(&chain(0), &chain(0)).pop().unwrap().1, Outcome::Unchanged));
+    assert!(matches!(all(&chain(0), &chain(5)).pop().unwrap().1, Outcome::Refused(_)));
+}
+
 /// Lists that are made in other words, but with the same items.
 #[test]
 fn new_lists_are_compared_item_by_item() {

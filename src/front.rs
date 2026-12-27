@@ -7616,9 +7616,14 @@ impl Lower<'_> {
                     return err(c.span, format!("`{name}` takes {count} arguments"));
                 }
                 let mut args = vec![];
-                for (a, (ty, _)) in c.arguments.iter().zip(&sig.params) {
+                for (a, (ty, default)) in c.arguments.iter().zip(&sig.params) {
                     let a = argument(a)?;
                     match ty {
+                        Type::Plain(ty) if default.is_some() => {
+                            let default = default.clone().expect("just asked");
+                            let a = self.given_or_default(a, *ty, default)?;
+                            args.push(a);
+                        }
                         Type::Plain(ty) => args.push(self.typed(a, *ty)?),
                         ty => {
                             self.expected = Some(ty.clone());
@@ -7644,6 +7649,38 @@ impl Lower<'_> {
                 Ok((i, args))
             }
         }
+    }
+
+    /// An argument for a parameter with a default value, which takes the place of
+    /// `undefined`.
+    fn given_or_default(&mut self, e: &js::Expression, ty: Ty, default: Kind) -> Res<Expr> {
+        let span = e.span();
+        let mut inner = e.bare();
+        while let js::Expression::TSNonNullExpression(n) = inner {
+            inner = n.expression.bare();
+        }
+        if matches!(inner, js::Expression::Identifier(_) | js::Expression::StaticMemberExpression(_) | js::Expression::ComputedMemberExpression(_) | js::Expression::ChainExpression(_)) {
+            if let Some(Bound::Maybe(Absent::Undefined, there, value)) = self.place(inner)?
+                && let (Tree::One(there), Tree::One(value)) = (self.copy(&there, span), self.copy(&value, span))
+            {
+                self.want(&value, ty)?;
+                let default = Expr { ty: literal(&default), kind: default, span };
+                return Ok(Expr { kind: Kind::Ite(Box::new(there), Box::new(value), Box::new(default)), ty, span });
+            }
+            return self.typed(e, ty);
+        }
+        let value = self.typed(e, ty)?;
+        fn may_be_missing(e: &Expr) -> bool {
+            match &e.kind {
+                Kind::Needs(..) => true,
+                Kind::Ite(_, a, b) => may_be_missing(a) || may_be_missing(b),
+                _ => false,
+            }
+        }
+        if may_be_missing(&value) {
+            return err(span, "this may be `undefined`, and the parameter has a default value for that; name it first with `const`, or use `??`");
+        }
+        Ok(value)
     }
 
     fn ints(&mut self, c: &js::CallExpression) -> Res<Vec<Expr>> {

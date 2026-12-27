@@ -255,28 +255,46 @@ fn bare(prog: &Program, index: usize) -> Program {
     p
 }
 
-/// Everything a function does, as text without places in the source. It is written out
-/// with all functions that it calls.
+/// Everything a function does, as text without places in the source, and after it all
+/// functions that it calls, numbered as they come.
 fn meaning(prog: &Program, index: usize) -> String {
-    let f = &prog.funcs[index];
-    let mut called: Vec<usize> = vec![];
-    each_expr(&f.body, &mut |e| e.walk(&mut |e| if let Kind::Call(i, ..) = e.kind && !called.contains(&i) { called.push(i) }));
-    // What `requires` says counts as well: it runs.
-    let result = format!("{:?} {:?} {:?}", f.results, f.made, f.absent_results);
-    let mut out = placeless(format!("{:?} {:?} {:?} {} {:?} {result}", f.params, f.vars, f.requires, f.given, f.body));
-    for i in &called {
-        out = out.replace(&format!("Call({i},"), &format!("Call<{}>(", meaning(prog, *i)));
+    let (mut all, mut out, mut n) = (vec![index], String::new(), 0);
+    while n < all.len() {
+        let f = &prog.funcs[all[n]];
+        // What `requires` says counts as well: it runs.
+        let text = format!(
+            "{:?} {:?} {:?} {} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+            f.params, f.vars, f.requires, f.given, f.body, f.results, f.made, f.absent_results, f.takes, f.defaults
+        );
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("Call(").map(|i| i + 5) {
+            let digits = rest[at..].find(|c: char| !c.is_ascii_digit()).expect("a comma at least");
+            out += &rest[..at];
+            if let Ok(called) = rest[at..at + digits].parse::<usize>() {
+                let known = all.iter().position(|c| *c == called).unwrap_or_else(|| {
+                    all.push(called);
+                    all.len() - 1
+                });
+                out += &format!("#{known}");
+            }
+            rest = &rest[at + digits..];
+        }
+        out += rest;
+        n += 1;
     }
-    out
+    placeless(out)
 }
 
 /// Without places in the source.
-fn placeless(mut text: String) -> String {
-    while let Some(at) = text.find("Span {") {
-        let end = at + text[at..].find('}').expect("a span ends") + 1;
-        text.replace_range(at..end, "_");
+fn placeless(text: String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("Span {") {
+        out += &rest[..at];
+        out.push('_');
+        rest = &rest[at + rest[at..].find('}').expect("a span ends") + 1..];
     }
-    text
+    out + rest
 }
 
 /// For each parameter of the newer version the place of the same one in the older.
@@ -390,9 +408,11 @@ impl Pair {
     /// With numbers as small and lists as short as possible.
     fn different(&self, mut args: Vec<Value>) -> Outcome {
         let f = &self.new.funcs[self.j];
-        let differs = |a: &[Value]| matches!(self.run(a, interp::QUICK), Ran::Different(..));
+        // Long runs are tried less often.
+        let quick = matches!(self.run(&args, interp::QUICK), Ran::Different(..));
+        let differs = |a: &[Value]| matches!(self.run(a, if quick { interp::QUICK } else { interp::PATIENT }), Ran::Different(..));
         let of = |v: VarId| f.params.iter().position(|p| *p == v).expect("a parameter");
-        let mut left = 600;
+        let mut left = if quick { 600 } else { 100 };
         // Long lists are hard to read, and one half may do.
         for l in &f.lists {
             while args[of(l.length)] > 8 && args[of(l.length)] <= 1_000_000 && left > 0 {

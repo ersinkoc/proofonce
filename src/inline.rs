@@ -16,6 +16,11 @@ pub fn inlined(prog: &Program, index: usize) -> Res<Program> {
     let f = &prog.funcs[index];
     let mut at = Inline { prog, vars: f.vars.clone(), open: vec![index], left: MOST };
     let body = at.stmts(&f.body)?;
+    let mut left = false;
+    each_expr(&body, &mut |e| left |= calls(e));
+    if left {
+        return Err("a call in this place is not supported here yet".into());
+    }
     let vars = at.vars;
     let mut out = prog.clone();
     (out.funcs[index].body, out.funcs[index].vars) = (body, vars);
@@ -132,6 +137,9 @@ impl Inline<'_> {
                     let mut w = w.clone();
                     // It is computed again and again, so nothing can go before it.
                     w.cond = self.inside(&w.cond)?;
+                    // Those that the tool found itself may ask functions as well. Without one
+                    // less may be proved, but nothing wrong.
+                    w.invariants = w.invariants.iter().filter_map(|e| self.claim(e)).collect();
                     w.body = self.stmts(&w.body)?;
                     w.update = self.stmts(&w.update)?;
                     Stmt::While(w)
@@ -259,6 +267,14 @@ impl Inline<'_> {
         Ok(results)
     }
 
+    /// The same claim without calls, if it can be said like that.
+    fn claim(&mut self, e: &Expr) -> Option<Expr> {
+        let open = self.open.len();
+        let e = self.inside(e).ok();
+        self.open.truncate(open);
+        e
+    }
+
     fn enter(&mut self, index: usize) -> Res<()> {
         self.grow()?;
         let f = &self.prog.funcs[index];
@@ -339,7 +355,7 @@ fn fill(e: &mut Expr, params: &[VarId], args: &[Expr]) {
 /// Turns `return` into assignments.
 struct Ends<'a> {
     results: &'a [VarId],
-    /// Set in a loop, to leave the ones around it as well.
+    /// Whether it has returned, for the code that comes after a loop or a condition.
     done: VarId,
     name: &'a str,
     left: &'a mut usize,
@@ -361,8 +377,8 @@ impl Ends<'_> {
                     for (&r, e) in self.results.iter().zip(all) {
                         out.push(Stmt::Set(r, e));
                     }
+                    out.push(Stmt::Set(self.done, truth(true, span)));
                     if looped {
-                        out.push(Stmt::Set(self.done, truth(true, span)));
                         out.push(Stmt::Break(span));
                     }
                     return Ok((out, true));
@@ -375,10 +391,27 @@ impl Ends<'_> {
                         continue;
                     }
                     let rest: Vec<Stmt> = rest.collect();
-                    let (a, x) = self.flat(a.into_iter().chain(rest.iter().cloned()).collect(), false)?;
-                    let (b, y) = self.flat(b.into_iter().chain(rest).collect(), false)?;
+                    let (first, second) = (returns(&a), returns(&b));
+                    let (a, x) = self.flat(a, false)?;
+                    // What follows is written once: lists in there are made only once.
+                    if x && !second {
+                        let (b, ends) = self.flat(b.into_iter().chain(rest).collect(), false)?;
+                        out.push(Stmt::If(c, a, Some(b), span));
+                        return Ok((out, ends));
+                    }
+                    let (b, y) = self.flat(b, false)?;
+                    if y && !first {
+                        let (a, ends) = self.flat(a.into_iter().chain(rest).collect(), false)?;
+                        out.push(Stmt::If(c, a, Some(b), span));
+                        return Ok((out, ends));
+                    }
                     out.push(Stmt::If(c, a, Some(b), span));
-                    return Ok((out, x && y));
+                    if x && y {
+                        return Ok((out, true));
+                    }
+                    let (then, ends) = self.flat(rest, false)?;
+                    out.push(Stmt::If(not(var(self.done, Ty::Bool, span)), then, None, span));
+                    return Ok((out, ends));
                 }
                 Stmt::While(mut w) if returns(&w.body) || returns(&w.update) => {
                     let span = w.span;

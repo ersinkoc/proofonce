@@ -108,6 +108,8 @@ struct Beside<'a> {
     each: HashMap<String, String>,
     /// What the older one computes for every item.
     steps: Vec<Rc<Step>>,
+    /// The lists with only some items, or in another order, that the older one makes.
+    made: Vec<Rc<Made>>,
     /// The place for which that is being looked at once more.
     at: Option<String>,
     /// All places for which that was done.
@@ -568,6 +570,7 @@ pub fn compare(old: (&Program, usize), new: (&Program, usize), from: &[usize]) -
             ends: vec![],
             each: HashMap::new(),
             steps: vec![],
+            made: vec![],
             at: None,
             done: vec![],
         }),
@@ -1094,10 +1097,13 @@ impl Gen<'_> {
     /// Two versions may choose the same items of the same list, each in its words. If
     /// they differ, there is an item that shows it.
     fn find_twins(&mut self, new: &Rc<Made>) {
-        if self.beside.is_none() || new.only.is_none() {
+        // Not while the older one is looked at once more: those lists were there before.
+        let Some(b) = self.beside.as_mut().filter(|b| b.at.is_none() && new.only.is_some()) else { return };
+        if b.first {
+            b.made.push(new.clone());
             return;
         }
-        for old in self.lists.made.clone() {
+        for old in b.made.clone() {
             let (Some(a), Some(b)) = (&old.only, &new.only) else { continue };
             let keys = match (&old.by, &new.by) {
                 (None, None) | (Some(Order::Reversed), Some(Order::Reversed)) => None,

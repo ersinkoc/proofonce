@@ -70,7 +70,7 @@ fn problem(c: &Checked, p: &Problem) -> Value {
     let f = &c.prog.funcs[c.index];
     let kind = match p.fail {
         Fail::Missing => "missing_value",
-        Fail::Place => "no_such_item",
+        Fail::Place | Fail::Upto => "no_such_item",
         Fail::DivByZero => "division_by_zero",
         Fail::Overflow => "unsafe_integer",
         Fail::Round => "inexact_rounding",

@@ -743,6 +743,10 @@ impl Gen<'_> {
     /// place that the older one had: what that one needs there is taken for granted, and
     /// so it is for every place. Nothing else may be said about it.
     fn each(&mut self, list: &str) -> String {
+        // A question inside of another one, maybe about the same list, needs its own.
+        if self.about_item {
+            return self.anywhere(list);
+        }
         let known = self.beside.as_ref().and_then(|b| b.at.as_ref().or(b.each.get(list)).cloned());
         let w = known.unwrap_or_else(|| self.anywhere(list));
         self.add_example(list, &w);
@@ -1865,7 +1869,7 @@ impl Gen<'_> {
                 let i = self.eval(place, env, pc, mode);
                 if mode != Mode::Trusted {
                     let goal = format!("(and (<= 0 {i}) (<= {i} {}))", env[*list]);
-                    self.oblige(Fail::Place, e.span, pc, &goal);
+                    self.oblige(Fail::Upto, e.span, pc, &goal);
                 }
                 i
             }

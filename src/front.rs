@@ -129,6 +129,7 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
         throws: unit.throws,
         import: unit.import,
         files: files.clone(),
+        measured: false,
     };
     let mut diags = vec![];
     reject_recursion(&out, &mut diags);
@@ -335,6 +336,8 @@ fn used_at(name: &str, uses: &[(String, Span)], places: &[Span]) -> bool {
 /// The functions and imports of a file, whether or not they can be verified.
 pub struct Outline {
     pub functions: Vec<Shape>,
+    /// Arrow functions without braces: the name, all of it, and the value.
+    pub values: Vec<(String, Span, Span)>,
     /// Names imported from the library.
     pub names: Vec<String>,
     /// Where the first library import that can take another function starts.
@@ -410,6 +413,7 @@ pub fn outline_with(src: &str, more: &Traces) -> Result<Outline, Vec<Diag>> {
     scan.visit_program(&ret.program);
     let traces = Facts::new(&ret.program, src, more.at.as_deref()).solve(more);
     let whole = scan.whole(&traces);
+    let values = raws.iter().filter(|r| r.expression).map(|r| (r.name.name.to_string(), r.span, r.body.span)).collect();
     let functions = raws
         .iter()
         .filter(|r| !r.expression)
@@ -473,6 +477,7 @@ pub fn outline_with(src: &str, more: &Traces) -> Result<Outline, Vec<Diag>> {
     let runtime = library.files.first().map(|(from, span)| (from.clone(), span.end));
     Ok(Outline {
         functions,
+        values,
         names: library.names.into_iter().collect(),
         import: library.start,
         runtime,
@@ -2694,6 +2699,8 @@ impl Lower<'_> {
             }
         }
         let given = requires.len();
+        let sure: usize = r.params.items.iter().filter_map(|p| p.type_annotation.as_ref()).map(|t| self.types.sure(&t.type_annotation)).sum();
+        let loose = sure > given;
         if let Some(t) = r.ret.filter(|t| !self.types.numbers(&t.type_annotation).is_empty()) {
             let mut result = vec![];
             let bound = self.parameter("result", &sig.ret, &mut result);
@@ -2790,6 +2797,7 @@ impl Lower<'_> {
             },
             requires,
             given,
+            loose,
             throws,
             ensures,
             body,

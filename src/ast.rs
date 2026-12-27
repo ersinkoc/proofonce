@@ -597,6 +597,9 @@ pub struct Func {
     /// So many of these, the first ones, only repeat what the types of the parameters
     /// say. The others run, and throw.
     pub given: usize,
+    /// Whether a type such as `1 | 2` is somewhere among the parameters where it does
+    /// not count, as in a list.
+    pub loose: bool,
     /// It throws on purpose if one of these holds, and only then.
     pub throws: Vec<Expr>,
     pub ensures: Vec<Ensures>,
@@ -677,6 +680,8 @@ pub struct Program {
     pub files: crate::types::Files,
     /// Names imported from the library, and where that import starts.
     pub import: Option<(Vec<String>, u32)>,
+    /// Whether another program that this one is compared with has [`Self::measures`].
+    pub measured: bool,
 }
 
 /// Everything that can go wrong at a program point.
@@ -685,6 +690,9 @@ pub enum Fail {
     DivByZero,
     /// There may be no item at this place of a list.
     Place,
+    /// The list may be shorter than the part of it that is asked about. JavaScript takes
+    /// what there is.
+    Upto,
     /// The value may be `undefined` or `null`.
     Missing,
     Overflow,
@@ -925,7 +933,7 @@ impl Program {
 
     /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
-        let mut found = false;
+        let mut found = self.measured;
         self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::Letter(..) | Kind::Pad(..)));
         found
     }

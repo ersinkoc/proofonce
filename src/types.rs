@@ -868,6 +868,19 @@ impl Types {
         self.numbered(t).into_iter().filter(|n| n.2 && !n.0.iter().any(|p| p == "!")).map(|n| (n.0, n.1)).collect()
     }
 
+    /// How many times whole numbers are named in there, also in lists and unions.
+    pub(crate) fn sure(&self, t: &js::TSType) -> usize {
+        fn go(ty: &Type) -> usize {
+            match ty {
+                Type::Digits(_, sure) => *sure as usize,
+                Type::Object(fields) => fields.iter().map(|f| go(&f.1)).sum(),
+                Type::List(ty) | Type::Maybe(_, ty) | Type::Only(_, ty) => go(ty),
+                _ => 0,
+            }
+        }
+        go(&self.within(&Shape::new(t), &self.main, &mut vec![], &mut MAX_SIZE.clone()))
+    }
+
     /// The same, also where TypeScript only expects these numbers, and for values that
     /// may be missing, which are called `!`.
     pub(crate) fn numbered(&self, t: &js::TSType) -> Vec<(Vec<String>, Vec<i64>, bool)> {

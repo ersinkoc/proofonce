@@ -74,9 +74,12 @@ pub fn same(old: Version, new: Version, smt: &mut Smt) -> Result<Compared, (bool
     let (b, files_b) = open(&new).map_err(|d| (true, d))?;
     let empty = Program::default();
     let first = empty.parse_beside(&a.source, &files_a).map_err(|d| (false, d))?;
-    let b_prog = first.parse_beside(&b.source, &files_b).map_err(|d| (true, d))?;
-    let a_prog = b_prog.parse_beside(&a.source, &files_a).map_err(|d| (false, d))?;
+    let mut b_prog = first.parse_beside(&b.source, &files_b).map_err(|d| (true, d))?;
+    let mut a_prog = b_prog.parse_beside(&a.source, &files_a).map_err(|d| (false, d))?;
     assert_eq!(a_prog.texts, b_prog.texts, "the second one knows all texts already");
+    // Texts mean the same in both.
+    let measured = a_prog.measures() || b_prog.measures();
+    (a_prog.measured, b_prog.measured) = (measured, measured);
     let mut out = Compared { old: a_prog, new: b_prog, functions: vec![], gone: vec![], added: vec![] };
     for name in &a.names {
         if !b.names.contains(name) {
@@ -237,6 +240,9 @@ fn fits(old: &Func, new: &Func) -> Result<Vec<usize>, String> {
     let given = |f: &Func| placeless(format!("{:?}", &f.requires[..f.given]));
     if given(old) != given(new) {
         return Err("the parameters have other types now".into());
+    }
+    if old.loose || new.loose {
+        return Err("a type such as `1 | 2` in a list, a union, a value that may be missing or a parameter that is taken apart is not supported here yet".into());
     }
     if old.defaults != new.defaults {
         return Err("the default values of the parameters are different".into());

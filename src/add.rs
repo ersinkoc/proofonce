@@ -441,6 +441,12 @@ pub(crate) fn opened(src: &str, path: &Path) -> Result<Opened, Vec<Diag>> {
         edits.push((Span::new(at, at), text));
     }
     let numbers = front::numbers(src);
+    // `n => n + 1` gets braces, where a contract would go.
+    for (name, _, value) in &outline.values {
+        open.push(name.clone());
+        edits.push((Span::new(value.start, value.start), format!("{{{PLACEHOLDER}return (")));
+        edits.push((Span::new(value.end, value.end), ");}".into()));
+    }
     for f in &outline.functions {
         if let Some(Trace { file, value }) = outline.traces.of_call(&f.name).filter(|_| !f.numbers.is_empty()) {
             skipped.push((f.name.clone(), format!("{file} calls it with {value}, and fractions are not supported")));
@@ -453,11 +459,14 @@ pub(crate) fn opened(src: &str, path: &Path) -> Result<Opened, Vec<Diag>> {
     let mut source = edited(src, edits);
     settle(&mut source, &mut open, &mut skipped, &files)?;
     // In the function itself, or in a type that it may use.
-    let whole = |f: &front::Shape| numbers.iter().any(|n| f.span.contains_inclusive(*n) || !outline.functions.iter().any(|g| g.span.contains_inclusive(*n)));
+    let mut all: Vec<(String, Span)> = outline.functions.iter().map(|f| (f.name.clone(), f.span)).collect();
+    all.extend(outline.values.iter().map(|v| (v.0.clone(), v.1)));
+    all.sort_by_key(|f| f.1.start);
+    let whole = |f: Span| numbers.iter().any(|n| f.contains_inclusive(*n) || !all.iter().any(|g| g.1.contains_inclusive(*n)));
     Ok(Opened {
         source,
-        names: outline.functions.iter().map(|f| f.name.clone()).collect(),
-        converted: outline.functions.iter().filter(|f| whole(f)).map(|f| f.name.clone()).collect(),
+        converted: all.iter().filter(|f| whole(f.1)).map(|f| f.0.clone()).collect(),
+        names: all.into_iter().map(|f| f.0).collect(),
         skipped,
     })
 }

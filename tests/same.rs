@@ -89,6 +89,41 @@ fn loops_can_become_calls() {
     is_different("(xs: number[]): number { let s = 0; for (const x of xs) { s += x; } return s; }", "(xs: number[]): number { let s = 0; for (const x of xs) { if (s > 90) break; s += x; } return s; }");
 }
 
+/// The inner question may be about another item of the same list than the outer one.
+#[test]
+fn questions_in_questions_are_about_any_two_items() {
+    let odd = "(xs: number[]): boolean { return xs.every((x, i) => xs.every((y, j) => (y % (i - j - 777) >= 0 || y % (i - j - 777) < 0))); }";
+    assert!(!matches!(outcome("(xs: number[]): boolean { return true; }", odd), Outcome::Same));
+    let count = "(xs: number[]): number { return xs.filter((x, i) => xs.every((y, j) => (y % (i - j - 777) >= 0 || y % (i - j - 777) < 0))).length; }";
+    assert!(!matches!(outcome("(xs: number[]): number { return xs.length; }", count), Outcome::Same));
+}
+
+/// JavaScript takes what there is, so nothing may be left out.
+#[test]
+fn slices_beyond_the_end_are_no_failure() {
+    let sum = "xs.slice(0, 3).reduce((s, x) => s + x, 0)";
+    let new = format!("(xs: number[]): number {{ return xs.length < 3 ? -1 : {sum}; }}");
+    assert!(!matches!(outcome(&format!("(xs: number[]): number {{ return {sum}; }}"), &new), Outcome::Same));
+    let every = "xs.slice(0, 3).every(x => x > 0)";
+    let old = format!("(xs: number[]): boolean {{ return xs.length <= 3 ? xs.every(x => x > 0) : {every}; }}");
+    assert!(!matches!(outcome(&old, &format!("(xs: number[]): boolean {{ return {every}; }}")), Outcome::Different { .. }));
+}
+
+#[test]
+fn functions_without_braces_are_compared() {
+    let c = compared("const f = (n: number): number => n + 1;\nexport const g = (n: number): { a: number } => ({ a: n });", "const f = (n: number): number => n + 2;\nexport const g = (m: number): { a: number } => ({ a: 0 + m });");
+    assert!(matches!(c.functions[0].outcome, Outcome::Different { .. }));
+    assert!(matches!(c.functions[1].outcome, Outcome::Same));
+    let c = compared("const f = async (n: number) => n;", "const f = async (n: number) => n;");
+    assert!(matches!(c.functions[0].outcome, Outcome::Refused(_)));
+}
+
+#[test]
+fn numbers_as_types_in_lists_are_refused() {
+    let old = "(xs: (1 | 2 | 3)[]): boolean { return true; }";
+    assert!(matches!(outcome(old, "(xs: (1 | 2 | 3)[]): boolean { return xs.every(x => x <= 3); }"), Outcome::Refused(_)));
+}
+
 /// It throws when the code runs, so it is a part of what a function does.
 #[test]
 fn requires_is_compared() {

@@ -416,7 +416,7 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
         Kind::Upto(list, place) => {
             let i = ev(place)?;
             if i < 0 || i > env[*list] {
-                return Err(Stop::Fail(Fail::Place, e.span));
+                return Err(Stop::Fail(Fail::Upto, e.span));
             }
             i
         }

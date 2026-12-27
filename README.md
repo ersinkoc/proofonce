@@ -185,12 +185,12 @@ before.ts -> src/shipping.ts
   - load: not compared; now: an `async` function cannot be verified
 ```
 
-- **`✓`** is a proof, for every input. `unchanged` means that only names of variables, comments or the layout changed, if anything did.
+- **`✓`** is a proof, for every input. `unchanged` means that only comments or the layout changed, if anything did.
 - **`✗`** comes with arguments for which both versions were run.
 - **`?`** is no proof. Loops that became `reduce`, `some` or `filter(...).length` are usually proved. A list that is made in another way, such as `push` in a loop instead of `filter`, is not yet, nor is arithmetic in the condition of `some`, `every` and `find`.
 - `number` is taken for whole numbers, and it says so. Nothing is known about fractions.
 - Inputs for which the old version divides by zero, reads something that is not there or leaves the range of exact whole numbers are left out. One of them is shown.
-- An error has to be thrown for the same inputs, but its message is not compared. A list counts as the same if it has the same items, even if it is another list, and `-0` counts as `0`.
+- An error has to be thrown for the same inputs, but its message is not compared. A list counts as the same if it has the same items, even if it is another list, `-0` counts as `0`, and a field that is `undefined` counts as one that is not there.
 - `requires` counts, because it throws: a function without it does something else for the inputs that it refused. What `ensures`, `invariant` and `assert` say does not.
 - Functions are matched by their names. Parameters can be renamed, but not added.
 - Not yet: changed functions that call other functions.

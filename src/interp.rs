@@ -525,6 +525,10 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
                 _ => return Err(Stop::TooBig),
             }
         }
+        Kind::IndexOf(a, b) => match (content(m.prog, ev(a)?), content(m.prog, ev(b)?)) {
+            (Some(a), Some(b)) => crate::ast::index_of(&a, &b) as Value,
+            _ => return Err(Stop::TooBig),
+        },
         Kind::Length(a) => match m.prog.text_length(ev(a)?) {
             // Node cannot make that one.
             n if n > LONGEST_IN_NODE => return Err(Stop::TooBig),

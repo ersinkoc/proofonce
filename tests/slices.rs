@@ -11,7 +11,7 @@ fn report(code: &str) -> Report {
 }
 
 /// Each with a claim that holds and one that does not.
-const CASES: [(&str, &str, &str, &str); 26] = [
+const CASES: [(&str, &str, &str, &str); 36] = [
     ("(s: string, n: int): string", "r.length <= n", "r.length < n", "requires(n >= 1); if (s.length <= n) return s; return s.slice(0, n - 1) + \"…\";"),
     ("(s: string): string", "r.length === s.length", "r.length === s.length + 1", "requires(s.length > 0); return \"X\" + s.slice(1);"),
     ("(s: string): string", "r.length <= 4 && s.endsWith(r)", "r.length === 4", "return s.slice(-4);"),
@@ -38,6 +38,16 @@ const CASES: [(&str, &str, &str, &str); 26] = [
     ("(s: string): int", "r === 1", "r === 2", "requires(s.length > 5); return \"a😀b\".slice(1, 2).length;"),
     ("(xs: string[]): string[]", "r.length === xs.length && r.every(x => x.length <= 3)", "r.every(x => x.length < 3)", "return xs.map(x => x.slice(0, 3));"),
     ("(s: string, n: int): string", "r.length <= 8", "r.length === 8", "return s.trim().slice(0, 8).toLowerCase() === \"\" ? \"none\" : s.slice(n, n).padStart(8, \"*\");"),
+    ("(s: string): string", "s.includes(\":\") ? !r.includes(\":\") && s.startsWith(r) : r === s", "r === s", "const i = s.indexOf(\":\"); return i === -1 ? s : s.slice(0, i);"),
+    ("(s: string): string", "!s.includes(\":\") || r.length < s.length && s.endsWith(r)", "!r.includes(\":\")", "const i = s.indexOf(\":\"); return s.slice(i + 1);"),
+    ("(s: string, t: string): boolean", "r === s.includes(t)", "r !== s.includes(t)", "return s.indexOf(t) >= 0;"),
+    ("(s: string, t: string): boolean", "r === s.startsWith(t)", "r !== s.startsWith(t)", "return s.indexOf(t) === 0;"),
+    ("(s: string, t: string): int", "r >= -1 && r <= s.length", "r < s.length", "return s.indexOf(t);"),
+    ("(s: string): string", "r === \"@\"", "r === s", "requires(s.includes(\"@\")); return s[s.indexOf(\"@\")]!;"),
+    ("(k: \"a=1\" | \"bc=22\"): int", "r === 1 || r === 2", "r === 1", "return k.indexOf(\"=\");"),
+    ("(s: string): int", "r === 3", "r === 2", "return \"a😀b\".indexOf(\"b\") + s.indexOf(\"\");"),
+    ("(s: string): string", "r === s", "r !== s", "requires(s.includes(\"--\")); const i = s.indexOf(\"--\"); return s.slice(0, i) + s.slice(i);"),
+    ("(s: string): string", "!s.includes(\"--\") || r === \"--\"", "r === \"--\"", "const i = s.indexOf(\"--\"); return s.slice(i, i + 2);"),
 ];
 
 #[test]

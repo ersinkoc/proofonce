@@ -1433,7 +1433,7 @@ impl Gen<'_> {
         for how in Change::ALL {
             writeln!(self.text, "(declare-fun {} (Int) Int)", how.method()).unwrap();
         }
-        writeln!(self.text, "(declare-fun letter (Int Int) Int)\n(declare-fun slice (Int Int Int) Int)").unwrap();
+        writeln!(self.text, "(declare-fun letter (Int Int) Int)\n(declare-fun slice (Int Int Int) Int)\n(declare-fun index-of (Int Int) Int)").unwrap();
         writeln!(self.text, "(declare-fun pad-start (Int Int Int) Int)\n(declare-fun pad-end (Int Int Int) Int)").unwrap();
         for f in ["starts (Int Int)", "ends (Int Int)", "inside (Int Int)", "is-number (Int)"] {
             writeln!(self.text, "(declare-fun {f} Bool)").unwrap();
@@ -1685,6 +1685,36 @@ impl Gen<'_> {
         }
         let letter = self.letter(whole, &first);
         writeln!(self.text, "(assert (=> (= {count} 1) (= {r} {letter})))").unwrap();
+        r
+    }
+
+    /// `text.indexOf(part)`
+    fn index_of(&mut self, whole: (Option<usize>, String), part: (Option<usize>, String)) -> String {
+        let prog = self.prog;
+        let (x, p) = (whole.1.clone(), part.1.clone());
+        let term = format!("(index-of {x} {p})");
+        if let Some(name) = self.lists.terms.get(&term) {
+            return name.clone();
+        }
+        let r = self.define(Ty::Int, term);
+        let there = self.within(Where::Anywhere, whole.clone(), part.clone());
+        let first = self.within(Where::Start, whole.clone(), part.clone());
+        let last = self.within(Where::End, whole.clone(), part.clone());
+        let (long, short) = (self.length(&x, false), self.length(&p, false));
+        let end = self.define(Ty::Int, format!("(+ {r} {short})"));
+        writeln!(self.text, "(assert (and (<= (- 1) {r}) (= (= {r} (- 1)) (not {there})) (=> {there} (<= {end} {long})) (= (= {r} 0) {first})))").unwrap();
+        writeln!(self.text, "(assert (=> (and {there} (= {end} {long})) {last}))").unwrap();
+        if let Some(p) = part.0 {
+            for t in whole.0.map_or(self.whole.clone(), |t| vec![t]) {
+                writeln!(self.text, "(assert (=> (= {x} {t}) (= {r} {})))", int(crate::ast::index_of(&prog.texts[t], &prog.texts[p]))).unwrap();
+            }
+        }
+        // What is there, and that it is not before.
+        let here = self.slice(whole.clone(), (None, r.clone()), Some((None, end)));
+        writeln!(self.text, "(assert (=> {there} (= {here} {p})))").unwrap();
+        let before = self.slice(whole, (Some(0), "0".into()), Some((None, r.clone())));
+        let again = self.within(Where::Anywhere, (None, before), part);
+        writeln!(self.text, "(assert (=> (and {there} (< 0 {short})) (not {again})))").unwrap();
         r
     }
 
@@ -2137,6 +2167,11 @@ impl Gen<'_> {
                 let mut place = |e: &Expr| (crate::ast::place_in_source(e), self.eval(e, env, pc, mode));
                 let (from, to) = (place(from), to.as_ref().map(|e| place(e)));
                 self.slice((known_text(a), x), from, to)
+            }
+            Kind::IndexOf(a, b) => {
+                self.abstracted = true;
+                let (x, y) = (self.eval(a, env, pc, mode), self.eval(b, env, pc, mode));
+                self.index_of((known_text(a), x), (known_text(b), y))
             }
             Kind::Within(at, a, b) => {
                 self.abstracted = true;
@@ -2644,6 +2679,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Changed(how, _) => how.method().into(),
         Kind::Letter(o, ..) => format!("letter {o:?}"),
         Kind::Slice(..) => "slice".into(),
+        Kind::IndexOf(..) => "index".into(),
         Kind::Pad(at, _, _, (fill, _)) => format!("pad {at:?} {fill}"),
         Kind::Digits(_) => "digits".into(),
         Kind::IsInt(_) => "isint".into(),

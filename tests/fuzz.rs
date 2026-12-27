@@ -1097,7 +1097,7 @@ fn with_letters(r: &mut Rng, name: &str) -> String {
         }
         let d = depth - 1;
         match r.below(9) {
-            7 => format!("{}.{}({})", text(r, d), r.pick(&["slice", "substring"]), r.pick(&["", "1", "-1", "2", "a", "s.length", "-3"])),
+            7 => format!("{}.{}({})", text(r, d), r.pick(&["slice", "substring"]), r.pick(&["", "1", "-1", "2", "a", "s.length", "-3", "s.indexOf(\"a\")", "t.indexOf(\" \") + 1"])),
             8 => format!("{}.{}({}, {})", text(r, d), r.pick(&["slice", "substring"]), r.pick(&["0", "0", "1", "-2", "a", "-9"]), r.pick(&["1", "2", "-1", "a", "s.length", "99", "a + 1"])),
             6 => format!("{}.{}({}, {})", text(r, d), r.pick(&["padStart", "padEnd"]), r.pick(&["2", "3", "a", "s.length", "s.length + 1"]), r.pick(&["\"0\"", "\" \"", "\"ab\""])),
             0 | 1 => format!("{}.{}()", text(r, d), r.pick(&["trim", "trimStart", "trimEnd", "toUpperCase", "toLowerCase"])),
@@ -1110,6 +1110,7 @@ fn with_letters(r: &mut Rng, name: &str) -> String {
     fn ask(r: &mut Rng) -> String {
         match r.below(5) {
             0 => format!("{} === {}", text(r, 1), text(r, 1)),
+            1 if r.below(2) == 0 => format!("{}.indexOf({}) {} {}", text(r, 1), r.pick(&["\"a\"", "t", "\"b \"", "\"\"", "s.slice(1, 2)"]), r.pick(&["<", ">=", "==="]), r.pick(&["0", "-1", "1", "a", "s.length"])),
             1 => format!("{}.length {} {}", text(r, 1), r.pick(&["<", ">=", "==="]), r.pick(&["1", "2", "s.length"])),
             2 => format!("xs.{}(x => x.{}() {} {})", r.pick(&["every", "some"]), r.pick(&["trim", "toLowerCase"]), r.pick(&["===", "!=="]), r.pick(&["x", "s", "\"b\""])),
             _ => format!("{}.{}({})", text(r, 1), r.pick(&["startsWith", "endsWith", "includes"]), r.pick(&["\"a\"", "\" \"", "s", "\"A\"", "\"b\"", "s.charAt(0)", "t.trim()"])),

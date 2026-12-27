@@ -203,6 +203,8 @@ pub enum Kind {
     /// Whether the first text has the second one there. The empty text is in
     /// [`Program::texts`] too.
     Within(Where, Box<Expr>, Box<Expr>),
+    /// `text.indexOf(part)`: the first place where it is, or -1.
+    IndexOf(Box<Expr>, Box<Expr>),
     /// `text.trim()` and the like.
     Changed(Change, Box<Expr>),
     /// `text[i]`, where the place has to be in the text, or `text.charAt(i)`, which
@@ -314,6 +316,11 @@ pub fn sliced(text: &str, from: i128, to: Option<i128>) -> Option<String> {
     let place = |n: i128| if n < 0 { (length + n).max(0) } else { n.min(length) } as usize;
     let (from, to) = (place(from), to.map_or(units.len(), place));
     String::from_utf16(units.get(from..to).unwrap_or_default()).ok()
+}
+
+/// `text.indexOf(part)`
+pub fn index_of(text: &str, part: &str) -> i64 {
+    text.find(part).map_or(-1, |i| length_of(&text[..i]))
 }
 
 /// A whole number that is written there.
@@ -755,6 +762,7 @@ impl Expr {
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
+            | Kind::IndexOf(a, b)
             | Kind::Letter(_, a, b)
             | Kind::Pad(_, a, b, _)
             | Kind::Div(_, a, b)
@@ -788,6 +796,7 @@ impl Expr {
             Kind::Arith(_, a, b)
             | Kind::Concat(a, b)
             | Kind::Within(_, a, b)
+            | Kind::IndexOf(a, b)
             | Kind::Letter(_, a, b)
             | Kind::Pad(_, a, b, _)
             | Kind::Div(_, a, b)
@@ -974,14 +983,14 @@ impl Program {
     /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
         let mut found = self.measured;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::IndexOf(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
         found
     }
 
     /// Whether it is asked what is in a text.
     pub fn looks_into_texts(&self) -> bool {
         let mut found = false;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::IndexOf(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
         found
     }
 
@@ -1015,7 +1024,7 @@ impl Program {
     pub fn parts_asked_for(&self) -> Vec<Rc<str>> {
         let mut found: Vec<Rc<str>> = vec![];
         self.each(&mut |e| {
-            if let Kind::Within(_, _, part) = &e.kind
+            if let Kind::Within(_, _, part) | Kind::IndexOf(_, part) = &e.kind
                 && let Kind::Text(_, t) = &part.kind
                 && !t.is_empty()
                 && !found.contains(t)
@@ -1048,7 +1057,7 @@ impl Program {
                     }
                 }
             }
-            Kind::Within(_, _, part) => {
+            Kind::Within(_, _, part) | Kind::IndexOf(_, part) => {
                 if let Kind::Text(i, _) = part.kind {
                     parts[i] += 1;
                 }

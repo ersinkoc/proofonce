@@ -514,7 +514,7 @@ export function discount(tier: Tier, total: int): int {
 ```
 
 - The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
-- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. `split`, `replace` and `indexOf` are not supported yet.
+- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. `split` and `replace` are not supported yet.
 - `name[0]` or `name[i]` is one letter, and the place is proved to be in the text. `name.charAt(i)` gives `""` outside of it.
 - `name.slice(1)`, `slice(0, n)`, `slice(-4)` and `substring` work, also with places outside of the text, as in JavaScript. It is known how long the result is and where it is from, and that `s.slice(0, n) + s.slice(n)` is `s` again:
 
@@ -523,6 +523,15 @@ export function discount(tier: Tier, total: int): int {
     requires(max >= 1);
     ensures(r => r.length <= max && (text.length > max || r === text));
     return text.length <= max ? text : text.slice(0, max - 1) + "…";
+  }
+  ```
+- `text.indexOf(part)` is -1 exactly if `includes` says no. What is there and what comes before it is known, too:
+
+  ```ts
+  export function user(email: string): string {
+    ensures(r => !email.includes("@") || !r.includes("@") && email.startsWith(r));
+    const at = email.indexOf("@");
+    return at === -1 ? email : email.slice(0, at);
   }
   ```
 - `String(n).padStart(2, "0")` and `padEnd` work if the text that fills it is written there, in plain letters, digits and signs. It is known how long the result is, also because `String(n)` has as many digits as `n` needs.

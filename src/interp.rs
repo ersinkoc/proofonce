@@ -497,6 +497,14 @@ fn eval(m: &Machine, e: &Expr, env: &[Value], mode: Mode) -> Res<Value> {
                 _ => return Err(Stop::TooBig),
             }
         }
+        Kind::Slice(a, from, to) => {
+            let (a, from) = (content(m.prog, ev(a)?), ev(from)?);
+            let to = to.as_ref().map(|e| ev(e)).transpose()?;
+            match a.and_then(|a| crate::ast::sliced(&a, from, to)) {
+                Some(t) => number_of(m.prog, &t),
+                None => return Err(Stop::TooBig),
+            }
+        }
         Kind::Letter(outside, a, place) => {
             let (a, place) = (ev(a)?, ev(place)?);
             if !(0..m.prog.text_length(a) as Value).contains(&place) {
@@ -584,6 +592,16 @@ fn values(prog: &Program, ty: Ty, pool: &[Value]) -> Vec<Value> {
         ANY_TEXT => {
             let mut all: Vec<Value> = (0..prog.texts.len()).chain([MAX_TEXTS, MAX_TEXTS + 1, MAX_TEXTS + 11]).map(|i| i as Value).collect();
             let spaces = if prog.changes_texts() { &[" ", " a", "a ", "Ab", " aB c "][..] } else { &[] };
+            // Texts that are a little shorter and longer than where they are cut.
+            let cut = prog.cut_lengths();
+            if !cut.is_empty() {
+                all.push(number_of(prog, "a😀b"));
+            }
+            for n in cut.into_iter().map(|n| (MAX_TEXTS as i64 + n - 1) as Value) {
+                if !all.contains(&n) {
+                    all.push(n);
+                }
+            }
             for t in around(&prog.parts_asked_for()).into_iter().chain(spaces.iter().map(|t| t.to_string())) {
                 let t = number_of(prog, &t);
                 if !all.contains(&t) {

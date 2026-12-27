@@ -112,6 +112,10 @@ fn substitute(e: &Expr, env: &Env) -> Option<Expr> {
         Kind::Item(..) | Kind::Upto(..) | Kind::Letter(Outside::Fails, ..) => return None,
         Kind::Pad(at, a, n, fill) => Kind::Pad(*at, sub(a)?, sub(n)?, fill.clone()),
         Kind::Letter(o, a, i) => Kind::Letter(*o, sub(a)?, sub(i)?),
+        Kind::Slice(a, i, j) => Kind::Slice(sub(a)?, sub(i)?, match j {
+            Some(j) => Some(sub(j)?),
+            None => None,
+        }),
     };
     let e = Expr { kind, ty: e.ty, span: Span::default() };
     (size(&e) <= SIZE).then_some(e)
@@ -430,6 +434,8 @@ fn text(f: &Func, e: &Expr, min: u8) -> String {
             (9, format!("{}.{name}({}, {fill:?})", text(f, a, 9), text(f, n, 0)))
         }
         Kind::Letter(Outside::Empty, a, i) => (9, format!("{}.charAt({})", text(f, a, 9), text(f, i, 0))),
+        Kind::Slice(a, i, None) => (9, format!("{}.slice({})", text(f, a, 9), text(f, i, 0))),
+        Kind::Slice(a, i, Some(j)) => (9, format!("{}.slice({}, {})", text(f, a, 9), text(f, i, 0), text(f, j, 0))),
         Kind::Within(at, a, b) => (9, format!("{}.{}({})", text(f, a, 9), at.method(), text(f, b, 0))),
         Kind::Abs(a) => (9, format!("Math.abs({})", text(f, a, 0))),
         Kind::IsInt(v) => (9, format!("isInt({})", list(v))),

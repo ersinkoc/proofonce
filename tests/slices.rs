@@ -1,0 +1,78 @@
+//! `slice` and `substring` of texts.
+
+use proofonce::front;
+use proofonce::smt::Smt;
+use proofonce::verify::{Report, Verdict, verify};
+
+fn report(code: &str) -> Report {
+    let head = "import { type int, requires, ensures } from \"./proofonce.ts\";\n";
+    let p = front::parse(&format!("{head}{code}")).unwrap_or_else(|d| panic!("{d:?}\n{code}"));
+    verify(&p, 0, &mut Smt::new(None))
+}
+
+/// Each with a claim that holds and one that does not.
+const CASES: [(&str, &str, &str, &str); 26] = [
+    ("(s: string, n: int): string", "r.length <= n", "r.length < n", "requires(n >= 1); if (s.length <= n) return s; return s.slice(0, n - 1) + \"…\";"),
+    ("(s: string): string", "r.length === s.length", "r.length === s.length + 1", "requires(s.length > 0); return \"X\" + s.slice(1);"),
+    ("(s: string): string", "r.length <= 4 && s.endsWith(r)", "r.length === 4", "return s.slice(-4);"),
+    ("(s: string): string", "s.length < 4 || r.length === 4", "r.length < 4", "return s.slice(-4);"),
+    ("(s: string, a: int, b: int): string", "r.length <= s.length && s.includes(r)", "s.startsWith(r)", "return s.slice(a, b);"),
+    ("(s: string, a: int, b: int): string", "r.length <= s.length && s.includes(r)", "s.endsWith(r)", "return s.substring(a, b);"),
+    ("(s: string, a: int, b: int): boolean", "r", "!r", "return s.substring(a, b) === s.substring(b, a);"),
+    ("(s: string, a: int): boolean", "r", "!r", "return s.substring(a) === s.slice(Math.max(a, 0));"),
+    ("(s: string): string", "r === s", "r !== s", "return s.slice();"),
+    ("(s: string, n: int): string", "r === s", "r === \"\"", "requires(n >= 0 && n <= s.length); return s.slice(0, n) + s.slice(n);"),
+    ("(s: string, t: string): string", "r === t", "r === s", "requires(s.length + t.length < 1000); return (s + t).slice(s.length);"),
+    ("(s: string, t: string): string", "r === s", "r === t", "requires(s.length + t.length < 1000); return (s + t).slice(0, s.length);"),
+    ("(s: string): string", "r === \"\"", "r === s", "return s.slice(3, 2);"),
+    ("(s: string): string", "r === \"\"", "r !== \"\"", "return s.slice(s.length);"),
+    ("(s: string): string", "r === s[0]", "r === \"a\"", "requires(s.length > 0); return s.slice(0, 1);"),
+    ("(s: string): string", "r === s.charAt(2)", "r === s.charAt(1)", "return s.slice(2, 3);"),
+    ("(s: string): boolean", "r", "!r", "requires(s.length > 5); return s.slice(2)[1] === s[3];"),
+    ("(s: string): boolean", "r === s.startsWith(\"ab\")", "r === s.endsWith(\"ab\")", "return s.slice(0, 2) === \"ab\";"),
+    ("(s: string): boolean", "r === s.startsWith(\"--\")", "r", "return s.slice(0, 5).startsWith(\"--\");"),
+    ("(s: string): string", "!s.startsWith(\"#\") || r.length === s.length - 1", "r.length < s.length", "return s.startsWith(\"#\") ? s.slice(1) : s;"),
+    ("(k: \"2024-05\" | \"2023-11\"): string", "r === \"05\" || r === \"11\"", "r === \"05\"", "return k.slice(5);"),
+    ("(k: \"2024-05\" | \"2023-11\"): string", "r === \"05\" || r === \"11\"", "r === \"11\"", "return k.slice(-2);"),
+    ("(s: string): string", "r === \"é\" && s === s", "r === \"d\"", "return \"idée\".slice(2, -1);"),
+    ("(s: string): int", "r === 1", "r === 2", "requires(s.length > 5); return \"a😀b\".slice(1, 2).length;"),
+    ("(xs: string[]): string[]", "r.length === xs.length && r.every(x => x.length <= 3)", "r.every(x => x.length < 3)", "return xs.map(x => x.slice(0, 3));"),
+    ("(s: string, n: int): string", "r.length <= 8", "r.length === 8", "return s.trim().slice(0, 8).toLowerCase() === \"\" ? \"none\" : s.slice(n, n).padStart(8, \"*\");"),
+];
+
+#[test]
+fn slices_of_texts_are_proved() {
+    for (takes, right, _, body) in CASES {
+        let code = format!("export function f{takes} {{ ensures(r => {right}); {body} }}").replace("requires(", "REQ(");
+        let code = contract_first(&code);
+        let r = report(&code);
+        assert!(r.ok(), "{r:?}\n{code}");
+    }
+}
+
+#[test]
+fn wrong_claims_about_slices_are_refuted() {
+    for (takes, _, wrong, body) in CASES {
+        let code = contract_first(&format!("export function f{takes} {{ ensures(r => {wrong}); {body} }}").replace("requires(", "REQ("));
+        let r = report(&code);
+        assert!(!r.ok(), "{code}");
+        // The tool does not run code that makes a half of a letter.
+        assert!(code.contains('😀') || r.problems.iter().any(|p| matches!(p.verdict, Verdict::Refuted(_))), "{r:?}\n{code}");
+    }
+}
+
+/// Moves `requires` in front of `ensures`.
+fn contract_first(code: &str) -> String {
+    let Some(at) = code.find("REQ(") else { return code.to_string() };
+    let end = at + code[at..].find("; ").unwrap() + 2;
+    let brace = code.find("{ ensures").unwrap() + 2;
+    format!("{}requires({}{}{}", &code[..brace], &code[at + 4..end], &code[brace..at], &code[end..])
+}
+
+#[test]
+fn other_slices_are_refused() {
+    for body in ["return s?.slice(1);", "return s.slice(1, 2, 3);", "return s.slice(\"1\");", "return s.substr(1);"] {
+        let code = format!("import {{ ensures }} from \"./proofonce.ts\";\nexport function f(s: string): string {{ ensures(r => true); {body} }}");
+        assert!(front::parse(&code).is_err(), "{body}");
+    }
+}

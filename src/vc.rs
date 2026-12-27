@@ -154,6 +154,8 @@ struct Lists {
     asked: Vec<(Where, String, usize)>,
     /// Parts that were asked for, each with its text if that is written there.
     parts: Vec<(Where, (Option<usize>, String))>,
+    /// `text.slice(from, to)`: its name, the text, and the two places in it.
+    slices: Vec<(String, (Option<usize>, String), String, String)>,
     /// `text[i]`: its name, the text and the place.
     letters: Vec<(String, String, String)>,
     /// Places in lists with only some of the items: by the name of the function
@@ -1431,7 +1433,7 @@ impl Gen<'_> {
         for how in Change::ALL {
             writeln!(self.text, "(declare-fun {} (Int) Int)", how.method()).unwrap();
         }
-        writeln!(self.text, "(declare-fun letter (Int Int) Int)").unwrap();
+        writeln!(self.text, "(declare-fun letter (Int Int) Int)\n(declare-fun slice (Int Int Int) Int)").unwrap();
         writeln!(self.text, "(declare-fun pad-start (Int Int Int) Int)\n(declare-fun pad-end (Int Int Int) Int)").unwrap();
         for f in ["starts (Int Int)", "ends (Int Int)", "inside (Int Int)", "is-number (Int)"] {
             writeln!(self.text, "(declare-fun {f} Bool)").unwrap();
@@ -1544,6 +1546,9 @@ impl Gen<'_> {
             for made in self.lists.pieces.clone() {
                 self.part_of(&made, at, &part);
             }
+            for s in self.lists.slices.clone() {
+                self.part_of_slice(&s, at, &part);
+            }
         }
         r
     }
@@ -1622,7 +1627,80 @@ impl Gen<'_> {
         for (at, part) in self.lists.parts.clone() {
             self.edge_letter(&r, at, &part);
         }
+        // A letter of a slice is one of the whole text.
+        if let Some((_, whole, from, _)) = self.lists.slices.iter().find(|s| s.0 == *x).cloned() {
+            let place = if from == "0" { i.to_string() } else { self.define(Ty::Int, format!("(+ {from} {i})")) };
+            let same = self.letter(whole, &place);
+            writeln!(self.text, "(assert (=> {there} (= {r} {same})))").unwrap();
+        }
         r
+    }
+
+    /// `text.slice(from, to)`. The places are also given as they are in the source.
+    fn slice(&mut self, whole: (Option<usize>, String), from: (Option<i64>, String), to: Option<(Option<i64>, String)>) -> String {
+        let prog = self.prog;
+        let x = whole.1.clone();
+        let length = self.length(&x, false);
+        let place = |g: &mut Self, (known, n): &(Option<i64>, String)| match known {
+            Some(0) => "0".to_string(),
+            _ => g.define(Ty::Int, format!("(ite (< {n} 0) (ite (< (+ {length} {n}) 0) 0 (+ {length} {n})) (ite (< {n} {length}) {n} {length}))")),
+        };
+        let first = place(self, &from);
+        let last = to.as_ref().map_or(length.clone(), |to| place(self, to));
+        let term = format!("(slice {x} {first} {last})");
+        if let Some(name) = self.lists.terms.get(&term) {
+            return name.clone();
+        }
+        let r = self.define(ANY_TEXT, term);
+        self.typed(&r, ANY_TEXT);
+        let count = self.length(&r, true);
+        writeln!(self.text, "(assert (= {count} (ite (< {first} {last}) (- {last} {first}) 0)))").unwrap();
+        writeln!(self.text, "(assert (and (inside {r} {x}) (=> (and (= {first} 0) (= {last} {length})) (= {r} {x}))))").unwrap();
+        writeln!(self.text, "(assert (and (=> (= {first} 0) (starts {r} {x})) (=> (= {last} {length}) (ends {r} {x}))))").unwrap();
+        // What the texts of the program have there.
+        if let (Some(from), to) = (from.0, to.map(|to| to.0))
+            && to != Some(None)
+        {
+            for t in whole.0.map_or(self.whole.clone(), |t| vec![t]) {
+                let is = match crate::ast::sliced(&prog.texts[t], from.into(), to.flatten().map(i128::from)).and_then(|new| prog.texts.iter().position(|t| **t == *new)) {
+                    Some(n) => format!("(= {r} {n})"),
+                    None => format!("(<= {MAX_TEXTS} {r})"),
+                };
+                writeln!(self.text, "(assert (=> (= {x} {t}) {is}))").unwrap();
+            }
+        }
+        // Where the text was put together, one of its two parts may come out again.
+        for made in self.lists.pieces.clone() {
+            if made.whole == x {
+                let (a, b) = (&made.first.1, &made.second.1);
+                let middle = self.length(a, false);
+                writeln!(self.text, "(assert (=> (and {} (= {first} 0) (= {last} {middle})) (= {r} {a})))", made.fits).unwrap();
+                writeln!(self.text, "(assert (=> (and {} (= {first} {middle}) (= {last} {length})) (= {r} {b})))", made.fits).unwrap();
+            }
+        }
+        let new = (r.clone(), whole.clone(), first.clone(), last);
+        self.lists.slices.push(new.clone());
+        for (at, part) in self.lists.parts.clone() {
+            self.part_of_slice(&new, at, &part);
+        }
+        let letter = self.letter(whole, &first);
+        writeln!(self.text, "(assert (=> (= {count} 1) (= {r} {letter})))").unwrap();
+        r
+    }
+
+    /// Whether a slice starts or ends with something, going by the whole text.
+    fn part_of_slice(&mut self, s: &(String, (Option<usize>, String), String, String), at: Where, part: &(Option<usize>, String)) {
+        let (r, whole, first, last) = s;
+        let (mine, all) = (self.has(at, &(None, r.clone()), part), self.has(at, whole, part));
+        let (long, short) = (self.length(r, true), self.length(&part.1, false));
+        let edge = match at {
+            Where::Anywhere => return writeln!(self.text, "(assert (=> {mine} {all}))").unwrap(),
+            Where::Start => format!("(= {first} 0)"),
+            Where::End => format!("(= {last} {})", self.length(&whole.1, false)),
+        };
+        writeln!(self.text, "(assert (=> {edge} (= {mine} (and {all} (<= {short} {long})))))").unwrap();
+        // One that is as long as the slice is all of it.
+        writeln!(self.text, "(assert (= (and {mine} (= {short} {long})) (= {r} {})))", part.1).unwrap();
     }
 
     /// `text.trim()` and the like.
@@ -1665,6 +1743,14 @@ impl Gen<'_> {
     fn put_together(&mut self, made: Pieces) {
         let (r, x, y, fits) = (&made.whole, &made.first.1, &made.second.1, &made.fits);
         writeln!(self.text, "(assert (=> {fits} (and (starts {x} {r}) (ends {y} {r}) (inside {x} {r}) (inside {y} {r}))))").unwrap();
+        // Two slices that belong together.
+        let slice = |g: &Self, name: &str| g.lists.slices.iter().find(|s| s.0 == name).cloned();
+        if let (Some(a), Some(b)) = (slice(self, x), slice(self, y))
+            && a.1.1 == b.1.1
+        {
+            let (whole, length) = (&a.1.1, self.length(&a.1.1, false));
+            writeln!(self.text, "(assert (=> (and (= {} 0) (= {} {}) (= {} {length})) (= {r} {whole})))", a.2, a.3, b.2, b.3).unwrap();
+        }
         let made = Rc::new(made);
         self.lists.pieces.push(made.clone());
         for (at, part) in self.lists.parts.clone() {
@@ -2044,6 +2130,13 @@ impl Gen<'_> {
                         self.define(ANY_TEXT, format!("(ite {there} {letter} {empty})"))
                     }
                 }
+            }
+            Kind::Slice(a, from, to) => {
+                self.abstracted = true;
+                let x = self.eval(a, env, pc, mode);
+                let mut place = |e: &Expr| (crate::ast::place_in_source(e), self.eval(e, env, pc, mode));
+                let (from, to) = (place(from), to.as_ref().map(|e| place(e)));
+                self.slice((known_text(a), x), from, to)
             }
             Kind::Within(at, a, b) => {
                 self.abstracted = true;
@@ -2550,6 +2643,7 @@ fn asked(e: &Expr, env: &Env, places: &[VarId]) -> String {
         Kind::Within(at, ..) => at.method().into(),
         Kind::Changed(how, _) => how.method().into(),
         Kind::Letter(o, ..) => format!("letter {o:?}"),
+        Kind::Slice(..) => "slice".into(),
         Kind::Pad(at, _, _, (fill, _)) => format!("pad {at:?} {fill}"),
         Kind::Digits(_) => "digits".into(),
         Kind::IsInt(_) => "isint".into(),

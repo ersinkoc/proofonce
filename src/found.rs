@@ -52,6 +52,10 @@ fn replace(e: &Expr, f: &dyn Fn(&Expr) -> Option<Option<Expr>>) -> Option<Expr> 
         Kind::Changed(how, a) => Kind::Changed(*how, one(a)?),
         Kind::Pad(at, a, n, fill) => Kind::Pad(*at, one(a)?, one(n)?, fill.clone()),
         Kind::Letter(o, a, i) => Kind::Letter(*o, one(a)?, one(i)?),
+        Kind::Slice(a, i, j) => Kind::Slice(one(a)?, one(i)?, match j {
+            Some(j) => Some(one(j)?),
+            None => None,
+        }),
         Kind::Concat(a, b) => Kind::Concat(one(a)?, one(b)?),
         Kind::Within(at, a, b) => Kind::Within(*at, one(a)?, one(b)?),
         Kind::Arith(op, a, b) => Kind::Arith(*op, one(a)?, one(b)?),
@@ -136,6 +140,7 @@ pub fn placed(e: &Expr, at: Span) -> Expr {
                 go(a, at);
                 go(b, at);
             }
+            Kind::Slice(a, from, to) => [a, from].into_iter().chain(to).for_each(|e| go(e, at)),
             Kind::Ite(c, a, b) => [c, a, b].into_iter().for_each(|e| go(e, at)),
             Kind::Pick(key, rows, last) => {
                 go(key, at);
@@ -190,6 +195,7 @@ pub fn put_in(e: &mut Expr, given: &HashMap<VarId, Expr>, places: &mut HashMap<V
             go(a);
             go(b);
         }
+        Kind::Slice(a, from, to) => [a, from].into_iter().chain(to).for_each(|e| go(e)),
         Kind::Ite(c, a, b) => [c, a, b].into_iter().for_each(|e| go(e)),
         Kind::Pick(key, rows, last) => {
             go(key);

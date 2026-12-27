@@ -1096,7 +1096,9 @@ fn with_letters(r: &mut Rng, name: &str) -> String {
             return r.pick(&["s", "t", "k", "\" a \"", "\"Ab\"", "\"\"", "\"b\"", "\"é😀 \"", "`${a}`", "(xs.at(0) ?? \" b\")"]).to_string();
         }
         let d = depth - 1;
-        match r.below(7) {
+        match r.below(9) {
+            7 => format!("{}.{}({})", text(r, d), r.pick(&["slice", "substring"]), r.pick(&["", "1", "-1", "2", "a", "s.length", "-3"])),
+            8 => format!("{}.{}({}, {})", text(r, d), r.pick(&["slice", "substring"]), r.pick(&["0", "0", "1", "-2", "a", "-9"]), r.pick(&["1", "2", "-1", "a", "s.length", "99", "a + 1"])),
             6 => format!("{}.{}({}, {})", text(r, d), r.pick(&["padStart", "padEnd"]), r.pick(&["2", "3", "a", "s.length", "s.length + 1"]), r.pick(&["\"0\"", "\" \"", "\"ab\""])),
             0 | 1 => format!("{}.{}()", text(r, d), r.pick(&["trim", "trimStart", "trimEnd", "toUpperCase", "toLowerCase"])),
             2 => format!("{}.charAt({})", text(r, d), r.pick(&["0", "1", "a", "s.length - 1"])),
@@ -1115,7 +1117,7 @@ fn with_letters(r: &mut Rng, name: &str) -> String {
     }
     let given = if r.below(2) == 0 { format!("  requires({});\n", ask(r)) } else { String::new() };
     let claim = match r.below(3) {
-        0 => r.pick(&["r.length <= s.length + t.length + 9", "r.length < 2", "r !== \"\"", "r === r.trim()", "r === s", "r.length >= 1", "r === r.toLowerCase()", "s.includes(r)", "!r.startsWith(\" \")"]).to_string(),
+        0 => r.pick(&["r === s.slice(0, r.length)", "r.length <= s.length + t.length + 9", "r.length < 2", "r !== \"\"", "r === r.trim()", "r === s", "r.length >= 1", "r === r.toLowerCase()", "s.includes(r)", "!r.startsWith(\" \")"]).to_string(),
         1 => format!("r === {}", text(r, 2)),
         _ => format!("r !== \"a\" || {}", ask(r)),
     };

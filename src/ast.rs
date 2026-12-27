@@ -208,6 +208,9 @@ pub enum Kind {
     /// `text[i]`, where the place has to be in the text, or `text.charAt(i)`, which
     /// gives `""` outside of it.
     Letter(Outside, Box<Expr>, Box<Expr>),
+    /// `text.slice(from, to)`: a place below 0 counts from the end, and one that is
+    /// beyond the text is its end.
+    Slice(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     /// `text.padStart(length, fill)`, or `padEnd`. What fills it is written there, in
     /// ASCII, not empty, and has this place in [`Program::texts`].
     Pad(Where, Box<Expr>, Box<Expr>, (usize, Rc<str>)),
@@ -301,6 +304,25 @@ pub fn padded(at: Where, text: &str, length: usize, fill: &str) -> String {
     let more = length.saturating_sub(length_of(text) as usize);
     let more: String = fill.chars().cycle().take(more).collect();
     if at == Where::Start { more + text } else { text.to_string() + &more }
+}
+
+/// `text.slice(from, to)`, if that is a text by itself, without a half of a letter at
+/// either end.
+pub fn sliced(text: &str, from: i128, to: Option<i128>) -> Option<String> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let length = units.len() as i128;
+    let place = |n: i128| if n < 0 { (length + n).max(0) } else { n.min(length) } as usize;
+    let (from, to) = (place(from), to.map_or(units.len(), place));
+    String::from_utf16(units.get(from..to).unwrap_or_default()).ok()
+}
+
+/// A whole number that is written there.
+pub fn place_in_source(e: &Expr) -> Option<i64> {
+    match &e.kind {
+        Kind::Int(n) => Some(*n),
+        Kind::Neg(a) => place_in_source(a).map(|n| -n),
+        _ => None,
+    }
 }
 
 /// `text[i]`, if that is a text by itself and not a half of a letter.
@@ -740,6 +762,7 @@ impl Expr {
             | Kind::And(a, b)
             | Kind::Or(a, b)
             | Kind::Needs(a, b) => vec![a, b],
+            Kind::Slice(a, from, to) => [a, from].into_iter().chain(to).map(|e| &**e).collect(),
             Kind::Ite(c, a, b) => vec![c, a, b],
             Kind::Pick(key, rows, last) => {
                 let rows = rows.iter().flat_map(|(k, v)| [k, v]);
@@ -772,6 +795,7 @@ impl Expr {
             | Kind::And(a, b)
             | Kind::Or(a, b)
             | Kind::Needs(a, b) => vec![a, b],
+            Kind::Slice(a, from, to) => [a, from].into_iter().chain(to).map(|e| &mut **e).collect(),
             Kind::Ite(c, a, b) => vec![c, a, b],
             Kind::Pick(key, rows, last) => {
                 let rows = rows.iter_mut().flat_map(|(k, v)| [k, v]);
@@ -950,20 +974,40 @@ impl Program {
     /// Whether the length of a text is asked for anywhere, or texts are made.
     pub fn measures(&self) -> bool {
         let mut found = self.measured;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::Letter(..) | Kind::Pad(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Length(_) | Kind::Concat(..) | Kind::Digits(_) | Kind::Within(..) | Kind::Changed(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
         found
     }
 
     /// Whether it is asked what is in a text.
     pub fn looks_into_texts(&self) -> bool {
         let mut found = false;
-        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::Letter(..) | Kind::Pad(..)));
+        self.each(&mut |e| found |= matches!(e.kind, Kind::Within(..) | Kind::Letter(..) | Kind::Slice(..) | Kind::Pad(..)));
         found
     }
 
     pub fn changes_texts(&self) -> bool {
         let mut found = false;
         self.each(&mut |e| found |= matches!(e.kind, Kind::Changed(..)));
+        found
+    }
+
+    /// Lengths of texts around the places where some are cut, or nothing if none is.
+    pub fn cut_lengths(&self) -> Vec<i64> {
+        let mut found = vec![];
+        self.each(&mut |e| {
+            if let Kind::Slice(_, from, to) = &e.kind {
+                let near = |e: &Expr| match place_in_source(e) {
+                    Some(n) if n.abs() <= 50 => n.abs(),
+                    _ => 2,
+                };
+                let (a, b) = (near(from), to.as_ref().map_or(2, |e| near(e)));
+                for n in [a, b, a + b].into_iter().flat_map(|n| n - 1..=n + 1).filter(|n| (1..=60).contains(n)) {
+                    if !found.contains(&n) {
+                        found.push(n);
+                    }
+                }
+            }
+        });
         found
     }
 

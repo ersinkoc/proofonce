@@ -195,7 +195,7 @@ src/timer.tsx
 ```
 
 - `requires` says what the code around it has to make sure of. It may already do that; look there before you call it a bug.
-- Give the function a better name, replace the `draft` lines with what you mean, and run `tsc`. The contract throws for fractions, where the old code went on.
+- Give the function a better name, replace the `draft` lines with what you mean, and run `tsc`. It also notices if the call now reads a field of an object that may be missing, but not for `any`. The contract throws for fractions, where the old code went on.
 - It shows remainders, divisions by a name, limits with `Math.min` and `Math.max`, and conditions with several parts. It leaves out what is simple, what has fractions, what looks like places or colours on a screen, and what it cannot be sure about: types that the expression does not show, `?.`, `??`, and fields that are only read after a test of the object.
 - Only expressions are found, not loops or several lines together.
 - Afterwards, [`same`](#is-it-still-the-same) compares the functions around it, if they can be compared: not `async` ones and methods.
@@ -332,7 +332,7 @@ Proofs are kept in your user cache directory, or in `PROOFONCE_CACHE_DIR`. Keep 
 
 **Expressions:** `+ - * %`, comparisons, `&& || !`, `?:`, `idiv`, `Math.min`, `max` and `abs`, and `Math.floor`, `ceil`, `round` or `trunc` of `a / b`. `Number(flag)` is 1 or 0. `as const` and `satisfies T` can be written after a value.
 
-Not yet: `Map` and `Set`, lists in lists, lists that may be missing, `slice` and `split` of texts, bit operators, `try`, fractions, and recursion.
+Not yet: `Map` and `Set`, lists in lists, lists that may be missing, `split` and `replace` of texts, bit operators, `try`, fractions, and recursion.
 
 ### Calls
 
@@ -514,8 +514,17 @@ export function discount(tier: Tier, total: int): int {
 ```
 
 - The type says which texts there are, so a `switch` without `default` is fine if it has a `case` for each. If a new one is added to `Tier`, the proof fails until it is handled.
-- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. `name.slice(1)`, `split` and `replace` are not supported yet.
+- Texts can be compared with `===` and `!==`, assigned, passed on and returned. A `string` can be any text. `name.length` is its length as JavaScript counts it, so `"😀".length` is 2, and it is known that only `""` has the length 0. `split`, `replace` and `indexOf` are not supported yet.
 - `name[0]` or `name[i]` is one letter, and the place is proved to be in the text. `name.charAt(i)` gives `""` outside of it.
+- `name.slice(1)`, `slice(0, n)`, `slice(-4)` and `substring` work, also with places outside of the text, as in JavaScript. It is known how long the result is and where it is from, and that `s.slice(0, n) + s.slice(n)` is `s` again:
+
+  ```ts
+  export function truncate(text: string, max: int): string {
+    requires(max >= 1);
+    ensures(r => r.length <= max && (text.length > max || r === text));
+    return text.length <= max ? text : text.slice(0, max - 1) + "…";
+  }
+  ```
 - `String(n).padStart(2, "0")` and `padEnd` work if the text that fills it is written there, in plain letters, digits and signs. It is known how long the result is, also because `String(n)` has as many digits as `n` needs.
 - `trim`, `trimStart`, `trimEnd`, `toUpperCase` and `toLowerCase` work. It is known that doing it twice changes nothing more, that trimming never makes a text longer, and that `toUpperCase` can: `"ß".toUpperCase()` is `"SS"`. Which letters change is only known for texts in the source, without letters such as `ß`.
 - `url.startsWith("https://")`, `endsWith` and `includes` can be asked, in code and in contracts:

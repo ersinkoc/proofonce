@@ -2169,6 +2169,7 @@ fn always(e: &Expr, part: &str) -> bool {
     let one = |e: &Expr| always(e, part);
     match &e.kind {
         Kind::Neg(a) | Kind::Not(a) | Kind::Abs(a) | Kind::Length(a) | Kind::Digits(a) | Kind::Changed(_, a) | Kind::And(a, _) | Kind::Or(a, _) | Kind::Ite(a, ..) | Kind::Needs(a, _) | Kind::Place(a, _) => one(a),
+        Kind::Slice(a, from, to) => one(a) || one(from) || to.as_ref().is_some_and(|e| one(e)),
         Kind::Arith(_, a, b) | Kind::Concat(a, b) | Kind::Within(_, a, b) | Kind::Letter(_, a, b) | Kind::Pad(_, a, b, _) | Kind::Div(_, a, b) | Kind::Cmp(_, a, b) => one(a) || one(b),
         Kind::Min(all) | Kind::Max(all) | Kind::IsInt(all) | Kind::Call(_, all, _) => all.iter().any(one),
         _ => false,
@@ -7257,6 +7258,32 @@ impl Lower<'_> {
         Ok(Expr { kind: Kind::Letter(outside, Box::new(whole), Box::new(place)), ty: ANY_TEXT, span })
     }
 
+    /// `text.slice(from, to)`, and `text.substring(from, to)`, which takes 0 for places
+    /// below it, and the smaller place first.
+    fn slice(&mut self, whole: Expr, substring: bool, c: &js::CallExpression) -> Res<Expr> {
+        // Others are never empty.
+        if self.types.text("").is_none() {
+            return err(c.span, types::TOO_MANY_TEXTS);
+        }
+        let mut places = vec![];
+        for a in &c.arguments {
+            places.push(self.typed(argument(a)?, Ty::Int)?);
+        }
+        let int = |kind| Expr { kind, ty: Ty::Int, span: c.span };
+        let zero = || int(Kind::Int(0));
+        let mut places = places.into_iter();
+        let (from, to) = (places.next().unwrap_or_else(zero), places.next());
+        let (from, to) = match (substring, to) {
+            (false, to) => (from, to),
+            (true, None) => (int(Kind::Max(vec![zero(), from])), None),
+            (true, Some(to)) => {
+                let (low, high) = (int(Kind::Min(vec![from.clone(), to.clone()])), int(Kind::Max(vec![zero(), from, to])));
+                (int(Kind::Max(vec![zero(), low])), Some(high))
+            }
+        };
+        Ok(Expr { kind: Kind::Slice(Box::new(whole), Box::new(from), to.map(Box::new)), ty: ANY_TEXT, span: c.span })
+    }
+
     /// Nobody may have replaced what makes texts and numbers of values.
     fn converting(&self, span: Span) -> Res<()> {
         self.converts.set(true);
@@ -7521,6 +7548,14 @@ impl Lower<'_> {
                 self.by_method("charAt", c.span)?;
                 let place = self.expr(argument(place)?)?;
                 return self.letter(Outside::Empty, whole, place, c.span);
+            }
+            if let name @ ("slice" | "substring") = m.property.name.as_str()
+                && !m.optional
+                && c.arguments.len() < 3
+                && let Some(whole) = self.text(&m.object)
+            {
+                self.by_method(name, c.span)?;
+                return self.slice(whole, name == "substring", c);
             }
             if m.property.name == "toString" && c.arguments.is_empty() && !m.optional && (self.table(&m.object)?.is_none() || self.expr(&m.object).is_ok()) {
                 self.by_method("toString", c.span)?;

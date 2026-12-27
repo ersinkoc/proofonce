@@ -222,7 +222,7 @@ before.ts -> src/shipping.ts
 - **`✓`** is a proof, for every input. `unchanged` means that only comments or the layout changed, if anything did.
 - **`✗`** comes with arguments for which both versions were run.
 - **`?`** is no proof. Loops that became `reduce`, `some` or `filter(...).length` are usually proved, and so are lists from `filter`, `map` and `toSorted` with other words for the same condition. A loop that does nothing but `push` counts as `filter` and `map`. Lists that are made in several steps are often not proved, nor is arithmetic in the condition of `some`, `every` and `find`.
-- `number` is taken for whole numbers, and it says so. Nothing is known about fractions.
+- `number` is taken for whole numbers, and it says so. Nothing is known about fractions, `NaN` and `Infinity`.
 - Inputs for which the old version divides by zero, reads something that is not there, repeats a text less than 0 times or leaves the range of exact whole numbers are left out. One of them is shown; if none was found but there may be some, it says "if there are any".
 - An error has to be thrown for the same inputs, but its message is not compared. A list counts as the same if it has the same items, even if it is another list, `-0` counts as `0`, and a field that is `undefined` counts as one that is not there.
 - `requires` counts, because it throws: a function without it does something else for the inputs that it refused. What `ensures`, `invariant` and `assert` say does not.
@@ -258,15 +258,16 @@ functions: 2 not the same, 1 proved to be the same, 1 without a difference, but 
 - **`~`** is weaker than a proof: both versions were run 1000 times with arguments made from the types of the parameters and from the numbers and texts in the code, and nothing was different. A mistake that needs a rare input can still be there.
 - Only functions whose code changed are listed, not those where only comments, the layout or types did. A function that did not change itself is looked at as well if it uses something that did, also through other files. It is listed if it does something else now.
 
-**Trial runs** need Node 22.13 or newer. Your modules are never loaded: the function is cut out together with the helpers, constants and classes that it needs, also from other files, and runs in a process of its own that may not read files or start programs. Functions are left alone if they use anything outside of the language, such as `fetch`, `document`, `process`, timers, packages or JSX, and also if they use `Math.random`, `this` or `yield`, return a function, or take an object of a class or of the browser. This keeps accidents away, but it is no protection against code that was written to do harm: do not use `diff` on a repository whose code you would not run.
+**Trial runs** need Node 22.13 or newer. Your modules are never loaded: the function is cut out together with the helpers, constants and classes that it needs, also from other files, and runs in a process of its own that may not read files or start programs. Functions are left alone if they use anything outside of the language, such as `fetch`, `document`, `process`, timers, packages or JSX, and also if they use `Math.random`, `this` or `yield`, return a function, or take an object of a class or of the browser. Default exports without a name are left out as well, and so are classes with parameter properties. This keeps accidents away, but it is no protection against code that was written to do harm: do not use `diff` on a repository whose code you would not run.
 
 Some things to know:
 
-- The time stands still at the start of 2026, and variables of the file have their first value.
-- What is compared is the result, what happens to the arguments, and how a function among them is called. That something is thrown is compared, but not what. Fractions count as the same if they differ by less than a billionth, because `a + b + c` and `c + b + a` round in different ways.
+- The time stands still at the start of 2026, and every run starts as if the files had just been loaded.
+- `NaN` and `Infinity` are not tried, so nothing is said if only a check such as `Number.isNaN(n)` was taken out.
+- What is compared is the result, what happens to the arguments, and how a function among them is called. That something is thrown is compared, but not what. The order of the fields of an object does not count. Fractions count as the same if they differ by less than a billionth, because `a + b + c` and `c + b + a` round in different ways.
 - The arguments fit the types, but may be ones that your program never uses, such as a negative length. Then a difference is real, but may not matter.
 
-Imports are followed if they are relative or start with `@/` or `~/`. Tests (`*.test.ts`, `*.spec.ts`, `__tests__`) and declaration files are left out. It reads git and your files, and changes nothing.
+Imports are followed if they are relative or start with `@/` or `~/`, but not `import(...)`, other names from `paths` in `tsconfig.json`, packages or git submodules: a change there is not noticed. Functions that import from a `.json` or `.js` file that changed are named. Tests (`*.test.ts`, `*.spec.ts`, `__tests__`) and declaration files are left out. It reads git and your files, and changes nothing.
 
 The exit code is 1 if a function does something else, 2 if git could not be asked, and 0 otherwise, so also if functions could not be compared. With `--strict` it is 1 as well if anything is not proved to be the same.
 

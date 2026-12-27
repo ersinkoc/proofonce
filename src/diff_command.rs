@@ -34,7 +34,7 @@ pub fn main(args: &[String]) -> ExitCode {
         _ => return usage(),
     };
     let mut smt = Smt::new(cache);
-    let found = look(commit).map(|l| (l.sha, compare(l.project, &l.root, l.removed, l.unread, &mut smt)));
+    let found = look(commit).map(|l| (l.sha.clone(), compare(l, &mut smt)));
     if let Err(e) = smt.save() {
         eprintln!("warning: could not write the cache: {e}");
     }
@@ -101,6 +101,8 @@ struct Look {
     removed: Vec<String>,
     /// Files that cannot be compared, and why.
     unread: Vec<(String, String)>,
+    /// Names that come from a file in another language that changed.
+    foreign: Vec<Name>,
 }
 
 fn look(commit: &str) -> Result<Look, String> {
@@ -111,11 +113,19 @@ fn look(commit: &str) -> Result<Look, String> {
     let mut before: HashMap<String, Option<String>> = HashMap::new();
     let (mut removed, mut unread) = (vec![], vec![]);
     let status = paths(git(&root, &["diff", "--name-status", "-z", "-M", "--no-relative", "--no-ext-diff", &sha, "--"])?);
+    let mut foreign: Vec<PathBuf> = vec![];
+    let mut see = |path: &str| {
+        if [".js", ".jsx", ".mjs", ".cjs", ".json"].iter().any(|e| path.ends_with(e)) {
+            foreign.push(root.join(path));
+        }
+    };
     let mut status = status.into_iter();
     while let (Some(kind), Some(path)) = (status.next(), status.next()) {
+        see(&path);
         match kind.chars().next() {
             Some('R' | 'C') => {
                 let now = status.next().ok_or("git says something unexpected")?;
+                see(&now);
                 before.insert(now, Some(path));
             }
             Some('A') => _ = before.insert(path, None),
@@ -125,7 +135,9 @@ fn look(commit: &str) -> Result<Look, String> {
     }
     let known = paths(git(&root, &["ls-files", "-z"])?);
     let new = paths(git(&root, &["ls-files", "-z", "--others", "--exclude-standard"])?);
-    before.extend(new.iter().map(|p| (p.clone(), None)));
+    // Git may have been told to forget a file that is still there.
+    before.extend(new.iter().map(|p| (p.clone(), removed.contains(p).then(|| p.clone()))));
+    removed.retain(|p| !new.contains(p));
     let mut all: Vec<String> = known.into_iter().chain(new).filter(|p| looked_at(p)).collect();
     all.sort();
     all.dedup();
@@ -159,7 +171,9 @@ fn look(commit: &str) -> Result<Look, String> {
     }
     let gone: Vec<PathBuf> = removed.iter().map(|p| root.join(p)).collect();
     removed.retain(|p| !is_test(p));
-    Ok(Look { sha, root, project: Project::new(files, &gone), removed, unread })
+    let project = Project::new(files, &gone);
+    let foreign = project.taken_from(&foreign);
+    Ok(Look { sha, root, project, removed, unread, foreign })
 }
 
 /// What came out for one file.
@@ -272,13 +286,15 @@ fn versions(p: &Project, i: usize, root: &Path, wanted: &HashSet<String>, smt: &
     })
 }
 
-fn compare(p: Project, root: &Path, removed: Vec<String>, unread: Vec<(String, String)>, smt: &mut Smt) -> All {
+fn compare(l: Look, smt: &mut Smt) -> All {
+    let Look { root, project: p, removed, unread, foreign, .. } = l;
+    let root = root.as_path();
     let name = |path: &Path| shown(path.strip_prefix(root).unwrap_or(path));
     let empty = |path: String| File { path, was: None, changed: Changed::default(), error: None, compared: vec![], not: vec![], trials: HashMap::new() };
     let mut files: BTreeMap<usize, File> = BTreeMap::new();
     let unread: Vec<_> = unread.into_iter().map(|(path, why)| File { error: Some(why), ..empty(path) }).collect();
     // What may do something else now.
-    let mut roots: Vec<Name> = vec![];
+    let mut roots: Vec<Name> = foreign;
     let mut wanted: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for i in 0..p.files.len() {
         if p.swapped.contains(&i) {
@@ -435,7 +451,7 @@ fn as_text(commit: &str, sha: &str, all: &All) {
             }
         }
         if f.changed.outside {
-            println!("  - code outside of functions changed");
+            println!("  - code that is run when the file is loaded changed");
         }
     }
     if !all.removed.is_empty() {

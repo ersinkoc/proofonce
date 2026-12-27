@@ -7,7 +7,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_span::{SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell};
@@ -49,6 +49,8 @@ struct View<'a> {
     files: Vec<File<'a>>,
     stems: Stems,
     alloc: &'a Allocator,
+    /// Constants that code of another file does something with when that is loaded.
+    shared: OnceCell<HashSet<Name>>,
 }
 
 struct File<'a> {
@@ -91,7 +93,7 @@ impl<'a> View<'a> {
             })
             .collect();
         let stems = Stems::new(files.iter().enumerate().filter(|f| f.1.text.is_some()).map(|(i, f)| (i, f.path.as_path())));
-        View { files, stems, alloc }
+        View { files, stems, alloc, shared: OnceCell::new() }
     }
 
     fn at(&self, i: usize) -> Option<&Parsed<'a>> {
@@ -131,6 +133,17 @@ impl<'a> View<'a> {
         }
     }
 
+    fn shared(&self) -> &HashSet<Name> {
+        self.shared.get_or_init(|| {
+            let mut out = HashSet::new();
+            for i in 0..self.files.len() {
+                let Some(o) = self.outline(i) else { continue };
+                out.extend(o.imports.keys().filter(|n| o.loose.contains(*n)).filter_map(|n| self.import(i, n).ok()));
+            }
+            out
+        })
+    }
+
     /// Collects everything that a name needs to run.
     fn need(&self, at: usize, name: &str, all: &mut BTreeMap<usize, Needed>) -> Result<(), Why> {
         if !all.entry(at).or_default().names.insert(name.into()) {
@@ -159,6 +172,10 @@ impl<'a> View<'a> {
                     if self.at(target.0).is_some_and(|p| p.assigned.contains(&target.1)) {
                         return Err(format!("`{used}` gets another value while the program runs"));
                     }
+                    let object = |p: &Piece| matches!(p, Piece::Variable(v) if !p.function() && !v.init.as_ref().is_some_and(|e| e.is_literal()));
+                    if self.named(target.0, &target.1).is_some_and(|p| p.iter().any(object)) && self.shared().contains(&target) {
+                        return Err(format!("another file may change `{used}` when it is loaded"));
+                    }
                     self.need(target.0, &target.1, all)?;
                     all.entry(at).or_default().links.insert(used, target);
                 } else if !KNOWN.contains(&used.as_str()) {
@@ -185,10 +202,10 @@ impl<'a> View<'a> {
         for i in &order {
             let needed = &all[i];
             if !circle {
-                code += &format!("const m{i} = (() => {{\n");
+                code += &format!("const __m{i} = (() => {{\n");
             }
             for (local, (from, name)) in needed.links.iter().filter(|_| !circle) {
-                code += &format!("const {local} = m{from}.{name};\n");
+                code += &format!("const {local} = __m{from}.{name};\n");
             }
             let text = self.files[*i].text.expect("it was parsed");
             let mut pieces: BTreeMap<u32, (Span, &Piece)> = BTreeMap::new();
@@ -212,8 +229,8 @@ impl<'a> View<'a> {
             }
         }
         code += &match circle {
-            true => format!("globalThis.__function = {name};\n"),
-            false => format!("globalThis.__function = m{at}.{name};\n"),
+            true => format!("return {name};\n"),
+            false => format!("return __m{at}.{name};\n"),
         };
         Ok(Cut { code, literals: literals.0 })
     }
@@ -287,8 +304,14 @@ fn sorted(at: usize, all: &BTreeMap<usize, Needed>, open: &mut Vec<usize>, out: 
 
 /// An enum the way TypeScript writes it.
 fn object(e: &TSEnumDeclaration) -> Result<String, Why> {
+    let fields = members(e)?;
+    Ok(format!("{{ {} }}", fields.iter().map(|(name, v)| format!("[{}]: {v}", Value::from(name.as_str()))).collect::<Vec<_>>().join(", ")))
+}
+
+/// Its fields in their order, with those that lead back from a number to its name.
+fn members(e: &TSEnumDeclaration) -> Result<Vec<(String, Value)>, Why> {
     let odd = || format!("the enum `{}` has a value that is calculated", e.id.name);
-    let (mut next, mut out) = (Some(0.0), serde_json::Map::new());
+    let (mut next, mut out) = (Some(0.0), vec![]);
     for m in &e.body.members {
         let name = match &m.id {
             TSEnumMemberName::Identifier(id) => id.name.to_string(),
@@ -299,7 +322,7 @@ fn object(e: &TSEnumDeclaration) -> Result<String, Why> {
             None => next.ok_or_else(odd)?,
             Some(Expression::NumericLiteral(n)) => n.value,
             Some(Expression::StringLiteral(s)) => {
-                out.insert(name, s.value.as_str().into());
+                out.push((name, s.value.as_str().into()));
                 next = None;
                 continue;
             }
@@ -309,11 +332,11 @@ fn object(e: &TSEnumDeclaration) -> Result<String, Why> {
             },
             Some(_) => return Err(odd()),
         };
-        out.insert(plain(number).to_string(), name.as_str().into());
-        out.insert(name, plain(number));
+        out.push((name.clone(), plain(number)));
+        out.push((plain(number).to_string(), name.into()));
         next = Some(number + 1.0);
     }
-    Ok(Value::Object(out).to_string())
+    Ok(out)
 }
 
 /// `3` rather than `3.0`.
@@ -443,6 +466,7 @@ impl Literals {
             Piece::Variable(v) => self.visit_variable_declarator(v),
             Piece::Class(c) => self.visit_class(c),
             Piece::Loose(s) => self.visit_statement(s),
+            Piece::Other(Declaration::TSEnumDeclaration(e)) => members(e).into_iter().flatten().for_each(|m| self.add(m.1)),
             Piece::Other(_) | Piece::Value(_) => {}
         }
     }
@@ -741,8 +765,8 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                     }
                 }
                 Piece::Other(Declaration::TSEnumDeclaration(e)) => {
-                    let object: Value = serde_json::from_str(&object(e)?).expect("it was written here");
-                    let of: Vec<_> = e.body.members.iter().filter_map(|m| object.get(m.id.static_name().as_str())).map(|v| is(v.clone())).collect();
+                    let own = |name: &str| e.body.members.iter().any(|m| m.id.static_name() == name);
+                    let of: Vec<_> = members(e)?.into_iter().filter(|m| own(&m.0)).map(|m| is(m.1)).collect();
                     return Ok(json!({ "k": "or", "of": of }));
                 }
                 Piece::Class(_) => return Err(format!("a parameter is an object of the class `{name}`")),
@@ -795,17 +819,6 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
 }
 
 impl Piece<'_, '_> {
-    fn span(&self) -> Span {
-        match self {
-            Piece::Function(f) => f.span,
-            Piece::Variable(v) => v.span,
-            Piece::Class(c) => c.span,
-            Piece::Other(d) => d.span(),
-            Piece::Value(d) => d.span(),
-            Piece::Loose(s) => s.span(),
-        }
-    }
-
     fn uses(&self, all: &mut HashSet<String>) {
         self.used(&mut Uses(all));
     }
@@ -865,7 +878,7 @@ fn node() -> Command {
     let mut c = Command::new("node");
     // Nothing of the surroundings, where secrets may be.
     c.env_clear();
-    for name in ["PATH", "SYSTEMROOT"] {
+    for name in ["PATH", "SYSTEMROOT", "TZ", "LANG", "LC_ALL"] {
         if let Some(v) = std::env::var_os(name) {
             c.env(name, v);
         }

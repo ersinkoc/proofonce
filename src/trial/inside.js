@@ -4,12 +4,16 @@
   // Stack traces lead to the functions outside.
   Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: false, configurable: false });
   Object.defineProperty(Error, "stackTraceLimit", { value: 0, writable: false, configurable: false });
-  delete Error.captureStackTrace;
+  Error.captureStackTrace = () => {};
   const RealDate = Date, NOW = 1767225600000;
-  globalThis.Date = class Date extends RealDate {
-    constructor(...a) { if (a.length) super(...a); else super(NOW); }
-    static now() { return NOW; }
-  };
+  globalThis.Date = function Date(...a) { return new.target ? Reflect.construct(RealDate, a.length ? a : [NOW], new.target) : new RealDate(NOW).toString(); };
+  Object.setPrototypeOf(Date, RealDate);
+  Date.prototype = RealDate.prototype;
+  Date.now = () => NOW;
+  RealDate.prototype.constructor = Date;
+  const Format = Intl.DateTimeFormat.prototype, format = Object.getOwnPropertyDescriptor(Format, "format").get, toParts = Format.formatToParts;
+  Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
+  Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
   let seed, numbers, texts, some, calls, functions;
   const random = () => {
@@ -112,11 +116,14 @@
     if (Array.isArray(v)) return `[${all(v)}]`;
     if (v instanceof RealDate) return `new Date(${isNaN(v) ? "NaN" : JSON.stringify(v)})`;
     if (v instanceof RegExp) return String(v);
-    if (v instanceof Error) return `new ${word(v.name)}(...)`;
+    if (v instanceof Error) return `new ${word(v.name)}(${show(v.message, inside)})`;
     if (v instanceof Map) return `new Map([${all(v)}])`;
     if (v instanceof Set) return `new Set([${all(v)}])`;
     if (ArrayBuffer.isView(v) && v.length !== undefined) return `new ${word(v.constructor?.name)}([${Array.from(v).join(", ")}])`;
     if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v instanceof ArrayBuffer) { functions++; return "..."; }
+    // Private fields, getters of a class and what an iterator gives cannot be seen.
+    const type = Object.getPrototypeOf(v);
+    if (type !== null && type !== Object.prototype || Object.getOwnPropertySymbols(v).length) functions++;
     const fields = Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => `${key(k)}: ${show(v[k], inside)}`);
     return fields.length ? `{ ${fields.join(", ")} }` : "{}";
   };
@@ -138,16 +145,17 @@
       const a = take(job, i), before = show(a), heard = calls;
       functions = 0;
       const end = (how, v) => {
-        const result = how === "throws" ? "" : show(v), odd = functions, after = show(a);
+        const result = how === "throws" || how === "rejects" ? "" : show(v), odd = functions, after = show(a);
         // What it returns, what it made of its arguments, and how it called those that are functions.
         out[i - from] = [how, result, after === before ? "" : after, heard.join("; "), odd];
       };
       let r;
-      try { r = globalThis.__function(...a); } catch (e) {
+      // Every run starts as if the file had just been loaded.
+      try { r = globalThis.__load()(...a); } catch (e) {
         end(e instanceof ReferenceError ? "lost" : e instanceof RangeError && /call stack/.test(e.message) ? "endless" : "throws");
         continue;
       }
-      if (r instanceof Promise) r.then(v => end("resolves", v), e => end(e instanceof ReferenceError ? "lost" : "throws"));
+      if (r instanceof Promise) r.then(v => end("resolves", v), e => end(e instanceof ReferenceError ? "lost" : "rejects"));
       else end("returns", r);
     }
   };

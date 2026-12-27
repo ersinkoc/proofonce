@@ -115,7 +115,13 @@ fn init(dir: &str) -> ExitCode {
     }
 }
 
+/// Long sums are trees as deep as they are long.
 fn main() -> ExitCode {
+    let work = std::thread::Builder::new().stack_size(512 << 20).spawn(command);
+    work.expect("a thread can be started").join().unwrap_or(ExitCode::from(101))
+}
+
+fn command() -> ExitCode {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let adding = args.first().is_some_and(|a| a == "add");
     if adding {

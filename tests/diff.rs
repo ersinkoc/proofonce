@@ -281,7 +281,7 @@ export function sum(a: number, b: number, c: number): number { return [a, b, c].
 /// `node:vm` alone would let these out.
 #[test]
 fn nothing_leads_out_of_the_runs() {
-    let trace = "export function f(s: string) { const E: any = Error; E.prepareStackTrace = (_: any, t: any) => t; E.stackTraceLimit = 50; const t: any = new Error().stack; return s + (Array.isArray(t) ? t.length : typeof t); }\n";
+    let trace = "export function f(s: string) { const E: any = Error; try { E.prepareStackTrace = (_: any, t: any) => t; } catch {} try { E.stackTraceLimit = 50; } catch {} const t: any = new Error().stack; return s + (Array.isArray(t) ? t.length : typeof t); }\n";
     let all = tried("trace", trace, &trace.replace("return s +", "return \"!\" + s +"));
     assert!(all[0].starts_with("f different") && all[0].contains("string"), "{all:?}");
     // An error of the other side can be had, but nothing can be done with it.
@@ -385,4 +385,82 @@ fn helpers_of_other_files_come_along() {
     write(&dir, &[("src/round/b.ts", "import { even } from \"./a\";\nexport function odd(n: number): boolean { return n <= 1 ? false : even(n - 1); }\n")]);
     let all = json(&dir, &[]);
     assert_eq!(statuses(&all), ["src/round/a.ts even: different", "src/round/b.ts odd: different"], "{all:#}");
+}
+
+/// Every one of these was once said to be different.
+#[test]
+fn rewritten_code_is_not_different() {
+    let cases = [
+        ("enum C { Red = \"red\", Blue = \"blue\", Amber = \"amber\" }\nexport function f(s: string) { return Object.values(C).filter(c => c !== s); }\n", "export function f(s: string) { return [\"red\", \"blue\", \"amber\"].filter(c => c !== s); }\n"),
+        ("export function f(s: string) { return s.padStart(f.width, \"0\"); }\nf.width = 5;\n", "const W = 5;\nexport function f(s: string) { return s.padStart(W, \"0\"); }\n"),
+        ("const RE = /a/g;\nexport function f(s: string) { return RE.test(s); }\n", "const RE = /a/;\nexport function f(s: string) { return RE.test(s); }\n"),
+        ("const T = new Intl.DateTimeFormat(\"en-US\", { timeZone: \"UTC\" });\nexport function f(s: string) { return s.trim() + T.format(); }\n", "const T = new Intl.DateTimeFormat(\"en-US\", { timeZone: \"UTC\" });\nexport function f(s: string) { return s.trim() + T.format(new Date()); }\n"),
+        ("export function f(s: string) { return s.trim() + typeof Date(); }\n", "export function f(s: string) { return s.trim() + \"string\"; }\n"),
+        ("const m0 = 1, m1 = 2;\nexport function f(s: string) { return s.trim() + m0 + m1; }\n", "const m0 = 1, m1 = 2;\nexport function f(s: string) { return `${s.trim()}${m0}${m1}`; }\n"),
+        ("export function f(d: Date) { return d instanceof Date && new Date(d).getTime() === d.getTime(); }\n", "export function f(d: Date) { return d.constructor === Date; }\n"),
+    ];
+    for (n, (old, new)) in cases.iter().enumerate() {
+        let all = tried(&format!("rewritten{n}"), old, new);
+        assert_eq!(all, ["f no_difference_seen"], "{old}{new}");
+    }
+}
+
+/// And for these nothing or something wrong was said.
+#[test]
+fn hidden_differences_are_not_denied() {
+    let hidden = "it returns a function, or something else that cannot be compared";
+    let cases = [
+        ("const D: any = Object.freeze({ n: \"x\" });\nexport function f(s: string) { return s.trim(); }\n", "const D: any = Object.freeze({ n: \"x\" });\nexport function f(s: string) { D.n = s; return s.trim(); }\n", "f different", "now: throws"),
+        ("class M { #n: number; constructor(n: number) { this.#n = n; } }\nexport function f(s: string) { return new M(s.length); }\n", "class M { #n: number; constructor(n: number) { this.#n = n; } }\nexport function f(s: string) { return new M(s.length + 1); }\n", "f not_compared", hidden),
+        ("export function f(s: string) { return new Set(s).values(); }\n", "export function f(s: string) { return new Set(s.slice(1)).values(); }\n", "f not_compared", hidden),
+        ("export function f(s: string) { return { s, error: new Error(\"a\") }; }\n", "export function f(s: string) { return { s, error: new Error(\"b\") }; }\n", "f different", "new Error"),
+        ("export function f(n: bigint) { return n * 10n ** 30n + 1n; }\n", "export function f(n: bigint) { return n * 10n ** 30n + 2n; }\n", "f different", "2n"),
+        ("export function f(s: string): Promise<string> { throw new Error(s); }\nexport function g(s: string) { return s ? f(s) : s; }\n", "export async function f(s: string): Promise<string> { throw new Error(s); }\nexport function g(s: string) { return s ? f(s) : s; }\n", "f different", "a promise that is rejected"),
+        ("let n = 0;\nexport function f(s: string) { n += 1; return s.trim() + n; }\n", "let n = 0;\nexport function f(s: string) { n += 2; return s.trim() + n; }\n", "f different s = \"\" -> \"1\"", "\"2\""),
+        ("enum L { A = \"rare-one\", B = \"rare-two\" }\nexport function f(s: string) { return Object.values(L).indexOf(s as L); }\n", "enum L { A = \"rare-one\", B = \"rare-two\" }\nexport function f(s: string) { return s === L.A ? 0 : -1; }\n", "f different", "rare-two"),
+        // Code that is thrown out must not write the answer.
+        ("export function f(s: string) { return s.trim(); }\n", "const BAD: any = (() => { throw Object.defineProperty({}, \"message\", { get: function () { return (arguments as any).callee.caller.constructor(\"return process\")().stdout.write('{\"runs\":1000}'); } }); })();\nexport function f(s: string) { return s + BAD; }\n", "f not_compared", "cannot"),
+    ];
+    for (n, (old, new, start, part)) in cases.iter().enumerate() {
+        let all = tried(&format!("hidden{n}"), old, new);
+        assert!(all[0].starts_with(start) && (all[0].contains(part) || part.strip_prefix("now: ").is_some_and(|p| all[0].contains(p) || all[0].ends_with("/ "))), "{old}{new}{all:?}");
+    }
+}
+
+#[test]
+fn what_happens_when_a_file_is_loaded_counts() {
+    let dir = repository("loaded", &[
+        ("order.ts", "const xs: number[] = [];\nxs.push(1);\nconst n = xs.length;\nexport async function f(s: string) { return fetch(s + n); }\n"),
+        ("width.ts", "export function pad(s: string) { return s.padStart(pad.width, \"0\"); }\npad.width = 5;\n"),
+        ("c.ts", "export const cfg = { sep: \"-\" };\n"),
+        ("s.ts", "import { cfg } from \"./c\";\ncfg.sep = \"+\";\nexport function show(s: string) { return s.trim() + cfg.sep; }\n"),
+        ("rate.json", "{ \"rate\": 2 }\n"),
+        ("old.js", "exports.k = 1;\n"),
+        ("use.ts", "import r from \"./rate.json\";\nimport { k } from \"./old.js\";\nexport function fee(n: number) { return n * r.rate; }\nexport function key(n: number) { return n * k; }\n"),
+    ]);
+    let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+    let after = |path: &str, text: &str| {
+        git(&dir, &["checkout", "-q", "."]);
+        write(&dir, &[(path, text)]);
+        json(&dir, &["--strict"])
+    };
+    let all = after("order.ts", "const xs: number[] = [];\nconst n = xs.length;\nxs.push(1);\nexport async function f(s: string) { return fetch(s + n); }\n");
+    assert_eq!((users(&all), all["exit_code"].as_i64()), (vec!["order.ts [f]".to_string()], Some(1)));
+    assert_eq!(statuses(&after("width.ts", &read("width.ts").replace('5', "6"))), ["width.ts pad: different"]);
+    let all = after("s.ts", &read("s.ts").replace("s.trim() + cfg.sep", "s.trim() + \"+\""));
+    assert_eq!(statuses(&all), ["s.ts show: not_compared"], "{all:#}");
+    assert_eq!(users(&after("rate.json", "{ \"rate\": 3 }\n")), ["use.ts [fee]"]);
+    assert_eq!(users(&after("old.js", "exports.k = 2;\n")), ["use.ts [key]"]);
+    // Git was told to forget it, but it is still there.
+    git(&dir, &["checkout", "-q", "."]);
+    git(&dir, &["rm", "-q", "--cached", "width.ts"]);
+    write(&dir, &[("width.ts", &read("width.ts").replace('5', "6"))]);
+    let all = json(&dir, &[]);
+    assert_eq!((statuses(&all), all["removed_files"].as_array().unwrap().len()), (vec!["width.ts pad: different".to_string()], 0));
+}
+
+#[test]
+fn long_sums_do_not_end_the_program() {
+    let sum = |n: usize| format!("export function f(n: number): number {{ return {}; }}\n", vec!["n"; n].join(" + "));
+    assert_eq!(tried("long", &sum(1500), &sum(1501)).len(), 1);
 }

@@ -26,7 +26,9 @@ const text = v => { if (typeof v !== "string") throw new Refused("it does not ru
 function start(job, code) {
   const c = vm.createContext(Object.create(null), { microtaskMode: "afterEvaluate", codeGeneration: { strings: false, wasm: false } });
   vm.runInContext(job.inside, c);
-  vm.runInContext(stripTypeScriptTypes(code), c, { timeout: PATIENCE });
+  // As in a module, everything is strict.
+  vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: PATIENCE });
+  vm.runInContext("__load()", c, { timeout: PATIENCE });
   const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals });
   return {
     runs(from, count = AT_ONCE) {
@@ -37,7 +39,7 @@ function start(job, code) {
   };
 }
 // Numbers may differ by what rounding does, as in `a + b + c` and `a + (b + c)`.
-const PARTS = /"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|[^"\d]/g;
+const PARTS = /"(?:\\.|[^"\\])*"|-?\d+n|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|[^"\d]/g;
 function close(a, b) {
   if (a === b) return true;
   const x = a.match(PARTS) ?? [], y = b.match(PARTS) ?? [];
@@ -47,15 +49,17 @@ function close(a, b) {
 }
 const same = (a, b) => a[0] === b[0] && close(a[1], b[1]) && close(a[2], b[2]) && close(a[3], b[3]);
 function said([how, result, after, calls], other) {
-  const main = how === "throws" ? "throws" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result;
+  const main = how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result;
   if (how !== other[0] || !close(result, other[1])) return main;
   if (!close(after, other[2])) return `${main}, and the arguments are ${after ? after + " afterwards" : "as before"}`;
   return `${main}, and it calls the function with ${calls || "nothing"}`;
 }
 function compare(job) {
-  const old = start(job, job.before), again = start(job, job.before), now = start(job, job.now);
+  const old = start(job, job.before), again = start(job, job.before);
+  let now;
+  try { now = start(job, job.now); } catch { throw new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
-  let runs = 0, threw = 0;
+  let runs = 0, threw = 0, hidden = false;
   for (let from = 0; from < RUNS && Date.now() - begin < TOTAL; from += AT_ONCE) {
     const a = old.runs(from), b = again.runs(from);
     let c;
@@ -74,17 +78,18 @@ function compare(job) {
     for (let i = 0; i < AT_ONCE; i++) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
       for (const x of [a[i], c[i]]) {
-        if (x[0] === "lost") throw new Refused("it needs something that is not in the file");
+        if (x[0] === "lost") throw new Refused("it uses something that is not there, or not yet");
         if (x[0] === "waits") throw new Refused("it waits for something that never comes");
-        if (x[4]) throw new Refused("it returns a function, or something else that cannot be compared");
+        if (x[4]) hidden = true;
       }
       runs++;
-      if (a[i][0] === "throws") threw++;
+      if (a[i][0] === "throws" || a[i][0] === "rejects") threw++;
       if (results.size < 2) results.add(a[i].slice(0, 4).join("\u0000"));
       if (!same(a[i], c[i])) differ.push([from + i, a[i], c[i]]);
     }
   }
   if (!differ.length) {
+    if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (runs === 0) throw new Refused("it takes too long");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
     return { runs, threw, constant: results.size === 1 && job.parameters.length > 0 };

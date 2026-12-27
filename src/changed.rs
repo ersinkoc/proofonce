@@ -6,7 +6,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{Parser, ParserReturn};
-use oxc_span::{ContentEq, SourceType};
+use oxc_span::{ContentEq, GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -75,6 +75,8 @@ pub(crate) struct Outline {
     pub imports: HashMap<String, (String, Taken)>,
     exports: HashMap<String, Export>,
     stars: Vec<String>,
+    /// Names in code that is run when the file is loaded.
+    pub loose: HashSet<String>,
 }
 
 struct Declared {
@@ -112,7 +114,7 @@ impl<'a> Piece<'a, '_> {
     fn same(&self, other: &Piece) -> bool {
         match (self, other) {
             (Piece::Function(a), Piece::Function(b)) => a.content_eq(b),
-            (Piece::Variable(a), Piece::Variable(b)) => a.id.content_eq(&b.id) && a.type_annotation.content_eq(&b.type_annotation) && a.init.content_eq(&b.init),
+            (Piece::Variable(a), Piece::Variable(b)) => a.kind.is_var() == b.kind.is_var() && a.id.content_eq(&b.id) && a.type_annotation.content_eq(&b.type_annotation) && a.init.content_eq(&b.init),
             (Piece::Class(a), Piece::Class(b)) => a.content_eq(b),
             (Piece::Other(a), Piece::Other(b)) => a.content_eq(b),
             (Piece::Value(a), Piece::Value(b)) => a.content_eq(b),
@@ -132,11 +134,22 @@ impl<'a> Piece<'a, '_> {
         }
     }
 
+    pub fn span(&self) -> Span {
+        match self {
+            Piece::Function(f) => f.span,
+            Piece::Variable(v) => v.span,
+            Piece::Class(c) => c.span,
+            Piece::Other(d) => d.span(),
+            Piece::Value(d) => d.span(),
+            Piece::Loose(s) => s.span(),
+        }
+    }
+
     pub fn erased(&self) -> bool {
         matches!(self, Piece::Other(Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_)))
     }
 
-    fn function(&self) -> bool {
+    pub fn function(&self) -> bool {
         fn value(e: &Expression) -> bool {
             match e {
                 Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
@@ -174,6 +187,26 @@ impl<'a> Visit<'a> for Uses<'_> {
     fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
 }
 
+/// Whether this gives something with a name a new field, as in `f.width = 5`.
+fn changes(s: &Statement, name: &str) -> bool {
+    fn root(e: &Expression, name: &str) -> bool {
+        match e {
+            Expression::Identifier(id) => id.name == name,
+            Expression::ParenthesizedExpression(e) => root(&e.expression, name),
+            Expression::TSAsExpression(e) => root(&e.expression, name),
+            Expression::TSNonNullExpression(e) => root(&e.expression, name),
+            e => e.as_member_expression().is_some_and(|m| root(m.object(), name)),
+        }
+    }
+    let Statement::ExpressionStatement(s) = s else { return false };
+    match &s.expression {
+        Expression::AssignmentExpression(a) => a.left.as_member_expression().is_some_and(|m| root(m.object(), name)),
+        // As in `Object.assign(f, ...)`.
+        Expression::CallExpression(c) => c.callee.is_member_expression() && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| root(e, name)),
+        _ => false,
+    }
+}
+
 /// All pieces of a file, those with one name together.
 pub(crate) struct Pieces<'a, 'b> {
     pub named: Vec<(String, Vec<Piece<'a, 'b>>)>,
@@ -189,9 +222,11 @@ impl<'a, 'b> Pieces<'a, 'b> {
             let mut uses = HashSet::new();
             Piece::Loose(s).used(&mut Uses(&mut uses));
             // As in `sizes.large = 3`. A function stays the same if it is called here.
-            for (_, all) in p.named.iter_mut().filter(|(name, all)| uses.contains(name) && all.iter().any(|x| matches!(x, Piece::Variable(_)) && !x.function())) {
+            let data = |all: &[Piece]| all.iter().any(|x| matches!(x, Piece::Variable(_)) && !x.function());
+            for (_, all) in p.named.iter_mut().filter(|(name, all)| uses.contains(name) && (data(all) || changes(s, name))) {
                 all.push(Piece::Loose(s));
             }
+            p.outline.loose.extend(uses);
             p.loose.push(s);
         }
         for (name, all) in &p.named {
@@ -486,6 +521,19 @@ impl Project {
             out.others.push(exported(None));
         }
         out.outside = a.loose.len() != b.loose.len() || a.loose.iter().zip(&b.loose).any(|(a, b)| !a.content_eq(b));
+        // What is run when the file is loaded may do something else in another order.
+        let order = |p: &Pieces, other: &Pieces| -> Vec<String> {
+            let mut all: Vec<(u32, String)> = p.loose.iter().enumerate().map(|(n, s)| (s.span().start, format!("{n}"))).collect();
+            let run = |x: &Piece| matches!(x, Piece::Class(_)) || (matches!(x, Piece::Variable(_)) && !x.function());
+            all.extend(p.named.iter().filter(|(name, x)| x.iter().any(run) && other.named.iter().any(|o| o.0 == *name && o.1.iter().any(run))).map(|(name, x)| (x[0].span().start, name.clone())));
+            all.sort();
+            all.into_iter().map(|x| x.1).collect()
+        };
+        if !out.outside && order(&a, &b) != order(&b, &a) {
+            out.outside = true;
+            let made = |x: &Piece| matches!(x, Piece::Variable(v) if !x.function() && !v.init.as_ref().is_none_or(|e| e.is_literal()));
+            out.leading.extend(b.named.iter().filter(|n| n.1.iter().any(made)).map(|n| n.0.clone()));
+        }
         Ok(out)
     }
 
@@ -515,6 +563,18 @@ impl Project {
         let Some(o) = &self.outlines[i] else { return vec![] };
         let exports = o.exports.keys().map(|n| exported(Some(n))).chain([exported(None)]);
         o.declared.iter().map(|d| d.name.clone()).chain(exports).map(|n| (i, n)).collect()
+    }
+
+    /// Names that are imported from one of these files, which are no TypeScript.
+    pub fn taken_from(&self, others: &[PathBuf]) -> Vec<Name> {
+        let others: HashSet<String> = others.iter().map(|p| stem(p)).collect();
+        let mut out = vec![];
+        for (i, o) in self.outlines.iter().enumerate().filter_map(|(i, o)| Some((i, o.as_ref()?))) {
+            let dir = self.files[i].path.parent().unwrap_or(Path::new(""));
+            let hit = |from: &str| from.starts_with('.') && self.place(i, from).is_none() && others.contains(&stem(&dir.join(from)));
+            out.extend(o.imports.iter().filter(|(_, (from, _))| hit(from)).map(|(name, _)| (i, name.clone())));
+        }
+        out
     }
 
     pub fn is_function(&self, name: &Name) -> bool {

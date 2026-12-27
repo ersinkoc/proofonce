@@ -305,6 +305,16 @@ fn options_are_not_taken_for_folders() {
     }
 }
 
+/// A description is not taken for the text itself.
+#[test]
+fn values_that_are_only_described_are_marked() {
+    let dir = folder("described");
+    std::fs::write(dir.join("a.ts"), "import { ensures } from \"proofonce\";\nexport function f(xs: string[]): boolean { ensures(r => !r); return xs.some(x => x.length < 2); }\n").unwrap();
+    let (_, out) = run(&dir, &["--no-cache", "--no-repair", "--json", "a.ts"]);
+    let text = out.replace(char::is_whitespace, "");
+    assert!(!text.contains("[\"atextwith"), "{out}");
+}
+
 #[test]
 fn rules_in_large_functions_are_shown() {
     let dir = folder("split");

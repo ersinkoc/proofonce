@@ -3043,6 +3043,7 @@ impl Lower<'_> {
         let name = m.property.name.as_str();
         // `list.filter(...).reduce(...)`: see [`Self::callback`] for the conditions.
         if let js::Expression::CallExpression(part) = m.object.bare()
+            && part.callee.as_member_expression().is_some_and(|m| matches!(m.static_property_name(), Some("filter" | "map")))
             && let Some((before @ ("filter" | "map"), list, upto)) = self.on_list(part)?
         {
             return match name {

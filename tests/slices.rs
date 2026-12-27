@@ -86,3 +86,12 @@ fn other_slices_are_refused() {
         assert!(front::parse(&code).is_err(), "{body}");
     }
 }
+
+/// Each call in a chain is only looked at once.
+#[test]
+fn long_chains_take_no_time() {
+    let code = format!("export function f(s: string): string {{ ensures(r => s.endsWith(r)); return s{}; }}", ".slice(1)".repeat(30));
+    let start = std::time::Instant::now();
+    report(&code);
+    assert!(start.elapsed().as_secs() < 30);
+}

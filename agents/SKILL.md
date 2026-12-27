@@ -76,7 +76,7 @@ When you change how a function is written, but not what it does, prove it: save 
 
 With `--strict`, `too_weak` lists which of these hints made the check fail, and a file with no other failure has the status `too_weak`. Making it pass is not your decision: propose a stronger `ensures` that says what the user wants, or ask about the draft. Never write an `ensures` only to satisfy `--strict`.
 
-Objects appear in `arguments` as objects, and lists as arrays; a very long list is only described. Fields that the function never reads are left out, so add them when you call it yourself. A parameter without a name, as in `{ a }: T`, is called `argument 1` after its position.
+Objects appear in `arguments` as objects, and lists as arrays; a value that cannot be written out, such as a very long list, is `{ "only_described": "a list with 5000 items" }`. Fields that the function never reads are left out, so add them when you call it yourself. A parameter without a name, as in `{ a }: T`, is called `argument 1` after its position.
 
 Functions in `not_checked`, next to `functions`, have no contract. Nothing is known about them, even when the exit code is 0. Never count them as proved, and say so if one of them used to have a contract.
 

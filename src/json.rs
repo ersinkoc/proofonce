@@ -150,7 +150,9 @@ pub fn value(x: Shown) -> Value {
     match x {
         Shown::Missing(_) => Value::Null,
         Shown::Bool(x) => json!(x),
-        Shown::Text(x) | Shown::Source(x) => json!(x),
+        Shown::Text(x) => json!(x),
+        // A string would look like the value itself.
+        Shown::Source(x) => json!({ "only_described": x }),
         Shown::Object(fields) if crate::explain::all_items(&fields) => fields.into_iter().map(|f| value(f.1)).collect(),
         Shown::Object(fields) => values(fields),
         Shown::List(items) => items.into_iter().map(value).collect(),

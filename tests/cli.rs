@@ -269,7 +269,7 @@ fn agents_installs_and_updates_without_touching_the_rest() {
 /// The instructions name fields and values; all of them must exist.
 #[test]
 fn instructions_match_the_output() {
-    let code = [include_str!("../src/json.rs"), include_str!("../src/main.rs")].concat();
+    let code = [include_str!("../src/json.rs"), include_str!("../src/main.rs"), include_str!("../src/same_command.rs")].concat();
     let skill = include_str!("../agents/SKILL.md");
     let words = skill.split('`').skip(1).step_by(2).filter(|w| {
         w.contains('_') && w.chars().all(|c| c.is_ascii_lowercase() || matches!(c, '_' | '.'))
@@ -303,4 +303,31 @@ fn options_are_not_taken_for_folders() {
             assert!(!dir.join(option).exists(), "{command} {option}");
         }
     }
+}
+
+#[test]
+fn two_versions_are_compared() {
+    let dir = folder("same");
+    let write = |name: &str, code: &str| std::fs::write(dir.join(name), code).unwrap();
+    let load = "export async function load(n: number): Promise<number> { return n; }\n";
+    write("a.ts", &format!("export function f(n: number): number {{ return n > 1 ? 5 : 0; }}\nexport function g(n: number): number {{ return n; }}\n{load}"));
+    write("b.ts", &format!("export function f(m: number): number {{ return m >= 1 ? 5 : 0; }}\nexport function g(n: number): number {{ return 0 + n; }}\n{load}"));
+    write("c.ts", load);
+    let (code, text) = run(&dir, &["same", "--no-cache", "a.ts", "b.ts"]);
+    assert_eq!(code, 1);
+    for part in ["✗ f: not the same", "m = 1  ->  before: 0, now: 5", "✓ g: the same for every input", "- load: not compared", "taken for whole numbers"] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    let (_, out) = run(&dir, &["same", "--no-cache", "--json", "a.ts", "b.ts"]);
+    let out: Value = serde_json::from_str(&out).unwrap();
+    let f = &out["functions"][0];
+    assert_eq!((&f["status"], &f["arguments"], &f["before"]["returns"], &f["now"]["returns"]), (&json!("different"), &json!({ "m": 1 }), &json!(0), &json!(5)));
+    assert_eq!(out["functions"][2]["status"], "not_compared");
+    assert_eq!(run(&dir, &["same", "a.ts", "a.ts"]).0, 0);
+    // Nothing could be compared, or not even read.
+    assert_eq!(run(&dir, &["same", "c.ts", "c.ts"]).0, 2);
+    assert_eq!(run(&dir, &["same", "a.ts", "none.ts"]).0, 2);
+    assert_eq!(run(&dir, &["same", "a.ts"]).0, 2);
+    // The files stay as they are.
+    assert_eq!(std::fs::read_to_string(dir.join("c.ts")).unwrap(), load);
 }

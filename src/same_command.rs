@@ -75,7 +75,11 @@ fn of<'p>(p: &'p Program, name: &str) -> (usize, &'p Func) {
 /// With the names of the newer version, and what only the older one looks at.
 fn arguments(c: &Compared, f: &Function, args: &[Value]) -> Vec<(String, Shown)> {
     let mut all = explain::arguments(&c.new, of(&c.new, &f.name).0, args);
-    for more in explain::arguments(&c.old, of(&c.old, &f.name).0, &same::first(&f.from, args)) {
+    // Under the names that they have now.
+    let (mut old, i) = (c.old.clone(), of(&c.old, &f.name).0);
+    let names = &of(&c.new, &f.name).1.shown;
+    f.from.iter().zip(names).for_each(|(&n, name)| old.funcs[i].shown[n] = name.clone());
+    for more in explain::arguments(&old, i, &same::first(&f.from, args)) {
         if !all.iter().any(|a| a.0 == more.0) {
             all.push(more);
         }

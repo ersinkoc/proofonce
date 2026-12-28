@@ -15,7 +15,7 @@
   Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
   Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
-  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, merges, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest, types = {}, opened, pool, quiet = 0, asks, dice;
+  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, merges, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest, types = {}, opened, pool, quiet = 0, asks, dice, dice0, failing = false;
   // Elements are written down as they are, and not drawn. Code that looks into one is found out.
   const elements = new WeakMap(), components = new WeakMap(), names = new WeakMap();
   const stop = () => { looked = true; throw new Error("it looks inside of an element"); };
@@ -47,6 +47,17 @@
     if (name) (pool[group] ??= []).push(p);
     return p;
   };
+  // Calls are written down up to some number, and then counted.
+  const FAILED = " fails", MOST = 300;
+  const note = (into, call, place = "") => {
+    if (into.length < MOST) { into.push(place + call); return; }
+    into.more = (into.more ?? 0) + 1;
+    into[MOST] = `${into.more} more, the last of them ${call}`;
+  };
+  const hash = (w, h) => {
+    for (let i = 0; i < w.length; i++) h = Math.imul(h ^ w.charCodeAt(i), 16777619);
+    return (h ^ h >>> 15) >>> 0;
+  };
   // Something from outside, as `fetch` or a function of a package. It is only written down
   // what it is asked, and nobody may look at what it gives.
   const outside = ([from, name], alone) => {
@@ -57,11 +68,15 @@
       apply(_, self, args) {
         const had = marked;
         marked = true;
-        const rest = `${path}(${show(args).slice(1, -1)})`, id = `\uFDD4${JSON.stringify([from, name])}\uFDD5`;
+        const rest = `${path}(${show(args).slice(1, -1)})`, id = `\uFDD4${JSON.stringify([from, name, 1])}\uFDD5`;
         marked = had;
-        const into = alone ? heard : asked;
-        if (into.length < 60) into.push(id + rest);
-        const p = deeper(`it looks at what \`${name}\` gives`);
+        const h = hash(rest, dice0), bad = failing && h % 2 === 0;
+        // Where it stands among the others counts as well.
+        note(alone ? heard : asked, id + rest + (bad ? FAILED : ""), alone ? "" : `${heard.length} `);
+        if (bad && h % 4 === 0) throw new Error("failed");
+        const all = guards[`it looks at what \`${name}\` gives`] ??= guard(`it looks at what \`${name}\` gives`);
+        // It may also be a promise that is rejected, which only those see who wait for it.
+        const p = new Proxy({}, bad ? { ...all, get: (_, k) => k === "then" ? (_, no) => { no?.(new Error("failed")); } : all.get(_, k) } : all);
         beyond.set(p, id + rest);
         return p;
       },
@@ -367,7 +382,7 @@
       // It can be handed on, but nobody looks into it while drawing.
       case "ref": return random() < .3 ? null : component("ref");
       case "function": {
-        const start = below(1e9), own = calls;
+        const start = below(1e9), own = calls, fails = failing;
         const name = named();
         // Gives the same for the same arguments.
         const f = (...a) => {
@@ -375,11 +390,18 @@
           marked = true;
           const m = show(a), call = `${name}(${unmarked(m).slice(1, -1)})`;
           marked = had;
-          if (own.length < 60) own.push(`${name}(${m.slice(1, -1)})`);
           // What rounding does must not lead to something else.
           const w = unmarked(m, "f").replace(/\d[\d.]{14,}(e[+-]?\d+)?/g, n => isNaN(n) ? n : String(+(+n).toPrecision(12)));
           let h = start;
           for (let i = 0; i < w.length; i++) h = Math.imul(h ^ w.charCodeAt(i), 16777619);
+          // Now and then it fails, if there is something that may take care of that.
+          const bad = fails && (h ^ h >>> 15) % 2 === 0;
+          note(own, `${name}(${m.slice(1, -1)})${bad ? FAILED : ""}`);
+          if (bad) {
+            const e = new Error("failed");
+            if (t.of.k === "promise") return Promise.reject(e);
+            throw e;
+          }
           const keep = [seed, label, labels, origin, calls];
           // It may be called later, when another run has begun.
           calls = own;
@@ -465,7 +487,7 @@
   // The same for all runs.
   globalThis.__job = j => { job = j; types = j.types; forwards = j.forwards; };
   const take = i => {
-    seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; asks = []; dice = i * 7919 + 13; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
+    seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; asks = []; dice = dice0 = i * 7919 + 13; failing = job.fails && i % 5 === 4; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
     fields = job.fields;

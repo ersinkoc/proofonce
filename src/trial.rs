@@ -94,6 +94,8 @@ struct Needed {
     /// Names from outside that are only called: the package, the name there, and whether
     /// nothing uses what they give.
     outside: BTreeMap<String, (String, String, bool)>,
+    /// Whether the function that is compared is also used by itself or by its helpers.
+    again: bool,
     /// Components from packages that are not drawn here but handed on, as in `{ icon: Zap }`.
     values: BTreeMap<String, BTreeSet<String>>,
 }
@@ -364,6 +366,7 @@ impl<'a> View<'a> {
     /// Collects everything that a name needs to run.
     fn need(&self, top: (usize, &str), at: usize, name: &str, all: &mut BTreeMap<usize, Needed>) -> Result<(), Why> {
         if !all.entry(at).or_default().names.insert(name.into()) {
+            all.entry(at).or_default().again |= top == (at, name);
             return Ok(());
         }
         let parsed = self.at(at).ok_or("a file has a syntax error")?;
@@ -500,6 +503,12 @@ impl<'a> View<'a> {
     fn cut(&self, at: usize, name: &str, old: &Tags) -> Result<Cut, Why> {
         let mut all = BTreeMap::new();
         self.need((at, name), at, name, &mut all)?;
+        // They may look at what it passes on.
+        if all.values().any(|n| n.again)
+            && let Some(o) = all.values().flat_map(|n| n.outside.values()).find(|o| !o.2)
+        {
+            return Err(format!("it uses `{}`, and calls itself", o.1));
+        }
         let mut order = vec![];
         let circle = !sorted(at, &all, &mut vec![], &mut order);
         // Files that import each other share one scope, where every name means one thing.

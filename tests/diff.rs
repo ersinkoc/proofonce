@@ -1190,6 +1190,14 @@ fn what_is_asked_outside_is_written_down() {
         ("(n: number) { return Math.floor(Math.random() * n); }", "(n: number) { return Math.floor(n * Math.random()); }", same),
         ("(n: number) { return Math.floor(Math.random() * n); }", "(n: number) { return Math.ceil(Math.random() * n); }", other),
         ("(d: Date) { return [format(d, 'P'), format(d, 'P')]; }", "(d: Date) { const s = format(d, 'P'); return [s, s]; }", "f not_compared it asks for the same in another order, or not as often"),
+        // Now and then a call fails.
+        ("(s: string) { try { track(s); return 0; } catch { return 1; } }", "(s: string) { try { track(s); return 0; } catch { return 2; } }", other),
+        ("(s: string) { try { h(s); return 0; } catch { return 1; } }\nfunction h(s: string) { track(s); }", "(s: string) { try { h(s); return 0; } catch { return 2; } }\nfunction h(s: string) { track(s); }", other),
+        ("(s: string, g: () => void) { try { track(s); g(); } finally { } }", "(s: string, g: () => void) { try { track(s); } finally { g(); } }", other),
+        ("(s: string) { track(s); try { return JSON.parse(s); } catch { return null; } }", "(s: string) { track(s); try { const r = JSON.parse(s); return r; } catch { return null; } }", same),
+        ("(s: string) { for (let i = 0; i < 400; i++) track(i); }", "(s: string) { for (let i = 0; i < 401; i++) track(i); }", other),
+        ("(n: number): any { if (n > 0) { const r = f(n - 1); return r ? 1 : 2; } return format(n); }", "(n: number): any { if (n > 0) { const r = f(n - 1); return r ? 1 : 3; } return format(n); }", "f not_compared before: it uses `format`, and calls itself"),
+        ("(xs: number[]) { return format(xs); }", "(xs: number[]) { return xs.reduce((a, b) => a + b, 0); }", "f not_compared only one of them gives what something from outside gives"),
         // As soon as something looks at the answer, nothing is known.
         ("(d: Date) { return format(d, 'P') === '' ? 1 : 2; }", "(d: Date) { return format(d, 'P') === '' ? 3 : 2; }", uses),
         ("(d: Date) { return format(d, 'P') + '!'; }", "(d: Date) { return format(d, 'P') + '?'; }", uses),
@@ -1221,4 +1229,41 @@ fn what_is_asked_outside_is_written_down() {
     write(&dir, &[("a.ts", &old.replace("date-fns", "dayjs").replace("return format", "return  format").replace("(d: Date) {", "(d: Date) { void 0;"))]);
     let all = json(&dir, &[]);
     assert!(!all.to_string().contains("no_difference_seen"), "{all:#}");
+}
+
+#[test]
+fn calls_may_fail() {
+    let given = [
+        // Nobody waits any more.
+        ("async function f(s: string, g: (s: string) => Promise<void>) { await g(s); return 1; }", "async function f(s: string, g: (s: string) => Promise<void>) { g(s); return 1; }", "f different"),
+        ("async function f(s: string) { await prisma.a.del(s); return 1; }", "async function f(s: string) { prisma.a.del(s); return 1; }", "f different"),
+        ("async function f(s: string, log: (s: string) => void) { const x = await prisma.a.find(s); log(s); return x; }", "async function f(s: string, log: (s: string) => void) { log(s); const x = await prisma.a.find(s); return x; }", "f different"),
+        ("async function f(s: string) { return await prisma.a.find(s); }", "async function f(s: string) { return prisma.a.find(s); }", "f no_difference_seen"),
+        ("async function f(s: string) { try { return await prisma.a.find(s); } catch { return 1; } }", "async function f(s: string) { try { return prisma.a.find(s); } catch { return 1; } }", "f different"),
+        // What happens then.
+        ("function f(s: string, g: (s: string) => number) { try { return g(s); } catch { return 1; } }", "function f(s: string, g: (s: string) => number) { try { return g(s); } catch { return 2; } }", "f different"),
+        ("function f(s: string, g: (s: string) => Promise<number>) { return g(s).catch(() => 1); }", "function f(s: string, g: (s: string) => Promise<number>) { return g(s).catch(() => 2); }", "f different"),
+        ("function f(s: string, g: (s: string) => Promise<void>) { g(s); }", "function f(s: string, g: (s: string) => Promise<void>) { void g(s); }", "f no_difference_seen"),
+        // Many calls.
+        ("function f(g: (n: number) => void) { for (let i = 0; i < 400; i++) g(i); }", "function f(g: (n: number) => void) { for (let i = 0; i < 401; i++) g(i); }", "f different"),
+    ];
+    let head = "import prisma from 'prisma';\n";
+    std::thread::scope(|s| {
+        for part in 0..3 {
+            let mine = given.iter().enumerate().filter(move |c| c.0 % 3 == part);
+            s.spawn(move || mine.for_each(|(n, (old, new, want))| {
+                let all = tried(&format!("fails{n}"), &format!("{head}export {old}\n"), &format!("{head}export {new}\n"));
+                assert!(all.len() == 1 && all[0].starts_with(want), "{old}\n{new}\n{all:#?}");
+            }));
+        }
+    });
+    let all = tried("fails-said", &format!("export {}\n", given[5].0), &format!("export {}\n", given[5].1));
+    assert!(all[0].contains("1 after g(\"") && all[0].contains("2 after g(\"") && all[0].contains("\") failed"), "{all:#?}");
+}
+
+#[test]
+fn long_texts_arrive_as_they_are() {
+    let text = "ğ─😀".repeat(40_000);
+    let code = |more: &str| format!("export function f(n: number) {{ {more}return \"{text}\" + n; }}\n");
+    assert_eq!(tried("long-text", &code(""), &code("void 0; ")), ["f no_difference_seen"]);
 }

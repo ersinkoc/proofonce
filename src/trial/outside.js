@@ -15,7 +15,8 @@ for (const C of [Object, Function, Array, String, Number, Boolean, RegExp, Date,
 const LARGE = "the type of a parameter is too large";
 const RUNS = 1000, AT_ONCE = 50, FEW = 100, BRIEF = 100, PATIENCE = 1500, SURE = 5000, TOTAL = 4000;
 let input = "";
-stdin.on("data", d => input += d).on("end", () => {
+// Otherwise a letter that is more than one byte long may be cut in two.
+stdin.setEncoding("utf8").on("data", d => input += d).on("end", () => {
   let out;
   try { out = compare(JSON.parse(input)); } catch (e) { out = { refused: e instanceof Refused ? e.message : late(e) ? "it takes too long" : "it does not run on its own" }; }
   stdout.write(JSON.stringify(out));
@@ -30,7 +31,7 @@ function start(job, code) {
   // As in a module, everything is strict.
   vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: SURE });
   vm.runInContext("__load()", c, { timeout: SURE });
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, fields: job.fields, draws: job.draws, types: job.types, forwards: job.forwards });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, fields: job.fields, fails: job.fails, draws: job.draws, types: job.types, forwards: job.forwards });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   return {
     runs(from, count = AT_ONCE, timeout = PATIENCE) {
@@ -73,6 +74,7 @@ const plainly = x => { const all = [...new Set(JSON.parse(x[1]).trim().split(/\s
 const paired = (a, b) => once(a, b) ? [a, plainly(b)] : once(b, a) ? [plainly(a), b] : [a, b];
 // `{5}` and `5` look the same.
 const CLASS = /\uFDD4[^\uFDD5]*\uFDD5/g;
+const ID = /^\uFDD4[^\uFDD5]*\uFDD5/, ASKED = /\uFDD4\["(?:[^"\\]|\\.)*","(?:[^"\\]|\\.)*",1\]\uFDD5/g;
 const ids = x => x[1].match(CLASS) ?? [];
 const alike = (a, b) => close(a[1], b[1]) || typeof a[6] === "string" && a[6] === b[6] && ids(a).join() === ids(b).join();
 const differs = (a, b) => a[0] !== b[0] || !alike(a, b) || !close(a[2], b[2]) || classes(a[7], b[7]);
@@ -96,6 +98,9 @@ const unmarked = text => text.replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => JS
 function unknown(job, a, b) {
   // Objects with the same fields, but of a class with another name or from another file.
   if (a[0] === b[0] && ids(a).length === ids(b).length && ids(a).join() !== ids(b).join() && close(a[1].replace(CLASS, ""), b[1].replace(CLASS, "")) && close(a[2], b[2])) return "it gives an object of another class now";
+  // What a package gives in one of them, and something else in the other.
+  const from_there = x => [x[1], x[2], ...x[3].map(c => c.replace(ID, ""))].flatMap(t => t.match(ASKED) ?? []).sort().join();
+  if (from_there(a) !== from_there(b) && a[0] === b[0]) return "only one of them gives what something from outside gives";
   // The same things from another package.
   const plain = x => [x[0], x[1].replace(CLASS, ""), x[2], x[3].map(c => c.replace(CLASS, "")), ...x.slice(4)];
   if (list(a[3]) !== list(b[3]) && !differs(plain(a), plain(b)) && list(plain(a)[3]) === list(plain(b)[3])) return "it asks another package now";
@@ -112,9 +117,11 @@ function unknown(job, a, b) {
   if (functions && !page) return "it returns a function, or something else that cannot be compared";
   return job.draws ? "it draws the same, but in another way that may count" : "it gives other classes, and which of them count is not known";
 }
-function said([how, drawn, after, heard, , , plain, lists], other) {
-  const result = plain ?? drawn, calls = unmarked(list(heard));
-  const main = how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result;
+function said([how, drawn, after, heard, , , plain, lists, , asked = []], other) {
+  const bad = [...heard, ...asked].find(c => c.endsWith(" fails"));
+  const failed = bad ? ` after ${unmarked(bad.replace(/^\d+ /, "")).slice(0, -6)} failed` : "";
+  const result = plain ?? drawn, calls = unmarked(list(heard.map(c => c.replace(/ fails$/, ""))));
+  const main = (how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result) + failed;
   if (how !== other[0] || !close(drawn, other[1]) || classes(lists, other[7])) return main;
   if (!close(after, other[2])) return `${main}, and the arguments are ${after ? after + " afterwards" : "as before"}`;
   return `${main}, and it calls ${calls || "no function"}`;
@@ -128,7 +135,12 @@ function shorter(a, b) {
   const start = Math.max(0, from - 80), end = Math.max(0, to - 80);
   return [a, b].map(x => (start ? "... " : "") + x.slice(start, x.length - end) + (end ? " ..." : ""));
 }
+// Where nobody waits for anything or takes care of errors, nothing is gained if calls fail.
+const FAILS = /\b(?:async|await|try|catch|finally|allSettled)\b|\.then\b/;
+// A promise of the code that is rejected while nobody waits for it.
+process.on("unhandledRejection", () => {});
 function compare(job) {
+  job.fails = FAILS.test(job.before) || FAILS.test(job.now);
   const old = start(job, job.before), again = start(job, job.before);
   let now;
   try { now = start(job, job.now); } catch { throw new Refused("before it could be loaded on its own, and now it cannot"); }
@@ -174,7 +186,7 @@ function compare(job) {
       }
       runs++;
       if (a[i][0] === "throws" || a[i][0] === "rejects") threw++;
-      if (results.size < 2) results.add(JSON.stringify([...a[i].slice(0, 4), a[i][7]]));
+      if (results.size < 2 && !(job.fails && (from + i) % 5 === 4)) results.add(JSON.stringify([...a[i].slice(0, 4), a[i][7]]));
       if (same(a[i], c[i])) continue;
       [a[i], c[i]] = paired(a[i], c[i]);
       const why = unknown(job, a[i], c[i]);

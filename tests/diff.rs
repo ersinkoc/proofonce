@@ -1110,3 +1110,52 @@ fn what_a_second_look_found() {
     write(&dir, &[("a.ts", &old.replace("? 0", "? -1"))]);
     assert!(json(&dir, &[]).to_string().contains("another file may change `Config`"));
 }
+
+#[test]
+fn what_a_third_look_found() {
+    let item = "interface Item { id: number }\n";
+    let money = "const formatter = new Intl.NumberFormat('en-US');\nconst UNITS: Record<string, number> = { em: 16 };\nfunction convert(all: Record<string, number>, k: string, n: number) { return all[k] * n; }\nclass Money { v: number; constructor(v: number) { this.v = v; } toString() { return formatter.format(convert(UNITS, 'em', this.v)); } }\n";
+    let action = "interface Add { type: 'add'; n: number }\ninterface Remove { type: 'remove'; id: string }\ninterface Clear { type: 'clear' }\ntype Action = Add | Remove | Clear;\n";
+    // So much of it that its parts are only looked up when they are needed.
+    let rest: String = (0..70).map(|n| format!("interface R{n} {{ a: string; b: number; c: boolean; d: string[]; e: number[] }}\n")).collect::<String>() + "interface Rest { " + &(0..70).map(|n| format!("r{n}: R{n}; ")).collect::<String>() + "}\n";
+    let hidden = "f not_compared it returns a function, or something else";
+    let (same, other) = ("f no_difference_seen", "f different ");
+    let cases = [
+        // What is called while the file is loaded gives them their values.
+        ("let ready = false;\nfunction init() { ready = true; }\ninit();\nexport function f(s: string) { return ready ? s.trim() : s; }\n".to_string(), "s.trim()", "s.trimEnd()", other),
+        ("const table = new Map<string, number>();\nfunction register(k: string, v: number) { table.set(k, v); }\nregister('a', 1);\nexport function f(s: string) { return `${s}${table.get('a') ?? 'none'}`; }\n".into(), "?? 'none'", "?? 'nothing'", same),
+        ("class Theme { static dark = false; static use(d: boolean) { this.dark = d; } }\nTheme.use(true);\nexport function f(s: string) { return Theme.dark ? `${s}d` : s; }\n".into(), "`${s}d`", "`${s}D`", other),
+        // The same object twice.
+        (format!("{item}export function f(list: Item[], item: Item) {{ return list.includes(item) ? list.filter(i => i !== item) : [...list, item]; }}\n"), "list.filter(i => i !== item)", "[]", other),
+        ("export function f(active: Element | null, el: HTMLElement) { return active === el ? 'on' : 'off'; }\n".into(), "'on'", "'ON'", other),
+        // Under another name.
+        ("class Pool { static items: string[] = []; l: string; constructor(l: string) { this.l = l; } get size() { return Pool.items.length; } }\nexport function f(l: string) { const { items } = Pool; items.push(l); return new Pool(l); }\n".into(), "items.push(l);", "items.push(l, l);", hidden),
+        (format!("{money}export function f(v: number) {{ return new Money(v + 1); }}\n"), "v + 1", "1 + v", same),
+        (format!("{action}{rest}interface State {{ rest: Rest; box: {{ b: {{ act: Exclude<Action, {{ type: 'clear' }}> }} }} }}\nexport function f(s: State) {{ return s.box.b.act.type === 'add' ? 1 : 2; }}\n"), "=== 'add' ? 1 : 2", "=== 'remove' ? 2 : 1", same),
+        (format!("{action}export function f(t: Action['type']) {{ return t === 'add' ? 'A' : t === 'remove' ? 'R' : 'C'; }}\n"), "t === 'add' ? 'A' : t === 'remove' ? 'R' : 'C'", "t === 'clear' ? 'C' : t === 'remove' ? 'R' : 'A'", same),
+        // Another name for a type that contains itself.
+        ("interface N { v: number; children: N[] }\nexport function f(n: N): number { return n.v + n.children.length; }\n".into(), "N", "TreeNode", same),
+        ("interface N { v: number; children: N[] }\nexport function f(n: N): number { return n.v + n.children.length; }\n".into(), "children: N[] }\nexport function f(n: N): number { return n.v + n.children.length", "children: N[]; more?: string }\nexport function f(n: N): number { return n.children.length + n.v", same),
+        ("interface N { v: number; children: N[] }\nexport function f(n: N): number { return n.v + n.children.length; }\n".into(), "v: number; children: N[] }\nexport function f(n: N): number { return n.v + n.children.length", "v: string; children: N[] }\nexport function f(n: N): number { return n.children.length + n.v", "f not_compared the parameters have other types now"),
+        ("export async function f(id: string, load: (id: string) => Promise<File>) { await load(id); return id; }\n".into(), "return id;", "return id + '!';", other),
+    ];
+    std::thread::scope(|s| {
+        for part in 0..4 {
+            let mine = cases.iter().enumerate().filter(move |c| c.0 % 4 == part);
+            s.spawn(move || mine.for_each(|(n, (old, from, to, want))| {
+                assert!(old.contains(from), "{old}{from}");
+                let dir = repository(&format!("third{n}"), &[("a.ts", old)]);
+                write(&dir, &[("a.ts", &old.replace(from, to))]);
+                let all = json(&dir, &[]);
+                let found: Vec<String> = all["files"][0]["functions"].as_array().unwrap().iter().map(|f| format!("{} {} {}", f["name"], f["status"], f["reason"].as_str().unwrap_or_default()).replace('"', "")).collect();
+                assert!(found.iter().any(|f| f.starts_with(want)), "{}{to}{found:#?}{}", &old[..old.len().min(900)], all["files"][0]["functions"]);
+            }));
+        }
+    });
+    // A static method that another file calls while it is loaded.
+    let a = "import { Theme } from './theme';\nexport function f(s: string) { return Theme.dark ? `${s}d` : s; }\n";
+    let theme = "export class Theme { static dark = false; static use(d: boolean) { this.dark = d; } }\n";
+    let dir = repository("third-static", &[("theme.ts", theme), ("main.ts", "import { Theme } from './theme';\nTheme.use(true);\n"), ("a.ts", a)]);
+    write(&dir, &[("a.ts", &a.replace("`${s}d`", "`${s}D`"))]);
+    assert!(json(&dir, &[]).to_string().contains("another file may change `Theme`"));
+}

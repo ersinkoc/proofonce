@@ -35,12 +35,12 @@
   // For an object that cannot be made, or would be too large. It can be handed on and told
   // from others, but a run that looks at it is of no use.
   const beyond = new WeakMap();
-  const deeper = (why, name) => {
+  const deeper = (why, name, group = /^(EventTarget|Node|Element|(HTML|SVG)\w*Element)$/.test(name) ? "dom" : name) => {
     // Now and then the same one again.
-    if (name && pool[name]?.length && random() < .3) return pick(pool[name]);
-    const stop = () => { ended = why; throw new Error("not made"); }, p = new Proxy({}, Object.fromEntries(Object.keys(closed).map(k => [k, stop])));
+    if (name && pool[group]?.length && random() < .3) return pick(pool[group]);
+    const stop = () => { ended = why; throw new Error("not made"); }, p = new Proxy({}, { ...Object.fromEntries(Object.keys(closed).map(k => [k, stop])), get: (_, k) => k === "then" ? undefined : stop() });
     beyond.set(p, name ? `${name}(${named()})` : "...");
-    if (name) (pool[name] ??= []).push(p);
+    if (name) (pool[group] ??= []).push(p);
     return p;
   };
   // A field with something that cannot be made. Whoever reads it is noticed.
@@ -261,6 +261,7 @@
   const many = (deep, n, make) => Array.from({ length: deep > 20 ? 0 : below(deep > 5 ? 3 : n) }, make);
   // Too deep. Where nothing can stand instead, nothing does, so that there is less to read.
   const LARGE = "the type of a parameter is too large";
+  const shapes = new WeakMap();
   const far = (t, deep) => t.k === "cut" && t.why === LARGE && (!t.type || deep > 9 || opened > 150);
   // Whether something that is too deep has to be in it, as in a sum of sums.
   const needs = (t, deep) => far(t, deep) || t.k === "object" && t.fields.some(([, f, optional]) => !optional && needs(f, deep + 1)) || t.k === "tuple" && t.of.some(x => needs(x, deep + 1)) || t.k === "or" && t.of.every(x => needs(x, deep));
@@ -292,12 +293,15 @@
       case "cut":
         if (t.type && !far(t, deep)) { opened++; return make(types[t.type], deep); }
         if (t.flat) ended = t.why;
-        return deeper(t.why, t.name);
+        return deeper(t.why, t.name, t.group);
       case "list": return many(deep, far(t.of, deep + 1) ? 1 : opened && deep > 2 ? 3 : 6, () => make(t.of, deep + 1));
       case "tuple": return t.of.map(x => make(x, deep + 1));
       case "or": { const near = t.of.filter(x => !needs(x, deep)); return make(pick(near.length ? near : t.of), deep); }
       case "object": {
-        const o = {};
+        // Also objects are given twice now and then, as `item` that is in `items`.
+        if (!shapes.has(t)) shapes.set(t, JSON.stringify(t));
+        const same = pool[shapes.get(t)] ??= [], o = {};
+        if (same.length && random() < .12) return pick(same);
         for (const [name, field, optional] of t.fields) if (field.k === "more") {
           // React keeps `key` for itself, and `ref` if there is a parameter for it.
           for (const name of fields) if (name === "key" || name === "ref") {
@@ -306,6 +310,7 @@
         } else if (field.k === "cut" && field.flat && (!field.type || far(field, deep + 1))) {
           if (!optional || random() < .6) closed_field(o, name, field.why);
         } else if (!optional || !far(field, deep + 1) && deep <= 20 && random() < .6) { label = name; o[name] = valued(name, field, deep + 1); }
+        same.push(o);
         return o;
       }
       case "record": {

@@ -219,7 +219,10 @@ impl<'a> Visit<'a> for Rewrite<'_> {
         {
             self.edits.push((Span::empty(p.span.start), format!("{}: ", id.name)));
         }
-        walk::walk_binding_pattern(self, &p.value);
+        if p.computed {
+            self.visit_property_key(&p.key);
+        }
+        self.visit_binding_pattern(&p.value);
     }
 
     // `{ a }` is `{ a: b }` then.

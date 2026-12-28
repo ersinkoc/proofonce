@@ -77,6 +77,9 @@ pub(crate) struct Outline {
     stars: Vec<String>,
     /// Names that get a new field in such code, as in `Config.strict = true`.
     pub set: HashSet<String>,
+    /// What such code calls, and what each function changes outside of itself.
+    pub called: HashSet<String>,
+    pub effects: HashMap<String, HashSet<String>>,
     /// Names in code that is run when the file is loaded.
     pub loose: HashSet<String>,
 }
@@ -181,6 +184,19 @@ impl<'a> Piece<'a, '_> {
             Piece::Loose(s) => o.visit_statement(s),
         }
         o
+    }
+
+    /// What it changes, and what it calls.
+    pub fn touches(&self) -> Touches {
+        let mut t = Touches::default();
+        match self {
+            Piece::Function(f) => t.visit_function(f, ScopeFlags::Function),
+            Piece::Variable(v) | Piece::Component(v, _) => t.visit_variable_declarator(v),
+            Piece::Class(c) => t.visit_class(c),
+            Piece::Loose(s) => t.visit_statement(s),
+            _ => {}
+        }
+        t
     }
 
     pub fn span(&self) -> Span {
@@ -343,6 +359,13 @@ pub(crate) struct Touches {
     pub maybe: HashSet<String>,
     /// The same for something in it, as `t.a` in `f(t.a)`.
     pub parts: HashSet<String>,
+    /// What is called, or given to something like `forEach`.
+    pub calls: HashSet<String>,
+    /// What gets something new, also variables of a function, and its parameters.
+    into: HashSet<String>,
+    given: HashSet<String>,
+    /// Variables that stand for something else, as `items` in `const { items } = Pool`.
+    alias: HashMap<String, String>,
     /// The classes around, and whether `this` is the class itself.
     classes: Vec<String>,
     of_class: bool,
@@ -368,18 +391,49 @@ fn root<'e>(e: &'e Expression) -> Option<(&'e str, u32)> {
     }
 }
 
+/// Whether a call gives something new, so that changing that changes nothing else.
+fn is_fresh(e: &Expression) -> bool {
+    const FRESH: [&str; 14] = ["map", "filter", "slice", "concat", "flat", "flatMap", "split", "join", "toString", "trim", "replace", "toSorted", "toReversed", "with"];
+    let Expression::CallExpression(c) = e.get_inner_expression() else { return false };
+    matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(m) if FRESH.contains(&m.property.name.as_str()))
+}
+
 impl Touches {
+    /// Whether something that is given to a function may be changed by it.
+    pub fn given_is_changed(&self) -> bool {
+        self.into.iter().any(|n| self.given.contains(n))
+    }
+
     fn touch(&mut self, e: &Expression) {
         match root(e) {
             Some(("this", _)) if self.of_class => self.sure.extend(self.classes.last().cloned()),
-            Some((name, _)) => _ = self.sure.insert(name.into()),
+            Some((name, _)) => {
+                let mut name = name.to_string();
+                for _ in 0..8 {
+                    self.sure.insert(name.clone());
+                    self.into.insert(name.clone());
+                    match self.alias.get(&name) {
+                        Some(of) if *of == "this" && self.of_class => return self.sure.extend(self.classes.last().cloned()),
+                        Some(of) => name = of.clone(),
+                        None => return,
+                    }
+                }
+            }
             None => {}
         }
     }
 
     fn hand_on(&mut self, all: &[Argument]) {
         for (name, steps) in all.iter().filter_map(|a| a.as_expression().and_then(root)) {
-            if steps == 0 { &mut self.maybe } else { &mut self.parts }.insert(name.into());
+            let of = self.alias.get(name).cloned();
+            if steps == 0 { &mut self.maybe } else { &mut self.parts }.extend([name.to_string()].into_iter().chain(of));
+        }
+    }
+
+    fn stands_for(&mut self, id: &BindingPattern, e: &Expression) {
+        if let Some((from, _)) = root(e).filter(|_| !is_fresh(e)) {
+            let from = from.to_string();
+            self.alias.extend(id.get_binding_identifiers().iter().map(|id| (id.name.to_string(), from.clone())).filter(|(a, b)| a != b));
         }
     }
 }
@@ -411,9 +465,30 @@ impl<'a> Visit<'a> for Touches {
         walk::walk_unary_expression(self, u);
     }
 
+    fn visit_variable_declarator(&mut self, v: &VariableDeclarator<'a>) {
+        if let Some(e) = &v.init {
+            self.stands_for(&v.id, e);
+        }
+        walk::walk_variable_declarator(self, v);
+    }
+
+    fn visit_for_of_statement(&mut self, f: &ForOfStatement<'a>) {
+        if let ForStatementLeft::VariableDeclaration(d) = &f.left {
+            d.declarations.iter().for_each(|d| self.stands_for(&d.id, &f.right));
+        }
+        walk::walk_for_of_statement(self, f);
+    }
+
+    fn visit_formal_parameters(&mut self, p: &FormalParameters<'a>) {
+        let all = p.items.iter().map(|p| &p.pattern).chain(p.rest.iter().map(|r| &r.rest.argument));
+        self.given.extend(all.flat_map(|p| p.get_binding_identifiers()).map(|id| id.name.to_string()));
+        walk::walk_formal_parameters(self, p);
+    }
+
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
         const CHANGE: [&str; 13] = ["set", "add", "delete", "clear", "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"];
-        const READ: [&str; 39] = [
+        const READ: [&str; 41] = [
+            "format", "formatToParts",
             "get", "has", "keys", "values", "entries", "forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "includes", "indexOf", "lastIndexOf", "join", "slice", "concat", "at", "reduce", "reduceRight", "flat",
             "flatMap", "toString", "charAt", "charCodeAt", "startsWith", "endsWith", "split", "trim", "toUpperCase", "toLowerCase", "replace", "replaceAll", "test", "padStart", "toFixed",
         ];
@@ -435,6 +510,10 @@ impl<'a> Visit<'a> for Touches {
                 }
             }
         }
+        self.calls.extend(root(&c.callee).map(|r| r.0.to_string()));
+        if matches!(c.callee.get_inner_expression(), Expression::StaticMemberExpression(m) if READ.contains(&m.property.name.as_str())) {
+            self.calls.extend(c.arguments.iter().filter_map(|a| a.as_expression().and_then(root)).map(|r| r.0.to_string()));
+        }
         if !pure {
             self.hand_on(&c.arguments);
         }
@@ -442,6 +521,7 @@ impl<'a> Visit<'a> for Touches {
     }
 
     fn visit_new_expression(&mut self, n: &NewExpression<'a>) {
+        self.calls.extend(root(&n.callee).map(|r| r.0.to_string()));
         if !matches!(&n.callee, Expression::Identifier(id) if ["Map", "Set", "Date", "Error", "Array"].contains(&id.name.as_str())) {
             self.hand_on(&n.arguments);
         }
@@ -486,20 +566,48 @@ impl<'a, 'b> Pieces<'a, 'b> {
                 *x = Piece::Component(v, w);
             }
         }
+        // What a function or a class changes outside, also through others of this file.
+        let mut effects: HashMap<String, (HashSet<String>, HashSet<String>)> = HashMap::new();
+        for (name, all) in p.named.iter().filter(|n| n.1.iter().any(|x| x.function() || matches!(x, Piece::Class(_)))) {
+            let of = effects.entry(name.clone()).or_default();
+            for x in all {
+                let (t, used) = (x.touches(), x.used().names);
+                of.0.extend(t.sure.into_iter().filter(|n| used.contains(n) || n == name));
+                of.1.extend(t.calls.into_iter().filter(|n| used.contains(n)));
+            }
+        }
+        let reach = |from: &HashSet<String>| {
+            let (mut changed, mut called, mut next) = (HashSet::new(), HashSet::new(), from.iter().collect::<Vec<_>>());
+            while let Some(n) = next.pop() {
+                if called.insert(n.clone())
+                    && let Some((own, more)) = effects.get(n)
+                {
+                    changed.extend(own.iter().cloned());
+                    next.extend(more);
+                }
+            }
+            (changed, called)
+        };
+        for name in effects.keys() {
+            p.outline.effects.insert(name.clone(), reach(&HashSet::from([name.clone()])).0);
+        }
         for s in std::mem::take(&mut p.loose) {
             if says_the_name(s) {
                 p.loose.push(s);
                 continue;
             }
             let uses = Piece::Loose(s).used().names;
-            let mut touches = Touches::default();
-            touches.visit_statement(s);
+            let mut touches = Piece::Loose(s).touches();
+            // As in `init()`, which gives `ready` its value.
+            let (changed, called) = reach(&touches.calls);
+            p.outline.called.extend(called);
+            touches.sure.extend(changed.iter().cloned());
             // As in `sizes.large = 3`. A function stays the same if it is called here.
             let data = |all: &[Piece]| all.iter().any(|x| matches!(x, Piece::Variable(_)) && !x.function());
-            for (_, all) in p.named.iter_mut().filter(|(name, all)| uses.contains(name) && (data(all) || touches.sure.contains(name))) {
+            for (_, all) in p.named.iter_mut().filter(|(name, all)| uses.contains(name) && data(all) || (uses.contains(name) || changed.contains(name)) && touches.sure.contains(name)) {
                 all.push(Piece::Loose(s));
             }
-            p.outline.set.extend(uses.iter().filter(|n| touches.sure.contains(*n)).cloned());
+            p.outline.set.extend(touches.sure.iter().filter(|n| uses.contains(*n) || changed.contains(*n)).cloned());
             p.outline.loose.extend(uses);
             p.loose.push(s);
         }

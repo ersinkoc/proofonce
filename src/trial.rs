@@ -2,7 +2,7 @@
 //! modules of the user are never loaded: only the function and what it needs is cut out,
 //! and only if that cannot reach anything outside of the language.
 
-use crate::changed::{Before, Name, Outline, Piece, Pieces, Project, Stems, Taken, Touches, Wrapped, follow};
+use crate::changed::{Before, Name, Outline, Piece, Pieces, Project, Stems, Taken, Wrapped, follow};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -286,25 +286,27 @@ impl<'a> View<'a> {
     fn set(&self) -> &HashSet<Name> {
         self.set.get_or_init(|| {
             let all = (0..self.files.len()).filter(|i| !self.files[*i].test).filter_map(|i| Some((i, self.outline(i)?)));
-            all.flat_map(|(i, o)| o.imports.keys().filter(|n| o.set.contains(*n)).filter_map(move |n| self.import(i, n).ok())).collect()
+            let mut out: HashSet<Name> = all.clone().flat_map(|(i, o)| o.imports.keys().filter(|n| o.set.contains(*n)).filter_map(move |n| self.import(i, n).ok())).collect();
+            // Functions of other files that are called there.
+            for (j, name) in all.flat_map(|(i, o)| o.imports.keys().filter(|n| o.called.contains(*n)).filter_map(move |n| self.import(i, n).ok())) {
+                let Some(o) = self.outline(j) else { continue };
+                out.extend(o.effects.get(&name).into_iter().flatten().filter_map(|n| if o.imports.contains_key(n) { self.import(j, n).ok() } else { Some((j, n.clone())) }));
+            }
+            out
         })
     }
 
     /// What the code of a function gives a new value while it runs, or puts something into.
     fn changed(&self, all: &BTreeMap<usize, Needed>) -> HashSet<Name> {
         let mut out = HashSet::new();
+        // Whether any function here changes what it is given.
+        let given = all.iter().any(|(i, needed)| needed.names.iter().filter_map(|n| self.named(*i, n)).flatten().any(|p| p.touches().given_is_changed()));
         for (i, needed) in all {
             for piece in needed.names.iter().filter_map(|n| self.named(*i, n)).flatten() {
-                let (mut touches, used) = (Touches::default(), piece.used().names);
-                match piece {
-                    Piece::Function(f) => touches.visit_function(f, ScopeFlags::Function),
-                    Piece::Variable(v) | Piece::Component(v, _) => touches.visit_variable_declarator(v),
-                    Piece::Class(c) => touches.visit_class(c),
-                    _ => {}
-                }
+                let (touches, used) = (piece.touches(), piece.used().names);
                 // Whether there is something in it that can be changed, or in a part of it.
                 let object = |(i, n): &Name, part: bool| self.named(*i, n).into_iter().flatten().any(|p| match p {
-                    Piece::Variable(v) if !p.function() => v.init.as_ref().is_none_or(|e| if part { !of_literals(e) } else { !e.is_literal() }),
+                    Piece::Variable(v) if !p.function() => v.init.as_ref().is_none_or(|e| if part { !of_literals(e) } else { !e.is_literal() && !is_format(e) }),
                     _ => false,
                 });
                 // What functions that are written in an object do is seen there, unless they use `this`.
@@ -313,7 +315,7 @@ impl<'a> View<'a> {
                     self.named(*i, n).is_some_and(|all| all.iter().all(|p| matches!(p, Piece::Variable(v) if matches!(v.init.as_ref().map(|e| e.get_inner_expression()), Some(Expression::ObjectExpression(_))) && !text(p))))
                 };
                 let own = needed.names.iter().map(|n| (n, (*i, n.clone()))).chain(needed.links.iter().map(|(n, to)| (n, to.clone())));
-                out.extend(own.filter(|(n, to)| used.contains(*n) && (touches.sure.contains(*n) || touches.maybe.contains(*n) && object(to, false) || touches.asked.contains(*n) && object(to, false) && !own_functions(to) || touches.parts.contains(*n) && object(to, true))).map(|n| n.1));
+                out.extend(own.filter(|(n, to)| used.contains(*n) && (touches.sure.contains(*n) || given && touches.maybe.contains(*n) && object(to, false) || touches.asked.contains(*n) && object(to, false) && !own_functions(to) || given && touches.parts.contains(*n) && object(to, true))).map(|n| n.1));
             }
         }
         out
@@ -1301,9 +1303,16 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             }
             TSType::TSIndexedAccessType(i) => {
                 let (object, key) = (self.whole(of(&i.object_type)?, deep)?, self.whole(of(&i.index_type)?, deep)?);
-                if let (Some(all), Some(keys)) = (fields(&object), names(&key)) {
-                    let all: Vec<_> = all.iter().filter(|f| keys.iter().any(|k| f[0] == **k)).map(|f| f[1].clone()).collect();
-                    return Ok(json!({ "k": "or", "of": all })).and_then(|v| if v["of"] == json!([]) { Ok(any()) } else { Ok(v) });
+                if let Some(keys) = names(&key) {
+                    let one = |v: &Value| Some(fields(v)?.iter().filter(|f| keys.iter().any(|k| f[0] == **k)).map(|f| with_nothing(&f[1], &f[2])).collect::<Vec<_>>());
+                    let all: Option<Vec<Vec<Value>>> = match object["of"].as_array() {
+                        Some(all) if object["k"] == "or" => all.iter().map(one).collect(),
+                        _ => one(&object).map(|v| vec![v]),
+                    };
+                    if let Some(all) = all {
+                        let flat = all.concat().into_iter().flat_map(|v| if v["k"] == "or" { v["of"].as_array().cloned().unwrap_or_default() } else { vec![v] }).collect();
+                        return Ok(one_of(flat).unwrap_or_else(any));
+                    }
                 }
                 match object["k"].as_str() {
                     Some("list" | "record") => Ok(object["of"].clone()),
@@ -1536,6 +1545,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
 
     /// The type itself, if it was only to be looked up later. What is made of it needs that.
     fn whole(&self, v: Value, deep: u32) -> Result<Value, Why> {
+        if v["k"] == "or" {
+            let all: Result<Vec<Value>, Why> = v["of"].as_array().into_iter().flatten().map(|v| self.whole(v.clone(), deep + 1)).collect();
+            let flat = all?.into_iter().flat_map(|v| if v["k"] == "or" { v["of"].as_array().cloned().unwrap_or_default() } else { vec![v] }).collect();
+            return Ok(one_of(flat).unwrap_or(v));
+        }
         let Some((here, given)) = v["type"].as_str().and_then(looked_up) else { return Ok(v) };
         if deep > 20 || self.open.borrow().iter().filter(|n| **n == here).count() > 1 {
             return Ok(unmade(LARGE.into(), ""));
@@ -1575,6 +1589,15 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             Piece::Other(Declaration::TSTypeAliasDeclaration(t)) => matches!(t.type_annotation, TSType::TSTypeLiteral(_) | TSType::TSIntersectionType(_) | TSType::TSArrayType(_) | TSType::TSTupleType(_) | TSType::TSMappedType(_)),
             _ => false,
         })
+    }
+
+    fn parent(&self, (at, name): &Name) -> Option<Name> {
+        let class = self.view.named(*at, name)?.iter().find_map(|p| if let Piece::Class(c) = p { Some(*c) } else { None })?;
+        let Some(Expression::Identifier(id)) = &class.super_class else { return None };
+        match self.view.named(*at, &id.name) {
+            Some(_) => Some((*at, id.name.to_string())),
+            None => self.view.import(*at, &id.name).ok(),
+        }
     }
 
     fn declared(&self, (at, name): Name, given: &[Value], deep: u32) -> Result<Value, Why> {
@@ -1622,6 +1645,12 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 Piece::Class(_) => {
                     let mut v = unmade(format!("a parameter is an object of the class `{name}`"), &name);
                     v["class"] = json!([at, name]);
+                    // One of a class may also stand where one of its parent is wanted.
+                    let (mut top, mut steps) = ((at, name.clone()), 0);
+                    while let Some(up) = self.parent(&top).filter(|_| steps < 20) {
+                        (top, steps) = (up, steps + 1);
+                    }
+                    v["group"] = format!("{} {}", top.0, top.1).into();
                     return Ok(v);
                 }
                 _ => return Err("the type of a parameter is not supported".into()),
@@ -1780,53 +1809,145 @@ fn one_of(all: Vec<Value>) -> Option<Value> {
 /// What was given before and still can be: new fields are left out if nobody has to give
 /// them. Those that are gone are still given, because that is what they did that counts.
 fn both(a: &Value, b: &Value) -> Option<Value> {
-    if a == b || b["k"] == "any" {
-        return Some(a.clone());
+    Types::default().both(a, b)
+}
+
+/// The types that are looked up later: those of the version before, those of now, and
+/// what fits both.
+#[derive(Default)]
+struct Types {
+    before: Value,
+    now: Value,
+    out: RefCell<serde_json::Map<String, Value>>,
+    /// How much was compared, and how deep it is now. `type X = X | string` has no end.
+    steps: Cell<u32>,
+    deep: Cell<u32>,
+}
+
+/// Whether there is a type in it that is looked up.
+fn looks_up(v: &Value) -> bool {
+    match v {
+        Value::Array(all) => all.iter().any(looks_up),
+        Value::Object(o) => o.get("k").is_some_and(|k| k == "cut") && o.contains_key("type") || o.values().any(looks_up),
+        _ => false,
     }
-    let kind = |v: &Value| v["k"].as_str().unwrap_or_default().to_string();
-    let of = || both(&a["of"], &b["of"]);
-    match (kind(a).as_str(), kind(b).as_str()) {
-        // Nothing was said about it before.
-        ("any", _) => Some(b.clone()),
-        ("cut", "cut") if a["type"] != b["type"] || a["name"] != b["name"] => None,
-        ("cut", _) => Some(a.clone()),
-        (_, "cut") => Some(b.clone()),
-        ("or", _) => one_of(a["of"].as_array()?.iter().filter_map(|a| both(a, b)).collect()),
-        (_, "or") => {
-            let all: Vec<Value> = b["of"].as_array()?.iter().filter_map(|b| both(a, b)).collect();
-            if all.contains(a) { Some(a.clone()) } else { one_of(all) }
+}
+
+impl Types {
+    /// As it is, with the types that it needs from one of the versions.
+    fn keep(&self, v: &Value, old: bool) -> Value {
+        match v {
+            Value::Array(all) => all.iter().map(|v| self.keep(v, old)).collect(),
+            Value::Object(o) => match (o.get("k").is_some_and(|k| k == "cut"), o.get("type").and_then(|t| t.as_str())) {
+                (true, Some(key)) => {
+                    let (new, from) = (format!("{} {key}", if old { "before" } else { "now" }), if old { &self.before } else { &self.now });
+                    if !self.out.borrow().contains_key(&new) {
+                        self.out.borrow_mut().insert(new.clone(), Value::Null);
+                        let made = self.keep(&from[key], old);
+                        self.out.borrow_mut().insert(new.clone(), made);
+                    }
+                    let mut v = v.clone();
+                    v["type"] = new.into();
+                    v
+                }
+                _ => Value::Object(o.iter().map(|(k, v)| (k.clone(), self.keep(v, old))).collect()),
+            },
+            v => v.clone(),
         }
-        (_, "some") => Some(a.clone()),
-        ("is", k) => (k == "string" && a["v"].is_string() || k == "number" && a["v"].is_number() || k == "boolean" && a["v"].is_boolean() || k == "node").then(|| a.clone()),
-        (_, "is") => both(b, a),
-        ("string" | "number" | "boolean" | "null" | "undefined" | "element", "node") => Some(a.clone()),
-        ("list", "node") => Some(json!({ "k": "list", "of": both(&a["of"], b)? })),
-        (x @ ("list" | "set" | "record" | "promise" | "function"), y) if x == y => Some(json!({ "k": x, "of": of()? })),
-        ("map", "map") => Some(json!({ "k": "map", "key": both(&a["key"], &b["key"])?, "of": of()? })),
-        ("tuple", "tuple") => {
-            let (x, y) = (a["of"].as_array()?, b["of"].as_array()?);
-            let all: Option<Vec<_>> = x.iter().zip(y).map(|(a, b)| both(a, b)).collect();
-            all.filter(|_| x.len() == y.len()).map(|all| json!({ "k": "tuple", "of": all }))
-        }
-        ("more", "more") => {
-            let no: BTreeSet<&str> = [a, b].iter().flat_map(|v| v["not"].as_array()).flatten().filter_map(|n| n.as_str()).collect();
-            Some(json!({ "k": "more", "not": no, "css": a["css"] == true || b["css"] == true }))
-        }
-        ("object", "object") => {
-            let (x, y) = (fields(a)?, fields(b)?);
-            let find = |all: &[Value], f: &Value| all.iter().find(|g| g[0] == f[0]).cloned();
-            let new: Vec<&Value> = y.iter().filter(|f| find(x, f).is_none()).collect();
-            if new.iter().any(|f| f[2] != true) {
-                return None;
+    }
+
+    /// Two types that are looked up. While they are compared they count as fitting, because
+    /// they may contain themselves.
+    fn pair(&self, a: &Value, b: &Value) -> Option<Value> {
+        let (x, y) = (a["type"].as_str()?, b["type"].as_str()?);
+        let (Some(was), Some(is)) = (self.before.get(x), self.now.get(y)) else { return (x == y).then(|| a.clone()) };
+        let key = format!("{x} {y}");
+        let known = self.out.borrow().contains_key(&key);
+        if !known {
+            self.out.borrow_mut().insert(key.clone(), Value::Null);
+            let made = self.both(was, is);
+            if made.is_none() {
+                self.out.borrow_mut().remove(&key);
             }
-            let all: Option<Vec<_>> = x.iter().map(|f| match find(y, f) {
-                Some(g) => both(&f[1], &with_nothing(&g[1], &g[2])).map(|k| json!([f[0], k, f[2] == true && (g[2] == true || takes_nothing(&g[1]))])),
-                None => Some(f.clone()),
-            }).collect();
-            Some(without(with_fields(all?), &new.iter().filter_map(|f| f[0].as_str()).collect::<Vec<_>>()))
+            self.out.borrow_mut().insert(key.clone(), made?);
         }
-        _ => None,
+        let mut v = a.clone();
+        v["type"] = key.into();
+        Some(v)
     }
+
+    fn both(&self, a: &Value, b: &Value) -> Option<Value> {
+        self.steps.set(self.steps.get() + 1);
+        if self.steps.get() > 50 * STEPS || self.deep.get() > 100 {
+            return None;
+        }
+        self.deep.set(self.deep.get() + 1);
+        let out = self.compared(a, b);
+        self.deep.set(self.deep.get() - 1);
+        out
+    }
+
+    fn compared(&self, a: &Value, b: &Value) -> Option<Value> {
+        if b["k"] == "any" || a == b && !looks_up(a) {
+            return Some(self.keep(a, true));
+        }
+        let kind = |v: &Value| v["k"].as_str().unwrap_or_default().to_string();
+        let of = || self.both(&a["of"], &b["of"]);
+        match (kind(a).as_str(), kind(b).as_str()) {
+            // Nothing was said about it before.
+            ("any", _) => Some(self.keep(b, false)),
+            ("cut", "cut") if a["type"].is_string() && b["type"].is_string() => self.pair(a, b),
+            ("cut", "cut") if a["why"] == LARGE || b["why"] == LARGE => Some(if a["type"].is_string() { self.keep(a, true) } else { self.keep(b, false) }),
+            ("cut", "cut") => (a["name"] == b["name"] && a["why"] == b["why"]).then(|| a.clone()),
+            ("cut", "or") if b["of"].as_array()?.iter().any(|b| b["type"].is_string() && b["type"] == a["type"]) => self.pair(a, a),
+            // One of them was looked at and the other one was not.
+            ("cut", _) if a["type"].is_string() && self.before.get(a["type"].as_str()?).is_some() => self.both(&self.before[a["type"].as_str()?], b),
+            (_, "cut") if b["type"].is_string() && self.now.get(b["type"].as_str()?).is_some() => self.both(a, &self.now[b["type"].as_str()?]),
+            ("cut", "or") => b["of"].as_array()?.iter().find_map(|b| self.both(a, b)),
+            ("cut", k) => (a["why"] == LARGE && a["flat"] != true && matches!(k, "object" | "record")).then(|| self.keep(a, true)),
+            ("or", _) => one_of(a["of"].as_array()?.iter().filter_map(|a| self.both(a, b)).collect()),
+            (_, "or") => {
+                let all: Vec<Value> = b["of"].as_array()?.iter().filter_map(|b| self.both(a, b)).collect();
+                if all.contains(a) { Some(a.clone()) } else { one_of(all) }
+            }
+            (k, "cut") => (b["why"] == LARGE && b["flat"] != true && matches!(k, "object" | "record")).then(|| self.keep(b, false)),
+            (_, "some") => Some(self.keep(a, true)),
+            ("is", k) => (k == "string" && a["v"].is_string() || k == "number" && a["v"].is_number() || k == "boolean" && a["v"].is_boolean() || k == "node").then(|| a.clone()),
+            (_, "is") => self.both(b, a),
+            ("string" | "number" | "boolean" | "null" | "undefined" | "element", "node") => Some(a.clone()),
+            ("list", "node") => Some(json!({ "k": "list", "of": self.both(&a["of"], b)? })),
+            (x @ ("list" | "set" | "record" | "promise" | "function"), y) if x == y => Some(json!({ "k": x, "of": of()? })),
+            ("map", "map") => Some(json!({ "k": "map", "key": self.both(&a["key"], &b["key"])?, "of": of()? })),
+            ("tuple", "tuple") => {
+                let (x, y) = (a["of"].as_array()?, b["of"].as_array()?);
+                let all: Option<Vec<_>> = x.iter().zip(y).map(|(a, b)| self.both(a, b)).collect();
+                all.filter(|_| x.len() == y.len()).map(|all| json!({ "k": "tuple", "of": all }))
+            }
+            ("more", "more") => {
+                let no: BTreeSet<&str> = [a, b].iter().flat_map(|v| v["not"].as_array()).flatten().filter_map(|n| n.as_str()).collect();
+                Some(json!({ "k": "more", "not": no, "css": a["css"] == true || b["css"] == true }))
+            }
+            ("object", "object") => {
+                let (x, y) = (fields(a)?, fields(b)?);
+                let find = |all: &[Value], f: &Value| all.iter().find(|g| g[0] == f[0]).cloned();
+                let new: Vec<&Value> = y.iter().filter(|f| find(x, f).is_none()).collect();
+                if new.iter().any(|f| f[2] != true) {
+                    return None;
+                }
+                let all: Option<Vec<_>> = x.iter().map(|f| match find(y, f) {
+                    Some(g) => self.both(&f[1], &with_nothing(&g[1], &g[2])).map(|k| json!([f[0], k, f[2] == true && (g[2] == true || takes_nothing(&g[1]))])),
+                    None => Some(self.keep(f, true)),
+                }).collect();
+                Some(without(with_fields(all?), &new.iter().filter_map(|f| f[0].as_str()).collect::<Vec<_>>()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `new Intl.NumberFormat("en")` and the like never change.
+fn is_format(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::NewExpression(n) if matches!(&n.callee, Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(id) if id.name == "Intl")))
 }
 
 /// Whether all parts of a list or an object that is written there are numbers, texts and the like.
@@ -1927,20 +2048,14 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<Job, Why> {
     if was.len() != parameters.len() {
         return Err(other.into());
     }
+    let found = Types { before: types_before, now: types, ..Types::default() };
     for (a, b) in was.iter().zip(&mut parameters) {
         // Who had to give it before still does.
         let optional = a["optional"] == true && (b["optional"] == true || takes_nothing(&b["type"]));
-        b["type"] = both(&a["type"], &with_nothing(&b["type"], &b["optional"])).filter(|_| a["rest"] == b["rest"]).ok_or(other)?;
+        b["type"] = found.both(&a["type"], &with_nothing(&b["type"], &b["optional"])).filter(|_| a["rest"] == b["rest"]).ok_or(other)?;
         b["optional"] = optional.into();
     }
-    let mut types_now = types;
-    for (key, a) in types_before.as_object().into_iter().flatten() {
-        let merged = match types_now.get(key) {
-            Some(b) => both(a, b).ok_or(other)?,
-            None => a.clone(),
-        };
-        types_now[key] = merged;
-    }
+    let types_now = Value::Object(found.out.into_inner());
     // It could be compared with one that the class itself has, as `Level.HIGH`.
     let mut kinds: Vec<&Value> = parameters.iter().map(|p| &p["type"]).chain(types_now.as_object().into_iter().flat_map(|t| t.values())).collect();
     while let Some(v) = kinds.pop() {

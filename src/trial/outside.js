@@ -53,6 +53,8 @@ function start(job, code) {
       limited(() => { for (const part of parts) part.runInContext(c); }, timeout);
       return this.last = JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
     },
+    // It has come to an end before, so it needs no limit.
+    once_more: i => { vm.runInContext(`__run(${i}, ${i + 1})`, c); },
     met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
     input: i => text(vm.runInContext(`__input(${i})`, c, { timeout: PATIENCE })),
   };
@@ -174,8 +176,8 @@ function unknown(job, a, b) {
   return job.draws ? "it draws the same, but in another way that may count" : "it gives other classes, and which of them count is not known";
 }
 function said([how, drawn, after, heard, , , plain, lists], other) {
-  const bad = heard.find(c => c.includes("\uFDD7") && c[0] !== "\uFDD8"), told = c => unmarked(c.replace(/^\uFDD8([^]*)/, "nobody takes care of the failure of $1").replace(/\uFDD7[^]*/, ""));
-  const failed = bad ? ` after ${unmarked(bad.replace("\uFDD7", " failed"))}` : "";
+  const bad = heard.find(c => c.includes("\uFDD7") && c[0] !== "\uFDD8"), told = c => unmarked(c.replace(/^\uFDD8$/, "nobody takes care of an error").replace(/^\uFDD8([^]*)/, "nobody takes care of the failure of $1").replace(/\uFDD7[^]*/, ""));
+  const failed = bad ? ` after ${unmarked(bad.replace("\uFDD7", " failed").replace("\uFDDA", ""))}` : "";
   const result = plain ?? drawn, calls = heard.map(told).join("; ");
   const main = (how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result) + failed;
   if (how !== other[0] || !close(drawn, other[1]) || classes(lists, other[7])) return main;
@@ -196,21 +198,31 @@ const FAILS = /\b(?:async|await|try|catch|finally|allSettled)\b|\.then\b/;
 // A promise of the code that is rejected while nobody waits for it.
 let alone = [];
 process.on("unhandledRejection", e => { alone.push(e); });
-// Which failed calls nobody took care of, in all of the versions. Node says so later.
+const nobody = (x, call) => { if (!x[3].includes(`\uFDD8${call}`)) x[3].push(`\uFDD8${call}`); };
+// Which errors nobody took care of, in all of the versions. Node says so later.
 async function abandoned(versions) {
-  await new Promise(done => setImmediate(done));
-  for (const e of alone.splice(0)) for (const v of versions) {
-    const [, i, call] = /^(\d+) ([^]*)$/.exec(v.whose(e)) ?? [];
-    const x = call && v.last[i - v.from];
-    if (x && !x[3].includes(`\uFDD8${call}`)) x[3].push(`\uFDD8${call}`);
+  const later = () => new Promise(done => setImmediate(done));
+  await later();
+  const all = alone.splice(0), left = all.filter(e => !versions.some(v => {
+    const [, i, call] = /^(\d+) ([^]*)$/.exec(v.whose(e)) ?? [], x = call && v.last[i - v.from];
+    if (x) nobody(x, call);
+    return x;
+  }));
+  // Errors that the code made do not say where they come from, so all is run again, one by one.
+  if (left.length) for (const v of versions) {
+    for (let i = 0; i < v.last.length; i++) {
+      v.once_more(v.from + i);
+      await later();
+      if (alone.splice(0).some(e => !v.whose(e))) nobody(v.last[i], "");
+    }
   }
   // In which order they are told does not matter.
   for (const v of versions) for (const x of v.last) if (x[3].some(c => c[0] === "\uFDD8")) x[3] = [...x[3].filter(c => c[0] !== "\uFDD8"), ...x[3].filter(c => c[0] === "\uFDD8").sort()];
 }
 async function compare(job) {
-  // 2 if something may also catch what is thrown at once.
-  const catches = /\btry\b/;
-  job.fails = catches.test(job.before) || catches.test(job.now) ? 2 : FAILS.test(job.before) || FAILS.test(job.now) ? 1 : 0;
+  // 2 if something may also catch what is thrown at once. Comments and texts say nothing.
+  const code = [job.before, job.now].join("\n").replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[^]*?\*\//g, " ");
+  job.fails = /\btry\b|\.(?:catch|then)\b/.test(code) ? 2 : FAILS.test(code) ? 1 : 0;
   let old = start(job, job.before), again = start(job, job.before), now;
   try { now = start(job, job.now); } catch { throw new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
@@ -276,7 +288,9 @@ async function compare(job) {
   // two lines had changed their places, nobody may notice.
   if (useful.size) {
     const early = x => /^throws|^rejects/.test(x[0]) ? x.with(3, x[3].filter(c => { const call = c.replace(/^\uFDD8/, ""); return !ID.test(call) || !useful.has(goes_to(call)); })) : x;
-    const left = differ.filter(([, a, c]) => !same(early(a), early(c)));
+    // The same goes for what such a function throws at once: what comes after it is not asked.
+    const at_once = x => /^throws|^rejects/.test(x[0]) && x[3].some(c => c.includes("\uFDDA") && useful.has(goes_to(c)));
+    const left = differ.filter(([, a, c]) => !same(early(a), early(c)) && !at_once(a) && !at_once(c));
     if (left.length < differ.length) unsure ??= "it asks for the same in another order, or not as often";
     differ.splice(0, differ.length, ...left);
   }

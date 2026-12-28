@@ -92,11 +92,12 @@
         // The same call may give something else the next time, or not fail again.
         const times = (asks.get(call) ?? 0) + 1, h = hash(call, dice0 + times), bad = failing && h % 2 === 0;
         asks.set(call, times);
-        const [e, how] = bad ? failure(h) : [], shown = how && call + how;
+        // Either at once, if something may catch that, or as a promise that is rejected, which
+        // only those see who wait for it.
+        const now = bad && job.fails > 1 && h % 4 === 0;
+        const [e, how] = bad ? failure(h) : [], shown = how && call + how + (now ? "\uFDDA" : "");
         note(calls, shown ?? call);
-        // It may also be a promise that is rejected, which only those see who wait for it. The
-        // two are only told apart where something may catch it at once.
-        if (bad && job.fails > 1 && h % 4 === 0) throw e;
+        if (now) throw e;
         const why = `it looks at what \`${name === "default" ? from : name}\` gives`, all = guards[why] ??= guard(why);
         const q = bad && rejection(e, shown);
         const p = new Proxy({}, bad ? { ...all, get: (_, k) => k === "then" ? (yes, no) => q.then(yes, no) : all.get(_, k) } : all);

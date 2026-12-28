@@ -30,14 +30,15 @@ function start(job, code) {
   // As in a module, everything is strict.
   vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: SURE });
   vm.runInContext("__load()", c, { timeout: SURE });
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, fields: job.fields, draws: job.draws });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, fields: job.fields, draws: job.draws, types: job.types, forwards: job.forwards });
+  vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   return {
     runs(from, count = AT_ONCE, timeout = PATIENCE) {
-      vm.runInContext(`__run(${rest}, ${from}, ${from + count})`, c, { timeout });
+      vm.runInContext(`__run(${from}, ${from + count})`, c, { timeout });
       return JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
     },
     met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
-    input: i => text(vm.runInContext(`__input(${rest}, ${i})`, c, { timeout: PATIENCE })),
+    input: i => text(vm.runInContext(`__input(${i})`, c, { timeout: PATIENCE })),
   };
 }
 // Only what was rounded has that many digits. `1.10` and `1.1` in a text are not the same.
@@ -82,6 +83,9 @@ const none = x => [x[0], x[1].replaceAll("={false}", "={null}"), x[2]];
 // A function that is written there may do the same as one that was given. Both have marks
 // around them, with the name of the one that was given in between.
 const FUNCTION = /\uFDD2([^]*?)\uFDD3/;
+// A `ref` that is written there may pass on the one that was given, or none.
+const REF = / ref=\{\uFDD2[^\uFDD3]*\uFDD3\}/g;
+const without_ref = (a, b) => (a + b).includes(" ref={\uFDD2\uFDD3}") ? [a, b].map(x => x.replace(REF, "")) : [a, b];
 function handed(a, b) {
   const x = a.split(FUNCTION), y = b.split(FUNCTION);
   return x.length !== y.length ? a : x.map((p, i) => i % 2 ? `\uFDD2${p && y[i] ? p : y[i]}\uFDD3` : p).join("");
@@ -92,6 +96,8 @@ function unknown(job, a, b) {
   // Objects with the same fields, but of a class with another name or from another file.
   if (a[0] === b[0] && ids(a).length === ids(b).length && ids(a).join() !== ids(b).join() && close(a[1].replace(CLASS, ""), b[1].replace(CLASS, "")) && close(a[2], b[2])) return "it gives an object of another class now";
   if (noise(a, b)) return "it differs by no more than rounding may do";
+  const [own, other] = without_ref(a[1], b[1]);
+  if (own !== a[1] || other !== b[1]) return unknown(job, a.with(1, own), b.with(1, other)) ?? (close(own, other) ? "it returns a function, or something else that cannot be compared" : undefined);
   const result = handed(a[1], b[1]), calls = a[3].length === b[3].length ? a[3].map((c, i) => handed(c, b[3][i])) : a[3];
   const functions = result !== a[1] || list(calls) !== list(a[3]), page = job.draws || a[7]?.length > 0;
   if (!functions && !page) return;

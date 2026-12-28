@@ -284,6 +284,13 @@ impl<'a> Visit<'a> for Outer {
         }
     }
 
+    // What a parameter is by default does not know the variables of the body.
+    fn visit_function_body(&mut self, b: &FunctionBody<'a>) {
+        self.open(true);
+        walk::walk_function_body(self, b);
+        self.close();
+    }
+
     fn visit_variable_declaration(&mut self, d: &VariableDeclaration<'a>) {
         // `var` belongs to the whole function.
         if d.kind.is_var()
@@ -325,24 +332,140 @@ impl<'a> Visit<'a> for Outer {
     fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
 }
 
-/// Whether this gives something with a name a new field, as in `f.width = 5`.
-fn changes(s: &Statement, name: &str) -> bool {
-    fn root(e: &Expression, name: &str) -> bool {
-        match e {
-            Expression::Identifier(id) => id.name == name,
-            Expression::ParenthesizedExpression(e) => root(&e.expression, name),
-            Expression::TSAsExpression(e) => root(&e.expression, name),
-            Expression::TSNonNullExpression(e) => root(&e.expression, name),
-            e => e.as_member_expression().is_some_and(|m| root(m.object(), name)),
+/// Names of what some code changes: variables that get another value, and objects that get
+/// something new, as in `names.set(1, "a")` or `Config.strict = true`.
+#[derive(Default)]
+pub(crate) struct Touches {
+    pub sure: HashSet<String>,
+    /// Asked to do something that is not known, as in `t.next()`.
+    pub asked: HashSet<String>,
+    /// Handed on to a function.
+    pub maybe: HashSet<String>,
+    /// The same for something in it, as `t.a` in `f(t.a)`.
+    pub parts: HashSet<String>,
+    /// The classes around, and whether `this` is the class itself.
+    classes: Vec<String>,
+    of_class: bool,
+}
+
+/// The first name of `a.b[c].d`, also through calls, and how many steps there are.
+fn root<'e>(e: &'e Expression) -> Option<(&'e str, u32)> {
+    let more = |r: Option<(&'e str, u32)>| r.map(|(n, steps)| (n, steps + 1));
+    match e {
+        Expression::Identifier(id) => Some((&id.name, 0)),
+        Expression::ThisExpression(_) => Some(("this", 0)),
+        Expression::ParenthesizedExpression(e) => root(&e.expression),
+        Expression::TSAsExpression(e) => root(&e.expression),
+        Expression::TSSatisfiesExpression(e) => root(&e.expression),
+        Expression::TSNonNullExpression(e) => root(&e.expression),
+        Expression::CallExpression(c) => root(&c.callee),
+        Expression::ChainExpression(c) => match &c.expression {
+            ChainElement::CallExpression(c) => root(&c.callee),
+            ChainElement::TSNonNullExpression(e) => root(&e.expression),
+            e => e.as_member_expression().and_then(|m| more(root(m.object()))),
+        },
+        e => e.as_member_expression().and_then(|m| more(root(m.object()))),
+    }
+}
+
+impl Touches {
+    fn touch(&mut self, e: &Expression) {
+        match root(e) {
+            Some(("this", _)) if self.of_class => self.sure.extend(self.classes.last().cloned()),
+            Some((name, _)) => _ = self.sure.insert(name.into()),
+            None => {}
         }
     }
-    let Statement::ExpressionStatement(s) = s else { return false };
-    match &s.expression {
-        Expression::AssignmentExpression(a) => a.left.as_member_expression().is_some_and(|m| root(m.object(), name)),
-        // As in `Object.assign(f, ...)`.
-        Expression::CallExpression(c) => c.callee.is_member_expression() && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|e| root(e, name)),
-        _ => false,
+
+    fn hand_on(&mut self, all: &[Argument]) {
+        for (name, steps) in all.iter().filter_map(|a| a.as_expression().and_then(root)) {
+            if steps == 0 { &mut self.maybe } else { &mut self.parts }.insert(name.into());
+        }
     }
+}
+
+impl<'a> Visit<'a> for Touches {
+    fn visit_simple_assignment_target(&mut self, t: &SimpleAssignmentTarget<'a>) {
+        match t {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => _ = self.sure.insert(id.name.to_string()),
+            t => {
+                if let Some(m) = t.as_member_expression() {
+                    self.touch(m.object());
+                }
+            }
+        }
+        walk::walk_simple_assignment_target(self, t);
+    }
+
+    fn visit_assignment_target_property_identifier(&mut self, p: &AssignmentTargetPropertyIdentifier<'a>) {
+        self.sure.insert(p.binding.name.to_string());
+        walk::walk_assignment_target_property_identifier(self, p);
+    }
+
+    fn visit_unary_expression(&mut self, u: &UnaryExpression<'a>) {
+        if u.operator == UnaryOperator::Delete
+            && let Some(m) = u.argument.as_member_expression()
+        {
+            self.touch(m.object());
+        }
+        walk::walk_unary_expression(self, u);
+    }
+
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        const CHANGE: [&str; 13] = ["set", "add", "delete", "clear", "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"];
+        const READ: [&str; 39] = [
+            "get", "has", "keys", "values", "entries", "forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "includes", "indexOf", "lastIndexOf", "join", "slice", "concat", "at", "reduce", "reduceRight", "flat",
+            "flatMap", "toString", "charAt", "charCodeAt", "startsWith", "endsWith", "split", "trim", "toUpperCase", "toLowerCase", "replace", "replaceAll", "test", "padStart", "toFixed",
+        ];
+        const PURE: [&str; 9] = ["Object", "Array", "String", "Number", "Boolean", "Math", "JSON", "Symbol", "BigInt"];
+        let first = c.arguments.first().and_then(|a| a.as_expression());
+        let mut pure = matches!(&c.callee, Expression::Identifier(id) if PURE.contains(&id.name.as_str()));
+        if let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() {
+            let (method, from) = (m.property.name.as_str(), root(&m.object));
+            if let Some((name, steps)) = from {
+                if name == "Object" && (["assign", "setPrototypeOf"].contains(&method) || method.starts_with("defineP")) {
+                    first.into_iter().for_each(|e| self.touch(e));
+                }
+                // Also `Object.prototype.hasOwnProperty.call(t, k)`.
+                pure = PURE.contains(&name);
+                if CHANGE.contains(&method) {
+                    self.touch(&m.object);
+                } else if !READ.contains(&method) && !pure {
+                    if steps == 0 { &mut self.asked } else { &mut self.parts }.insert(name.into());
+                }
+            }
+        }
+        if !pure {
+            self.hand_on(&c.arguments);
+        }
+        walk::walk_call_expression(self, c);
+    }
+
+    fn visit_new_expression(&mut self, n: &NewExpression<'a>) {
+        if !matches!(&n.callee, Expression::Identifier(id) if ["Map", "Set", "Date", "Error", "Array"].contains(&id.name.as_str())) {
+            self.hand_on(&n.arguments);
+        }
+        walk::walk_new_expression(self, n);
+    }
+
+    fn visit_class(&mut self, c: &Class<'a>) {
+        self.classes.push(c.id.as_ref().map_or_else(String::new, |id| id.name.to_string()));
+        walk::walk_class(self, c);
+        self.classes.pop();
+    }
+
+    fn visit_method_definition(&mut self, m: &MethodDefinition<'a>) {
+        let before = std::mem::replace(&mut self.of_class, m.r#static);
+        walk::walk_method_definition(self, m);
+        self.of_class = before;
+    }
+}
+
+/// Whether this only says what a component is called, as in `Card.displayName = "Card"`.
+fn says_the_name(s: &Statement) -> bool {
+    let Statement::ExpressionStatement(s) = s else { return false };
+    let Expression::AssignmentExpression(a) = &s.expression else { return false };
+    matches!(a.left.as_member_expression(), Some(MemberExpression::StaticMemberExpression(m)) if m.property.name == "displayName" && m.object.is_identifier_reference())
 }
 
 /// All pieces of a file, those with one name together.
@@ -364,13 +487,19 @@ impl<'a, 'b> Pieces<'a, 'b> {
             }
         }
         for s in std::mem::take(&mut p.loose) {
+            if says_the_name(s) {
+                p.loose.push(s);
+                continue;
+            }
             let uses = Piece::Loose(s).used().names;
+            let mut touches = Touches::default();
+            touches.visit_statement(s);
             // As in `sizes.large = 3`. A function stays the same if it is called here.
             let data = |all: &[Piece]| all.iter().any(|x| matches!(x, Piece::Variable(_)) && !x.function());
-            for (_, all) in p.named.iter_mut().filter(|(name, all)| uses.contains(name) && (data(all) || changes(s, name))) {
+            for (_, all) in p.named.iter_mut().filter(|(name, all)| uses.contains(name) && (data(all) || touches.sure.contains(name))) {
                 all.push(Piece::Loose(s));
             }
-            p.outline.set.extend(uses.iter().filter(|n| changes(s, n)).cloned());
+            p.outline.set.extend(uses.iter().filter(|n| touches.sure.contains(*n)).cloned());
             p.outline.loose.extend(uses);
             p.loose.push(s);
         }

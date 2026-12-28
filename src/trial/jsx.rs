@@ -213,6 +213,15 @@ impl<'a> Visit<'a> for Rewrite<'_> {
         }
     }
 
+    fn visit_binding_property(&mut self, p: &BindingProperty<'a>) {
+        if let (true, Some(id)) = (p.shorthand, p.value.get_binding_identifier())
+            && self.renamed(&id.name, id.span).is_some()
+        {
+            self.edits.push((Span::empty(p.span.start), format!("{}: ", id.name)));
+        }
+        walk::walk_binding_pattern(self, &p.value);
+    }
+
     // `{ a }` is `{ a: b }` then.
     fn visit_object_property(&mut self, p: &ObjectProperty<'a>) {
         match &p.value {

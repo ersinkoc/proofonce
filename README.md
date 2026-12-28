@@ -281,7 +281,8 @@ Some things to know:
 - If the type of a parameter has changed, only what both types allow is tried: for `string` that is now `"a" | "b"`, those two. What nobody could leave out before is always given, also if it has a default now. A new field that everybody has to give makes the two impossible to compare.
 - Objects of your classes are compared by their class and their fields, shown as `Point { x: 1 }`. Their methods are not run: if the class, or something that it uses, does something else now, the function counts as not compared. The same goes for a class with fields such as `#x`, which cannot be seen from outside, and for one whose methods read a variable that the function changes.
 - Files may import each other. A type that contains itself many times, such as a `Color` whose methods give another `Color`, is only filled to some depth.
-- An object of a class or of the browser may be part of an argument as long as the function only hands it on or asks whether it is there. It is shown as `HTMLElement(item.el)`. If the function looks into it, it counts as not compared.
+- What is put on a function, as in `Card.Row = Row`, is not part of a call. If that has changed and nothing else is seen, the function counts as not compared. `displayName` is ignored.
+- An object of a class or of the browser may be part of an argument as long as the function only hands it on or asks whether it is there. It is shown as `HTMLElement(item.el)`. If the function looks into it, it counts as not compared. So it does if it reads a field whose type comes from a package.
 - Arguments with which the old version takes long, such as a loop with a million rounds, are left out.
 - The arguments fit the types, but may be ones that your program never uses, such as a negative length. Then a difference is real, but may not matter.
 

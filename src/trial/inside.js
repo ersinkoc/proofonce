@@ -15,7 +15,7 @@
   Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
   Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
-  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest;
+  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, merges, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest, types = {}, opened, pool, quiet = 0;
   // Elements are written down as they are, and not drawn. Code that looks into one is found out.
   const elements = new WeakMap(), components = new WeakMap(), names = new WeakMap();
   const stop = () => { looked = true; throw new Error("it looks inside of an element"); };
@@ -36,10 +36,20 @@
   // from others, but a run that looks at it is of no use.
   const beyond = new WeakMap();
   const deeper = (why, name) => {
+    // Now and then the same one again.
+    if (name && pool[name]?.length && random() < .3) return pick(pool[name]);
     const stop = () => { ended = why; throw new Error("not made"); }, p = new Proxy({}, Object.fromEntries(Object.keys(closed).map(k => [k, stop])));
     beyond.set(p, name ? `${name}(${named()})` : "...");
+    if (name) (pool[name] ??= []).push(p);
     return p;
   };
+  // A field with something that cannot be made. Whoever reads it is noticed.
+  const unread = Object.freeze({});
+  const closed_field = (o, name, why) => Object.defineProperty(o, name, {
+    enumerable: true, configurable: true,
+    get() { if (quiet) return unread; ended = why; throw new Error("not made"); },
+    set(value) { Object.defineProperty(o, name, { value, enumerable: true, configurable: true, writable: true }); },
+  });
   // What something is called by where it stands, as in `item.save` or `item.save#2`.
   const named = () => {
     const full = origin === undefined ? label : label === "" ? origin : `${origin}.${label}`;
@@ -140,7 +150,12 @@
   // Which classes win over others is only known to the package, see `classes`.
   const merge = (...all) => {
     const s = join(...all).trim().split(/\s+/).join(" ");
-    if (s) merged.add(s);
+    if (s) {
+      merged.add(s);
+      const of = s.split(" ").map(__tailwind.of);
+      // How often something was taken out is told apart: a text does not say who merged it.
+      if (of.some((o, n) => of.some((later, k) => k > n && __tailwind.takes(o, later)))) merges.push(s.split(" ").sort().join(" "));
+    }
     return s;
   };
   const cva = (base, config) => props => {
@@ -175,6 +190,11 @@
           lost.add(at + n);
           if (part[n] !== part[k]) pairs.add(`${part[n]} ${part[k]}`);
         }));
+        // `p-2 p-4 p-2` is not `p-4 p-2 p-4`.
+        part.forEach((w, n) => {
+          const with_it = part.filter((x, k) => x === w || __tailwind.takes(of[k], of[n]) || __tailwind.takes(of[n], of[k]));
+          if (part.indexOf(w) < n && with_it.some(x => x !== w)) pairs.add(with_it.join(" "));
+        });
       }
     }
     const last = new Map(words.map((w, n) => [__tailwind.plain(w), n]));
@@ -182,7 +202,7 @@
     return { all, sure, pairs: [...pairs].sort(), order: !page, merged: touched };
   };
   // Beginnings of what can be set in a `style`.
-  const CSS = /^(align|animation|aspect|background|border|bottom|box|clip|color|columns?|content$|cursor|direction|display$|fill|filter|flex|float|font|gap|grid|height|inset|justify|left|letter|line|list|margin|mask|max|min|object|opacity|order|outline|overflow|padding|perspective|place|pointer|position|resize|right|rotate|row|scale|stroke|tab|text|top|touch|transform|transition|translate|user|vertical|visibility|white|width|will|word|z|Webkit|Moz)([A-Z]|$)/;
+  const CSS = /^(align|animation|aspect|background|border|bottom|box|clip|color|columns?|content$|cursor|direction|display$|fill|filter|flex|float|font|gap|grid|height|inset|justify|left|letter|line|list|margin|mask|max|min|object|opacity|order|outline|overflow|padding|perspective|place|pointer|position|resize|backdrop|mix|isolation|appearance|hyphens|orphans|widows|quotes|counter|contain|all|accent|caret|scroll|shape|writing|image|inline|block|break|page|table|empty|zoom|offset|paint|right|rotate|row|scale|stroke|tab|text|top|touch|transform|transition|translate|user|vertical|visibility|white|width|will|word|z|Webkit|Moz)([A-Z]|$)/;
   const NAMED = /^class$|^className$|ClassName$/;
   const listed = (k, v) => typeof v === "string" && (within || NAMED.test(k)) && v.trim() !== "";
   const prop = (k, v, inside) => {
@@ -240,7 +260,10 @@
   const valued = (name, kind, deep) => kind.k === "string" && NAMED.test(name) && random() < .5 ? pick(CLASSES) + (random() < .3 ? " " + pick(CLASSES) : "") : make(kind, deep);
   const many = (deep, n, make) => Array.from({ length: deep > 20 ? 0 : below(deep > 5 ? 3 : n) }, make);
   // Too deep. Where nothing can stand instead, nothing does, so that there is less to read.
-  const far = t => t.k === "cut" && t.why === "the type of a parameter is too large";
+  const LARGE = "the type of a parameter is too large";
+  const far = (t, deep) => t.k === "cut" && t.why === LARGE && (!t.type || deep > 9 || opened > 150);
+  // Whether something that is too deep has to be in it, as in a sum of sums.
+  const needs = (t, deep) => far(t, deep) || t.k === "object" && t.fields.some(([, f, optional]) => !optional && needs(f, deep + 1)) || t.k === "tuple" && t.of.some(x => needs(x, deep + 1)) || t.k === "or" && t.of.every(x => needs(x, deep));
   const make = (t, deep) => {
     switch (t.k) {
       case "number": return number();
@@ -266,15 +289,23 @@
       }
       // The same kind of value wherever the type parameter is written.
       case "some": return some === 0 ? number() : some === 1 ? text() : { id: number(), name: text() };
-      case "cut": return deeper(t.why, t.name);
-      case "list": return many(deep, far(t.of) ? 1 : 6, () => make(t.of, deep + 1));
+      case "cut":
+        if (t.type && !far(t, deep)) { opened++; return make(types[t.type], deep); }
+        if (t.flat) ended = t.why;
+        return deeper(t.why, t.name);
+      case "list": return many(deep, far(t.of, deep + 1) ? 1 : opened && deep > 2 ? 3 : 6, () => make(t.of, deep + 1));
       case "tuple": return t.of.map(x => make(x, deep + 1));
-      case "or": { const near = t.of.filter(x => !far(x)); return make(pick(near.length ? near : t.of), deep); }
+      case "or": { const near = t.of.filter(x => !needs(x, deep)); return make(pick(near.length ? near : t.of), deep); }
       case "object": {
         const o = {};
         for (const [name, field, optional] of t.fields) if (field.k === "more") {
-          for (const name of fields) if ((field.css ? CSS : /^[a-z]/).test(name) && !t.fields.some(f => f[0] === name) && !field.not?.includes(name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
-        } else if (!optional || !far(field) && deep <= 20 && random() < .6) { label = name; o[name] = valued(name, field, deep + 1); }
+          // React keeps `key` for itself, and `ref` if there is a parameter for it.
+          for (const name of fields) if (name === "key" || name === "ref") {
+            if (name === "ref" && !field.css && !forwards && !field.not?.includes(name) && random() < .3) o.ref = make({ k: "ref" }, deep + 1);
+          } else if ((field.css ? CSS : /^[a-z]/).test(name) && !t.fields.some(f => f[0] === name) && !field.not?.includes(name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
+        } else if (field.k === "cut" && field.flat && (!field.type || far(field, deep + 1))) {
+          if (!optional || random() < .6) closed_field(o, name, field.why);
+        } else if (!optional || !far(field, deep + 1) && deep <= 20 && random() < .6) { label = name; o[name] = valued(name, field, deep + 1); }
         return o;
       }
       case "record": {
@@ -298,9 +329,9 @@
         return component(`Given${++given}`);
       }
       // It can be handed on, but nobody looks into it while drawing.
-      case "ref": return component("ref");
+      case "ref": return random() < .3 ? null : component("ref");
       case "function": {
-        const start = below(1e9);
+        const start = below(1e9), own = calls;
         const name = named();
         // Gives the same for the same arguments.
         const f = (...a) => {
@@ -308,16 +339,18 @@
           marked = true;
           const m = show(a), call = `${name}(${unmarked(m).slice(1, -1)})`;
           marked = had;
-          if (calls.length < 60) calls.push(`${name}(${m.slice(1, -1)})`);
+          if (own.length < 60) own.push(`${name}(${m.slice(1, -1)})`);
           // What rounding does must not lead to something else.
           const w = unmarked(m, "f").replace(/\d[\d.]{14,}(e[+-]?\d+)?/g, n => isNaN(n) ? n : String(+(+n).toPrecision(12)));
           let h = start;
           for (let i = 0; i < w.length; i++) h = Math.imul(h ^ w.charCodeAt(i), 16777619);
-          const keep = [seed, label, labels, origin];
+          const keep = [seed, label, labels, origin, calls];
+          // It may be called later, when another run has begun.
+          calls = own;
           // What a function gives is called after the call.
           [seed, label, labels, origin] = [h, "", Object.create(null), call];
           const v = make(t.of, deep + 1);
-          [seed, label, labels, origin] = keep;
+          [seed, label, labels, origin, calls] = keep;
           return v;
         };
         names.set(f, name);
@@ -329,7 +362,12 @@
   const word = name => /^[A-Za-z_$][\w$]*$/.test(name) ? name : "Object";
   const key = k => /^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k);
   // As it could be written in the source. `functions` counts what cannot be compared.
-  const show = (v, seen = []) => {
+  const show = (v, seen) => {
+    quiet++;
+    try { return written_out(v, seen); } finally { quiet--; }
+  };
+  const written_out = (v, seen = []) => {
+    if (v === unread) return "...";
     if (typeof v === "string") return JSON.stringify(v);
     if (typeof v === "number") return Object.is(v, -0) ? "0" : String(v);
     if (typeof v === "bigint") return v + "n";
@@ -352,10 +390,11 @@
     // What a list, an error and so on have besides what makes them one.
     const more = usual => {
       const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined).sort();
-      if (v instanceof Error && Object.hasOwn(v, "cause")) names.push("cause");
+      if (v instanceof Error && Object.hasOwn(v, "cause") && v.cause !== undefined) names.push("cause");
+      if (v instanceof AggregateError) names.push("errors");
       return names.length ? ` & { ${[...new Set(names)].map(k => `${key(k)}: ${show(v[k], inside)}`).join(", ")} }` : "";
     };
-    if (Array.isArray(v)) return `${name}[${all(v)}]${more(/^(\d+|index|input|groups|indices)$/)}`;
+    if (Array.isArray(v)) return `${name}[${all(v)}]${more(/^(\d+|index|input|indices)$/)}`;
     if (v instanceof RealDate) return `${name}new Date(${isNaN(v) ? "NaN" : JSON.stringify(v)})${more(/^$/)}`;
     if (v instanceof RegExp) return name + String(v) + more(/^$/);
     if (v instanceof Error) return `${name}new ${word(v.name)}(${show(v.message, inside)})${more(/^(name|message|stack)$/)}`;
@@ -373,8 +412,11 @@
     });
     return fields.length ? `${start} ${fields.join(", ")} }` : `${start}}`;
   };
-  const take = (job, i) => {
-    seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); bare = false; labels = Object.create(null); origin = undefined;
+  let job, forwards;
+  // The same for all runs.
+  globalThis.__job = j => { job = j; types = j.types; forwards = j.forwards; };
+  const take = i => {
+    seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
     fields = job.fields;
@@ -387,11 +429,11 @@
     return a;
   };
   let out, waiting;
-  globalThis.__run = (job, from, to) => {
+  globalThis.__run = (from, to) => {
     out = [];
     waiting = [];
     for (let i = from; i < to; i++) {
-      const a = take(job, i), before = show(a), heard = calls;
+      const a = take(i), before = show(a), heard = calls;
       functions = 0;
       const end = (how, v, [looked, ended]) => {
         if (looked) how = "looks";
@@ -401,7 +443,7 @@
         bare = marked = true;
         // `null`, `false` and a fragment around it may count for whoever uses this, but not on a page.
         const some = how === "returns" || how === "resolves", object = v !== null && typeof v === "object" && !Array.isArray(v) && !elements.has(v);
-        const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? (job.draws === 1 && v === true ? "true" : drawn([v]).map(c => piece(c, [])).join("") || "nothing") : typeof v === "string" && [...merged].some(m => v.includes(m)) ? (lists.push(classes(v, false)), ".") : show(v), parts = kinds + (v === true ? "t" : ""), count = functions;
+        const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? (job.draws === 1 && v === true ? "true" : drawn([v]).map(c => piece(c, [])).join("") || "nothing") : typeof v === "string" && [...merged].some(m => v.includes(m)) ? (lists.push(classes(v, false)), ".") : show(v), parts = kinds + (v === true ? "t" : "") + [...merges].sort().join("|"), count = functions;
         bare = marked = false;
         const found = lists, plain = loose && job.draws === 2 ? drawn([v]).map(c => piece(c, [])).join("") || "nothing" : show(v);
         functions = count;
@@ -430,8 +472,8 @@
     return JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));
   };
   globalThis.__met = () => JSON.stringify([...met]);
-  globalThis.__input = (job, i) => {
-    const a = take(job, i), last = job.parameters.at(-1);
+  globalThis.__input = i => {
+    const a = take(i), last = job.parameters.at(-1);
     plainly = true;
     const parts = a.slice(0, job.parameters.length - (last?.rest ? 1 : 0)).map((v, n) => `${job.parameters[n].name} = ${typeof v === "function" ? "a function" : show(v)}`);
     if (last?.rest) parts.push(`${last.name} = ${show(a.slice(job.parameters.length - 1))}`);

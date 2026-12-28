@@ -289,7 +289,8 @@ fn nothing_leads_out_of_the_runs() {
     let all = tried("foreign", foreign, &foreign.replace("\"a\" +", "\"b\" +"));
     assert!(all[0].starts_with("f different") && !all[0].contains("changed") && !all[0].contains("kept1"), "{all:?}");
     let double = |n: u32| format!("type D<T> = [T, T, T, T, T, T, T, T, T, T];\nexport function f(x: {}number{}) {{ return [x].length + {n}; }}\n", "D<".repeat(7), ">".repeat(7));
-    assert_eq!(tried("double", &double(1), &double(2)), ["f not_compared the type of a parameter is too large"]);
+    // Ten million parts are too many, so the inner ones are left out.
+    assert!(tried("double", &double(1), &double(2))[0].starts_with("f different "));
     let odd = "export function f(s: string) { return s === \"\\u001b[2J\" ? 1 : 0; }\n";
     let dir = repository("escapes", &[("a.ts", odd)]);
     write(&dir, &[("a.ts", &odd.replace("? 1", "? 2"))]);
@@ -643,7 +644,7 @@ fn a_changed_part_counts_for_the_whole() {
     write(&dir, &[("src/list.tsx", &list.replace("p.xs.map", "[...p.xs].map"))]);
     let all = json(&dir, &[]);
     assert_eq!(statuses(&all), ["src/list.tsx List: not_compared", "src/row.tsx Row: different"], "{all:#}");
-    assert!(all["files"][0]["functions"][0]["reason"].as_str().unwrap().contains("the component `Row`"), "{all:#}");
+    assert!(all["files"][0]["functions"][0]["reason"].as_str().unwrap().contains("it uses `Row`"), "{all:#}");
     // If the row draws the same too, all is well.
     write(&dir, &[("src/row.tsx", &row.replace("{p.text}", "{`${p.text}`}"))]);
     let all = json(&dir, &[]);
@@ -661,7 +662,7 @@ fn parts_with_a_dot_count_for_the_whole() {
         let all = json(&dir, &[]);
         let found = statuses(&all);
         assert!(found.contains(&"a.tsx A: not_compared".to_string()) && found.contains(&"row.tsx Row: different".to_string()), "{all:#}");
-        assert!(all["files"][0]["functions"][0]["reason"].as_str().unwrap().contains("which may draw something else"), "{all:#}");
+        assert!(all["files"][0]["functions"][0]["reason"].as_str().unwrap().contains("which may do something else"), "{all:#}");
     }
 }
 
@@ -849,4 +850,32 @@ fn tests_change_nothing_in_the_program() {
         write(&dir, &[("a.ts", &old.replace("?? k", "?? ''"))]);
         assert_eq!(statuses(&json(&dir, &[])), [want]);
     }
+}
+
+#[test]
+fn objects_of_classes_are_compared_by_their_fields() {
+    let point = "export class Point {\n  x: number;\n  constructor(x: number) { this.x = x; }\n  far() { return far(this.x); }\n}\nexport function far(x: number) { return x > 100; }\n";
+    let old = "import { Point } from './point';\nexport function f(x: number) { return new Point(x * 2); }\nexport function g(x: number) { return [new Point(x)]; }\n";
+    let dir = repository("classes-fields", &[("point.ts", point), ("a.ts", old)]);
+    write(&dir, &[("a.ts", &old.replace("x * 2", "x + x").replace("Point(x)", "Point(x + 1)"))]);
+    assert_eq!(statuses(&json(&dir, &[])), ["a.ts f: no_difference_seen", "a.ts g: different"]);
+    // The class does something else now, or uses something that does.
+    let new = old.replace("x * 2", "x + x");
+    for changed in [point.replace("return far(this.x)", "return !far(this.x)"), point.replace("x > 100", "x > 101")] {
+        write(&dir, &[("a.ts", &new), ("point.ts", &changed)]);
+        let all = json(&dir, &[]);
+        assert!(all.to_string().contains("it uses `Point`, which may do something else now") && statuses(&all).contains(&"a.ts f: not_compared".to_string()), "{all:#}");
+    }
+    // What it uses is written in another way, but does the same.
+    write(&dir, &[("point.ts", &point.replace("x > 100", "100 < x"))]);
+    assert!(statuses(&json(&dir, &[])).contains(&"a.ts f: no_difference_seen".to_string()));
+    // Nobody can see `#x`.
+    let hidden = "class P { #x: number; constructor(x: number) { this.#x = x; } get() { return this.#x; } }\nexport function f(x: number) { return new P(x); }\n";
+    let all = tried("classes-hidden", hidden, &hidden.replace("new P(x)", "new P(x + 1)"));
+    assert!(all[0].starts_with("f not_compared it returns a function"), "{all:#?}");
+    // A type that contains itself many times.
+    let methods: String = (0..30).map(|n| format!("m{n}(): Color; ")).collect();
+    let old = format!("interface Color {{ r: number; {methods}}}\nexport function f(c: Color | string) {{ return typeof c === 'string' ? c.length : c.r; }}\n");
+    let all = tried("type-large", &old, &old.replace("c.length : c.r", "c.length : c.r + 1"));
+    assert!(all[0].starts_with("f different "), "{all:#?}");
 }

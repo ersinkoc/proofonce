@@ -337,8 +337,8 @@ fn compare(l: Look, run: bool, smt: &mut Smt) -> All {
     }
     let mut found: BTreeMap<usize, File> = wanted.keys().map(|i| (*i, empty(name(&p.files[*i].path)))).collect();
     look_at(&p, root, &wanted, &mut found, run, smt);
-    let touched: HashSet<Name> = p.all_users(&roots, &known).into_iter().chain(direct).collect();
-    without_changed_parts(&touched, &mut files, &mut found);
+    let touched: HashSet<Name> = p.all_users(&roots, &known).into_iter().chain(direct.iter().cloned()).collect();
+    without_changed_parts(&p, &touched, &direct, &mut files, &mut found);
     // Whatever only uses functions that turned out to be the same is not concerned.
     let known = known.into_iter().chain(settled(&found)).collect();
     let concerned = p.users(&roots, &known);
@@ -368,11 +368,11 @@ fn compare(l: Look, run: bool, smt: &mut Smt) -> All {
     All { files: files.into_values().filter(shown).chain(unread).collect(), removed, users }
 }
 
-/// Components in the result of a function were not run. If one of them may do something
-/// else now, so may the function.
-fn without_changed_parts(touched: &HashSet<Name>, files: &mut BTreeMap<usize, File>, found: &mut BTreeMap<usize, File>) {
+/// Components in the result of a function were not run, and neither were the methods of an
+/// object. If one of them may do something else now, so may the function.
+fn without_changed_parts(p: &Project, touched: &HashSet<Name>, roots: &HashSet<Name>, files: &mut BTreeMap<usize, File>, found: &mut BTreeMap<usize, File>) {
     loop {
-        let (mut fine, mut open) = (HashSet::new(), vec![]);
+        let (mut fine, mut other, mut open) = (HashSet::new(), HashSet::new(), vec![]);
         for (i, f) in files.iter().chain(found.iter()) {
             for (name, f) in f.found() {
                 match f {
@@ -381,17 +381,19 @@ fn without_changed_parts(touched: &HashSet<Name>, files: &mut BTreeMap<usize, Fi
                         fine.insert((*i, name.to_string()));
                         open.push(((*i, name.to_string()), draws.clone()));
                     }
+                    Found::Different(..) | Found::Seen(_) => _ = other.insert((*i, name.to_string())),
                     _ => {}
                 }
             }
         }
-        let odd: Vec<_> = open.into_iter().filter_map(|(n, draws)| Some((n, draws.into_iter().find(|(d, part)| touched.contains(d) && (*part || !fine.contains(d)))?.0))).collect();
+        let kept = p.kept(touched, roots, &fine, &other);
+        let odd: Vec<_> = open.into_iter().filter_map(|(n, draws)| Some((n, draws.into_iter().find(|(d, part)| touched.contains(d) && (*part || !fine.contains(d) && !kept.contains(d)))?.0))).collect();
         if odd.is_empty() {
             return;
         }
         for ((i, name), part) in odd {
-            let part = if part.1 == "default" { "default export of another file".into() } else { format!("component `{}`", part.1) };
-            let why = format!("it uses the {part}, which may draw something else now");
+            let part = if part.1 == "default" { "the default export of another file".into() } else { format!("`{}`", part.1) };
+            let why = format!("it uses {part}, which may do something else now");
             for f in [files.get_mut(&i), found.get_mut(&i)].into_iter().flatten() {
                 if let Some(t @ Trial::Alike { .. }) = f.trials.get_mut(&name) {
                     *t = Trial::Not(why.clone());

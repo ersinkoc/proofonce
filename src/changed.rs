@@ -589,6 +589,21 @@ impl Project {
         seen
     }
 
+    /// What did not change itself, and only uses what is `fine`: that is as good as before.
+    /// `roots` changed, `touched` may do something else because of them, and `other` does.
+    pub fn kept(&self, touched: &HashSet<Name>, roots: &HashSet<Name>, fine: &HashSet<Name>, other: &HashSet<Name>) -> HashSet<Name> {
+        let mut good: HashSet<Name> = touched.iter().filter(|n| !roots.contains(*n) && !other.contains(*n)).cloned().collect();
+        let mut odd: Vec<Name> = touched.iter().filter(|n| !good.contains(*n) && !fine.contains(*n)).cloned().collect();
+        while let Some(n) = odd.pop() {
+            for user in self.users.get(&n).into_iter().flatten() {
+                if good.remove(user) && !fine.contains(user) {
+                    odd.push(user.clone());
+                }
+            }
+        }
+        good
+    }
+
     /// Also constants and the like.
     pub fn all_users(&self, of: &[Name], stop: &HashSet<Name>) -> BTreeSet<Name> {
         let mut seen: BTreeSet<Name> = BTreeSet::new();

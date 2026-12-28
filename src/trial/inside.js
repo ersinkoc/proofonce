@@ -95,6 +95,13 @@
   Object.defineProperty(globalThis, "__jsx", { value: jsx });
   Object.defineProperty(globalThis, "__component", { value: component });
   Object.defineProperty(globalThis, "__holder", { value: holder });
+  // Classes of the project. What their objects do is known by the class and by the fields.
+  const made = new WeakMap(), met = new Set();
+  const known_class = v => {
+    const p = Object.getPrototypeOf(v), c = p === null ? undefined : made.get(p), up = c && Object.getPrototypeOf(p);
+    return c && (up === Object.prototype || made.has(up)) ? c : undefined;
+  };
+  Object.defineProperty(globalThis, "__class", { value: (C, id, name) => { made.set(C.prototype, { id, name }); } });
   // `clsx` and the like: names of classes with one space between them.
   const clsx = (...all) => {
     const out = [];
@@ -317,8 +324,10 @@
     if (ArrayBuffer.isView(v) && v.length !== undefined) return `new ${word(v.constructor?.name)}([${Array.from(v).join(", ")}])`;
     if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v instanceof ArrayBuffer) { functions++; return "..."; }
     // Private fields, getters of a class and what an iterator gives cannot be seen.
-    const type = Object.getPrototypeOf(v);
-    if (type !== null && type !== Object.prototype || Object.getOwnPropertySymbols(v).length) functions++;
+    const type = Object.getPrototypeOf(v), own = known_class(v);
+    if (own) met.add(JSON.stringify(own.id));
+    if (!own && type !== null && type !== Object.prototype || Object.getOwnPropertySymbols(v).length) functions++;
+    const start = own ? `${own.name} {` : "{";
     const fields = Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => {
       if (bare && listed(k, v[k])) { lists.push(classes(v[k], false)); return `${key(k)}: .`; }
       const keep = within;
@@ -328,7 +337,7 @@
       within = keep;
       return `${key(k)}: ${text}`;
     });
-    return fields.length ? `{ ${fields.join(", ")} }` : "{}";
+    return fields.length ? `${start} ${fields.join(", ")} }` : `${start}}`;
   };
   const take = (job, i) => {
     seed = i * 7919 + 13; largest = 0; marked = false; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); bare = false; labels = Object.create(null); origin = undefined;
@@ -375,6 +384,7 @@
     }
   };
   globalThis.__out = () => JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));
+  globalThis.__met = () => JSON.stringify([...met]);
   globalThis.__input = (job, i) => {
     const a = take(job, i), last = job.parameters.at(-1);
     plainly = true;

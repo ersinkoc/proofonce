@@ -25,7 +25,8 @@ pub enum Trial {
     /// One input, and what both versions do with it.
     Different { input: String, before: String, now: String, differ: u64, runs: u64 },
     /// No difference, which is no proof. `threw` of the runs only threw.
-    /// `draws` are the components of the project that it uses, which were not run.
+    /// `draws` are the components of the project that it uses, which were not run, and
+    /// the classes of which it gives objects.
     Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn> },
     Not(String),
 }
@@ -41,8 +42,9 @@ const KNOWN: [&str; 54] = [
 const STEPS: u32 = 4000;
 /// How many parts the description of a type may have.
 const PARTS: usize = 20_000;
-/// How deep types are followed that contain themselves.
-const NESTED: u32 = 6;
+/// How deep types are followed that contain themselves: less if they are too large then.
+const NESTED: [u32; 4] = [6, 4, 2, 1];
+const LARGE: &str = "the type of a parameter is too large";
 const PATIENCE: Duration = Duration::from_secs(20);
 
 type Why = String;
@@ -404,7 +406,13 @@ impl<'a> View<'a> {
                 match piece {
                     // The first value counts for what is changed while the program runs.
                     Piece::Variable(_) => code += &format!("let {written};\n"),
-                    Piece::Function(_) | Piece::Class(_) | Piece::Loose(_) => code += &format!("{written};\n"),
+                    Piece::Class(c) => {
+                        code += &format!("{written};\n");
+                        if let Some(id) = c.id.as_ref().filter(|_| !look.hidden && !text.contains("WeakMap")) {
+                            code += &format!("__class({}, [{i}, {name}], {name});\n", global(*i, &id.name), name = Value::from(id.name.as_str()));
+                        }
+                    }
+                    Piece::Function(_) | Piece::Loose(_) => code += &format!("{written};\n"),
                     Piece::Other(Declaration::TSEnumDeclaration(e)) => code += &format!("const {} = {};\n", global(*i, &e.id.name), object(e)?),
                     Piece::Other(d) if matches!(d, Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_)) => {}
                     Piece::Other(_) | Piece::Value(_) => return Err("it is written in a way that is not supported here".into()),
@@ -422,7 +430,7 @@ impl<'a> View<'a> {
     }
 
     /// What the parameters are.
-    fn parameters(&self, at: usize, name: &str) -> Result<Vec<Value>, Why> {
+    fn parameters(&self, at: usize, name: &str, nested: u32) -> Result<Vec<Value>, Why> {
         fn peeled<'x, 'a>(e: &'x Expression<'a>) -> &'x Expression<'a> {
             match e {
                 Expression::ParenthesizedExpression(e) => peeled(&e.expression),
@@ -445,7 +453,7 @@ impl<'a> View<'a> {
                 _ => None,
             })
             .ok_or("it is not a plain function")?;
-        let kinds = Kinds { view: self, steps: Cell::new(0), copied: Cell::new(0) };
+        let kinds = Kinds { view: self, nested, steps: Cell::new(0), copied: Cell::new(0) };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
         let mut out = vec![];
         for (n, p) in parameters.items.iter().enumerate() {
@@ -575,6 +583,8 @@ struct Look {
     /// What is read from them, as in `Slot.Root`, and how often.
     parts: BTreeMap<String, (BTreeSet<String>, usize)>,
     why: Option<&'static str>,
+    /// Whether something in it cannot be seen from outside, as `#count`.
+    hidden: bool,
     /// How many functions and classes with a `this` of their own are around.
     own: u32,
 }
@@ -648,6 +658,10 @@ impl<'a> Visit<'a> for Look {
         self.own += 1;
         walk::walk_class(self, c);
         self.own -= 1;
+    }
+
+    fn visit_private_identifier(&mut self, _: &PrivateIdentifier<'a>) {
+        self.hidden = true;
     }
 
     fn visit_this_expression(&mut self, _: &ThisExpression) {
@@ -885,6 +899,7 @@ pub fn harmless(text: &str) -> String {
 /// Says for a type which values are made for it.
 struct Kinds<'v, 'a> {
     view: &'v View<'a>,
+    nested: u32,
     steps: Cell<u32>,
     /// Parts that were written again for a type parameter.
     copied: Cell<usize>,
@@ -937,14 +952,14 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         // `[T, T]` in itself doubles with every step.
         self.kind(at, t, env, deep).and_then(|v| match parts(&v, PARTS) < PARTS {
             true => Ok(v),
-            false => Err("the type of a parameter is too large".into()),
+            false => Err(LARGE.into()),
         })
     }
 
     fn kind(&self, at: usize, t: &TSType<'a>, env: &Env, deep: u32) -> Result<Value, Why> {
         self.steps.set(self.steps.get() + 1);
         if self.steps.get() > STEPS || deep > 30 {
-            return Err("the type of a parameter is too large".into());
+            return Err(LARGE.into());
         }
         let of = |t: &TSType<'a>| self.of(at, t, env, deep + 1);
         let kind = |k: &str| Ok(json!({ "k": k }));
@@ -1201,7 +1216,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         if let Some(v) = env.get(name) {
             self.copied.set(self.copied.get() + parts(v, PARTS));
             if self.copied.get() > 10 * PARTS {
-                return Err("the type of a parameter is too large".into());
+                return Err(LARGE.into());
             }
             return Ok(v.clone());
         }
@@ -1220,7 +1235,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             None => None,
         };
         let Some((at, name)) = place else { return self.standard(name, &of) };
-        if deep > NESTED {
+        if deep > self.nested {
             // Types that contain themselves have to end somewhere.
             return Ok(json!({ "k": "undefined" }));
         }
@@ -1355,7 +1370,7 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
                     let trial = match (job, &node) {
                         (Err(why), _) | (_, Err(why)) => Trial::Not(harmless(why)),
                         (Ok((job, draws)), Ok(())) => match compare(job) {
-                            Trial::Alike { runs, threw, constant, .. } => Trial::Alike { runs, threw, constant, draws: draws.clone() },
+                            Trial::Alike { runs, threw, constant, draws: met } => Trial::Alike { runs, threw, constant, draws: [&draws[..], &met].concat() },
                             t => t,
                         },
                     };
@@ -1480,8 +1495,9 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Dra
     if let Some(odd) = now.tags.iter().find(|n| before.tags.iter().any(|b| b.called == n.called) && from(&now.tags, &n.called) != from(&before.tags, &n.called)) {
         return Err(format!("`{}` comes from somewhere else now", harmless(&odd.called)));
     }
-    let mut was = old.parameters(at, name)?;
-    let mut parameters = new.parameters(at, name)?;
+    let both_of = |nested: u32| Ok((old.parameters(at, name, nested)?, new.parameters(at, name, nested)?));
+    let fits = |r: &Result<_, Why>| !matches!(r, Err(why) if why == LARGE);
+    let (mut was, mut parameters) = NESTED.iter().map(|n| both_of(*n)).find(fits).ok_or(LARGE)??;
     // A component always gets an object, also if it takes nothing.
     let options = |p: &Value| fields(&p["type"]).is_some_and(|all| all.iter().all(|f| f[2] == true));
     if was.is_empty() && parameters.len() == 1 && options(&parameters[0]) && name.starts_with(|c: char| c.is_ascii_uppercase()) {
@@ -1577,7 +1593,7 @@ fn compare(job: &str) -> Trial {
     }
     let (number, text) = (|k: &str| v[k].as_u64().unwrap_or(0), |k: &str| harmless(v[k].as_str().unwrap_or_default()));
     match number("differ") {
-        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: vec![] },
+        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: v["met"].as_array().into_iter().flatten().filter_map(|m| Some(((m[0].as_u64()? as usize, m[1].as_str()?.to_string()), false))).collect() },
         differ => Trial::Different { input: text("input"), before: text("before"), now: text("now"), differ, runs: number("runs") },
     }
 }

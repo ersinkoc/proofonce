@@ -35,6 +35,7 @@ function start(job, code) {
       vm.runInContext(`__run(${rest}, ${from}, ${from + count})`, c, { timeout });
       return JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
     },
+    met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
     input: i => text(vm.runInContext(`__input(${rest}, ${i})`, c, { timeout: PATIENCE })),
   };
 }
@@ -155,7 +156,7 @@ function compare(job) {
     if (unsure) throw new Refused(unsure);
     if (runs === 0) throw new Refused("it takes too long");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
-    return { runs, threw, constant: results.size === 1 && job.parameters.length > 0 };
+    return { runs, threw, constant: results.size === 1 && job.parameters.length > 0, met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)) };
   }
   // The one that is read most easily.
   let best;

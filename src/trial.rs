@@ -989,7 +989,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                     let ways = ways.filter(|w| w.len() * all.len() <= 16).ok_or("the type of a parameter is not supported")?;
                     all = all.iter().flat_map(|a| ways.iter().map(|w| [&a[..], &w[..]].concat())).collect();
                 }
-                let mut all: Vec<Value> = all.into_iter().map(with_fields).collect();
+                let mut all: Vec<Value> = all.into_iter().map(joined).collect();
                 match all.len() {
                     1 => Ok(all.remove(0)),
                     _ => Ok(json!({ "k": "or", "of": all })),
@@ -1292,7 +1292,10 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                         let more = all.iter().any(|f| f[0] == MORE);
                         let kept = all.iter().filter(|f| keys.iter().any(|k| f[0] == **k) == (name == "Pick")).cloned();
                         // Those that are not made must not come back with the others.
-                        let rest = keys.iter().filter(|k| name == "Pick" && more && !all.iter().any(|f| f[0] == ***k)).map(|k| json!([k, { "k": "string" }, true]));
+                        let rest = keys.iter().filter(|k| name == "Pick" && more && !all.iter().any(|f| f[0] == ***k)).map(|k| match k.strip_prefix("on") {
+                            Some(event) if event.starts_with(|c: char| c.is_ascii_uppercase()) => json!([k, { "k": "function", "of": { "k": "undefined" } }, true]),
+                            _ => json!([k, { "k": "string" }, true]),
+                        });
                         without(with_fields(kept.chain(rest)), &keys.iter().map(|k| k.as_str()).collect::<Vec<_>>())
                     }
                     None => object,
@@ -1352,6 +1355,37 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
     out.into_inner().expect("no thread panics here")
 }
 
+/// Whether nothing at all may be given for this.
+fn takes_nothing(v: &Value) -> bool {
+    match v["k"].as_str() {
+        Some("undefined" | "any" | "node") => true,
+        Some("or") => v["of"].as_array().is_some_and(|all| all.iter().any(takes_nothing)),
+        _ => false,
+    }
+}
+
+/// `x?: T` takes what `x: T | undefined` takes.
+fn with_nothing(kind: &Value, optional: &Value) -> Value {
+    match optional == true && !takes_nothing(kind) {
+        true => json!({ "k": "or", "of": [kind, { "k": "undefined" }] }),
+        false => kind.clone(),
+    }
+}
+
+/// One of these, each of them once.
+fn one_of(all: Vec<Value>) -> Option<Value> {
+    let mut out: Vec<Value> = vec![];
+    for v in all {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    match out.len() {
+        0 | 1 => out.pop(),
+        _ => Some(json!({ "k": "or", "of": out })),
+    }
+}
+
 /// What was given before and still can be: new fields are left out if nobody has to give
 /// them. Those that are gone are still given, because that is what they did that counts.
 fn both(a: &Value, b: &Value) -> Option<Value> {
@@ -1361,15 +1395,25 @@ fn both(a: &Value, b: &Value) -> Option<Value> {
     let kind = |v: &Value| v["k"].as_str().unwrap_or_default().to_string();
     let of = || both(&a["of"], &b["of"]);
     match (kind(a).as_str(), kind(b).as_str()) {
-        ("or", _) => {
-            let all: Option<Vec<_>> = a["of"].as_array()?.iter().map(|a| both(a, b)).collect();
-            Some(json!({ "k": "or", "of": all? }))
+        // Nothing was said about it before.
+        ("any", _) => Some(b.clone()),
+        ("or", _) => one_of(a["of"].as_array()?.iter().filter_map(|a| both(a, b)).collect()),
+        (_, "or") => {
+            let all: Vec<Value> = b["of"].as_array()?.iter().filter_map(|b| both(a, b)).collect();
+            if all.contains(a) { Some(a.clone()) } else { one_of(all) }
         }
-        (_, "or") => b["of"].as_array()?.iter().find_map(|b| both(a, b)),
+        (_, "some") => Some(a.clone()),
         ("is", k) => (k == "string" && a["v"].is_string() || k == "number" && a["v"].is_number() || k == "boolean" && a["v"].is_boolean() || k == "node").then(|| a.clone()),
+        (_, "is") => both(b, a),
         ("string" | "number" | "boolean" | "null" | "undefined" | "element", "node") => Some(a.clone()),
-        ("list", "list") => Some(json!({ "k": "list", "of": of()? })),
-        ("function", "function") => Some(json!({ "k": "function", "of": of()? })),
+        ("list", "node") => Some(json!({ "k": "list", "of": both(&a["of"], b)? })),
+        (x @ ("list" | "set" | "record" | "promise" | "function"), y) if x == y => Some(json!({ "k": x, "of": of()? })),
+        ("map", "map") => Some(json!({ "k": "map", "key": both(&a["key"], &b["key"])?, "of": of()? })),
+        ("tuple", "tuple") => {
+            let (x, y) = (a["of"].as_array()?, b["of"].as_array()?);
+            let all: Option<Vec<_>> = x.iter().zip(y).map(|(a, b)| both(a, b)).collect();
+            all.filter(|_| x.len() == y.len()).map(|all| json!({ "k": "tuple", "of": all }))
+        }
         ("more", "more") => {
             let no: BTreeSet<&str> = [a, b].iter().flat_map(|v| v["not"].as_array()).flatten().filter_map(|n| n.as_str()).collect();
             Some(json!({ "k": "more", "not": no }))
@@ -1382,13 +1426,28 @@ fn both(a: &Value, b: &Value) -> Option<Value> {
                 return None;
             }
             let all: Option<Vec<_>> = x.iter().map(|f| match find(y, f) {
-                Some(g) => both(&f[1], &g[1]).map(|k| json!([f[0], k, f[2] == true && g[2] == true])),
+                Some(g) => both(&f[1], &with_nothing(&g[1], &g[2])).map(|k| json!([f[0], k, f[2] == true && (g[2] == true || takes_nothing(&g[1]))])),
                 None => Some(f.clone()),
             }).collect();
             Some(without(with_fields(all?), &new.iter().filter_map(|f| f[0].as_str()).collect::<Vec<_>>()))
         }
         _ => None,
     }
+}
+
+/// `A & B`: a field has to be given if one of them says so, and is what fits both.
+fn joined(all: Vec<Value>) -> Value {
+    let mut out: Vec<Value> = vec![];
+    for f in all {
+        match out.iter_mut().find(|g| g[0] == f[0]) {
+            Some(g) => {
+                let kind = both(&g[1], &f[1]).or_else(|| both(&f[1], &g[1])).unwrap_or_else(|| f[1].clone());
+                *g = json!([f[0], kind, g[2] == true && f[2] == true]);
+            }
+            None => out.push(f),
+        }
+    }
+    with_fields(out)
 }
 
 /// These names are not made up for an object that may have any others.
@@ -1421,12 +1480,19 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Dra
     if parameters.len() > was.len() && parameters[was.len()..].iter().all(|p| p["optional"] == true || p["rest"] == true) {
         parameters.truncate(was.len());
     }
+    // Those that are gone from the end are still given, as fields are.
+    if parameters.len() < was.len() && parameters.iter().zip(&was).all(|(b, a)| a["name"] == b["name"] && a["rest"] == b["rest"]) {
+        parameters.extend(was[parameters.len()..].iter().cloned());
+    }
     let other = "the parameters have other types now";
     if was.len() != parameters.len() {
         return Err(other.into());
     }
     for (a, b) in was.iter().zip(&mut parameters) {
-        b["type"] = both(&a["type"], &b["type"]).filter(|_| a["rest"] == b["rest"]).ok_or(other)?;
+        // Who had to give it before still does.
+        let optional = a["optional"] == true && (b["optional"] == true || takes_nothing(&b["type"]));
+        b["type"] = both(&a["type"], &with_nothing(&b["type"], &b["optional"])).filter(|_| a["rest"] == b["rest"]).ok_or(other)?;
+        b["optional"] = optional.into();
     }
     // What a component gives is drawn, so `null` and `false` are the same: nothing.
     // For other functions with JSX it depends on who uses that.
@@ -1434,7 +1500,7 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Dra
     let page = match (named, jsx) {
         (true, true) => 2,
         // Such as one that only passes its children on.
-        (true, false) if parameters.iter().any(|p| p.to_string().contains("\"node\"")) => 2,
+        (true, false) if parameters.iter().any(|p| p["type"].to_string().contains("\"k\":\"node\"")) => 2,
         _ => (jsx || named && new.files[at].path.extension().is_some_and(|e| e == "tsx")) as u8,
     };
     let mut fields = before.fields;

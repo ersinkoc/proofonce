@@ -38,16 +38,27 @@ function start(job, code) {
     input: i => text(vm.runInContext(`__input(${rest}, ${i})`, c, { timeout: PATIENCE })),
   };
 }
+// Only what was rounded has that many digits. `1.10` and `1.1` in a text are not the same.
+const whole = p => /^-?\d+$/.test(p);
+const long = (p, most = 14) => whole(p) ? Math.abs(p) > 2 ** 53 : /[.e]/.test(p) && p.replace(/e.*|\D/g, "").replace(/^0+/, "").length > most;
 // Numbers may differ by what rounding does, as in `a + b + c` and `a + (b + c)`.
 const PARTS = /"(?:\\.|[^"\\])*"|-?\d+n|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|[^"\d]/g;
 function close(a, b) {
   if (a === b) return true;
   const x = a.match(PARTS) ?? [], y = b.match(PARTS) ?? [];
-  // Only what was rounded has that many digits. `1.10` and `1.1` in a text are not the same.
-  const long = p => /[.e]/.test(p) && p.replace(/e.*|\D/g, "").replace(/^0+/, "").length > 14;
-  const near = (p, q) => p[0] !== '"' && (long(p) || long(q)) && Math.abs(p - q) <= 1e-9 * Math.max(Math.abs(p), Math.abs(q));
+  const near = (p, q) => p[0] !== '"' && (long(p) || long(q)) && Math.abs(p - q) <= (whole(p) && whole(q) ? 1e-14 : 1e-12) * Math.max(Math.abs(p), Math.abs(q));
   return x.length === y.length && x.every((p, i) => p === y[i] || near(p, y[i]));
 }
+// What `a - b` leaves of large numbers is not that exact, and neither is a rounded number
+// in a text. Whether such a difference counts is not known.
+const NUMBER = /(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/;
+function perhaps(a, b, largest) {
+  if (a === b) return true;
+  const x = a.split(NUMBER), y = b.split(NUMBER), some = 4 * Number.EPSILON * Math.max(1, largest) ** 2;
+  const near = (p, q) => (long(p, 9) || long(q, 9)) && Math.abs(p - q) <= Math.max(some, 1e-12 * Math.max(Math.abs(p), Math.abs(q)));
+  return x.length === y.length && x.every((p, i) => p === y[i] || i % 2 === 1 && near(p, y[i]));
+}
+const noise = (a, b) => a[0] === b[0] && [1, 2].every(i => perhaps(a[i], b[i], a[8])) && perhaps(list(a[3]), list(b[3]), a[8]) && a[5] === b[5] && !classes(a[7], b[7]) && listed(a[7], b[7]);
 const list = calls => calls.join("; ");
 const lacks = (a, b) => a.sure.some(c => !b.all.includes(c));
 // Which classes there are for sure. Their order counts for nothing on a page.
@@ -57,20 +68,35 @@ const listed = (a = [], b = []) => a.every((x, i) => x.merged === b[i].merged &&
 const once = (a, b) => a[1] === "." && a[7]?.length === 1 && b[1] !== "." && b[1][0] === '"';
 const plainly = x => { const all = [...new Set(JSON.parse(x[1]).trim().split(/\s+/))]; return [x[0], ".", x[2], x[3], x[4], x[5], x[6] ?? x[1], [{ all, sure: all, order: true, merged: false }]]; };
 const paired = (a, b) => once(a, b) ? [a, plainly(b)] : once(b, a) ? [plainly(a), b] : [a, b];
-const differs = (a, b) => a[0] !== b[0] || !close(a[1], b[1]) || !close(a[2], b[2]) || classes(a[7], b[7]);
+// `{5}` and `5` look the same.
+const alike = (a, b) => close(a[1], b[1]) || typeof a[6] === "string" && a[6] === b[6];
+const differs = (a, b) => a[0] !== b[0] || !alike(a, b) || !close(a[2], b[2]) || classes(a[7], b[7]);
 const same = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] === b[5] && listed(a[7], b[7]) && (a[7]?.length > 0 || close(a[6] ?? "", b[6] ?? ""));
 // On a page it seldom counts how often and in which order something is asked for, and
 // whether a component is given `false` or `null`.
 const none = x => [x[0], x[1].replaceAll("={false}", "={null}"), x[2]];
-// A function that is written there may do the same as one that was given.
-const FUNCTION = /(=\{(?!null|true|false)[A-Za-z_$][^{}]*\})/;
+// A function that is written there may do the same as one that was given. Both have marks
+// around them, with the name of the one that was given in between.
+const FUNCTION = /\uFDD2([^]*?)\uFDD3/;
 function handed(a, b) {
   const x = a.split(FUNCTION), y = b.split(FUNCTION);
-  return x.length !== y.length ? a : x.map((p, i) => i % 2 && (p === "={a function}" || y[i] === "={a function}") ? y[i] : p).join("");
+  return x.length !== y.length ? a : x.map((p, i) => i % 2 ? `\uFDD2${p && y[i] ? p : y[i]}\uFDD3` : p).join("");
 }
-const likely = (job, a, b) => (job.draws || a[7]?.length > 0) && !differs([...none([a[0], handed(a[1], b[1]), a[2]]), , , , , a[7]], [...none(b), , , , , b[7]]) && close(list([...new Set(a[3])].sort()), list([...new Set(b[3])].sort()));
+const unmarked = text => text.replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
+// Why it is not known whether these are the same, if it is not.
+function unknown(job, a, b) {
+  if (noise(a, b)) return "it differs by no more than rounding may do";
+  const result = handed(a[1], b[1]), calls = a[3].length === b[3].length ? a[3].map((c, i) => handed(c, b[3][i])) : a[3];
+  const functions = result !== a[1] || list(calls) !== list(a[3]), page = job.draws || a[7]?.length > 0;
+  if (!functions && !page) return;
+  const [x, y] = [[a[0], result, a[2]], b].map(v => [...page ? none(v) : v.slice(0, 3)]);
+  const all = c => list(page ? [...new Set(c)].sort() : c);
+  if (differs([...x, , , , a[6], a[7]], [...y, , , , b[6], b[7]]) || !close(all(calls), all(b[3]))) return;
+  if (functions && !page) return "it returns a function, or something else that cannot be compared";
+  return job.draws ? "it draws the same, but in another way that may count" : "it gives other classes, and which of them count is not known";
+}
 function said([how, drawn, after, heard, , , plain, lists], other) {
-  const result = plain ?? drawn, calls = list(heard);
+  const result = plain ?? drawn, calls = unmarked(list(heard));
   const main = how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result;
   if (how !== other[0] || !close(drawn, other[1]) || classes(lists, other[7])) return main;
   if (!close(after, other[2])) return `${main}, and the arguments are ${after ? after + " afterwards" : "as before"}`;
@@ -90,7 +116,7 @@ function compare(job) {
   let now;
   try { now = start(job, job.now); } catch { throw new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
-  let runs = 0, threw = 0, hidden = false, unsure = false;
+  let runs = 0, threw = 0, hidden = false, unsure;
   for (let from = 0; from < RUNS && Date.now() - begin < TOTAL; from += AT_ONCE) {
     const a = old.runs(from), b = again.runs(from);
     let c;
@@ -119,13 +145,14 @@ function compare(job) {
       if (results.size < 2) results.add(JSON.stringify([...a[i].slice(0, 4), a[i][7]]));
       if (same(a[i], c[i])) continue;
       [a[i], c[i]] = paired(a[i], c[i]);
-      if (likely(job, a[i], c[i])) unsure = true;
+      const why = unknown(job, a[i], c[i]);
+      if (why) unsure ??= why;
       else differ.push([from + i, a[i], c[i]]);
     }
   }
   if (!differ.length) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
-    if (unsure) throw new Refused(job.draws ? "it draws the same, but in another way that may count" : "it gives other classes, and which of them count is not known");
+    if (unsure) throw new Refused(unsure);
     if (runs === 0) throw new Refused("it takes too long");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
     return { runs, threw, constant: results.size === 1 && job.parameters.length > 0 };

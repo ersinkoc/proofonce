@@ -15,7 +15,7 @@
   Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
   Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
-  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, bare, within = false, label, labels, origin, plainly = false;
+  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, bare, within = false, label, labels, origin, plainly = false, marked = false, largest;
   // Elements are written down as they are, and not drawn. Code that looks into one is found out.
   const elements = new WeakMap(), components = new WeakMap(), names = new WeakMap();
   const stop = () => { looked = true; throw new Error("it looks inside of an element"); };
@@ -33,6 +33,9 @@
   // `Slot`, of which only `Slot.Root` and the like are used.
   const holder = parts => new Proxy(Object.freeze({}), { ...closed, get: (_, k) => Object.hasOwn(parts, k) ? parts[k] : stop() });
   const closed = { get: (_, k) => k === "then" || k === Symbol.isConcatSpreadable ? undefined : stop(), has: stop, ownKeys: stop, getPrototypeOf: stop, getOwnPropertyDescriptor: stop, set: stop, defineProperty: stop, deleteProperty: stop, apply: stop, construct: stop, isExtensible: stop, preventExtensions: stop, setPrototypeOf: stop };
+  // Marks around numbers in a text, and around the names of functions. Nobody writes these.
+  const mark = name => marked ? `\uFDD2${name}\uFDD3` : name || "a function";
+  const unmarked = (text, f) => text.replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => f ?? (name || "a function"));
   // What is drawn: no `null` and `false`, lists and fragments without their borders, texts in one.
   const drawn = (all, out = []) => {
     for (const v of all) {
@@ -41,8 +44,9 @@
       if (Array.isArray(v)) drawn(v, out);
       else if (e && e.tag === null && !Object.keys(e.props).length) drawn(e.children, out);
       else if (typeof v === "string" || typeof v === "number" || typeof v === "bigint") {
-        if (typeof out.at(-1) === "string") out[out.length - 1] += String(v);
-        else out.push(String(v));
+        const s = typeof v === "number" ? `\uFDD0${v}\uFDD1` : String(v);
+        if (typeof out.at(-1) === "string") out[out.length - 1] += s;
+        else out.push(s);
       } else out.push(v);
     }
     return out;
@@ -51,7 +55,20 @@
   // These make a field one that React keeps, even as `false`.
   // Numbers without `px`.
   const UNITLESS = /^(--.*|animationIterationCount|aspectRatio|borderImage(Outset|Slice|Width)|box(Flex|FlexGroup|OrdinalGroup)|columnCount|columns|flex|flex(Grow|Positive|Shrink|Negative|Order)|grid(Area|Row|RowEnd|RowSpan|RowStart|Column|ColumnEnd|ColumnSpan|ColumnStart)|fontWeight|lineClamp|lineHeight|opacity|order|orphans|scale|tabSize|widows|zIndex|zoom|fillOpacity|floodOpacity|stopOpacity|stroke(Dasharray|Dashoffset|Miterlimit|Opacity|Width))$/;
-  const css = (k, v) => typeof v !== "string" ? v : UNITLESS.test(k) || v === "0" ? number_or(v) : /^-?[\d.]+px$/.test(v) && String(parseFloat(v)) === v.slice(0, -2) ? parseFloat(v) : v;
+  // The names that browsers put in front change nothing about that.
+  const short = k => k.replace(/^(Webkit|Moz|ms|O)([A-Z])/, (_, own, c) => c.toLowerCase());
+  // Of `border` and `borderTopColor`: which box, which sides, and what about them.
+  const box = k => /^(margin|padding|border|inset|scrollMargin|scrollPadding)((?:Top|Right|Bottom|Left|Inline|Block)?)(?:Start|End)?((?:Width|Style|Color)?)$/.exec(k) ?? (/^(top|right|bottom|left)$/.test(k) ? [k, "inset", k[0].toUpperCase() + k.slice(1), ""] : null);
+  const FAMILIES = [/^(font|lineHeight)/, /^(gap|rowGap|columnGap)$/, /^(place|align|justify)(Items|Content|Self)$/, /^grid(Area|Row|Column)/, /^column(s|Count|Width)$/, /^flex(Flow|Direction|Wrap)$/, /^border.*Radius$/, /^(width|height|inlineSize|blockSize)$/, /^(min|max)(Width|Height|InlineSize|BlockSize)$/];
+  // Whether both say something about the same, so that the last one wins.
+  const meet = (a, b) => {
+    [a, b] = [short(a), short(b)];
+    if (a === "all" || b === "all" || a.startsWith(b) || b.startsWith(a)) return true;
+    const x = box(a), y = box(b), written = s => /^(Inline|Block)$/.test(s);
+    if (x && y) return x[1] === y[1] && (x[2] === "" || y[2] === "" || x[2] === y[2] || written(x[2]) !== written(y[2])) && (x[3] === "" || y[3] === "" || x[3] === y[3]);
+    return FAMILIES.some(f => f.test(a) && f.test(b));
+  };
+  const css = (k, v) => typeof v !== "string" ? v : UNITLESS.test(short(k)) || v === "0" ? number_or(v) : /^-?[\d.]+px$/.test(v) && String(parseFloat(v)) === v.slice(0, -2) ? parseFloat(v) : v;
   const KEPT = /^(checked|defaultChecked)$/;
   // Numbers and texts look the same on the page.
   const number_or = v => typeof v === "string" && String(+v) === v ? +v : v;
@@ -149,16 +166,19 @@
     const { tag, props, children } = e;
     let name = tag;
     kinds += e.number ? "n" : ".";
-    // `margin` and `marginTop`: the last one wins.
+    // Of `margin` and `marginTop`, or `borderTop` and `borderColor`, the last one wins.
     const style = typeof tag === "string" && props.style !== null && typeof props.style === "object" && !elements.has(props.style) ? Object.keys(props.style) : [];
-    kinds += style.filter(k => style.some(o => o !== k && (o.startsWith(k) || k.startsWith(o)))).join();
+    kinds += style.filter(k => style.some(o => o !== k && meet(o, k))).join();
     if (tag === null) name = "Fragment";
     else if (Array.isArray(tag)) name = tag[0];
     else if (typeof tag !== "string") name = components.get(tag) ?? (functions++, "Component");
     const all = Object.keys(props).sort().filter(k => props[k] !== undefined).map(k => bare && listed(k, props[k]) ? (lists.push(classes(props[k], typeof tag === "string")), ` ${k}=.`) : props[k] === true ? ` ${k}` : typeof props[k] === "string" && !/["\\\n&]/.test(props[k]) ? ` ${k}="${props[k]}"` : ` ${k}={${prop(k, props[k], inside)}}`).join("");
     return children.length ? `<${name}${all}>${children.map(c => piece(c, inside)).join("")}</${name}>` : `<${name}${all} />`;
   };
-  const piece = (c, inside) => typeof c === "string" ? /^[^\s<>{}&"]([^<>{}&"\n]*[^\s<>{}&"])?$/.test(c) ? c : `{${JSON.stringify(c)}}` : elements.has(c) ? show(c, inside) : `{${show(c, inside)}}`;
+  // A text is exact, but a number in it may have been rounded.
+  const exact = c => `{${c.split(/\uFDD0([^]*?)\uFDD1/).map((p, i) => i % 2 ? p : p && JSON.stringify(p)).join("")}}`;
+  const piece = (c, inside) => typeof c === "string" && bare ? exact(c) : typeof c === "string" ? written(c.replace(/[\uFDD0\uFDD1]/g, "")) : elements.has(c) ? show(c, inside) : `{${show(c, inside)}}`;
+  const written = c => /^[^\s<>{}&"]([^<>{}&"\n]*[^\s<>{}&"])?$/.test(c) ? c : `{${JSON.stringify(c)}}`;
   const random = () => {
     seed = seed + 0x6D2B79F5 | 0;
     let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
@@ -168,6 +188,11 @@
   const below = n => Math.floor(random() * n);
   const pick = a => a[below(a.length)];
   const number = () => {
+    const n = any_number();
+    largest = Math.max(largest, Math.abs(n));
+    return n;
+  };
+  const any_number = () => {
     const r = random();
     if (r < .45) return below(12) - 2;
     if (r < .7 && numbers.length) return pick(numbers) + pick([-1, 0, 0, 1]);
@@ -246,9 +271,13 @@
         const name = labels[full] ? `${full}#${++labels[full]}` : (labels[full] = 1, full);
         // Gives the same for the same arguments.
         const f = (...a) => {
-          const w = show(a);
-          const call = `${name}(${w.slice(1, -1)})`;
-          if (calls.length < 60) calls.push(call);
+          const had = marked;
+          marked = true;
+          const m = show(a), call = `${name}(${unmarked(m).slice(1, -1)})`;
+          marked = had;
+          if (calls.length < 60) calls.push(`${name}(${m.slice(1, -1)})`);
+          // What rounding does must not lead to something else.
+          const w = unmarked(m, "f").replace(/\d[\d.]{14,}(e[+-]?\d+)?/g, n => isNaN(n) ? n : String(+(+n).toPrecision(12)));
           let h = start;
           for (let i = 0; i < w.length; i++) h = Math.imul(h ^ w.charCodeAt(i), 16777619);
           const keep = [seed, label, labels, origin];
@@ -271,9 +300,9 @@
     if (typeof v === "string") return JSON.stringify(v);
     if (typeof v === "number") return Object.is(v, -0) ? "0" : String(v);
     if (typeof v === "bigint") return v + "n";
-    if (typeof v === "function" && components.has(v)) return components.get(v);
-    if (typeof v === "function" && names.has(v)) return plainly ? "a function" : names.get(v);
-    if (typeof v === "function" || typeof v === "symbol") { functions++; return "a " + typeof v; }
+    if (typeof v === "function" && components.has(v)) return mark(components.get(v));
+    if (typeof v === "function" && names.has(v)) return plainly ? "a function" : mark(names.get(v));
+    if (typeof v === "function" || typeof v === "symbol") { functions++; return typeof v === "symbol" ? "a symbol" : mark(""); }
     if (v === null || typeof v !== "object") return String(v);
     if (seen.includes(v)) return "itself";
     if (seen.length > 12) { functions++; return "..."; }
@@ -302,7 +331,7 @@
     return fields.length ? `{ ${fields.join(", ")} }` : "{}";
   };
   const take = (job, i) => {
-    seed = i * 7919 + 13; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); bare = false; labels = Object.create(null); origin = undefined;
+    seed = i * 7919 + 13; largest = 0; marked = false; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
     fields = job.fields;
@@ -324,16 +353,16 @@
         if (looked) how = "looks";
         kinds = ""; lists = [];
         // First without the classes, which are compared on their own.
-        bare = true;
+        bare = marked = true;
         // `null`, `false` and a fragment around it may count for whoever uses this, but not on a page.
         const some = how === "returns" || how === "resolves", object = v !== null && typeof v === "object" && !Array.isArray(v) && !elements.has(v);
         const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? (job.draws === 1 && v === true ? "true" : drawn([v]).map(c => piece(c, [])).join("") || "nothing") : typeof v === "string" && [...merged].some(m => v.includes(m)) ? (lists.push(classes(v, false)), ".") : show(v), parts = kinds + (v === true ? "t" : ""), count = functions;
-        bare = false;
+        bare = marked = false;
         const found = lists, plain = loose && job.draws === 2 ? drawn([v]).map(c => piece(c, [])).join("") || "nothing" : show(v);
         functions = count;
         const odd = functions, after = show(a);
         // What it returns, what it made of its arguments, and how it called those that are functions.
-        out[i - from] = [how, result, after === before ? "" : after, heard, odd, parts, plain === result ? undefined : plain, found];
+        out[i - from] = [how, result, after === before ? "" : after, heard, odd, parts, plain === result ? undefined : plain, found, largest];
       };
       let r;
       // Every run starts as if the file had just been loaded.

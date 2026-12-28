@@ -729,3 +729,88 @@ fn classes_are_compared_as_react_and_tailwind_read_them() {
     let all = drawn("variants", &old, &old.replace("size, wide })}", "wide, size: size ?? \"lg\" })}").replace("on && \"p-4\"", "on ? \"p-4\" : \"mt-1\""));
     assert!(all.len() == 2 && all[0].starts_with("A different ") && all[0].contains("<b className=base h-8") && all[1].starts_with("f different on = false -> p-2 / p-2 mt-1"), "{all:#?}");
 }
+
+#[test]
+fn changed_types_and_rounding_are_told_from_other_changes() {
+    let (same, other, round) = ("f no_difference_seen", "f different ", "f not_compared it differs by no more than rounding may do");
+    let f = |p: &str, body: &str| format!("export function f({p}) {{ return {body}; }}\n");
+    let cases = [
+        // Nobody could leave it out before.
+        ((f("x: number, digits: number", "x.toFixed(digits)"), f("x: number, digits: number = 2", "x.toFixed(digits)")), same),
+        ((f("o: { a?: string }", "o.a ?? 'x'"), f("o: { a?: string } = {}", "o.a ?? 'x'")), same),
+        // But here one could, and still can.
+        ((f("xs: string[], sep = ','", "xs.join('' + sep)"), f("xs: string[], sep: string | undefined", "xs.join('' + sep)")), other),
+        ((f("o: { a?: string }", "`${o.a ?? 'x'}`"), f("o: { a: string | undefined }", "`${o.a}`")), other),
+        ((f("x: any", "String(x.name)"), f("x: { name: string }", "`${x.name}`")), same),
+        ((f("x: Record<string, number>", "Object.keys(x).join()"), f("x: Record<string, number | undefined>", "Object.keys(x).join(',')")), same),
+        ((f("x: Map<string, [number, string]>", "[...x.keys()].join()"), f("x: Map<string, [number | null, string]>", "[...x.keys()].join(',')")), same),
+        ((f("xs: string[]", "xs.slice(1)"), f("xs: string[]", "xs.slice(2)").replace("f(", "f<T>(").replace("string[]", "T[]")), other),
+        ((f("x: string, y: string", "x + '!'"), f("x: string", "`${x}!`")), same),
+        ((f("x: string, y: string", "x + y"), f("x: string", "x")), other),
+        ((f("x: string", "x === 'a' ? 1 : 2"), f("x: 'a' | 'b'", "x === 'b' ? 2 : 1")), same),
+        // A new field that everybody has to give.
+        ((f("o: { a: string }", "o.a"), f("o: { a: string; b: string }", "o.a + ''")), "f not_compared the parameters have other types now"),
+        // One second in a year is no rounding.
+        ((f("d: Date", "d.getTime() / 86400000 + 25569"), f("d: Date", "(d.getTime() + 1000) / 86400000 + 25569")), other),
+        ((f("a: number, b: number", "a * b * 1.2"), f("a: number, b: number", "1.2 * a * b")), same),
+        ((f("a: number, b: number", "a - b - 0.3"), f("a: number, b: number", "a - (b + 0.3)")), round),
+        ((f("a: number, b: number", "`${a / b * 100}%`"), f("a: number, b: number", "`${a * 100 / b}%`")), round),
+        ((f("a: number, b: number", "a * 1000 * b * 1.1"), f("a: number, b: number", "a * 1.1 * b * 1000")), same),
+        ((f("a: number", "a * 1e-12"), f("a: number", "a * 1.001e-12")), other),
+        ((f("a: number, b: number, g: (n: number) => string", "g(a * b * 1.2)"), f("a: number, b: number, g: (n: number) => string", "g(1.2 * a * b)")), same),
+        // What is handed on may be the same function.
+        ((f("g: (n: number) => void", "({ save: g })"), f("g: (n: number) => void", "({ save: (n: number) => g(n) })")), "f not_compared it returns a function"),
+        ((f("g: () => void, h: () => void", "({ save: g })"), f("g: () => void, h: () => void", "({ save: h })")), other),
+        ((f("g: (n: () => void) => void, h: () => void", "g(h)"), f("g: (n: () => void) => void, h: () => void", "g(() => h())")), "f not_compared it returns a function"),
+    ];
+    std::thread::scope(|s| {
+        for part in 0..4 {
+            let mine = cases.iter().enumerate().filter(move |c| c.0 % 4 == part);
+            s.spawn(move || mine.for_each(|(n, ((old, new), want))| {
+                let all = tried(&format!("types{n}"), old, new);
+                assert!(all.len() == 1 && all[0].starts_with(want), "{old}{new}{all:#?}");
+            }));
+        }
+    });
+    // A name is no type, and only a component draws.
+    let old = "export function Name(node: { v: string }): string | null { return node.v || null; }\n";
+    let all = tried("called-node", old, &old.replace("|| null; ", "|| ''; "));
+    assert!(all[0].starts_with("Name different "), "{all:#?}");
+}
+
+#[test]
+fn what_components_are_given_is_read_closely() {
+    let (same, unsure) = ("A no_difference_seen", "A not_compared it draws the same, but in another way");
+    let cases = [
+        ("p: P", "<b>{p.n * p.m * 1.2}%</b>", "<b>{1.2 * p.n * p.m}%</b>", same),
+        ("p: P", "<b>8.5{p.n}</b>", "<b>{8.5}{p.n}</b>", same),
+        ("p: P", "<b>192.168.100.100100100100</b>", "<b>192.168.100.100100100901</b>", "A different "),
+        ("p: P", "<b style={{ borderColor: 'red', borderTop: '1px solid blue' }} />", "<b style={{ borderTop: '1px solid blue', borderColor: 'red' }} />", unsure),
+        ("p: P", "<b style={{ top: 1, inset: 2 }} />", "<b style={{ inset: 2, top: 1 }} />", unsure),
+        ("p: P", "<b style={{ marginTop: 1, marginBottom: 2, borderTopColor: 'red', borderWidth: 1 }} />", "<b style={{ borderWidth: 1, borderTopColor: 'red', marginBottom: 2, marginTop: 1 }} />", same),
+        ("p: P", "<b style={{ WebkitLineClamp: 3 }} />", "<b style={{ WebkitLineClamp: '3' }} />", same),
+        ("p: P", "<Star actions={{ save: p.go }} />", "<Star actions={{ save: () => p.go() }} />", "A not_compared "),
+        ("p: P", "<Star actions={[p.go]}>{p.go}</Star>", "<Star actions={[() => p.go()]}>{() => p.go()}</Star>", "A not_compared "),
+        ("p: P", "<Star actions={{ save: p.go }} />", "<Star actions={{ save: p.no }} />", "A different "),
+        // One of the two says that there is a title.
+        ("{ title }: { title: string } & React.HTMLAttributes<HTMLElement>", "<b>{title.length > 0 ? title : '-'}</b>", "<b>{title ? title : '-'}</b>", same),
+        ("{ children }: { children: string } & React.HTMLAttributes<HTMLElement>", "<b>{children.trim()}</b>", "<b>{children.trimStart()}</b>", "A different "),
+    ];
+    let head = "import React from \"react\";\nimport { Star } from \"icons\";\ntype P = { n: number; m: number; go: () => void; no: () => void };\n";
+    std::thread::scope(|s| {
+        for part in 0..4 {
+            let mine = cases.iter().enumerate().filter(move |c| c.0 % 4 == part);
+            s.spawn(move || mine.for_each(|(n, (p, old, new, want))| {
+                let code = |x: &str| format!("{head}export function A({p}) {{ return {x}; }}\n");
+                let all = drawn(&format!("closely{n}"), &code(old), &code(new));
+                assert!(all.len() == 1 && all[0].starts_with(want), "{old} {new} {all:#?}");
+            }));
+        }
+    });
+    // All it took is gone, or may be left out now.
+    let old = format!("{head}export function A({{ size }}: {{ size?: string }}) {{ return <b>{{size}}</b>; }}\n");
+    let all = drawn("props-gone", &old, &old.replace("{ size }: { size?: string }", "").replace("{size}", "x"));
+    assert!(all[0].starts_with("A different "), "{all:#?}");
+    let all = drawn("props-left-out", &old, &old.replace("size?: string }", "size?: string } = {}"));
+    assert!(all[0].starts_with(same), "{all:#?}");
+}

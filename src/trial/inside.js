@@ -34,11 +34,15 @@
   const holder = parts => new Proxy(Object.freeze({}), { ...closed, get: (_, k) => Object.hasOwn(parts, k) ? parts[k] : stop() });
   // For an object that cannot be made, or would be too large. It can be handed on and told
   // from others, but a run that looks at it is of no use.
-  const beyond = new WeakMap();
+  const beyond = new WeakMap(), guards = Object.create(null);
+  const guard = why => {
+    const stop = () => { ended = why; throw new Error("not made"); };
+    return { ...Object.fromEntries(Object.keys(closed).map(k => [k, stop])), get: (_, k) => k === "then" ? undefined : stop() };
+  };
   const deeper = (why, name, group = /^(EventTarget|Node|Element|(HTML|SVG)\w*Element)$/.test(name) ? "dom" : name) => {
     // Now and then the same one again.
     if (name && pool[group]?.length && random() < .3) return pick(pool[group]);
-    const stop = () => { ended = why; throw new Error("not made"); }, p = new Proxy({}, { ...Object.fromEntries(Object.keys(closed).map(k => [k, stop])), get: (_, k) => k === "then" ? undefined : stop() });
+    const p = new Proxy({}, guards[why] ??= guard(why));
     beyond.set(p, name ? `${name}(${named()})` : "...");
     if (name) (pool[group] ??= []).push(p);
     return p;
@@ -262,7 +266,7 @@
   // Too deep. Where nothing can stand instead, nothing does, so that there is less to read.
   const LARGE = "the type of a parameter is too large";
   const shapes = new WeakMap();
-  const far = (t, deep) => t.k === "cut" && t.why === LARGE && (!t.type || deep > 9 || opened > 150);
+  const far = (t, deep) => t.k === "cut" && t.why === LARGE && (!t.type || deep > 9 || opened > 40);
   // Whether something that is too deep has to be in it, as in a sum of sums.
   const needs = (t, deep) => far(t, deep) || t.k === "object" && t.fields.some(([, f, optional]) => !optional && needs(f, deep + 1)) || t.k === "tuple" && t.of.some(x => needs(x, deep + 1)) || t.k === "or" && t.of.every(x => needs(x, deep));
   const make = (t, deep) => {
@@ -301,7 +305,7 @@
         // Also objects are given twice now and then, as `item` that is in `items`.
         if (!shapes.has(t)) shapes.set(t, JSON.stringify(t));
         const same = pool[shapes.get(t)] ??= [], o = {};
-        if (same.length && random() < .12) return pick(same);
+        if (deep < 3 && same.length && random() < .12) return pick(same);
         for (const [name, field, optional] of t.fields) if (field.k === "more") {
           // React keeps `key` for itself, and `ref` if there is a parameter for it.
           for (const name of fields) if (name === "key" || name === "ref") {
@@ -365,7 +369,11 @@
     throw new Error("kind " + t.k);
   };
   const word = name => /^[A-Za-z_$][\w$]*$/.test(name) ? name : "Object";
-  const key = k => /^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k);
+  const keys = new Map();
+  const key = k => {
+    if (!keys.has(k)) keys.size > 5000 ? keys.clear() : 0, keys.set(k, /^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k));
+    return keys.get(k);
+  };
   // As it could be written in the source. `functions` counts what cannot be compared.
   const show = (v, seen) => {
     quiet++;
@@ -394,6 +402,8 @@
     const name = !own ? "" : marked ? `\uFDD4${JSON.stringify(own.id)}\uFDD5 ` : `${own.name} `;
     // What a list, an error and so on have besides what makes them one.
     const more = usual => {
+      // Nearly all lists have nothing else, and there are many.
+      if (Array.isArray(v) && v.length && Object.keys(v).at(-1) === String(v.length - 1)) return "";
       const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined).sort();
       if (v instanceof Error && Object.hasOwn(v, "cause") && v.cause !== undefined) names.push("cause");
       if (v instanceof AggregateError) names.push("errors");
@@ -406,16 +416,23 @@
     if (v instanceof Map) return `${name}new Map([${all(v)}])${more(/^$/)}`;
     if (v instanceof Set) return `${name}new Set([${all(v)}])${more(/^$/)}`;
     const start = `${name}{`;
-    const fields = Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => {
-      if (bare && listed(k, v[k])) { lists.push(classes(v[k], false)); return `${key(k)}: .`; }
-      const keep = within;
-      // As in `classNames={{ root: "flex p-2" }}`.
-      within ||= bare && k === "classNames";
-      const text = show(v[k], inside);
-      within = keep;
-      return `${key(k)}: ${text}`;
-    });
+    const fields = [];
+    for (const k of Object.keys(v).sort()) {
+      const value = v[k];
+      if (value === undefined) continue;
+      if (!bare) { fields.push(`${key(k)}: ${written_out(value, inside)}`); continue; }
+      fields.push(field(k, value, inside));
+    }
     return fields.length ? `${start} ${fields.join(", ")} }` : `${start}}`;
+  };
+  const field = (k, value, inside) => {
+    if (listed(k, value)) { lists.push(classes(value, false)); return `${key(k)}: .`; }
+    const keep = within;
+    // As in `classNames={{ root: "flex p-2" }}`.
+    within ||= k === "classNames";
+    const text = show(value, inside);
+    within = keep;
+    return `${key(k)}: ${text}`;
   };
   let job, forwards;
   // The same for all runs.

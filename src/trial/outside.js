@@ -132,7 +132,9 @@ function compare(job) {
   // How many at once: one by one as soon as some take long, as with a million rounds of a
   // loop. Those are left out.
   let step = AT_ONCE, slow = 0;
-  for (let from = 0; from < RUNS && Date.now() - begin < TOTAL; from += step) {
+  // A computer that is busy gets more time, up to a few runs.
+  let from = 0;
+  for (; from < RUNS && Date.now() - begin < (runs < FEW ? 3 : 1) * TOTAL; from += step) {
     let a, b, c;
     try { [a, b] = [old, again].map(x => x.runs(from, step, step === 1 ? BRIEF : PATIENCE)); } catch (e) {
       if (!late(e)) throw e;
@@ -179,7 +181,7 @@ function compare(job) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (unsure) throw new Refused(unsure);
     for (const [why, times] of short) if (why !== LARGE || times > runs) throw new Refused(why);
-    if (runs === 0 || slow && runs < FEW) throw new Refused("it takes too long");
+    if (runs === 0 || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
     return { runs, threw, constant: results.size === 1 && job.parameters.length > 0, met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)) };
   }

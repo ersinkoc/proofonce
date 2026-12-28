@@ -1049,6 +1049,8 @@ fn what_a_second_look_found() {
         (format!("{people}export function f(u: User) {{ return u.manager ? u.manager.name.trim() : 'nobody'; }}\n"), "trim()", "trim() + '!'", "f different "),
         (format!("{people}export function f(u: User) {{ return u.friends.flatMap(f => f.posts.map(p => p.title)).join(); }}\n"), "p.title", "p.title + '!'", "f different "),
         ("type E = { k: 'num'; n: number } | { k: 'add' | 'mul'; l: E; r: E };\nexport function f(e: E): number { return e.k === 'num' ? e.n : e.k === 'add' ? f(e.l) + f(e.r) : f(e.l) * f(e.r); }\n".into(), "* f(e.r)", "- f(e.r)", "f different "),
+        // This one grows with every step.
+        ("interface N<T> { v: T; next?: N<N<T>>; other?: N<[T, T, N<T>]> }\nexport function f(x: N<number>) { return `${x.v}`; }\n".into(), "`${x.v}`", "`${x.v}!`", "f different "),
         ("type P = number | [P, P];\nexport function f(x: P) { return `${Array.isArray(x) ? 'l' : 'n'}`; }\n".into(), "Array.isArray(x) ? 'l' : 'n'", "typeof x === 'number' ? 'n' : 'l'", "f no_difference_seen"),
         // What a class gets while the file is loaded.
         ("class Config { static flags = new Set<string>(); }\nConfig.flags.add('x');\nexport function f(n: number) { return Config.flags.has('x') && n < 0 ? `${n}` : ''; }\n".into(), "`${n}`", "`${n}!`", "f different "),

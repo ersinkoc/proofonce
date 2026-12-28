@@ -43,6 +43,8 @@ const STEPS: u32 = 4000;
 /// How many parts the description of a type may have.
 const PARTS: usize = 5_000;
 const COMFORT: usize = 1_500;
+/// How long the name of a type may be with all that is given to it.
+const NAME: usize = 2_000;
 /// How often a type may be inside of itself, and how deep objects are: less if it is too large then.
 const NESTED: [(usize, u32); 6] = [(2, 30), (1, 30), (1, 12), (1, 7), (1, 4), (1, 2)];
 const LARGE: &str = "the type of a parameter is too large";
@@ -1518,8 +1520,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             }
             let given: Result<Vec<Value>, Why> = given.iter().map(|t| self.of(at, t, env, deep + 1)).collect();
             let key = json!([here.0, here.1, given?]).to_string();
-            v["type"] = key.as_str().into();
-            self.wanted.borrow_mut().insert(key);
+            // In `N<N<T>>` the name of a type holds another one, and so on without an end.
+            if key.len() < NAME {
+                v["type"] = key.as_str().into();
+                self.wanted.borrow_mut().insert(key);
+            }
             return Ok(v);
         }
         self.open.borrow_mut().push(here.clone());

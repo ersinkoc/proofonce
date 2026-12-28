@@ -1069,9 +1069,22 @@ fn is(v: Value) -> Value {
     json!({ "k": "is", "v": v })
 }
 
-/// Something that cannot be made. It stands there, but nothing can look at it.
-fn unmade(why: &str) -> Value {
-    json!({ "k": "cut", "why": why })
+/// An object that cannot be made. It stands there, but nothing can look at it. Only for what
+/// is an object for sure: that something is compared with a text would not be noticed.
+fn unmade(why: String, name: &str) -> Value {
+    json!({ "k": "cut", "why": why, "name": name })
+}
+
+/// Types of the browser and of the language whose values are always objects.
+fn is_object(name: &str) -> bool {
+    const ALL: [&str; 71] = [
+        "Element", "Node", "Document", "DocumentFragment", "ShadowRoot", "Window", "EventTarget", "NodeList", "NodeListOf", "HTMLCollection", "FileList", "DOMTokenList", "DOMRect", "DOMRectReadOnly", "DOMParser", "CSSStyleDeclaration",
+        "Selection", "Range", "MediaQueryList", "CanvasRenderingContext2D", "Storage", "Blob", "File", "FormData", "Headers", "Request", "Response", "URL", "URLSearchParams", "AbortController", "AbortSignal", "WebSocket", "Worker",
+        "ReadableStream", "WritableStream", "TransformStream", "ResizeObserver", "ResizeObserverEntry", "IntersectionObserver", "IntersectionObserverEntry", "MutationObserver", "MutationRecord", "TextEncoder", "TextDecoder",
+        "IDBDatabase", "IDBTransaction", "IDBObjectStore", "Event", "CustomEvent", "KeyboardEvent", "MouseEvent", "PointerEvent", "TouchEvent", "WheelEvent", "FocusEvent", "DragEvent", "InputEvent", "ClipboardEvent", "MessageEvent",
+        "StorageEvent", "UIEvent", "SubmitEvent", "WeakMap", "WeakSet", "ArrayBuffer", "DataView", "Uint16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array",
+    ];
+    ALL.contains(&name) || (name.starts_with("HTML") || name.starts_with("SVG")) && name.ends_with("Element")
 }
 
 type Env = HashMap<String, Value>;
@@ -1148,12 +1161,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
 
     fn of(&self, at: usize, t: &TSType<'a>, env: &Env, deep: u32) -> Result<Value, Why> {
         // `[T, T]` in itself doubles with every step.
-        match self.kind(at, t, env, deep) {
-            Ok(v) if parts(&v, PARTS) < PARTS => Ok(v),
-            // Whether it matters is known when something looks at it.
-            Err(why) if why != LARGE => Ok(unmade(&why)),
-            _ => Err(LARGE.into()),
-        }
+        self.kind(at, t, env, deep).and_then(|v| if parts(&v, PARTS) < PARTS { Ok(v) } else { Err(LARGE.into()) })
     }
 
     fn kind(&self, at: usize, t: &TSType<'a>, env: &Env, deep: u32) -> Result<Value, Why> {
@@ -1331,6 +1339,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 ["children", kind("node"), true], ["className", kind("string"), true], ["disabled", kind("boolean"), true], ["id", kind("string"), true],
                 ["onClick", { "k": "function", "of": kind("undefined") }, true], ["style", style(), true], ["title", kind("string"), true], [MORE, { "k": "more" }, true],
             ] })),
+            _ if name.ends_with("Event") => Ok(unmade(format!("a parameter has the type `{name}`"), name)),
             _ => Err(format!("the type `{name}` of a parameter comes from a package")),
         }
     }
@@ -1446,7 +1455,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         // Types that contain themselves have to end somewhere.
         let here = (at, name);
         if self.open.borrow().iter().filter(|n| **n == here).count() >= self.nested.0 || deep > self.nested.1 && self.object(&here) {
-            return Ok(unmade(LARGE));
+            return Ok(unmade(LARGE.into(), ""));
         }
         self.open.borrow_mut().push(here.clone());
         let found = self.declared(here, given, env, deep);
@@ -1505,7 +1514,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                     let of: Vec<_> = members(e)?.into_iter().filter(|m| own(&m.0)).map(|m| is(m.1)).collect();
                     return Ok(json!({ "k": "or", "of": of }));
                 }
-                Piece::Class(_) => return Err(format!("a parameter is an object of the class `{name}`")),
+                Piece::Class(_) => return Ok(unmade(format!("a parameter is an object of the class `{name}`"), &name)),
                 _ => return Err("the type of a parameter is not supported".into()),
             }
         }
@@ -1573,6 +1582,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 let kept = list(&all).into_iter().filter(|v| list(&other).iter().any(|o| fits(v, o)) == (name == "Extract")).collect();
                 one_of(kept).ok_or("the type of a parameter is not supported".into())
             }
+            _ if is_object(name) => Ok(unmade(format!("a parameter has the type `{name}`"), name)),
             _ => Err(format!("a parameter has the type `{name}`")),
         }
     }

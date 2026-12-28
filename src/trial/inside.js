@@ -32,15 +32,18 @@
   const known = new Map();
   // `Slot`, of which only `Slot.Root` and the like are used.
   const holder = parts => new Proxy(Object.freeze({}), { ...closed, get: (_, k) => Object.hasOwn(parts, k) ? parts[k] : stop() });
-  // For what cannot be made, or would be too large. A run that looks at it is of no use.
-  const beyond = new WeakSet(), stands = new Map();
-  const deeper = why => {
-    if (!stands.has(why)) {
-      const stop = () => { ended = why; throw new Error("not made"); }, p = new Proxy({}, Object.fromEntries(Object.keys(closed).map(k => [k, stop])));
-      beyond.add(p);
-      stands.set(why, p);
-    }
-    return stands.get(why);
+  // For an object that cannot be made, or would be too large. It can be handed on and told
+  // from others, but a run that looks at it is of no use.
+  const beyond = new WeakMap();
+  const deeper = (why, name) => {
+    const stop = () => { ended = why; throw new Error("not made"); }, p = new Proxy({}, Object.fromEntries(Object.keys(closed).map(k => [k, stop])));
+    beyond.set(p, name ? `${name}(${named()})` : "...");
+    return p;
+  };
+  // What something is called by where it stands, as in `item.save` or `item.save#2`.
+  const named = () => {
+    const full = origin === undefined ? label : label === "" ? origin : `${origin}.${label}`;
+    return labels[full] ? `${full}#${++labels[full]}` : (labels[full] = 1, full);
   };
   const closed = { get: (_, k) => k === "then" || k === Symbol.isConcatSpreadable ? undefined : stop(), has: stop, ownKeys: stop, getPrototypeOf: stop, getOwnPropertyDescriptor: stop, set: stop, defineProperty: stop, deleteProperty: stop, apply: stop, construct: stop, isExtensible: stop, preventExtensions: stop, setPrototypeOf: stop };
   // Marks around numbers in a text, and around the names of functions. Nobody writes these.
@@ -263,7 +266,7 @@
       }
       // The same kind of value wherever the type parameter is written.
       case "some": return some === 0 ? number() : some === 1 ? text() : { id: number(), name: text() };
-      case "cut": return deeper(t.why);
+      case "cut": return deeper(t.why, t.name);
       case "list": return many(deep, far(t.of) ? 1 : 6, () => make(t.of, deep + 1));
       case "tuple": return t.of.map(x => make(x, deep + 1));
       case "or": { const near = t.of.filter(x => !far(x)); return make(pick(near.length ? near : t.of), deep); }
@@ -298,8 +301,7 @@
       case "ref": return component("ref");
       case "function": {
         const start = below(1e9);
-        const full = origin === undefined ? label : label === "" ? origin : `${origin}.${label}`;
-        const name = labels[full] ? `${full}#${++labels[full]}` : (labels[full] = 1, full);
+        const name = named();
         // Gives the same for the same arguments.
         const f = (...a) => {
           const had = marked;
@@ -335,7 +337,7 @@
     if (typeof v === "function" && names.has(v)) return plainly ? "a function" : mark(names.get(v));
     if (typeof v === "function" || typeof v === "symbol") { functions++; return typeof v === "symbol" ? "a symbol" : mark(""); }
     if (v === null || typeof v !== "object") return String(v);
-    if (beyond.has(v)) return "...";
+    if (beyond.has(v)) return beyond.get(v);
     if (seen.includes(v)) return "itself";
     if (seen.length > 12) { functions++; return "..."; }
     if (elements.has(v)) return element(elements.get(v), seen);
@@ -413,7 +415,7 @@
         end(e instanceof ReferenceError ? "lost" : e instanceof RangeError && /call stack/.test(e.message) ? "endless" : "throws", undefined, [looked, ended]);
         continue;
       }
-      if (!elements.has(r) && r instanceof Promise) {
+      if (!elements.has(r) && !beyond.has(r) && r instanceof Promise) {
         const until = [looked, ended];
         waiting.push(i - from);
         r.then(v => end("resolves", v, until), e => end(e instanceof ReferenceError ? "lost" : "rejects", undefined, until));

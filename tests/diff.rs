@@ -933,6 +933,14 @@ fn types_are_filled_as_deep_as_they_are() {
         (format!("{}export function f(x: N): number {{ return x.c0?.c0?.c0?.c0 ? x.v : 0; }}\n", node(1)), "? x.v :", "? x.v + 1 :", "f no_difference_seen"),
         (format!("{point}export function f(x: number | Point) {{ return typeof x === 'number' ? x : x.x; }}\n"), ": x.x", ": x.x + 1", "f not_compared a parameter is an object of the class `Point`"),
         (format!("{point}export function f(x: number | Point) {{ return typeof x === 'number' ? x : x.x; }}\n"), "? x :", "? x + 1 :", "f different "),
+        // Which one it is counts, and whether it is there.
+        ("export function f(a: HTMLElement, b: HTMLElement, on: boolean) { return on ? a : b; }\n".into(), "? a : b", "? b : a", "f different "),
+        ("export function f(a: Event, b: Event, cb: (e: Event) => void) { cb(a); }\n".into(), "cb(a)", "cb(b)", "f different "),
+        ("export function f(x: { el?: HTMLElement }) { return x.el ? 1 : 2; }\n".into(), "? 1", "? 3", "f different "),
+        // These may be texts or functions, and nobody would notice.
+        ("import type { Id } from 'pkg';\nexport function f(x: { id: Id }) { return x.id === 'root' ? 1 : 2; }\n".into(), "? 1", "? 3", "f not_compared the type `Id` of a parameter comes from a package"),
+        ("import type { Handler } from 'pkg';\nexport function f(h: Handler | string) { return typeof h === 'function' ? 1 : 2; }\n".into(), "? 1", "? 3", "f not_compared the type `Handler` of a parameter comes from a package"),
+        ("export function mk(n: number) { return n > 1 ? 'a' : 'b'; }\nexport function f(k: ReturnType<typeof mk>) { return k === 'a' ? 1 : 2; }\n".into(), "'a' ? 1 : 2", "'a' ? 3 : 2", "f not_compared a parameter has the type `ReturnType`"),
         // What cannot be made does not matter if nothing looks at it.
         ("export function f(x: { el: HTMLElement | null; n: number }) { return x.n + 1; }\n".into(), "x.n + 1", "1 + x.n", "f no_difference_seen"),
         ("export function f(x: { el: HTMLElement | null; n: number }) { return x.el ? x.el.id : x.n; }\n".into(), "x.el.id : x.n", "x.el.id : 0 + x.n", "f not_compared a parameter has the type `HTMLElement`"),

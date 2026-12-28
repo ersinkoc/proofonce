@@ -43,8 +43,9 @@ const PARTS = /"(?:\\.|[^"\\])*"|-?\d+n|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|[^"\d]/g;
 function close(a, b) {
   if (a === b) return true;
   const x = a.match(PARTS) ?? [], y = b.match(PARTS) ?? [];
-  // Whole numbers are exact.
-  const near = (p, q) => p[0] !== '"' && !(Number.isSafeInteger(+p) && Number.isSafeInteger(+q)) && Math.abs(p - q) <= 1e-9 * Math.max(Math.abs(p), Math.abs(q));
+  // Only what was rounded has that many digits. `1.10` and `1.1` in a text are not the same.
+  const long = p => /[.e]/.test(p) && p.replace(/e.*|\D/g, "").replace(/^0+/, "").length > 14;
+  const near = (p, q) => p[0] !== '"' && (long(p) || long(q)) && Math.abs(p - q) <= 1e-9 * Math.max(Math.abs(p), Math.abs(q));
   return x.length === y.length && x.every((p, i) => p === y[i] || near(p, y[i]));
 }
 const list = calls => calls.join("; ");
@@ -53,7 +54,13 @@ const same = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] =
 // On a page it seldom counts how often and in which order something is asked for, and
 // whether a component is given `false` or `null`.
 const none = x => [x[0], x[1].replaceAll("={false}", "={null}"), x[2]];
-const likely = (job, a, b) => job.draws && !differs(none(a), none(b)) && close(list([...new Set(a[3])].sort()), list([...new Set(b[3])].sort()));
+// A function that is written there may do the same as one that was given.
+const FUNCTION = /(=\{(?!null|true|false)[A-Za-z_$][^{}]*\})/;
+function handed(a, b) {
+  const x = a.split(FUNCTION), y = b.split(FUNCTION);
+  return x.length !== y.length ? a : x.map((p, i) => i % 2 && (p === "={a function}" || y[i] === "={a function}") ? y[i] : p).join("");
+}
+const likely = (job, a, b) => job.draws && !differs(none([a[0], handed(a[1], b[1]), a[2]]), none(b)) && close(list([...new Set(a[3])].sort()), list([...new Set(b[3])].sort()));
 function said([how, drawn, after, heard, , , plain], other) {
   const result = plain ?? drawn, calls = list(heard);
   const main = how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result;

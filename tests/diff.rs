@@ -294,6 +294,12 @@ fn nothing_leads_out_of_the_runs() {
     let dir = repository("escapes", &[("a.ts", odd)]);
     write(&dir, &[("a.ts", &odd.replace("? 1", "? 2"))]);
     assert!(!run(&dir, &[]).1.contains('\u{1b}'));
+    // Nor by the name of a file.
+    let odd = "import { x } from \"./a\u{1b}[2Jb\";\nexport function f(s: string) { return x(s) + 1; }\n";
+    let dir = repository("escapes2", &[("a.ts", odd)]);
+    write(&dir, &[("a.ts", &odd.replace("+ 1", "+ 2"))]);
+    let text = run(&dir, &[]).1;
+    assert!(text.contains("it uses `x`") && !text.contains('\u{1b}'), "{text:?}");
 }
 
 /// Rounding is no difference, but one more is, also for a time.
@@ -503,16 +509,24 @@ fn components_are_compared_by_what_they_draw() {
         ("export function A(p: { on: boolean }) { return <Star>{p.on}</Star>; }", "{p.on}", "{!p.on}", "on: ", "<Star>{true}</Star>"),
         ("export function A(p: { on: boolean }) { return <svg focusable={false}>{p.on}</svg>; }", " focusable={false}", "", "on: ", "<svg focusable={false} />"),
         ("export function A(p: { on: boolean }) { return<b>{p.on ? 1 : 2}</b>; }", "1 : 2", "1 : 3", "on: ", "<b>2</b> / <b>3</b>"),
+        ("export function A(p: { on: boolean }) { return <p>Version v1.10</p>; }", "v1.10", "v1.1", "on: ", "<p>Version v1.10</p> / <p>Version v1.1</p>"),
+        ("import * as Tip from \"tip\";\nimport * as Box from \"box\";\nexport function A(p: { on: boolean }) { return p.on ? <Tip.Root /> : <Box.Root />; }", "p.on ?", "!p.on ?", "on: ", "<Root />"),
+        ("export function A({ size }: { size?: \"sm\" | \"lg\" } & Omit<React.InputHTMLAttributes<HTMLInputElement>, \"size\">) { return <i id={size === \"lg\" ? \"big\" : \"\"} />; }", "\"big\"", "\"huge\"", "size: lg", "<i id=big /> / <i id=huge />"),
+        ("export function A(p: { on: boolean }) { return <b style={{ width: 10 }} />; }", "10", "\"10\"", "on: ", "width: 10 }} /> / <b style={{ width: 10"),
+        ("export function A({ style }: React.HTMLAttributes<HTMLElement>) { return <b style={{ color: \"red\", ...style }} />; }", "color: \"red\", ...style", "...style, color: \"red\"", "color: ", "<b style="),
+        ("export function A({ pick }: { pick: (s: string) => () => void }) { return <b onClick={pick(\"up\")} onBlur={pick(\"down\")} />; }", "\"up\")} onBlur={pick(\"down\")}", "\"down\")} onBlur={pick(\"up\")}", "pick: ", "onClick={pick(up)}"),
+        ("export function A(p: { n: number }) { return p.n > 5; }", "> 5", ">= 5", "n: 5", "false / true"),
         ("export function A({ of: Of }: { of: React.ComponentType }) { return <Of a=\"1\" />; }", "a=\"1\"", "a=\"2\"", "of: ", "<Given1 a=1 /> / <Given1 a=2 />"),
     ];
     std::thread::scope(|s| {
-        for (n, (code, from, to, input, out)) in cases.iter().enumerate() {
-            s.spawn(move || {
+        for part in 0..4 {
+            let mine = cases.iter().enumerate().filter(move |c| c.0 % 4 == part);
+            s.spawn(move || mine.for_each(|(n, (code, from, to, input, out))| {
                 let old = format!("{HEAD}{code}\n");
                 assert!(old.contains(from), "{old}");
                 let all = drawn(&format!("drawn{n}"), &old, &old.replace(from, to));
                 assert!(all[0].starts_with("A different ") && all[0].contains(input) && all[0].contains(out), "{all:#?}");
-            });
+            }));
         }
     });
 }
@@ -533,18 +547,22 @@ fn jsx_that_draws_the_same_is_not_different() {
         ("<p tabIndex=\"0\" aria-hidden=\"true\" key=\"1\">é</p>", "<p tabIndex={0} aria-hidden key={1}>&eacute;</p>"),
         ("<p style={p.on ? { color: \"red\" } : undefined} />", "<p style={{ color: p.on ? \"red\" : undefined }} />"),
         ("<React.Suspense fallback=\"x\"><Icons.Star /></React.Suspense>", "<Suspense fallback=\"x\"><Star /></Suspense>"),
+        ("<b style={{ width: 10, opacity: 1 }} />", "<b style={{ width: \"10px\", opacity: \"1\" }} />"),
+        ("<p>{(p.n + 0.1) + 0.2}</p>", "<p>{p.n + (0.1 + 0.2)}</p>"),
+        ("<ul>{[<li key=\"a\" />].concat(<li key=\"b\" />)}</ul>", "<ul>{[<li key=\"a\" />, <li key=\"b\" />]}</ul>"),
         ("<Star>{p.on && <i />}</Star>", "<Star>{p.on ? <i /> : null}</Star>"),
         ("<Link><RouterLink /></Link>", "<Link><RouterLink></RouterLink></Link>"),
         ("<A n={p.n} on={p.on} />", "<A on={p.on} n={p.n} />"),
         ("<p title='a\"b'>{\"<b>\"}</p>", "<p title={'a\"b'}>&lt;b&gt;</p>"),
     ];
     std::thread::scope(|s| {
-        for (n, (old, new)) in cases.iter().enumerate() {
-            s.spawn(move || {
+        for part in 0..4 {
+            let mine = cases.iter().enumerate().filter(move |c| c.0 % 4 == part);
+            s.spawn(move || mine.for_each(|(n, (old, new))| {
                 let code = |x: &str| format!("{HEAD}export function A(p: {{ n: number; on: boolean }}) {{ return {x}; }}\n");
                 let all = drawn(&format!("redrawn{n}"), &code(old), &code(new));
                 assert_eq!(all, ["A no_difference_seen  ->  / "], "{old} {new}");
-            });
+            }));
         }
     });
 }
@@ -556,8 +574,21 @@ fn a_new_option_is_left_out() {
     let new = old.replace("old?: string", "big?: boolean; deep?: { a: 1 }").replace("A: React.FC<P> = ({ n })", "A = ({ n, big }: P)").replace("<b>{n}", "<b className={big ? \"big\" : undefined}>{n}").replace("o.n + 1", "o.n + (o.big ? 2 : 1)");
     let all = drawn("option", &old, &new);
     assert!(all.len() == 2 && all.iter().all(|f| f.contains(" no_difference_seen ")), "{all:#?}");
+    // Types that allow more, and a first option.
+    let narrow = format!("{HEAD}export function A(p: {{ kind: \"a\" | \"b\"; title: string; xs: {{ id: number }}[]; user: {{ id: number }} | null }}) {{ return <b id={{p.kind}} title={{p.title}}>{{p.xs.length}}{{p.user?.id}}</b>; }}\nexport function H() {{ return <h1>Home</h1>; }}\nexport function B({{ children, ...rest }}: React.ComponentProps<\"button\">) {{ return <button {{...rest}}>{{children}}</button>; }}\n");
+    let wide = narrow.replace("| \"b\"", "| \"b\" | \"c\"").replace("title: string", "title: ReactNode").replace("{ id: number }", "{ id: number; tag?: string }").replace("title={p.title}", "title={p.title as string}")
+        .replace("H() { return <h1>Home<", "H({ title = \"Home\" }: { title?: string }) { return <h1>{title}<").replace("{ children, ...rest }: React.ComponentProps<\"button\">) { return", "{ children, loading, ...rest }: React.ComponentProps<\"button\"> & { loading?: boolean }) { return loading ? null :");
+    let all = drawn("wide", &narrow, &wide);
+    assert!(all.len() == 3 && all.iter().all(|f| f.contains(" no_difference_seen ")), "{all:#?}");
     let all = drawn("option2", &old, &new.replace(": undefined", ": \"small\""));
     assert!(all[0].starts_with("A different ") && all[0].contains("<b className=small>"), "{all:#?}");
+    // One that is gone did something.
+    for (n, mark) in ["?", ""].iter().enumerate() {
+        let old = format!("{HEAD}interface P {{ n: number; tip{mark}: string }}\nexport function A({{ n, tip }}: P) {{ return <b title={{tip}}>{{n}}</b>; }}\nexport function f(o: P) {{ return o.n + (o.tip ?? \"\"); }}\n");
+        let new = old.replace(&format!("; tip{mark}: string"), "").replace("{ n, tip }", "{ n }").replace(" title={tip}", "").replace("o.n + (o.tip ?? \"\")", "o.n + \"\"");
+        let all = drawn(&format!("gone{n}"), &old, &new);
+        assert!(all.len() == 2 && all.iter().all(|f| f.contains(" different ") && f.contains("tip: ")), "{all:#?}");
+    }
 }
 
 #[test]
@@ -571,8 +602,11 @@ fn what_jsx_hides_is_not_denied() {
         ("export function A() { return <Lost n={1} />; }", "{1}", "{2}", "it uses `Lost`"),
         ("export function A(p: { n: number }) { return <Star>{p.n}</Star>; }", "{p.n}", "{String(p.n)}", "it draws the same, but in another way"),
         ("export function A(p: { t: (s: string) => string }) { return <b id={p.t(\"a\")} title={p.t(\"b\")} />; }", "id={p.t(\"a\")} title={p.t(\"b\")}", "title={p.t(\"b\")} id={p.t(\"a\")}", "it draws the same, but in another way"),
-        ("export function A(p: { on: boolean; children: ReactNode }) { return p.on && p.children; }", "p.on && p.children", "p.on ? p.children : null", "it draws the same, but in another way"),
+        ("export function A(p: { on: boolean; children: ReactNode }) { return p.on && p.children; }", "p.on && p.children", "p.on ? p.children : null", ""),
         ("export function A(p: { on: boolean }) { return <Star icon={p.on && <i />} />; }", "p.on && <i />", "p.on ? <i /> : null", "it draws the same, but in another way"),
+        ("export function A(p: { on: boolean }) { return <b style={{ margin: 0, marginTop: 8 }} />; }", "margin: 0, marginTop: 8", "marginTop: 8, margin: 0", "it draws the same, but in another way"),
+        ("export function A(p: { n: number }) { return p.n > 9 ? <b /> : p.n > 5; }", "> 5", "> 6", "it draws the same, but in another way"),
+        ("export function A(p: { save: () => void }) { return <b onClick={p.save} />; }", "{p.save}", "{() => p.save()}", hidden),
         ("export function A(p: { on: boolean }) { return <b>{p.on ? 1 : 2}</b>; }", "on: boolean", "n: number; on: boolean", "the parameters have other types now"),
         ("import { Row } from \"./row\";\nexport function A(p: { on: boolean }) { return p.on && <Row />; }", "p.on && <Row />", "p.on ? <Row /> : null", "it uses `Row` from `./row`"),
         ("export function A() { return <Star n={1 as number} />; }", "return <Star n={1 as number}", "const n = 1; return <Star n={n}", ""),
@@ -584,6 +618,10 @@ fn what_jsx_hides_is_not_denied() {
         let start = if why.is_empty() { "A no_difference_seen" } else { "A not_compared" };
         assert!(all[0].starts_with(start) && all[0].contains(why), "{all:#?}");
     }
+    // A file that is made around a package of its name.
+    let dir = repository("around", &[("ui/sonner.tsx", "import { Toaster as Sonner } from \"sonner\";\nexport function Toaster(p: { n: number }) { return <Sonner n={p.n} />; }\n"), ("src/components/index.ts", "export function Button() { return null; }\n"), ("page.tsx", "import { Button } from \"@components\";\nexport function Page(p: { n: number }) { return <Button n={p.n} />; }\n")]);
+    write(&dir, &[("ui/sonner.tsx", "import { Toaster as Sonner } from \"sonner\";\nexport function Toaster(p: { n: number }) { return <Sonner {...{ n: p.n }} />; }\n"), ("page.tsx", "import { Button } from \"@components\";\nexport function Page(p: { n: number }) { return <Button {...{ n: p.n }} />; }\n")]);
+    assert_eq!(statuses(&json(&dir, &[])), ["page.tsx Page: not_compared", "ui/sonner.tsx Toaster: no_difference_seen"]);
     // The same name for something else.
     let old = format!("{HEAD}export function A() {{ return <Star />; }}\n");
     let all = drawn("jsx-from", &old, &old.replace("\"icons\"", "\"other-icons\"").replace("return <", "return  void 0, <"));

@@ -15,11 +15,11 @@
   Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
   Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
-  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, label, labels, plainly = false;
+  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, label, labels, origin, plainly = false;
   // Elements are written down as they are, and not drawn. Code that looks into one is found out.
   const elements = new WeakMap(), components = new WeakMap(), names = new WeakMap();
   const stop = () => { looked = true; throw new Error("it looks inside of an element"); };
-  const closed = { get: (_, k) => k === "then" ? undefined : stop(), has: stop, ownKeys: stop, getPrototypeOf: stop, getOwnPropertyDescriptor: stop, set: stop, defineProperty: stop, deleteProperty: stop, apply: stop, construct: stop, isExtensible: stop, preventExtensions: stop, setPrototypeOf: stop };
+  const closed = { get: (_, k) => k === "then" || k === Symbol.isConcatSpreadable ? undefined : stop(), has: stop, ownKeys: stop, getPrototypeOf: stop, getOwnPropertyDescriptor: stop, set: stop, defineProperty: stop, deleteProperty: stop, apply: stop, construct: stop, isExtensible: stop, preventExtensions: stop, setPrototypeOf: stop };
   // What is drawn: no `null` and `false`, lists and fragments without their borders, texts in one.
   const drawn = (all, out = []) => {
     for (const v of all) {
@@ -36,7 +36,10 @@
   };
   const LITERAL = /^(aria-|data-|(contentEditable|draggable|spellCheck|focusable|preserveAlpha|externalResourcesRequired|autoReverse)$)/;
   // These make a field one that React keeps, even as `false`.
-  const KEPT = /^(checked|defaultChecked|open)$/;
+  // Numbers without `px`.
+  const UNITLESS = /^(--.*|animationIterationCount|aspectRatio|borderImage(Outset|Slice|Width)|box(Flex|FlexGroup|OrdinalGroup)|columnCount|columns|flex|flex(Grow|Positive|Shrink|Negative|Order)|grid(Area|Row|RowEnd|RowSpan|RowStart|Column|ColumnEnd|ColumnSpan|ColumnStart)|fontWeight|lineClamp|lineHeight|opacity|order|orphans|scale|tabSize|widows|zIndex|zoom|fillOpacity|floodOpacity|stopOpacity|stroke(Dasharray|Dashoffset|Miterlimit|Opacity|Width))$/;
+  const css = (k, v) => typeof v !== "string" ? v : UNITLESS.test(k) || v === "0" ? number_or(v) : /^-?[\d.]+px$/.test(v) && String(parseFloat(v)) === v.slice(0, -2) ? parseFloat(v) : v;
+  const KEPT = /^(checked|defaultChecked)$/;
   // Numbers and texts look the same on the page.
   const number_or = v => typeof v === "string" && String(+v) === v ? +v : v;
   const jsx = (tag, { children: own, ...props }, children) => {
@@ -47,7 +50,7 @@
         else props[k] = number_or(props[k]);
       const style = props.style;
       if (style !== null && typeof style === "object" && !elements.has(style) && Object.getPrototypeOf(style) === Object.prototype) {
-        const kept = Object.entries(style).filter(([, v]) => v !== undefined && v !== null && typeof v !== "boolean" && v !== "").map(([k, v]) => [k, number_or(v)]);
+        const kept = Object.entries(style).filter(([, v]) => v !== undefined && v !== null && typeof v !== "boolean" && v !== "").map(([k, v]) => [k, css(k, v)]);
         props.style = kept.length ? Object.fromEntries(kept) : undefined;
       }
       if (typeof props.className === "string") props.className = props.className.trim().split(/\s+/).join(" ") || undefined;
@@ -55,7 +58,7 @@
     if (props.key !== undefined) props.key = number_or(props.key);
     const e = new Proxy({}, closed), raw = children.length ? children : [own];
     // A component may do something with `true`, and tell a number from a text.
-    const only = raw.length === 1 && Array.isArray(tag) ? raw[0] : undefined;
+    const only = raw.length === 1 && typeof tag !== "string" && tag !== null ? raw[0] : undefined;
     elements.set(e, { tag, props, children: only === true ? [true] : drawn(raw), number: typeof only === "number" });
     return e;
   };
@@ -64,6 +67,9 @@
     const { tag, props, children } = e;
     let name = tag;
     kinds += e.number ? "n" : ".";
+    // `margin` and `marginTop`: the last one wins.
+    const style = typeof tag === "string" && props.style !== null && typeof props.style === "object" && !elements.has(props.style) ? Object.keys(props.style) : [];
+    kinds += style.filter(k => style.some(o => o !== k && (o.startsWith(k) || k.startsWith(o)))).join();
     if (tag === null) name = "Fragment";
     else if (Array.isArray(tag)) name = tag[0];
     else if (typeof tag !== "string") name = components.get(tag) ?? (functions++, "Component");
@@ -125,7 +131,7 @@
       case "object": {
         const o = {};
         for (const [name, field, optional] of t.fields) if (field.k === "more") {
-          for (const name of fields) if (!t.fields.some(f => f[0] === name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
+          for (const name of fields) if (!t.fields.some(f => f[0] === name) && !field.not?.includes(name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
         } else if (!optional || deep <= 5 && random() < .6) { label = name; o[name] = make(field, deep + 1); }
         return o;
       }
@@ -153,17 +159,20 @@
       }
       case "function": {
         const start = below(1e9);
-        const name = labels[label] ? `${label}#${++labels[label]}` : (labels[label] = 1, label);
+        const full = origin === undefined ? label : label === "" ? origin : `${origin}.${label}`;
+        const name = labels[full] ? `${full}#${++labels[full]}` : (labels[full] = 1, full);
         // Gives the same for the same arguments.
         const f = (...a) => {
           const w = show(a);
-          if (calls.length < 60) calls.push(`${name}(${w.slice(1, -1)})`);
+          const call = `${name}(${w.slice(1, -1)})`;
+          if (calls.length < 60) calls.push(call);
           let h = start;
           for (let i = 0; i < w.length; i++) h = Math.imul(h ^ w.charCodeAt(i), 16777619);
-          const keep = seed;
-          seed = h;
+          const keep = [seed, label, labels, origin];
+          // What a function gives is called after the call.
+          [seed, label, labels, origin] = [h, "", Object.create(null), call];
           const v = make(t.of, deep + 1);
-          seed = keep;
+          [seed, label, labels, origin] = keep;
           return v;
         };
         names.set(f, name);
@@ -202,7 +211,7 @@
     return fields.length ? `{ ${fields.join(", ")} }` : "{}";
   };
   const take = (job, i) => {
-    seed = i * 7919 + 13; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; labels = Object.create(null);
+    seed = i * 7919 + 13; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
     fields = job.fields;
@@ -225,7 +234,7 @@
         kinds = "";
         // `null`, `false` and a fragment around it may count for whoever uses this, but not on a page.
         const some = how === "returns" || how === "resolves", object = v !== null && typeof v === "object" && !Array.isArray(v) && !elements.has(v);
-        const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? drawn([v]).map(c => piece(c, [])).join("") || "nothing" : show(v), parts = kinds, count = functions;
+        const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? (job.draws === 1 && v === true ? "true" : drawn([v]).map(c => piece(c, [])).join("") || "nothing") : show(v), parts = kinds + (v === true ? "t" : ""), count = functions;
         const plain = loose && job.draws === 1 ? show(v) : undefined;
         functions = count;
         const odd = functions, after = show(a);

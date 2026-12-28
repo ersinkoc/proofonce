@@ -173,12 +173,14 @@ impl<'a> View<'a> {
         if from.starts_with(['.', '/']) || from.starts_with("@/") || from.starts_with("~/") {
             return true;
         }
-        let rest = from.strip_prefix(['@', '#', '~', '$']).and_then(|f| f.split_once('/')).map(|f| f.1);
-        let ends: Vec<String> = [Some(from), rest].into_iter().flatten().map(|f| format!("/{}", f.trim_end_matches(".js"))).collect();
-        self.files.iter().filter(|f| f.text.is_some()).any(|f| {
+        let bare = from.strip_prefix(['@', '#', '~', '$']);
+        let ends: Vec<String> = [Some(from), bare, bare.and_then(|f| f.split_once('/')).map(|f| f.1)].into_iter().flatten().map(|f| format!("/{}", f.trim_end_matches(".js"))).collect();
+        self.files.iter().enumerate().filter(|f| f.1.text.is_some()).any(|(i, f)| {
             let path = f.path.with_extension("").to_string_lossy().replace('\\', "/");
             let path = path.strip_suffix("/index").unwrap_or(&path);
-            ends.iter().any(|e| path.ends_with(e.as_str()))
+            let path = path.strip_suffix("/src").unwrap_or(path);
+            // `ui/sonner.tsx` that imports `sonner` itself is made around a package.
+            ends.iter().any(|e| path.ends_with(e.as_str())) && !self.outline(i).is_some_and(|o| o.imports.values().any(|(f, _)| f == from))
         })
     }
 
@@ -217,7 +219,16 @@ impl<'a> View<'a> {
             }
         };
         // Whatever it is called here, it keeps the name that it had.
-        let called = old.iter().find(|t| t.from == from).map_or(called, |t| t.called.clone());
+        let taken = |called: &str| found.borrow().iter().any(|t| t.called == called && t.from != from);
+        let called = match old.iter().chain(found.borrow().iter()).find(|t| t.from == from) {
+            Some(t) => t.called.clone(),
+            None if !taken(&called) => called,
+            // Two of the same name are told apart by what they are called here.
+            None => {
+                let here = if spent { format!("{name}.{local}") } else { name.to_string() };
+                std::iter::successors(Some(here), |c| Some(format!("{c}_"))).find(|c| !taken(c)).unwrap_or(called)
+            }
+        };
         // `Menu.Row` may be anything that is put there.
         let own = own.map(|own| (own, rest.len() > spent as usize));
         found.borrow_mut().insert(Component { called: called.clone(), from, own });
@@ -807,11 +818,22 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 }
             }
             TSType::TSIntersectionType(i) => {
-                let mut all = vec![];
+                // `P & (A | B)` is `P & A | P & B`.
+                let mut all: Vec<Vec<Value>> = vec![vec![]];
                 for t in &i.types {
-                    all.extend(fields(&of(t)?).ok_or("the type of a parameter is not supported")?.iter().cloned());
+                    let v = of(t)?;
+                    let ways: Option<Vec<&Vec<Value>>> = match v["of"].as_array() {
+                        Some(ways) if v["k"] == "or" => ways.iter().map(fields).collect(),
+                        _ => fields(&v).map(|f| vec![f]),
+                    };
+                    let ways = ways.filter(|w| w.len() * all.len() <= 16).ok_or("the type of a parameter is not supported")?;
+                    all = all.iter().flat_map(|a| ways.iter().map(|w| [&a[..], &w[..]].concat())).collect();
                 }
-                Ok(with_fields(all))
+                let mut all: Vec<Value> = all.into_iter().map(with_fields).collect();
+                match all.len() {
+                    1 => Ok(all.remove(0)),
+                    _ => Ok(json!({ "k": "or", "of": all })),
+                }
             }
             TSType::TSTypeLiteral(l) => self.members(at, &l.members, env, deep),
             TSType::TSFunctionType(f) => Ok(self.result(at, Some(&f.return_type), &self.generic(at, f.type_parameters.as_deref(), env, deep), deep)),
@@ -819,7 +841,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 let v = of(&o.type_annotation)?;
                 match o.operator {
                     TSTypeOperatorOperator::Keyof => match fields(&v) {
-                        Some(all) if !all.is_empty() => Ok(json!({ "k": "or", "of": all.iter().filter(|f| f[0] != MORE).map(|f| is(f[0].clone())).collect::<Vec<_>>() })),
+                        Some(all) if !all.is_empty() => Ok(json!({ "k": "or", "of": all.iter().map(|f| if f[0] == MORE { json!({ "k": "string" }) } else { is(f[0].clone()) }).collect::<Vec<_>>() })),
                         _ => kind("string"),
                     },
                     _ => Ok(v),
@@ -894,6 +916,13 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
     /// Types of React, as far as they say what a component is given.
     fn drawn(&self, at: usize, name: &str, given: &[&TSType<'a>], env: &Env, deep: u32) -> Result<Value, Why> {
         let kind = |k: &str| json!({ "k": k });
+        let style = || json!({ "k": "object", "fields": [["color", kind("string"), true], ["width", kind("number"), true], [MORE, { "k": "more" }, true]] });
+        if let (true, Some(TSType::TSTypeQuery(q))) = (name.starts_with("ComponentProps"), given.first())
+            && let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name
+            && (self.view.named(at, &id.name).is_some() || self.view.import(at, &id.name).is_ok())
+        {
+            return Err("the type of a parameter is not supported".into());
+        }
         match name {
             "ReactNode" | "ReactChild" | "ReactFragment" => Ok(kind("node")),
             "ReactElement" | "Element" => Ok(kind("element")),
@@ -905,7 +934,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             _ if name.ends_with("EventHandler") => Ok(json!({ "k": "function", "of": kind("undefined") })),
             _ if name.ends_with("HTMLAttributes") || ["HTMLProps", "SVGProps", "SVGAttributes", "ComponentProps", "ComponentPropsWithoutRef"].contains(&name) => Ok(json!({ "k": "object", "fields": [
                 ["children", kind("node"), true], ["className", kind("string"), true], ["disabled", kind("boolean"), true], ["id", kind("string"), true],
-                ["onClick", { "k": "function", "of": kind("undefined") }, true], ["title", kind("string"), true], [MORE, { "k": "more" }, true],
+                ["onClick", { "k": "function", "of": kind("undefined") }, true], ["style", style(), true], ["title", kind("string"), true], [MORE, { "k": "more" }, true],
             ] })),
             _ => Err(format!("the type `{name}` of a parameter comes from a package")),
         }
@@ -1063,11 +1092,8 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                         let more = all.iter().any(|f| f[0] == MORE);
                         let kept = all.iter().filter(|f| keys.iter().any(|k| f[0] == **k) == (name == "Pick")).cloned();
                         // Those that are not made must not come back with the others.
-                        let rest = keys.iter().filter(|k| more && !all.iter().any(|f| f[0] == ***k)).map(|k| match name {
-                            "Pick" => json!([k, { "k": "string" }, true]),
-                            _ => json!([k, { "k": "undefined" }, true]),
-                        });
-                        with_fields(kept.chain(rest))
+                        let rest = keys.iter().filter(|k| name == "Pick" && more && !all.iter().any(|f| f[0] == ***k)).map(|k| json!([k, { "k": "string" }, true]));
+                        without(with_fields(kept.chain(rest)), &keys.iter().map(|k| k.as_str()).collect::<Vec<_>>())
                     }
                     None => object,
                 })
@@ -1112,7 +1138,7 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
             s.spawn(|| {
                 while let Some((i, job)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|i| Some((i, jobs.get(i)?))) {
                     let trial = match (job, &node) {
-                        (Err(why), _) | (_, Err(why)) => Trial::Not(why.clone()),
+                        (Err(why), _) | (_, Err(why)) => Trial::Not(harmless(why)),
                         (Ok((job, draws)), Ok(())) => match compare(job) {
                             Trial::Alike { runs, threw, constant, .. } => Trial::Alike { runs, threw, constant, draws: draws.clone() },
                             t => t,
@@ -1126,23 +1152,53 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
     out.into_inner().expect("no thread panics here")
 }
 
-/// What fits both types: fields that only one of them has are left out if nobody has to give
-/// them.
+/// What was given before and still can be: new fields are left out if nobody has to give
+/// them. Those that are gone are still given, because that is what they did that counts.
 fn both(a: &Value, b: &Value) -> Option<Value> {
-    if a == b {
+    if a == b || b["k"] == "any" {
         return Some(a.clone());
     }
-    let (x, y) = (fields(a)?, fields(b)?);
-    let find = |all: &[Value], f: &Value| all.iter().find(|g| g[0] == f[0]).cloned();
-    if y.iter().any(|f| f[2] != true && find(x, f).is_none()) {
-        return None;
+    let kind = |v: &Value| v["k"].as_str().unwrap_or_default().to_string();
+    let of = || both(&a["of"], &b["of"]);
+    match (kind(a).as_str(), kind(b).as_str()) {
+        ("or", _) => {
+            let all: Option<Vec<_>> = a["of"].as_array()?.iter().map(|a| both(a, b)).collect();
+            Some(json!({ "k": "or", "of": all? }))
+        }
+        (_, "or") => b["of"].as_array()?.iter().find_map(|b| both(a, b)),
+        ("is", k) => (k == "string" && a["v"].is_string() || k == "number" && a["v"].is_number() || k == "boolean" && a["v"].is_boolean() || k == "node").then(|| a.clone()),
+        ("string" | "number" | "boolean" | "null" | "undefined" | "element", "node") => Some(a.clone()),
+        ("list", "list") => Some(json!({ "k": "list", "of": of()? })),
+        ("function", "function") => Some(json!({ "k": "function", "of": of()? })),
+        ("more", "more") => {
+            let no: BTreeSet<&str> = [a, b].iter().flat_map(|v| v["not"].as_array()).flatten().filter_map(|n| n.as_str()).collect();
+            Some(json!({ "k": "more", "not": no }))
+        }
+        ("object", "object") => {
+            let (x, y) = (fields(a)?, fields(b)?);
+            let find = |all: &[Value], f: &Value| all.iter().find(|g| g[0] == f[0]).cloned();
+            let new: Vec<&Value> = y.iter().filter(|f| find(x, f).is_none()).collect();
+            if new.iter().any(|f| f[2] != true) {
+                return None;
+            }
+            let all: Option<Vec<_>> = x.iter().map(|f| match find(y, f) {
+                Some(g) => both(&f[1], &g[1]).map(|k| json!([f[0], k, f[2] == true && g[2] == true])),
+                None => Some(f.clone()),
+            }).collect();
+            Some(without(with_fields(all?), &new.iter().filter_map(|f| f[0].as_str()).collect::<Vec<_>>()))
+        }
+        _ => None,
     }
-    let all: Option<Vec<_>> = x.iter().filter_map(|f| match find(y, f) {
-        Some(g) => Some(both(&f[1], &g[1]).map(|k| json!([f[0], k, f[2] == true && g[2] == true]))),
-        None if f[2] == true => None,
-        None => Some(None),
-    }).collect();
-    all.map(with_fields)
+}
+
+/// These names are not made up for an object that may have any others.
+fn without(mut object: Value, names: &[&str]) -> Value {
+    for f in object["fields"].as_array_mut().into_iter().flatten().filter(|f| f[0] == MORE) {
+        let mut no: BTreeSet<String> = f[1]["not"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(String::from).collect();
+        no.extend(names.iter().map(|n| n.to_string()));
+        f[1] = json!({ "k": "more", "not": no });
+    }
+    object
 }
 
 fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Drawn>), Why> {
@@ -1153,8 +1209,14 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Dra
     if let Some(odd) = now.tags.iter().find(|n| before.tags.iter().any(|b| b.called == n.called) && from(&now.tags, &n.called) != from(&before.tags, &n.called)) {
         return Err(format!("`{}` comes from somewhere else now", harmless(&odd.called)));
     }
-    let was = old.parameters(at, name)?;
+    let mut was = old.parameters(at, name)?;
     let mut parameters = new.parameters(at, name)?;
+    // A component always gets an object, also if it takes nothing.
+    let options = |p: &Value| fields(&p["type"]).is_some_and(|all| all.iter().all(|f| f[2] == true));
+    if was.is_empty() && parameters.len() == 1 && options(&parameters[0]) && name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        was.push(json!({ "name": parameters[0]["name"], "type": without(with_fields([]), &[]), "optional": false }));
+        parameters[0]["optional"] = false.into();
+    }
     // One more at the end that callers need not give is left out.
     if parameters.len() > was.len() && parameters[was.len()..].iter().all(|p| p["optional"] == true || p["rest"] == true) {
         parameters.truncate(was.len());
@@ -1171,6 +1233,8 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Dra
     let (named, jsx) = (name.starts_with(|c: char| c.is_ascii_uppercase()), before.code.contains("__jsx(") || now.code.contains("__jsx("));
     let page = match (named, jsx) {
         (true, true) => 2,
+        // Such as one that only passes its children on.
+        (true, false) if parameters.iter().any(|p| p.to_string().contains("\"node\"")) => 2,
         _ => (jsx || named && new.files[at].path.extension().is_some_and(|e| e == "tsx")) as u8,
     };
     let mut fields = before.fields;

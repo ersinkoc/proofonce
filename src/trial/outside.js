@@ -76,7 +76,8 @@ const CLASS = /\uFDD4[^\uFDD5]*\uFDD5/g;
 const ids = x => x[1].match(CLASS) ?? [];
 const alike = (a, b) => close(a[1], b[1]) || typeof a[6] === "string" && a[6] === b[6] && ids(a).join() === ids(b).join();
 const differs = (a, b) => a[0] !== b[0] || !alike(a, b) || !close(a[2], b[2]) || classes(a[7], b[7]);
-const same = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] === b[5] && listed(a[7], b[7]) && (a[7]?.length > 0 || close(a[6] ?? "", b[6] ?? ""));
+const same = (a, b) => list(a[9] ?? []) === list(b[9] ?? []) && alike_but_asks(a, b);
+const alike_but_asks = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] === b[5] && listed(a[7], b[7]) && (a[7]?.length > 0 || close(a[6] ?? "", b[6] ?? ""));
 // On a page it seldom counts how often and in which order something is asked for, and
 // whether a component is given `false` or `null`.
 const none = x => [x[0], x[1].replaceAll("={false}", "={null}"), x[2]];
@@ -95,6 +96,10 @@ const unmarked = text => text.replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => JS
 function unknown(job, a, b) {
   // Objects with the same fields, but of a class with another name or from another file.
   if (a[0] === b[0] && ids(a).length === ids(b).length && ids(a).join() !== ids(b).join() && close(a[1].replace(CLASS, ""), b[1].replace(CLASS, "")) && close(a[2], b[2])) return "it gives an object of another class now";
+  // The same things from another package.
+  const plain = x => [x[0], x[1].replace(CLASS, ""), x[2], x[3].map(c => c.replace(CLASS, "")), ...x.slice(4)];
+  if (list(a[3]) !== list(b[3]) && !differs(plain(a), plain(b)) && list(plain(a)[3]) === list(plain(b)[3])) return "it asks another package now";
+  if (alike_but_asks(a, b)) return "it asks for the same in another order, or not as often";
   if (noise(a, b)) return "it differs by no more than rounding may do";
   const [own, other] = without_ref(a[1], b[1]);
   if (own !== a[1] || other !== b[1]) return unknown(job, a.with(1, own), b.with(1, other)) ?? (close(own, other) ? "it returns a function, or something else that cannot be compared" : undefined);

@@ -90,7 +90,7 @@ fn functions_that_use_a_change_are_looked_at() {
     let dir = repository("users", &[
         ("a.ts", "const RATE = 3;\nexport function fee(n: number): number { return n * RATE; }\nexport function both(n: number): number { return fee(n) + 1; }\nexport function none(n: number): number { return n; }\n"),
         ("b.ts", "export { fee as cost } from \"./a\";\n"),
-        ("c.ts", "import { cost } from \"./b\";\nimport { none } from \"./a.js\";\nexport async function pay(n: number) { return fetch(String(cost(n))); }\nexport async function other(n: number) { return fetch(String(none(n))); }\nexport const later = (n: number) => pay(n);\n"),
+        ("c.ts", "import { cost } from \"./b\";\nimport { none } from \"./a.js\";\nexport async function pay(n: number) { return (await fetch(String(cost(n)))).ok; }\nexport async function other(n: number) { return (await fetch(String(none(n)))).ok; }\nexport const later = (n: number) => pay(n);\n"),
         ("c.test.ts", "import { cost } from \"./b\";\nexport function check() { return cost(1); }\n"),
     ]);
     let a = std::fs::read_to_string(dir.join("a.ts")).unwrap();
@@ -144,11 +144,11 @@ fn moved_new_and_removed() {
 #[test]
 fn what_cannot_be_read_is_said() {
     let dir = repository("unreadable", &[
-        ("view.tsx", "export function View(p: { n: number }) { alert(p.n); return <b>{p.n}</b>; }\nexport function twice(n: number): number { return n * 2; }\n"),
+        ("view.tsx", "export function View(p: { n: number }) { document.title = `${p.n}`; return <b>{p.n}</b>; }\nexport function twice(n: number): number { return n * 2; }\n"),
         ("bad.ts", "export function f(): number { return 1; }\n"),
     ]);
     write(&dir, &[
-        ("view.tsx", "export function View(p: { n: number }) { alert(p.n); return <i>{p.n}</i>; }\nexport function twice(n: number): number { return n * 2; }\n"),
+        ("view.tsx", "export function View(p: { n: number }) { document.title = `${p.n}`; return <i>{p.n}</i>; }\nexport function twice(n: number): number { return n * 2; }\n"),
         ("bad.ts", "export function f(): number { return\n"),
     ]);
     let all = json(&dir, &[]);
@@ -183,14 +183,14 @@ fn other_ways_to_something_else_count() {
 #[test]
 fn strict_wants_everything_to_be_known() {
     let dir = repository("strict", &[
-        ("a.ts", "export function f(a: number, b: number): number { return Math.floor(a / b); }\nexport async function g(a: number) { return fetch(String(f(a, a))); }\n"),
+        ("a.ts", "export function f(a: number, b: number): number { return Math.floor(a / b); }\nexport async function g(a: number) { return (await fetch(String(f(a, a)))).ok; }\n"),
         ("b.ts", "export class Box { size = 1; }\n"),
         ("c.ts", "export const NAME = 1;\n"),
     ]);
     let codes = || [json(&dir, &[])["exit_code"].as_i64().unwrap(), json(&dir, &["--strict"])["exit_code"].as_i64().unwrap()];
     assert_eq!(codes(), [0, 0]);
     // The same, but not for a division by zero.
-    write(&dir, &[("a.ts", "export function f(a: number, b: number): number { const c = b; return Math.floor(a / c); }\nexport async function g(a: number) { return fetch(String(f(a, a))); }\n")]);
+    write(&dir, &[("a.ts", "export function f(a: number, b: number): number { const c = b; return Math.floor(a / c); }\nexport async function g(a: number) { return (await fetch(String(f(a, a)))).ok; }\n")]);
     assert_eq!(codes(), [0, 1]);
     assert_eq!(users(&json(&dir, &[])), ["a.ts [g]"]);
     git(&dir, &["checkout", "-q", "."]);
@@ -210,7 +210,7 @@ fn a_file_that_takes_the_place_of_another_counts() {
         ("a/index.ts", "export function f(n: number): number { return n; }\n"),
         ("b.ts", "import { f } from \"./a\";\nexport function g(n: number): number { return f(n); }\n"),
         ("help.test.ts", "export const SIZE = 1;\n"),
-        ("c.ts", "import { SIZE } from \"./help.test\";\nexport async function h() { return fetch(String(SIZE)); }\n"),
+        ("c.ts", "import { SIZE } from \"./help.test\";\nexport async function h() { return (await fetch(String(SIZE))).ok; }\n"),
     ]);
     write(&dir, &[("a.ts", "export function f(n: number): number { return n + 1; }\n")]);
     assert_eq!(statuses(&json(&dir, &[])), ["b.ts g: different"]);
@@ -335,7 +335,7 @@ fn only_what_is_harmless_is_run() {
             "import {{ readFileSync }} from \"fs\";
 {write_it};
 export function reads(p: string) {{ return readFileSync(p, \"utf8\") + {n}; }}
-export function asks(p: string) {{ return fetch(p + {n}); }}
+export function asks(p: string) {{ return fetch(p + {n}).ok; }}
 export function dice(n: number) {{ return Math.random() * n + {n}; }}
 export function hidden(s: string) {{ return [].constructor.constructor(\"return process\")() ? {n} : s; }}
 export function* steps(n: number) {{ yield n + {n}; }}
@@ -356,7 +356,6 @@ class Box {{ n = 1; }}
     let expected = [
         ("reads", "it uses `readFileSync` from `fs`"),
         ("asks", "it uses `fetch`"),
-        ("dice", "it uses `Math.random`"),
         ("hidden", "it threw for all arguments that were tried"),
         ("steps", "it is a generator"),
         ("self", "it uses `this`"),
@@ -374,6 +373,7 @@ class Box {{ n = 1; }}
     assert!(all.iter().any(|f| f.starts_with("forever different s = \"1\"")), "{all:#?}");
     // Some of the numbers are too large for this, but not all.
     assert!(all.iter().any(|f| f.starts_with("slow different")), "{all:#?}");
+    assert!(all.iter().any(|f| f.starts_with("dice different")), "{all:#?}");
     assert!(all.iter().any(|f| f.starts_with("now different")), "the time stands still: {all:#?}");
     assert!(!marker.exists());
 }
@@ -444,7 +444,7 @@ fn hidden_differences_are_not_denied() {
 #[test]
 fn what_happens_when_a_file_is_loaded_counts() {
     let dir = repository("loaded", &[
-        ("order.ts", "const xs: number[] = [];\nxs.push(1);\nconst n = xs.length;\nexport async function f(s: string) { return fetch(s + n); }\n"),
+        ("order.ts", "const xs: number[] = [];\nxs.push(1);\nconst n = xs.length;\nexport async function f(s: string) { return (await fetch(s + n)).ok; }\n"),
         ("width.ts", "export function pad(s: string) { return s.padStart(pad.width, \"0\"); }\npad.width = 5;\n"),
         ("c.ts", "export const cfg = { sep: \"-\" };\n"),
         ("s.ts", "import { cfg } from \"./c\";\ncfg.sep = \"+\";\nexport function show(s: string) { return s.trim() + cfg.sep; }\n"),
@@ -458,7 +458,7 @@ fn what_happens_when_a_file_is_loaded_counts() {
         write(&dir, &[(path, text)]);
         json(&dir, &["--strict"])
     };
-    let all = after("order.ts", "const xs: number[] = [];\nconst n = xs.length;\nxs.push(1);\nexport async function f(s: string) { return fetch(s + n); }\n");
+    let all = after("order.ts", "const xs: number[] = [];\nconst n = xs.length;\nxs.push(1);\nexport async function f(s: string) { return (await fetch(s + n)).ok; }\n");
     assert_eq!((users(&all), all["exit_code"].as_i64()), (vec!["order.ts [f]".to_string()], Some(1)));
     assert_eq!(statuses(&after("width.ts", &read("width.ts").replace('5', "6"))), ["width.ts pad: different"]);
     let all = after("s.ts", &read("s.ts").replace("s.trim() + cfg.sep", "s.trim() + \"+\""));
@@ -1166,4 +1166,59 @@ fn what_a_third_look_found() {
     // Something new that a function gives may be changed.
     let old = "function raw(n: number) { return { n }; }\nclass Box { n: number; constructor(n: number) { this.n = n; } twice() { const r = raw(this.n); r.n *= 2; return r.n; } }\nexport function f(n: number) { return new Box(n + 1); }\n";
     assert_eq!(tried("third-raw", old, &old.replace("n + 1", "1 + n")), ["f no_difference_seen"]);
+    // But not if it is something that stays.
+    let old = "const items: string[] = [];\nfunction all() { return items; }\nclass Pool { l: string; constructor(l: string) { this.l = l; } get size() { return items.length; } }\nexport function f(l: string) { all().push(l); return new Pool(l); }\n";
+    assert!(tried("third-all", old, &old.replace("push(l)", "push(l, l)"))[0].starts_with("f not_compared it returns a function"));
+}
+
+#[test]
+fn what_is_asked_outside_is_written_down() {
+    let head = "import { format } from 'date-fns';\nimport prisma from 'prisma';\nimport * as bcrypt from 'bcrypt';\nimport { track } from './track-package';\n".replace("./track-package", "track");
+    let (same, other, uses) = ("f no_difference_seen", "f different ", "f not_compared before: it uses `");
+    let cases = [
+        // What it is asked, and what it gives as it is.
+        ("(d: Date) { return format(d, 'yyyy-MM-dd'); }", "(d: Date) { const s = format(d, 'yyyy-MM-dd'); return s; }", same),
+        ("(d: Date) { return format(d, 'yyyy-MM-dd'); }", "(d: Date) { return format(d, 'yyyy-MM-DD'); }", other),
+        ("(id: number) { return prisma.user.findMany({ where: { id } }); }", "(id: number) { return prisma.user.findMany({ where: { id: id + 1 } }); }", other),
+        ("(id: number) { return prisma.user.findMany({ where: { id } }); }", "(id: number) { return prisma.user.findFirst({ where: { id } }); }", other),
+        ("(s: string) { track('open', s); return s; }", "(s: string) { track('close', s); return s; }", other),
+        ("(s: string) { track('open', s); return s; }", "(s: string) { return s; }", other),
+        ("(s: string) { localStorage.setItem('k', s.trim()); }", "(s: string) { localStorage.setItem('k', s); }", other),
+        ("(s: string) { localStorage.setItem('k', `${s}!`); }", "(s: string) { localStorage.setItem('k', s + '!'); }", same),
+        ("(s: string, save: (x: unknown) => void) { save(format(new Date(s), 'P')); }", "(s: string, save: (x: unknown) => void) { save(format(new Date(s), 'p')); }", other),
+        ("(url: string) { return fetch(`${url}/a`); }", "(url: string) { return fetch(url + '/b'); }", other),
+        ("(n: number) { return Math.floor(Math.random() * n); }", "(n: number) { return Math.floor(n * Math.random()); }", same),
+        ("(n: number) { return Math.floor(Math.random() * n); }", "(n: number) { return Math.ceil(Math.random() * n); }", other),
+        ("(d: Date) { return [format(d, 'P'), format(d, 'P')]; }", "(d: Date) { const s = format(d, 'P'); return [s, s]; }", "f not_compared it asks for the same in another order, or not as often"),
+        // As soon as something looks at the answer, nothing is known.
+        ("(d: Date) { return format(d, 'P') === '' ? 1 : 2; }", "(d: Date) { return format(d, 'P') === '' ? 3 : 2; }", uses),
+        ("(d: Date) { return format(d, 'P') + '!'; }", "(d: Date) { return format(d, 'P') + '?'; }", uses),
+        ("(d: Date) { const s = format(d, 'P'); return s ? s : 'none'; }", "(d: Date) { const s = format(d, 'P'); return s ? s : 'nothing'; }", uses),
+        ("(p: string) { return bcrypt.compare(p, 'x') ? 1 : 2; }", "(p: string) { return bcrypt.compare(p, 'x') ? 3 : 2; }", uses),
+        ("(d: Date) { return [d].map(d => format(d, 'P')).includes('') ? 1 : 2; }", "(d: Date) { return [d].map(d => format(d, 'P')).includes('') ? 3 : 2; }", uses),
+        ("(d: Date) { const get = () => format(d, 'P'); return get() ? 1 : 2; }", "(d: Date) { const get = () => format(d, 'P'); return get() ? 3 : 2; }", uses),
+        ("(d: Date) { return help(d) ? 1 : 2; }\nfunction help(d: Date) { return format(d, 'P'); }", "(d: Date) { return help(d) ? 3 : 2; }\nfunction help(d: Date) { return format(d, 'P'); }", uses),
+        ("(s: string) { fetch(s).then(r => r.json()); return s; }", "(s: string) { fetch(s).then(r => r.text()); return s; }", uses),
+        ("(s: string) { setTimeout(() => track(s), 100); }", "(s: string) { setTimeout(() => track(s), 200); }", uses),
+    ];
+    std::thread::scope(|s| {
+        for part in 0..4 {
+            let (mine, head) = (cases.iter().enumerate().filter(move |c| c.0 % 4 == part), &head);
+            s.spawn(move || mine.for_each(|(n, (old, new, want))| {
+                let all = tried(&format!("outside{n}"), &format!("{head}export function f{old}\n"), &format!("{head}export function f{new}\n"));
+                let f: Vec<_> = all.iter().filter(|f| f.starts_with("f ")).collect();
+                assert!(f.len() == 1 && f[0].starts_with(want), "{old}\n{new}\n{all:#?}");
+            }));
+        }
+    });
+    // Another package with a function of the same name, and what is said about it.
+    let old = "import { format } from 'date-fns';\nexport function f(d: Date) { return format(d, 'P'); }\n";
+    let dir = repository("outside-package", &[("a.ts", old)]);
+    write(&dir, &[("a.ts", &old.replace("format(d, 'P')", "format(d, 'p')"))]);
+    let (all, text) = (json(&dir, &[]), run(&dir, &[]).1);
+    assert_eq!(all["files"][0]["functions"][0]["not_called"], serde_json::json!(["format"]));
+    assert!(text.contains("; `format` only written down, not called"), "{text}");
+    write(&dir, &[("a.ts", &old.replace("date-fns", "dayjs").replace("return format", "return  format").replace("(d: Date) {", "(d: Date) { void 0;"))]);
+    let all = json(&dir, &[]);
+    assert!(!all.to_string().contains("no_difference_seen"), "{all:#}");
 }

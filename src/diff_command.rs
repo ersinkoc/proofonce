@@ -522,22 +522,30 @@ fn as_text(commit: &str, sha: &str, all: &All) {
     notes.print("fractions were only tried");
 }
 
+/// Names from outside that a function calls and that were only written down.
+fn not_called(all: &[String]) -> String {
+    match all {
+        [] => String::new(),
+        all => format!("; {} only written down, not called", all.iter().map(|n| format!("`{}`", proofonce::trial::harmless(n))).collect::<Vec<_>>().join(", ")),
+    }
+}
+
 fn trial_text(name: &str, t: &Trial) {
     match t {
-        Trial::Different { input, before, now, differ, runs } => {
+        Trial::Different { input, before, now, differ, runs, outside } => {
             println!("  ✗ {name}: not the same");
             let input = if input.is_empty() { "every call" } else { input };
             let (before, now) = differing(before, now);
             println!("      {}  ->  before: {before}, now: {now}", short(input));
-            println!("      seen in {differ} of {runs} trial runs");
+            println!("      seen in {differ} of {runs} trial runs{}", not_called(outside));
         }
-        Trial::Alike { runs, threw, constant, .. } => {
+        Trial::Alike { runs, threw, constant, outside, .. } => {
             let more = match (threw * 2 > *runs, constant) {
                 (true, _) => format!("; it threw in {threw} of them"),
                 (_, true) => "; it did the same in all of them".into(),
                 _ => String::new(),
             };
-            println!("  ~ {name}: no difference in {runs} trial runs, which is no proof{more}");
+            println!("  ~ {name}: no difference in {runs} trial runs, which is no proof{more}{}", not_called(outside));
         }
         Trial::Not(_) => {}
     }
@@ -571,12 +579,12 @@ fn as_json(commit: &str, sha: &str, all: &All, code: u8) {
     let files: Vec<_> = all.files.iter().map(|f| {
         let functions: Vec<_> = f.found().into_iter().map(|(name, found)| match found {
             Found::Same(c, x) | Found::Different(c, x) | Found::Uncertain(c, x) => function_json(c, x),
-            Found::Seen(Trial::Different { input, before, now, differ, runs }) => object!({
+            Found::Seen(Trial::Different { input, before, now, differ, runs, outside }) => object!({
                 "name": name, "status": "different", "seen_in_trial_runs": differ, "trial_runs": runs,
-                "arguments": { "code": input }, "before": { "code": before }, "now": { "code": now },
+                "arguments": { "code": input }, "before": { "code": before }, "now": { "code": now }, "not_called": outside,
             }),
-            Found::Alike(Trial::Alike { runs, threw, constant, .. }) => object!({
-                "name": name, "status": "no_difference_seen", "trial_runs": runs, "threw_in": threw, "always_the_same": constant,
+            Found::Alike(Trial::Alike { runs, threw, constant, outside, .. }) => object!({
+                "name": name, "status": "no_difference_seen", "trial_runs": runs, "threw_in": threw, "always_the_same": constant, "not_called": outside,
             }),
             Found::Seen(_) | Found::Alike(_) => unreachable!("it was run"),
             Found::Nothing(why) => object!({ "name": name, "status": "not_compared", "reason": why }),

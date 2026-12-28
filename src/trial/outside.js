@@ -25,6 +25,12 @@ class Refused extends Error {}
 // What was thrown inside must not run anything out here, as a getter would.
 const late = e => types.isNativeError(e) && Object.getOwnPropertyDescriptor(e, "code")?.value === "ERR_SCRIPT_EXECUTION_TIMEOUT";
 const text = v => { if (typeof v !== "string") throw new Refused("it does not run on its own"); return v; };
+// One limit for many parts, because each limit costs more than a run.
+const begin_all = new vm.Script("__parts()");
+function limited(f, timeout) {
+  globalThis.__parts = f;
+  try { begin_all.runInThisContext({ timeout }); } finally { delete globalThis.__parts; }
+}
 function start(job, code) {
   const c = vm.createContext(Object.create(null), { microtaskMode: "afterEvaluate", codeGeneration: { strings: false, wasm: false } });
   vm.runInContext(job.inside, c);
@@ -35,7 +41,10 @@ function start(job, code) {
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   return {
     runs(from, count = AT_ONCE, timeout = PATIENCE) {
-      vm.runInContext(`__run(${from}, ${from + count})`, c, { timeout });
+      // What waits for something goes on after that, so nothing else may have begun.
+      const once = job.fails ? 1 : count;
+      const parts = Array.from({ length: count / once }, (_, k) => new vm.Script(`__run(${from + k * once}, ${from + (k + 1) * once}, ${from})`));
+      limited(() => { for (const part of parts) part.runInContext(c); }, timeout);
       return JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
     },
     met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
@@ -74,12 +83,17 @@ const plainly = x => { const all = [...new Set(JSON.parse(x[1]).trim().split(/\s
 const paired = (a, b) => once(a, b) ? [a, plainly(b)] : once(b, a) ? [plainly(a), b] : [a, b];
 // `{5}` and `5` look the same.
 const CLASS = /\uFDD4[^\uFDD5]*\uFDD5/g;
+// What was asked from outside and is part of something else that counts, and all the rest.
+const plain_call = c => c.replace(/\uFDD7[^]*$/, "").replace(/\uFDD6\d+/g, "");
+function others(x) {
+  const all = x[3].map(plain_call), given = (x[1] + x[2] + (x[6] ?? "")).replace(/\uFDD6\d+/g, "");
+  return x[3].filter((c, i) => !ID.test(c) || !given.includes(all[i]) && !all.some(o => o !== all[i] && o.includes(all[i])));
+}
 const ID = /^\uFDD4[^\uFDD5]*\uFDD5/, ASKED = /\uFDD4\["(?:[^"\\]|\\.)*","(?:[^"\\]|\\.)*",1\]\uFDD5/g;
 const ids = x => x[1].match(CLASS) ?? [];
 const alike = (a, b) => close(a[1], b[1]) || typeof a[6] === "string" && a[6] === b[6] && ids(a).join() === ids(b).join();
 const differs = (a, b) => a[0] !== b[0] || !alike(a, b) || !close(a[2], b[2]) || classes(a[7], b[7]);
-const same = (a, b) => list(a[9] ?? []) === list(b[9] ?? []) && alike_but_asks(a, b);
-const alike_but_asks = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] === b[5] && listed(a[7], b[7]) && (a[7]?.length > 0 || close(a[6] ?? "", b[6] ?? ""));
+const same = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] === b[5] && listed(a[7], b[7]) && (a[7]?.length > 0 || close(a[6] ?? "", b[6] ?? ""));
 // On a page it seldom counts how often and in which order something is asked for, and
 // whether a component is given `false` or `null`.
 const none = x => [x[0], x[1].replaceAll("={false}", "={null}"), x[2]];
@@ -93,18 +107,22 @@ function handed(a, b) {
   const x = a.split(FUNCTION), y = b.split(FUNCTION);
   return x.length !== y.length ? a : x.map((p, i) => i % 2 ? `\uFDD2${p && y[i] ? p : y[i]}\uFDD3` : p).join("");
 }
-const unmarked = text => text.replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => JSON.parse(id)[1]).replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
+const unmarked = text => text.replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => { const [from, name] = JSON.parse(id); return name === "default" ? from : name; }).replace(/\uFDD6/g, "#").replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
 // Why it is not known whether these are the same, if it is not.
 function unknown(job, a, b) {
+  // Whether something from outside gives a promise is not known.
+  const both = a[1] + b[1], soon = { returns: "resolves", throws: "rejects" };
+  if ((soon[a[0]] === b[0] || soon[b[0]] === a[0]) && [...a[3], ...b[3], both].some(t => t.match(ASKED)) && same(a, b.with(0, a[0]))) return "one of them always gives a promise, and whether the other does is not known";
+  // The same things from another package.
+  const plain = x => [x[0], x[1].replace(CLASS, ""), x[2].replace(CLASS, ""), x[3].map(c => c.replace(CLASS, "")), ...x.slice(4)], from_there = x => [...new Set([x[1], x[2], ...x[3].map(c => c.replace(ID, ""))].flatMap(t => t.match(ASKED) ?? []))].sort().join();
+  if (list([...a[3], a[1]].flatMap(t => t.match(ASKED) ?? [])) !== list([...b[3], b[1]].flatMap(t => t.match(ASKED) ?? [])) && same(plain(a), plain(b))) return "it asks another package now";
+  // What a package gives in one of them, and something else in the other.
+  if (from_there(a) !== from_there(b) && a[0] === b[0] && ![a, b].some(x => !from_there(x) && /^(?:undefined|null)?$/.test(x[1]) && !x[2] && !others(x).length)) return "only one of them gives what something from outside gives";
+  const once = x => [x[0], x[1].replace(/\uFDD6\d+/g, ""), x[2].replace(/\uFDD6\d+/g, ""), x[3].map(c => c.replace(/\uFDD6\d+/g, "")), x[4], x[5], undefined, ...x.slice(7)];
+  if (/\uFDD6/.test(both + a[2] + b[2] + list(a[3]) + list(b[3])) && same(once(a), once(b))) return "it gives another answer of the same call";
+  if (same(once(a).with(3, others(a)), once(b).with(3, others(b)))) return "it asks for the same in another order, or not as often";
   // Objects with the same fields, but of a class with another name or from another file.
   if (a[0] === b[0] && ids(a).length === ids(b).length && ids(a).join() !== ids(b).join() && close(a[1].replace(CLASS, ""), b[1].replace(CLASS, "")) && close(a[2], b[2])) return "it gives an object of another class now";
-  // What a package gives in one of them, and something else in the other.
-  const from_there = x => [x[1], x[2], ...x[3].map(c => c.replace(ID, ""))].flatMap(t => t.match(ASKED) ?? []).sort().join();
-  if (from_there(a) !== from_there(b) && a[0] === b[0]) return "only one of them gives what something from outside gives";
-  // The same things from another package.
-  const plain = x => [x[0], x[1].replace(CLASS, ""), x[2], x[3].map(c => c.replace(CLASS, "")), ...x.slice(4)];
-  if (list(a[3]) !== list(b[3]) && !differs(plain(a), plain(b)) && list(plain(a)[3]) === list(plain(b)[3])) return "it asks another package now";
-  if (alike_but_asks(a, b)) return "it asks for the same in another order, or not as often";
   if (noise(a, b)) return "it differs by no more than rounding may do";
   const [own, other] = without_ref(a[1], b[1]);
   if (own !== a[1] || other !== b[1]) return unknown(job, a.with(1, own), b.with(1, other)) ?? (close(own, other) ? "it returns a function, or something else that cannot be compared" : undefined);
@@ -117,10 +135,10 @@ function unknown(job, a, b) {
   if (functions && !page) return "it returns a function, or something else that cannot be compared";
   return job.draws ? "it draws the same, but in another way that may count" : "it gives other classes, and which of them count is not known";
 }
-function said([how, drawn, after, heard, , , plain, lists, , asked = []], other) {
-  const bad = [...heard, ...asked].find(c => c.endsWith(" fails"));
-  const failed = bad ? ` after ${unmarked(bad.replace(/^\d+ /, "")).slice(0, -6)} failed` : "";
-  const result = plain ?? drawn, calls = unmarked(list(heard.map(c => c.replace(/ fails$/, ""))));
+function said([how, drawn, after, heard, , , plain, lists], other) {
+  const bad = heard.find(c => c.includes("\uFDD7")), told = c => unmarked(c.replace(/\uFDD7[^\uFDD8]*/, "").replace("\uFDD8", ", which nobody waits for"));
+  const failed = bad ? ` after ${unmarked(bad.replace("\uFDD8", "").replace("\uFDD7", " failed"))}` : "";
+  const result = plain ?? drawn, calls = heard.map(told).join("; ");
   const main = (how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result) + failed;
   if (how !== other[0] || !close(drawn, other[1]) || classes(lists, other[7])) return main;
   if (!close(after, other[2])) return `${main}, and the arguments are ${after ? after + " afterwards" : "as before"}`;

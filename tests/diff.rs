@@ -1267,3 +1267,48 @@ fn long_texts_arrive_as_they_are() {
     let code = |more: &str| format!("export function f(n: number) {{ {more}return \"{text}\" + n; }}\n");
     assert_eq!(tried("long-text", &code(""), &code("void 0; ")), ["f no_difference_seen"]);
 }
+
+#[test]
+fn what_a_review_of_outside_calls_found() {
+    let head = "import { format, nanoid } from 'date-fns';\nimport prisma from 'prisma';\nimport { track } from 'track';\n";
+    let cases = [
+        // What the project's own functions do with an answer is not known.
+        ("function found(u: unknown) { if (!u) throw new Error('none'); return u; }\nexport async function f(id: number) { return found(await prisma.user.find(id)); }", "function found(u: unknown) { if (!u) throw new Error('none'); return u; }\nexport async function f(id: number) { return await prisma.user.find(id); }", "f not_compared"),
+        ("export async function f(ids: number[]) { const out = []; for (const id of ids) out.push(await prisma.user.find(id)); return out.filter(Boolean); }", "export async function f(ids: number[]) { const out = []; for (const id of ids) out.push(await prisma.user.find(id)); return out; }", "f not_compared"),
+        ("export function f(d: Date, open: Map<string, number>, closed: Map<string, number>) { return open.get(format(d, 'P')); }", "export function f(d: Date, open: Map<string, number>, closed: Map<string, number>) { return closed.get(format(d, 'P')); }", "f not_compared"),
+        ("export function f(d: Date, show = (s: string) => s === '' ? 'none' : 'some') { return show(format(d, 'P')); }", "export function f(d: Date, show = (s: string) => s === '' ? 'nothing' : 'some') { return show(format(d, 'P')); }", "f not_compared"),
+        ("export function f(d: Date, show: (s: string) => string) { { const show = (s: string) => s === '' ? 1 : 2; return show(format(d, 'P')); } }", "export function f(d: Date, show: (s: string) => string) { { const show = (s: string) => s === '' ? 1 : 3; return show(format(d, 'P')); } }", "f not_compared"),
+        // Which error it is.
+        ("export async function f(s: string) { try { await prisma.a.add(s); return 'ok'; } catch (e: any) { if (e.code === 'P2002') return 'exists'; throw e; } }", "export async function f(s: string) { try { await prisma.a.add(s); return 'ok'; } catch (e: any) { if (e.code === 'P2002') return 'taken'; throw e; } }", "f different"),
+        ("export async function f(s: string, g: (s: string) => Promise<number>) { try { return await g(s); } catch (e: any) { return e.status === 404 ? null : -1; } }", "export async function f(s: string, g: (s: string) => Promise<number>) { try { return await g(s); } catch (e: any) { return e.status === 404 ? 0 : -1; } }", "f different"),
+        ("export async function f(s: string, g: (s: string) => Promise<void>, log: (s: string) => void) { try { await g(s); } catch {} log('done'); }", "export async function f(s: string, g: (s: string) => Promise<void>, log: (s: string) => void) { try { g(s); } catch {} log('done'); }", "f different"),
+        ("export async function f(s: string, g: (s: string) => Promise<number>) { try { return await g(s); } catch { return (await g(s)) + 1; } }", "export async function f(s: string, g: (s: string) => Promise<number>) { try { return await g(s); } catch { return await g(s); } }", "f different"),
+        // Many calls do not keep it from getting to the end.
+        ("export async function f(n: number) { await prisma.a.do(0); await prisma.a.do(1); await prisma.a.do(2); await prisma.a.do(3); await prisma.a.do(4); await prisma.a.do(5); await prisma.a.do(6); await prisma.a.do(7); return n > 100 ? 1 : 2; }", "export async function f(n: number) { await prisma.a.do(0); await prisma.a.do(1); await prisma.a.do(2); await prisma.a.do(3); await prisma.a.do(4); await prisma.a.do(5); await prisma.a.do(6); await prisma.a.do(7); return n >= 100 ? 1 : 2; }", "f different"),
+        ("export function f(g: (n: number) => void) { for (let i = 0; i < 400; i++) g(i); }", "export function f(g: (n: number) => void) { for (let i = 0; i < 400; i++) g(i === 350 ? 0 : i); }", "f different"),
+        // Two answers of the same call are not the same.
+        ("export function f() { const id = nanoid(), parent = nanoid(); return { id, parent }; }", "export function f() { const id = nanoid(), parent = nanoid(); return { id, parent: id }; }", "f not_compared it gives another answer of the same call"),
+        ("export async function f(id: number) { await prisma.log.create({ id, kind: 'read' }); return prisma.user.find(id); }", "export async function f(id: number) { await prisma.log.create({ id, kind: 'write' }); return prisma.user.find(id); }", "f different"),
+        ("export function f(id: number) { prisma.log.create({ id, kind: 'read' }); return prisma.user.find(id); }", "export function f(id: number) { return prisma.user.find(id); }", "f different"),
+        // Harmless changes.
+        ("export async function f(id: number) { await prisma.log.create({ id }); return prisma.user.find(id); }", "export async function f(id: number) { await writeLog(id); return prisma.user.find(id); }\nasync function writeLog(id: number) { await prisma.log.create({ id }); }", "f no_difference_seen"),
+        ("function clean(s: string) { return s.trim(); }\nexport async function f(s: string) { const id = await clean(s); return await prisma.a.find(id); }", "function clean(s: string) { return s.trim(); }\nexport async function f(s: string) { const id = clean(s); return await prisma.a.find(id); }", "f no_difference_seen"),
+        ("export async function f(s: string) { const n = Math.random(); await prisma.a.add(s); return n; }", "export async function f(s: string) { await prisma.a.add(s); const n = Math.random(); return n; }", "f no_difference_seen"),
+        ("export function f(u: string) { return fetch(u); }", "export async function f(u: string) { return fetch(u); }", "f not_compared one of them always gives a promise"),
+        ("export function f(s: string) { window.localStorage.setItem('k', s); }", "export function f(s: string) { localStorage.setItem('k', s); }", "f no_difference_seen"),
+        ("export function f(s: string) { return Promise.all([fetch(s), prisma.a.find(s)]); }", "export function f(s: string) { return Promise.all([fetch(s), prisma.a.find(s + 1)]); }", "f different"),
+    ];
+    std::thread::scope(|s| {
+        for part in 0..4 {
+            let mine = cases.iter().enumerate().filter(move |c| c.0 % 4 == part);
+            s.spawn(move || mine.for_each(|(n, (old, new, want))| {
+                let all = tried(&format!("asked{n}"), &format!("{head}{old}\n"), &format!("{head}{new}\n"));
+                let f: Vec<_> = all.iter().filter(|f| f.starts_with("f ")).collect();
+                assert!(f.len() == 1 && f[0].starts_with(want), "{old}\n{new}\n{all:#?}");
+            }));
+        }
+    });
+    // Another name for the same package, and what is said about it.
+    let all = tried("asked-import", "import axios from 'axios';\nexport function f(s: string) { return axios.get(s); }\n", "import http from 'axios';\nexport function f(s: string) { return http.get(s); }\n");
+    assert_eq!(all, ["f no_difference_seen"]);
+}

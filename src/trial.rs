@@ -208,8 +208,8 @@ impl<'a> View<'a> {
     fn from_outside(&self, by: usize, name: &str) -> Option<(String, String)> {
         let (from, taken) = self.outline(by)?.imports.get(name)?;
         let own = match taken {
-            Taken::Name(own) if own != "default" => own.as_str(),
-            _ => name,
+            Taken::Name(own) => own.as_str(),
+            Taken::All => "*",
         };
         (self.stems.find(&self.files[by].path, from).is_none() && !self.perhaps_ours(from)).then(|| (from.clone(), own.to_string()))
     }
@@ -384,8 +384,17 @@ impl<'a> View<'a> {
             uses.sort();
             let asked = OnceCell::new();
             // `true` if nothing uses the answer, `false` if it is only passed on.
-            let only_asked = |used: &str| asked.get_or_init(|| Asked::of(piece, top == (at, name))).all(used);
-            for used in uses {
+            let outside: HashSet<&str> = uses
+                .iter()
+                .map(String::as_str)
+                .filter(|&n| !self.named(at, n).is_some_and(|p| !p.iter().all(|p| p.erased())))
+                .filter(|&n| match parsed.pieces.outline.imports.contains_key(n) {
+                    true => self.from_outside(at, n).is_some_and(|f| f.0 != "react" && !MODELS.iter().any(|m| m.0 == f.0)),
+                    false => PLATFORM.contains(&n),
+                })
+                .collect();
+            let only_asked = |used: &str| asked.get_or_init(|| Asked::of(piece, top == (at, name), &outside)).all(used);
+            for used in uses.iter().cloned() {
                 let declared = self.named(at, &used).is_some_and(|p| !p.iter().all(|p| p.erased()));
                 if declared {
                     if self.set().contains(&(at, used.clone())) {
@@ -507,7 +516,7 @@ impl<'a> View<'a> {
         if all.values().any(|n| n.again)
             && let Some(o) = all.values().flat_map(|n| n.outside.values()).find(|o| !o.2)
         {
-            return Err(format!("it uses `{}`, and calls itself", o.1));
+            return Err(format!("it uses `{}`, and calls itself", called(o)));
         }
         let mut order = vec![];
         let circle = !sorted(at, &all, &mut vec![], &mut order);
@@ -530,8 +539,8 @@ impl<'a> View<'a> {
                 jsx::Tag::Named(called, spent) => Ok(format!("__component({})", Value::from([&[called.as_str()], &rest[spent as usize..]].concat().join(".")))),
                 _ => Err(format!("it uses `{local}`")),
             };
-            for (local, (from, own, alone)) in &all[&i].outside {
-                out.push((local.clone(), format!("__outside({}, {alone})", json!([from, own]))));
+            for (local, (from, own, _)) in &all[&i].outside {
+                out.push((local.clone(), format!("__outside({})", json!([from, own]))));
             }
             for (local, parts) in &all[&i].values {
                 let stand = match parts.is_empty() {
@@ -553,15 +562,12 @@ impl<'a> View<'a> {
             together.iter().for_each(|(local, stand)| code += &format!("const {local} = {stand};\n"));
         }
         let changed = self.changed(&all);
-        let random = RefCell::new(all.values().flat_map(|n| n.outside.values().map(|o| o.1.clone())).collect::<BTreeSet<String>>());
+        let outside = all.values().flat_map(|n| n.outside.values().map(called)).collect();
         let mut write = |i: usize, piece: &Piece, code: &mut String| -> Result<(), Why> {
             let (text, names) = (self.files[i].text.expect("it was parsed"), others(i));
             literals.piece(piece);
             let mut look = Look::default();
             look.piece(piece);
-            if look.random {
-                random.borrow_mut().insert("Math.random".into());
-            }
             // Something inside may be called what it gets.
             if names.values().any(|new| look.bound.contains(new)) {
                 return Err("it uses files that import each other".into());
@@ -619,7 +625,7 @@ impl<'a> View<'a> {
             true => format!("return {};\n", global(at, name)),
             false => format!("return __m{at}.{name};\n"),
         };
-        Ok(Cut { code, literals: literals.values, fields: literals.fields, tags: tags.into_inner(), classes, outside: random.into_inner() })
+        Ok(Cut { code, literals: literals.values, fields: literals.fields, tags: tags.into_inner(), classes, outside })
     }
 
     /// The component in `forwardRef(...)` or `memo(...)`, if this is one.
@@ -810,9 +816,62 @@ struct Asked {
     variables: HashMap<String, (u32, usize)>,
     /// Functions that are given: what they do with something is up to them.
     given: HashSet<String>,
+    /// What comes from outside, and not from here.
+    outside: HashSet<String>,
+    /// Parameters that may be something else: with a default, or given another value.
+    not_given: HashSet<String>,
     /// How many functions are around, and whether the outermost one is compared itself.
     deep: u32,
     top: bool,
+}
+
+/// What something from outside is called.
+fn called((from, own, _): &(String, String, bool)) -> String {
+    if own == "default" || own == "*" { from.clone() } else { own.clone() }
+}
+
+fn visit_piece<'a, V: Visit<'a>>(v: &mut V, piece: &Piece<'a, '_>) {
+    match piece {
+        Piece::Function(f) => v.visit_function(f, ScopeFlags::Function),
+        Piece::Variable(d) => v.visit_variable_declarator(d),
+        Piece::Component(_, w) => v.visit_expression(w.function),
+        Piece::Class(c) => v.visit_class(c),
+        Piece::Loose(s) => v.visit_statement(s),
+        _ => {}
+    }
+}
+
+/// Which names are declared, how often, and which may get another value or have a default.
+#[derive(Default)]
+struct Declared {
+    times: HashMap<String, usize>,
+    changed: HashSet<String>,
+    left: bool,
+}
+
+impl<'a> Visit<'a> for Declared {
+    fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
+        *self.times.entry(id.name.to_string()).or_default() += 1;
+    }
+
+    fn visit_assignment_pattern(&mut self, p: &AssignmentPattern<'a>) {
+        self.changed.extend(p.left.get_binding_identifiers().iter().map(|id| id.name.to_string()));
+        walk::walk_assignment_pattern(self, p);
+    }
+
+    fn visit_assignment_target(&mut self, t: &AssignmentTarget<'a>) {
+        let left = std::mem::replace(&mut self.left, true);
+        walk::walk_assignment_target(self, t);
+        self.left = left;
+    }
+
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        if self.left {
+            self.changed.insert(id.name.to_string());
+        }
+    }
+
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
 }
 
 /// Without `await`, `as` and the like.
@@ -834,16 +893,14 @@ fn first<'e, 'a>(e: &'e Expression<'a>) -> Option<&'e IdentifierReference<'a>> {
 }
 
 impl Asked {
-    fn of(piece: &Piece, top: bool) -> Asked {
-        let mut a = Asked { top, ..Asked::default() };
-        match piece {
-            Piece::Function(f) => a.visit_function(f, ScopeFlags::Function),
-            Piece::Variable(v) => a.visit_variable_declarator(v),
-            Piece::Component(_, w) => a.visit_expression(w.function),
-            Piece::Class(c) => a.visit_class(c),
-            Piece::Loose(s) => a.visit_statement(s),
-            _ => {}
-        }
+    fn of(piece: &Piece, top: bool, outside: &HashSet<&str>) -> Asked {
+        let mut own = Declared::default();
+        visit_piece(&mut own, piece);
+        // The same name may be something else in there.
+        let outside = outside.iter().filter(|n| !own.times.contains_key(**n)).map(|n| n.to_string()).collect();
+        let mut a = Asked { top, outside, ..Asked::default() };
+        a.not_given = own.changed.into_iter().chain(own.times.into_iter().filter(|t| t.1 > 1).map(|t| t.0)).collect();
+        visit_piece(&mut a, piece);
         // Every use of a variable has to be one that only passes it on.
         for (name, (at, passed)) in std::mem::take(&mut a.variables) {
             if a.refs.get(&name).map_or(0, |r| r.len()) == passed {
@@ -861,6 +918,10 @@ impl Asked {
     /// Something whose value is passed on as it is.
     fn pass(&mut self, e: &Expression, alone: bool) {
         match bare(e) {
+            // `Promise.all([..])` gives them as they are.
+            Expression::CallExpression(c) if matches!(&c.callee, Expression::StaticMemberExpression(m) if m.property.name == "all" && m.object.is_specific_id("Promise")) => {
+                c.arguments.iter().filter_map(|a| a.as_expression()).for_each(|e| self.pass(e, false));
+            }
             Expression::CallExpression(c) if !c.optional => {
                 // What a function that is written there does would not be seen.
                 let written = c.arguments.iter().any(|a| matches!(a.as_expression().map(bare), None | Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))));
@@ -923,7 +984,7 @@ impl<'a> Visit<'a> for Asked {
         if let Some(id) = first(&c.callee) {
             // A function that was given, or something else from outside.
             let given = self.given.contains(id.name.as_str()) && matches!(c.callee.get_inner_expression(), Expression::Identifier(_));
-            if given || self.fine.contains_key(&id.span.start) {
+            if given || self.outside.contains(id.name.as_str()) && self.fine.contains_key(&id.span.start) {
                 c.arguments.iter().filter_map(|a| a.as_expression()).for_each(|e| self.pass(e, false));
             }
         }
@@ -954,7 +1015,8 @@ impl<'a> Visit<'a> for Asked {
 
     fn visit_formal_parameters(&mut self, p: &FormalParameters<'a>) {
         if self.top && self.deep == 1 {
-            self.given.extend(p.items.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| id.name.to_string()));
+            let all = p.items.iter().filter(|p| p.initializer.is_none()).flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| id.name.to_string());
+            self.given = all.filter(|n| !self.not_given.contains(n)).collect();
         }
         walk::walk_formal_parameters(self, p);
     }
@@ -1042,8 +1104,6 @@ struct Look {
     /// The same for everything that is read, as in `React.memo`.
     members: BTreeMap<String, (BTreeSet<String>, usize)>,
     why: Option<&'static str>,
-    /// Whether it uses `Math.random`.
-    random: bool,
     /// Whether something in it cannot be seen from outside, as `#count`.
     hidden: bool,
     /// How many functions and classes with a `this` of their own are around.
@@ -1238,7 +1298,6 @@ impl<'a> Visit<'a> for Look {
     }
 
     fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
-        self.random |= m.property.name == "random" && matches!(&m.object, Expression::Identifier(id) if id.name == "Math");
         walk::walk_static_member_expression(self, m);
     }
 

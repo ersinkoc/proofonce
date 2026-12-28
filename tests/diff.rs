@@ -664,3 +664,68 @@ fn parts_with_a_dot_count_for_the_whole() {
         assert!(all["files"][0]["functions"][0]["reason"].as_str().unwrap().contains("which may draw something else"), "{all:#}");
     }
 }
+
+/// Class names, put together by the usual small packages.
+#[test]
+fn classes_are_compared_as_react_and_tailwind_read_them() {
+    let head = "import { clsx, type ClassValue } from \"clsx\";\nimport { twMerge } from \"tailwind-merge\";\nimport { cva, type VariantProps } from \"class-variance-authority\";\nimport { Star, Moon, X } from \"icons\";\nimport { Slot } from \"radix-ui\";\nfunction cn(...all: ClassValue[]) { return twMerge(clsx(all)); }\nconst look = cva(\"base\", { variants: { size: { sm: \"h-8\", lg: \"h-10\" }, wide: { true: \"w-full\" } }, compoundVariants: [{ size: \"lg\", wide: true, class: \"shadow\" }], defaultVariants: { size: \"sm\" } });\nconst NAV = [{ name: \"a\", icon: Star }, { name: \"b\", icon: Moon }];\n";
+    let (same, unsure) = ("A no_difference_seen", "A not_compared it draws the same, but in another way");
+    let cases = [
+        // The same classes in another order, or twice.
+        ("<b className=\"flex p-2\" />", "<b className=\"p-2 flex flex\" />", same),
+        ("<b className={clsx(\"a\", { b: p.on }, [p.on && \"c\"])} />", "<b className={clsx([\"a\", p.on ? \"b c\" : null])} />", same),
+        ("<b className={cn(\"flex p-2\", p.on && \"mt-1\")} />", "<b className={cn(\"p-2 flex\", { \"mt-1\": p.on })} />", same),
+        ("<b className={look({ size: \"lg\", wide: true })} />", "<b className=\"base h-10 w-full shadow\" />", same),
+        ("<b className={look({ wide: p.on })} />", "<b className={clsx(\"base h-8\", p.on && \"w-full\")} />", same),
+        ("<b>{NAV.map(({ name, icon: I }) => <I key={name} />)}</b>", "<b><Star key=\"a\" /><Moon key=\"b\" /></b>", same),
+        // Other classes.
+        ("<b className=\"flex p-2\" />", "<b className=\"flex p-3\" />", "A different "),
+        ("<b className={cn(\"flex\", p.on && \"p-2\")} />", "<b className={cn(\"flex\", p.on && \"p-3\")} />", "A different "),
+        ("<b className={look({ wide: p.on })} />", "<b className={look({ wide: p.on, size: \"lg\" })} />", "A different "),
+        ("<b className={cn(\"p-2 p-4\")} />", "<b className={cn(\"p-4 p-2\")} />", unsure),
+        ("<b>{NAV.map(({ name, icon: I }) => <I key={name} />)}</b>", "<b>{NAV.map(({ name }) => <Star key={name} />)}</b>", "A different "),
+        ("<b className={`${cn(\"p-4\", p.on && \"p-2\")} flex`} />", "<b className={`${cn(p.on ? \"p-2\" : \"p-4\")} flex`} />", unsure),
+        ("<b className={cn(\"flex items-center justify-between px-2 py-1\")} />", "<b className={cn(\"items-center flex py-1 justify-between px-2\")} />", same),
+        ("<b className={cn(\"items-center justify-between\")} />", "<b className={cn(\"items-end justify-between\")} />", "A different "),
+        ("<b className={cn(\"absolute\", \"sr-only\")} />", "<b className={cn(\"sr-only\")} />", unsure),
+        ("<b className=\"hover:focus:p-2\" />", "<b className=\"focus:hover:p-2\" />", same),
+        ("<b className={cn(\"p-2\", p.className)} />", "<b className={clsx(\"p-2\", p.className)} />", unsure),
+        ("<Star classNames={{ root: \"flex p-2\" }} />", "<Star classNames={{ root: \"p-2 flex\" }} />", unsure),
+        ("<Star classNames={{ root: \"flex p-2\" }} />", "<Star classNames={{ root: \"flex p-3\" }} />", "A different "),
+        ("<b>{[Slot.Root, X].map(I => <I />)}</b>", "<b><Slot.Root /><X /></b>", same),
+        ("<b>{Star === p.icon ? 1 : 2}</b>", "<b>{2}</b>", "A not_compared before: it uses `Star` from `icons`"),
+        ("<b>{p.on && Star}</b>", "<b>{p.on ? Star : null}</b>", "A not_compared before: it uses `Star` from `icons`"),
+        // `p-4` wins over `p-2`, but that is for the package to say.
+        ("<b className={cn(\"p-2 flex p-4\")} />", "<b className={cn(\"flex p-4\")} />", unsure),
+        ("<b className={cn(\"text-sm text-red-500\")} />", "<b className={cn(\"text-red-500 text-sm\")} />", same),
+        ("<b className={cn(\"text-sm text-(--x)\")} />", "<b className={cn(\"text-(--x) text-sm\")} />", unsure),
+        ("<b className={cn(\"md:p-2 p-4\")} />", "<b className={cn(\"p-4\")} />", "A different "),
+        // A component may merge what it is given.
+        ("<Star className=\"flex p-2\" />", "<Star className=\"p-2 flex\" />", unsure),
+        ("<b title={String(p.on ? Star : Moon)} />", "<b title={`${p.on ? Star : Moon}`} />", "A not_compared it looks inside of an element, or of a component"),
+        ("<b title={Star.name} />", "<b title={Star.name + 1} />", "A not_compared before: it uses `Star` from `icons`"),
+    ];
+    std::thread::scope(|s| {
+        for part in 0..4 {
+            let mine = cases.iter().enumerate().filter(move |c| c.0 % 4 == part);
+            s.spawn(move || mine.for_each(|(n, (old, new, want))| {
+                let code = |x: &str| format!("{head}export function A(p: {{ on: boolean; className?: string; icon?: unknown }}) {{ return {x}; }}\n");
+                let all = drawn(&format!("classes{n}"), &code(old), &code(new));
+                let all: Vec<_> = all.iter().filter(|f| f.starts_with("A ")).collect();
+                assert!(all[0].starts_with(want), "{old} {new} {all:#?}");
+            }));
+        }
+    });
+    // Results that differ in nothing but the classes are not always the same.
+    let old = format!("{head}export function A(p: {{ on: boolean }}) {{ return <b className={{clsx(\"a b\", p.on && \"c\")}} />; }}\n");
+    let dir = repository("classes-vary", &[("a.tsx", &old)]);
+    write(&dir, &[("a.tsx", &old.replace("a b", "b a"))]);
+    assert_eq!(json(&dir, &[])["files"][0]["functions"][0]["always_the_same"], false);
+    // `null` asks for no class at all, and `1` is a number.
+    let old = format!("{head}const v = cva(\"a\", {{ variants: {{ t: {{ x: \"tx\" }}, l: {{ 1: \"l1\", 2: \"l2\" }} }}, defaultVariants: {{ t: \"x\" }} }});\nexport function A({{ t }}: VariantProps<typeof v>) {{ return <b className={{v({{ t }})}} />; }}\nexport function B({{ l }}: VariantProps<typeof v>) {{ return <b title={{l === 1 ? \"one\" : \"z\"}} />; }}\n");
+    let all = drawn("asked", &old, &old.replace("v({ t })", "v({ t: t ?? \"x\" })").replace("\"one\"", "\"ONE\""));
+    assert!(all.len() == 2 && all.iter().all(|f| f.contains(" different ")), "{all:#?}");
+    let old = format!("{head}export function A({{ size, wide }}: VariantProps<typeof look>) {{ return <b className={{look({{ size, wide }})}} />; }}\nexport function f(on: boolean) {{ return cn(\"p-2\", on && \"p-4\"); }}\n");
+    let all = drawn("variants", &old, &old.replace("size, wide })}", "wide, size: size ?? \"lg\" })}").replace("on && \"p-4\"", "on ? \"p-4\" : \"mt-1\""));
+    assert!(all.len() == 2 && all[0].starts_with("A different ") && all[0].contains("<b className=base h-8") && all[1].starts_with("f different on = false -> p-2 / p-2 mt-1"), "{all:#?}");
+}

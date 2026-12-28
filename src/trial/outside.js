@@ -49,8 +49,16 @@ function close(a, b) {
   return x.length === y.length && x.every((p, i) => p === y[i] || near(p, y[i]));
 }
 const list = calls => calls.join("; ");
-const differs = (a, b) => a[0] !== b[0] || !close(a[1], b[1]) || !close(a[2], b[2]);
-const same = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] === b[5] && close(a[6] ?? "", b[6] ?? "");
+const lacks = (a, b) => a.sure.some(c => !b.all.includes(c));
+// Which classes there are for sure. Their order counts for nothing on a page.
+const classes = (a = [], b = []) => a.length !== b.length || a.some((x, i) => lacks(x, b[i]) || lacks(b[i], x));
+const listed = (a = [], b = []) => a.every((x, i) => x.merged === b[i].merged && (x.order || b[i].order ? x.all.join() === b[i].all.join() : [...x.all].sort().join() === [...b[i].all].sort().join()));
+// A text that only one of them had merged. Which classes that takes out is not known.
+const once = (a, b) => a[1] === "." && a[7]?.length === 1 && b[1] !== "." && b[1][0] === '"';
+const plainly = x => { const all = [...new Set(JSON.parse(x[1]).trim().split(/\s+/))]; return [x[0], ".", x[2], x[3], x[4], x[5], x[6] ?? x[1], [{ all, sure: all, order: true, merged: false }]]; };
+const paired = (a, b) => once(a, b) ? [a, plainly(b)] : once(b, a) ? [plainly(a), b] : [a, b];
+const differs = (a, b) => a[0] !== b[0] || !close(a[1], b[1]) || !close(a[2], b[2]) || classes(a[7], b[7]);
+const same = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] === b[5] && listed(a[7], b[7]) && (a[7]?.length > 0 || close(a[6] ?? "", b[6] ?? ""));
 // On a page it seldom counts how often and in which order something is asked for, and
 // whether a component is given `false` or `null`.
 const none = x => [x[0], x[1].replaceAll("={false}", "={null}"), x[2]];
@@ -60,11 +68,11 @@ function handed(a, b) {
   const x = a.split(FUNCTION), y = b.split(FUNCTION);
   return x.length !== y.length ? a : x.map((p, i) => i % 2 && (p === "={a function}" || y[i] === "={a function}") ? y[i] : p).join("");
 }
-const likely = (job, a, b) => job.draws && !differs(none([a[0], handed(a[1], b[1]), a[2]]), none(b)) && close(list([...new Set(a[3])].sort()), list([...new Set(b[3])].sort()));
-function said([how, drawn, after, heard, , , plain], other) {
+const likely = (job, a, b) => (job.draws || a[7]?.length > 0) && !differs([...none([a[0], handed(a[1], b[1]), a[2]]), , , , , a[7]], [...none(b), , , , , b[7]]) && close(list([...new Set(a[3])].sort()), list([...new Set(b[3])].sort()));
+function said([how, drawn, after, heard, , , plain, lists], other) {
   const result = plain ?? drawn, calls = list(heard);
   const main = how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result;
-  if (how !== other[0] || !close(drawn, other[1])) return main;
+  if (how !== other[0] || !close(drawn, other[1]) || classes(lists, other[7])) return main;
   if (!close(after, other[2])) return `${main}, and the arguments are ${after ? after + " afterwards" : "as before"}`;
   return `${main}, and it calls ${calls || "no function"}`;
 }
@@ -102,21 +110,22 @@ function compare(job) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
       for (const x of [a[i], c[i]]) {
         if (x[0] === "lost") throw new Refused("it uses something that is not there, or not yet");
-        if (x[0] === "looks") throw new Refused("it looks inside of an element");
+        if (x[0] === "looks") throw new Refused("it looks inside of an element, or of a component that is not run");
         if (x[0] === "waits") throw new Refused("it waits for something that never comes");
         if (x[4]) hidden = true;
       }
       runs++;
       if (a[i][0] === "throws" || a[i][0] === "rejects") threw++;
-      if (results.size < 2) results.add(a[i].slice(0, 4).join("\u0000"));
+      if (results.size < 2) results.add(JSON.stringify([...a[i].slice(0, 4), a[i][7]]));
       if (same(a[i], c[i])) continue;
+      [a[i], c[i]] = paired(a[i], c[i]);
       if (likely(job, a[i], c[i])) unsure = true;
       else differ.push([from + i, a[i], c[i]]);
     }
   }
   if (!differ.length) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
-    if (unsure) throw new Refused("it draws the same, but in another way that may count");
+    if (unsure) throw new Refused(job.draws ? "it draws the same, but in another way that may count" : "it gives other classes, and which of them count is not known");
     if (runs === 0) throw new Refused("it takes too long");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
     return { runs, threw, constant: results.size === 1 && job.parameters.length > 0 };

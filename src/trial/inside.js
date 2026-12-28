@@ -15,10 +15,23 @@
   Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
   Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
-  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, label, labels, origin, plainly = false;
+  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, bare, within = false, label, labels, origin, plainly = false;
   // Elements are written down as they are, and not drawn. Code that looks into one is found out.
   const elements = new WeakMap(), components = new WeakMap(), names = new WeakMap();
   const stop = () => { looked = true; throw new Error("it looks inside of an element"); };
+  // What is said about one that is only known by its name.
+  const component = name => {
+    let c = known.get(name);
+    if (!c) {
+      c = new Proxy(function () {}, closed);
+      components.set(c, name);
+      known.set(name, c);
+    }
+    return c;
+  };
+  const known = new Map();
+  // `Slot`, of which only `Slot.Root` and the like are used.
+  const holder = parts => new Proxy(Object.freeze({}), { ...closed, get: (_, k) => Object.hasOwn(parts, k) ? parts[k] : stop() });
   const closed = { get: (_, k) => k === "then" || k === Symbol.isConcatSpreadable ? undefined : stop(), has: stop, ownKeys: stop, getPrototypeOf: stop, getOwnPropertyDescriptor: stop, set: stop, defineProperty: stop, deleteProperty: stop, apply: stop, construct: stop, isExtensible: stop, preventExtensions: stop, setPrototypeOf: stop };
   // What is drawn: no `null` and `false`, lists and fragments without their borders, texts in one.
   const drawn = (all, out = []) => {
@@ -63,6 +76,75 @@
     return e;
   };
   Object.defineProperty(globalThis, "__jsx", { value: jsx });
+  Object.defineProperty(globalThis, "__component", { value: component });
+  Object.defineProperty(globalThis, "__holder", { value: holder });
+  // `clsx` and the like: names of classes with one space between them.
+  const clsx = (...all) => {
+    const out = [];
+    for (const v of all) {
+      if (typeof v === "string" || typeof v === "number") { if (v) out.push(v); }
+      else if (Array.isArray(v)) { const s = clsx(...v); if (s) out.push(s); }
+      else if (typeof v === "object" && v !== null) for (const k in v) if (v[k]) out.push(k);
+    }
+    return out.join(" ");
+  };
+  const lite = (...all) => all.filter(v => v && typeof v === "string").join(" ");
+  const join = (...all) => {
+    const out = [];
+    for (const v of all) {
+      const s = Array.isArray(v) ? join(...v) : v;
+      if (s && typeof s === "string") out.push(s);
+    }
+    return out.join(" ");
+  };
+  // Which classes win over others is only known to the package, see `classes`.
+  const merge = (...all) => {
+    const s = join(...all).trim().split(/\s+/).join(" ");
+    if (s) merged.add(s);
+    return s;
+  };
+  const cva = (base, config) => props => {
+    const given = clsx(props?.class, props?.className);
+    if (config?.variants == null) return clsx(base, given);
+    const word = v => typeof v === "boolean" ? String(v) : v === 0 ? "0" : v;
+    const { variants, defaultVariants, compoundVariants } = config;
+    const own = Object.keys(variants).map(k => {
+      const v = props?.[k];
+      return v === null ? null : variants[k][word(v) || word(defaultVariants?.[k])];
+    });
+    const asked = { ...defaultVariants };
+    for (const [k, v] of Object.entries(props ?? {})) if (v !== undefined) asked[k] = v;
+    const more = (compoundVariants ?? []).flatMap(({ class: a, className: b, ...when }) => Object.entries(when).every(([k, v]) => Array.isArray(v) ? v.includes(asked[k]) : asked[k] === v) ? [a, b] : []);
+    return clsx(base, own, more, given);
+  };
+  Object.defineProperty(globalThis, "__classes", { value: Object.freeze({ clsx, lite, join, merge, cva }) });
+  // The classes of one element: all of them, those that count for sure, whether their
+  // order may matter, and whether `twMerge` had a look at them.
+  const classes = (text, page) => {
+    const words = text.trim().split(/\s+/), lost = new Set();
+    let touched = false;
+    // What was merged may have been put into something longer.
+    for (const m of merged) {
+      const part = m.split(" ");
+      for (let at = words.indexOf(part[0]); at >= 0; at = words.indexOf(part[0], at + 1)) {
+        if (!part.every((w, i) => words[at + i] === w)) continue;
+        touched = true;
+        const of = part.map(__tailwind.of);
+        of.forEach((o, n) => { if (of.some((later, k) => k > n && __tailwind.takes(o, later))) lost.add(at + n); });
+      }
+    }
+    const last = new Map(words.map((w, n) => [__tailwind.plain(w), n]));
+    const all = [...last.keys()].sort((a, b) => last.get(a) - last.get(b)), sure = all.filter(c => !lost.has(last.get(c)));
+    return { all, sure, order: !page || sure.length < all.length, merged: touched };
+  };
+  const NAMED = /^class$|^className$|ClassName$/;
+  const listed = (k, v) => typeof v === "string" && (within || NAMED.test(k)) && v.trim() !== "";
+  const prop = (k, v, inside) => {
+    within = bare && k === "classNames";
+    const text = show(v, inside);
+    within = false;
+    return text;
+  };
   const element = (e, inside) => {
     const { tag, props, children } = e;
     let name = tag;
@@ -73,7 +155,7 @@
     if (tag === null) name = "Fragment";
     else if (Array.isArray(tag)) name = tag[0];
     else if (typeof tag !== "string") name = components.get(tag) ?? (functions++, "Component");
-    const all = Object.keys(props).sort().filter(k => props[k] !== undefined).map(k => props[k] === true ? ` ${k}` : typeof props[k] === "string" && !/["\\\n&]/.test(props[k]) ? ` ${k}="${props[k]}"` : ` ${k}={${show(props[k], inside)}}`).join("");
+    const all = Object.keys(props).sort().filter(k => props[k] !== undefined).map(k => bare && listed(k, props[k]) ? (lists.push(classes(props[k], typeof tag === "string")), ` ${k}=.`) : props[k] === true ? ` ${k}` : typeof props[k] === "string" && !/["\\\n&]/.test(props[k]) ? ` ${k}="${props[k]}"` : ` ${k}={${prop(k, props[k], inside)}}`).join("");
     return children.length ? `<${name}${all}>${children.map(c => piece(c, inside)).join("")}</${name}>` : `<${name}${all} />`;
   };
   const piece = (c, inside) => typeof c === "string" ? /^[^\s<>{}&"]([^<>{}&"\n]*[^\s<>{}&"])?$/.test(c) ? c : `{${JSON.stringify(c)}}` : elements.has(c) ? show(c, inside) : `{${show(c, inside)}}`;
@@ -99,6 +181,9 @@
     if (r < .5 && texts.length) return r < .3 ? pick(texts) : r < .4 ? pick(texts) + pick(WORDS) : pick(WORDS) + pick(texts);
     return r < .6 ? pick(WORDS) + pick(WORDS) : pick(WORDS);
   };
+  // For what is called `className`, so that `twMerge` has something to do.
+  const CLASSES = ["p-1", "p-4", "px-3", "mt-2", "h-6", "w-full", "hidden", "flex", "text-sm", "text-red-500", "bg-white", "rounded", "border", "absolute", "my-own"];
+  const valued = (name, kind, deep) => kind.k === "string" && NAMED.test(name) && random() < .5 ? pick(CLASSES) + (random() < .3 ? " " + pick(CLASSES) : "") : make(kind, deep);
   const many = (deep, n, make) => Array.from({ length: deep > 5 ? 0 : below(n) }, make);
   const make = (t, deep) => {
     switch (t.k) {
@@ -131,8 +216,8 @@
       case "object": {
         const o = {};
         for (const [name, field, optional] of t.fields) if (field.k === "more") {
-          for (const name of fields) if (!t.fields.some(f => f[0] === name) && !field.not?.includes(name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
-        } else if (!optional || deep <= 5 && random() < .6) { label = name; o[name] = make(field, deep + 1); }
+          for (const name of fields) if (/^[a-z]/.test(name) && !t.fields.some(f => f[0] === name) && !field.not?.includes(name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
+        } else if (!optional || deep <= 5 && random() < .6) { label = name; o[name] = valued(name, field, deep + 1); }
         return o;
       }
       case "record": {
@@ -153,9 +238,7 @@
       }
       case "element": return jsx("i", {}, [text()]);
       case "component": {
-        const c = new Proxy(function () {}, closed);
-        components.set(c, `Given${++given}`);
-        return c;
+        return component(`Given${++given}`);
       }
       case "function": {
         const start = below(1e9);
@@ -207,11 +290,19 @@
     // Private fields, getters of a class and what an iterator gives cannot be seen.
     const type = Object.getPrototypeOf(v);
     if (type !== null && type !== Object.prototype || Object.getOwnPropertySymbols(v).length) functions++;
-    const fields = Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => `${key(k)}: ${show(v[k], inside)}`);
+    const fields = Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => {
+      if (bare && listed(k, v[k])) { lists.push(classes(v[k], false)); return `${key(k)}: .`; }
+      const keep = within;
+      // As in `classNames={{ root: "flex p-2" }}`.
+      within ||= bare && k === "classNames";
+      const text = show(v[k], inside);
+      within = keep;
+      return `${key(k)}: ${text}`;
+    });
     return fields.length ? `{ ${fields.join(", ")} }` : "{}";
   };
   const take = (job, i) => {
-    seed = i * 7919 + 13; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; labels = Object.create(null); origin = undefined;
+    seed = i * 7919 + 13; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
     fields = job.fields;
@@ -231,15 +322,18 @@
       functions = 0;
       const end = (how, v) => {
         if (looked) how = "looks";
-        kinds = "";
+        kinds = ""; lists = [];
+        // First without the classes, which are compared on their own.
+        bare = true;
         // `null`, `false` and a fragment around it may count for whoever uses this, but not on a page.
         const some = how === "returns" || how === "resolves", object = v !== null && typeof v === "object" && !Array.isArray(v) && !elements.has(v);
-        const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? (job.draws === 1 && v === true ? "true" : drawn([v]).map(c => piece(c, [])).join("") || "nothing") : show(v), parts = kinds + (v === true ? "t" : ""), count = functions;
-        const plain = loose && job.draws === 1 ? show(v) : undefined;
+        const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? (job.draws === 1 && v === true ? "true" : drawn([v]).map(c => piece(c, [])).join("") || "nothing") : typeof v === "string" && [...merged].some(m => v.includes(m)) ? (lists.push(classes(v, false)), ".") : show(v), parts = kinds + (v === true ? "t" : ""), count = functions;
+        bare = false;
+        const found = lists, plain = loose && job.draws === 2 ? drawn([v]).map(c => piece(c, [])).join("") || "nothing" : show(v);
         functions = count;
         const odd = functions, after = show(a);
         // What it returns, what it made of its arguments, and how it called those that are functions.
-        out[i - from] = [how, result, after === before ? "" : after, heard, odd, parts, plain];
+        out[i - from] = [how, result, after === before ? "" : after, heard, odd, parts, plain === result ? undefined : plain, found];
       };
       let r;
       // Every run starts as if the file had just been loaded.

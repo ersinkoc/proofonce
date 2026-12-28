@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "proofonce"
-version = "0.5.25"
+version = "0.5.26"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",

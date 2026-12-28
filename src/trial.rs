@@ -74,7 +74,25 @@ struct Parsed<'a> {
 struct Needed {
     names: BTreeSet<String>,
     links: BTreeMap<String, Name>,
+    /// Names from packages, and what stands for them.
+    models: BTreeMap<String, &'static str>,
+    /// Components from packages that are not drawn here but handed on, as in `{ icon: Zap }`.
+    values: BTreeMap<String, BTreeSet<String>>,
 }
+
+/// Small functions of packages that put the names of classes together. What they do is
+/// written again in `inside.js`; the packages themselves are never loaded.
+const MODELS: [(&str, &str, &str); 9] = [
+    ("clsx", "clsx", "clsx"),
+    ("clsx", "default", "clsx"),
+    ("clsx/lite", "clsx", "lite"),
+    ("clsx/lite", "default", "lite"),
+    ("classnames", "default", "clsx"),
+    ("tailwind-merge", "twMerge", "merge"),
+    ("tailwind-merge", "twJoin", "join"),
+    ("class-variance-authority", "cva", "cva"),
+    ("class-variance-authority", "cx", "clsx"),
+];
 
 struct Cut {
     code: String,
@@ -151,6 +169,14 @@ impl<'a> View<'a> {
         match &found[..] {
             [one] => Ok(one.clone()),
             _ => Err(format!("`{name}` was not found in `{from}`")),
+        }
+    }
+
+    /// The package that a name is taken from, and what it is called there.
+    fn package(&self, by: usize, name: &str) -> Option<(&str, &str)> {
+        match self.outline(by)?.imports.get(name)? {
+            (from, Taken::Name(name)) if self.stems.find(&self.files[by].path, from).is_none() && !self.perhaps_ours(from) => Some((from, name)),
+            _ => None,
         }
     }
 
@@ -272,6 +298,18 @@ impl<'a> View<'a> {
                 } else if look.bound.contains(&used) {
                     // Its own, or that of a function in it.
                 } else if parsed.pieces.outline.imports.contains_key(&used) {
+                    if let Some(package) = self.package(at, &used) {
+                        if let Some(model) = MODELS.iter().find(|m| (m.0, m.1) == package) {
+                            all.entry(at).or_default().models.insert(used, model.2);
+                            continue;
+                        }
+                        let parts = look.parts.get(&used);
+                        // Either all of it is handed on, or parts of it.
+                        if is_component(&used) && package.0 != "react" && !look.acted.contains(&used) && parts.is_none_or(|p| look.seen.get(&used) == Some(&p.1)) {
+                            all.entry(at).or_default().values.entry(used).or_default().extend(parts.into_iter().flat_map(|p| &p.0).cloned());
+                            continue;
+                        }
+                    }
                     let target = self.import(at, &used)?;
                     if self.at(target.0).is_some_and(|p| p.assigned.contains(&target.1)) {
                         return Err(format!("`{used}` gets another value while the program runs"));
@@ -303,11 +341,40 @@ impl<'a> View<'a> {
         if circle && !(all.values().flat_map(|n| &n.names).all(|n| seen.insert(n)) && links().all(|(local, to)| *local == to.1)) {
             return Err("it uses files that import each other".into());
         }
-        let (mut code, mut literals, tags) = (String::new(), Literals::default(), RefCell::default());
+        let tags = RefCell::default();
+        // What stands for packages, which has to mean the same in all files if they share one scope.
+        let stands = |i: usize| -> Result<Vec<(String, String)>, Why> {
+            let mut out: Vec<_> = all[&i].models.iter().map(|(local, model)| (local.clone(), format!("__classes.{model}"))).collect();
+            let component = |local: &str, rest: &[&str]| match self.tag(i, local, rest, &HashSet::new(), old, &tags)? {
+                jsx::Tag::Named(called, spent) => Ok(format!("__component({})", Value::from([&[called.as_str()], &rest[spent as usize..]].concat().join(".")))),
+                _ => Err(format!("it uses `{local}`")),
+            };
+            for (local, parts) in &all[&i].values {
+                let stand = match parts.is_empty() {
+                    true => component(local, &[])?,
+                    false => format!("__holder({{ {} }})", parts.iter().map(|p| Ok(format!("{p}: {}", component(local, &[p])?))).collect::<Result<Vec<_>, Why>>()?.join(", ")),
+                };
+                out.push((local.clone(), stand));
+            }
+            Ok(out)
+        };
+        let (mut code, mut literals) = (String::new(), Literals::default());
+        if circle {
+            let mut together: BTreeMap<String, String> = BTreeMap::new();
+            for (local, stand) in order.iter().map(|i| stands(*i)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
+                if seen.contains(&local) || together.insert(local, stand.clone()).is_some_and(|s| s != stand) {
+                    return Err("it uses files that import each other".into());
+                }
+            }
+            together.iter().for_each(|(local, stand)| code += &format!("const {local} = {stand};\n"));
+        }
         for i in &order {
             let needed = &all[i];
             if !circle {
                 code += &format!("const __m{i} = (() => {{\n");
+            }
+            for (local, stand) in if circle { vec![] } else { stands(*i)? } {
+                code += &format!("const {local} = {stand};\n");
             }
             for (local, (from, name)) in needed.links.iter().filter(|_| !circle) {
                 code += &format!("const {local} = __m{from}.{name};\n");
@@ -475,6 +542,11 @@ impl<'a> Visit<'a> for Assigned {
     }
 }
 
+/// Whether a name of a package says that it is a component, which is never missing.
+fn is_component(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase()) && (name.len() == 1 || name.contains(|c: char| c.is_ascii_lowercase()))
+}
+
 /// What a piece declares itself, and whether it does something that cannot be run alone.
 #[derive(Default)]
 struct Look {
@@ -484,6 +556,12 @@ struct Look {
     /// First names of tags, and names that are used in any other way.
     tags: HashSet<String>,
     values: HashSet<String>,
+    /// Names that are called or read from.
+    acted: HashSet<String>,
+    /// How often they are used.
+    seen: HashMap<String, usize>,
+    /// What is read from them, as in `Slot.Root`, and how often.
+    parts: BTreeMap<String, (BTreeSet<String>, usize)>,
     why: Option<&'static str>,
     /// How many functions and classes with a `this` of their own are around.
     own: u32,
@@ -522,6 +600,15 @@ impl Look {
     fn function(&mut self, f: &Function) {
         self.generator(f);
         walk::walk_function(self, f, ScopeFlags::Function);
+    }
+
+    /// Something is done with this that needs to know what it is.
+    fn act(&mut self, e: &Expression) {
+        match e.get_inner_expression() {
+            Expression::Identifier(id) => _ = self.acted.insert(id.name.to_string()),
+            Expression::StaticMemberExpression(m) => self.act(&m.object),
+            _ => {}
+        }
     }
 
     fn generator(&mut self, f: &Function) {
@@ -575,6 +662,79 @@ impl<'a> Visit<'a> for Look {
 
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
         self.values.insert(id.name.to_string());
+        *self.seen.entry(id.name.to_string()).or_default() += 1;
+    }
+
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        self.act(&c.callee);
+        walk::walk_call_expression(self, c);
+    }
+
+    fn visit_new_expression(&mut self, n: &NewExpression<'a>) {
+        self.act(&n.callee);
+        walk::walk_new_expression(self, n);
+    }
+
+    fn visit_member_expression(&mut self, m: &MemberExpression<'a>) {
+        match (m, m.object().get_inner_expression()) {
+            (MemberExpression::StaticMemberExpression(p), Expression::Identifier(id)) if is_component(&p.property.name) => {
+                let part = self.parts.entry(id.name.to_string()).or_default();
+                part.0.insert(p.property.name.to_string());
+                part.1 += 1;
+            }
+            _ => self.act(m.object()),
+        }
+        walk::walk_member_expression(self, m);
+    }
+
+    fn visit_binary_expression(&mut self, b: &BinaryExpression<'a>) {
+        self.act(&b.left);
+        self.act(&b.right);
+        walk::walk_binary_expression(self, b);
+    }
+
+    fn visit_logical_expression(&mut self, l: &LogicalExpression<'a>) {
+        self.act(&l.left);
+        if l.operator == LogicalOperator::And {
+            self.act(&l.right);
+        }
+        walk::walk_logical_expression(self, l);
+    }
+
+    fn visit_unary_expression(&mut self, u: &UnaryExpression<'a>) {
+        self.act(&u.argument);
+        walk::walk_unary_expression(self, u);
+    }
+
+    fn visit_conditional_expression(&mut self, c: &ConditionalExpression<'a>) {
+        self.act(&c.test);
+        walk::walk_conditional_expression(self, c);
+    }
+
+    fn visit_if_statement(&mut self, i: &IfStatement<'a>) {
+        self.act(&i.test);
+        walk::walk_if_statement(self, i);
+    }
+
+    fn visit_switch_statement(&mut self, w: &SwitchStatement<'a>) {
+        self.act(&w.discriminant);
+        w.cases.iter().filter_map(|c| c.test.as_ref()).for_each(|t| self.act(t));
+        walk::walk_switch_statement(self, w);
+    }
+
+    fn visit_jsx_child(&mut self, c: &JSXChild<'a>) {
+        // A component cannot be drawn like this, so it is something else.
+        if let JSXChild::ExpressionContainer(e) = c
+            && let Some(e) = e.expression.as_expression()
+        {
+            self.act(e);
+        }
+        walk::walk_jsx_child(self, c);
+    }
+
+    fn visit_tagged_template_expression(&mut self, t: &TaggedTemplateExpression<'a>) {
+        self.act(&t.tag);
+        walk::walk_tagged_template_expression(self, t);
     }
 
     fn visit_import_expression(&mut self, _: &ImportExpression<'a>) {
@@ -940,6 +1100,41 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         }
     }
 
+    /// What `cva(base, { variants })` can be asked for.
+    fn variants(&self, at: usize, t: &TSType<'a>) -> Option<Value> {
+        fn field<'x, 'a>(e: &'x Expression<'a>, name: &str) -> Option<&'x Expression<'a>> {
+            let Expression::ObjectExpression(o) = e.get_inner_expression() else { return None };
+            o.properties.iter().find_map(|p| match p {
+                ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some_and(|n| n == name) => Some(&p.value),
+                _ => None,
+            })
+        }
+        fn keys(e: &Expression) -> Vec<String> {
+            let Expression::ObjectExpression(o) = e.get_inner_expression() else { return vec![] };
+            o.properties.iter().filter_map(|p| match p {
+                ObjectPropertyKind::ObjectProperty(p) => p.key.static_name().map(|n| n.to_string()),
+                _ => None,
+            }).collect()
+        }
+        let TSType::TSTypeQuery(q) = t else { return None };
+        let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name else { return None };
+        let (at, name) = match self.view.named(at, &id.name) {
+            Some(_) => (at, id.name.to_string()),
+            None => self.view.import(at, &id.name).ok()?,
+        };
+        let Some(Piece::Variable(v)) = self.view.named(at, &name)?.first() else { return None };
+        let Expression::CallExpression(c) = v.init.as_ref()?.get_inner_expression() else { return None };
+        let all = field(c.arguments.get(1)?.as_expression()?, "variants")?;
+        Some(with_fields(keys(all).into_iter().filter_map(|name| {
+            let kinds: Vec<Value> = keys(field(all, &name)?).into_iter().map(|k| match k.as_str() {
+                "true" => is(true.into()),
+                "false" => is(false.into()),
+                _ => is(k.parse::<u32>().map_or_else(|_| k.clone().into(), Value::from)),
+            }).chain([json!({ "k": "null" })]).collect();
+            Some(json!([name, { "k": "or", "of": kinds }, true]))
+        })))
+    }
+
     /// `typeof LEVELS`, for a list or an object that is written there.
     fn query(&self, at: usize, q: &TSTypeQuery<'a>) -> Result<Value, Why> {
         let no = || "the type of a parameter is not supported".to_string();
@@ -1000,6 +1195,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         }
         if let Some(own) = self.view.react(at, name) {
             return self.drawn(at, own, given, env, deep);
+        }
+        match self.view.package(at, name) {
+            Some(("class-variance-authority", "VariantProps")) => return Ok(given.first().and_then(|t| self.variants(at, t)).unwrap_or_else(|| with_fields([]))),
+            Some(("clsx", "ClassValue") | ("tailwind-merge", "ClassNameValue")) => return Ok(json!({ "k": "or", "of": [{ "k": "string" }, { "k": "undefined" }, is(false.into()), { "k": "list", "of": { "k": "string" } }] })),
+            _ => {}
         }
         let of = |n: usize| given.get(n).map_or_else(|| Ok(any()), |t| self.of(at, t, env, deep + 1));
         let place = match self.view.named(at, name) {
@@ -1247,7 +1447,7 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Dra
         }
     }
     let parts = now.tags.into_iter().filter_map(|t| t.own).collect();
-    let job = json!({ "inside": include_str!("trial/inside.js"), "parameters": parameters, "literals": literals, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let job = json!({ "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/inside.js")), "parameters": parameters, "literals": literals, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     Ok((job, parts))
 }
 

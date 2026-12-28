@@ -252,12 +252,14 @@ src/price.ts
       name = "", tags = new Set([""])  ->  before: "", now: "-"
       seen in 355 of 1000 trial runs
   ~ initials: no difference in 1000 trial runs, which is no proof
-  - save: not compared; before: it uses `fetch`
+  ✗ save: not the same
+      total = 8  ->  before: a promise of fetch("/api/cart?total=8"), now: a promise of fetch("/api/cart?sum=8")
+      seen in 950 of 1000 trial runs; `fetch` only written down, not called
 
 these use something that changed, and were not compared:
   src/cart.tsx: Cart
 
-functions: 3 not the same, 1 proved to be the same, 1 without a difference, but not proved, 1 not compared
+functions: 4 not the same, 1 proved to be the same, 1 without a difference, but not proved
 
 `number` was taken for whole numbers; fractions were only tried
 ```
@@ -268,7 +270,7 @@ functions: 3 not the same, 1 proved to be the same, 1 without a difference, but 
 
 **Trial runs** need Node 22.13 or newer. Your modules are never loaded: the function is cut out together with the helpers, constants and classes that it needs, also from other files, and runs in a process of its own that may not read files or start programs. Functions are left alone if they use `process` or other things outside of the language, and also if they use `this` or `yield`, return a function, or look into an object of a class or of the browser that they are given. Default exports without a name are left out as well, and so are classes with parameter properties. This keeps accidents away, but it is no protection against code that was written to do harm: do not use `diff` on a repository whose code you would not run.
 
-**Calls to the outside**, such as `fetch`, `localStorage.setItem`, `prisma.user.findMany` or a function of a package, are never made. What they are asked is written down and compared, so `format(d, "yyyy-MM-DD")` instead of `format(d, "yyyy-MM-dd")` is found, and the result names them: "`format` only written down, not called". This works only where nothing depends on the answer: the function returns it, ignores it, or hands it to another call to the outside or to a function that it was given. As soon as it looks at the answer, as in `if (res.ok)` or `format(d, "P") + "!"`, or hands it to a function of yours that might, as in `check(user)`, it counts as not compared. So it does if it hands over a function that is written there, as in `setTimeout(() => ..., 100)`. A call that asks for something else counts as a difference, also if the package would have given the same. `Math.random` gives the same numbers to both versions, in the order in which they are asked for.
+**Calls to the outside**, such as `fetch`, `localStorage.setItem`, `prisma.user.findMany` or a function of a package, are never made. What they are asked is written down and compared, so `format(d, "yyyy-MM-DD")` instead of `format(d, "yyyy-MM-dd")` is found, and the result names them: "`format` only written down, not called". This works only where nothing depends on the answer: the function returns it, ignores it, or hands it to another call to the outside or to a function that it was given. As soon as it looks at the answer, as in `if (res.ok)` or `format(d, "P") + "!"`, or hands it to a function of yours that might, as in `check(user)`, it counts as not compared. So it does if it hands over a function that is written there, as in `setTimeout(() => ..., 100)`. A call that asks for something else counts as a difference, also if the package would have given the same. Where one version has such an answer and the other a value of its own, as in `{ id: "1" }` instead of `{ id: nanoid() }`, it counts as not compared. `Math.random` gives the same numbers to both versions, in the order in which they are asked for.
 
 **Calls that fail**: if there is an `await`, `try`, `catch` or `.then` in the code, calls to the outside and to functions that were given fail in one of five runs. So a missing `await` or another `catch` is seen, as in `1 after save("a") failed`. An error that nobody takes care of any more, as without `.catch(...)`, counts as well. The error has texts and numbers from the code as its `message`, `name`, `code`, `status` and in its `response`, but it is always a plain `Error`: what is done only for a class of errors, as in `e instanceof NotFound`, is not tried. If a missing `await` changes nothing but the moment at which the function is done, that is not seen either. Whether a function of a package gives a promise is not known, so an `await` before one that gives none counts, too.
 

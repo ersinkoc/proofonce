@@ -1334,3 +1334,33 @@ fn what_a_review_of_outside_calls_found() {
     let all = tried("asked-import", "import axios from 'axios';\nexport function f(s: string) { return axios.get(s); }\n", "import http from 'axios';\nexport function f(s: string) { return http.get(s); }\n");
     assert_eq!(all, ["f no_difference_seen"]);
 }
+
+/// Random texts are never a patch, but those in the tests of a project are.
+#[test]
+fn texts_of_the_tests_are_tried() {
+    let read = |last: &str| format!("export function lines(s: string): number {{\n  const m = /^@@ -(\\d+),(\\d+) \\+(\\d+) @@$/m.exec(s);\n  return m ? Number(m[{last}]) : -1;\n}}\nexport function count(s: string): number {{ return lines(s); }}\nexport function rare(n: number): number {{ return n > 2000 && Number([...String(n)].join(String())) % 48213 === {last} ? 1 : 0; }}\n");
+    let of = |name: &str, tests: &[(&str, &str)], later: &[(&str, &str)]| {
+        let dir = repository(name, &[&[("a.ts", read("2").as_str())], tests].concat());
+        write(&dir, &[&[("a.ts", read("3").as_str())], later].concat());
+        statuses(&json(&dir, &[]))
+    };
+    let (seen, not) = ("different", "no_difference_seen");
+    let check = |all: Vec<String>, want: [&str; 2]| {
+        for (name, want) in ["lines", "rare"].iter().zip(want) {
+            assert!(all.contains(&format!("a.ts {name}: {want}")), "{all:#?}");
+        }
+    };
+    check(of("told0", &[], &[]), [not, not]);
+    // As it is, in parts, and as numbers.
+    let head = "import { count, lines, rare } from './a';\n";
+    check(of("told1", &[("a.test.ts", &format!("{head}it('reads', () => {{ expect(lines('@@ -1,20 +7 @@')).toBe(20); expect(rare(96428)).toBe(1); }});\n"))], &[]), [seen, seen]);
+    check(of("told2", &[("__tests__/a.ts", &format!("{head}const PATCH = ['--- a', '@@ -1,20 ' + `+7 @@`, ' x'].join('\\n');\ndescribe('a', () => {{ it('reads', () => {{ lines(PATCH); }}); }});\n"))], &[]), [seen, not]);
+    // The tests only know something else of the file.
+    check(of("told3", &[("a.spec.ts", &format!("{head}it('reads', () => {{ count('@@ -1,20 +7 @@'); }});\n"))], &[]), [seen, not]);
+    // A test that comes with the change, and one that is changed with it.
+    let (one, other) = (format!("{head}it('reads', () => {{ lines('@@ -1,20 +7 @@'); }});\n"), format!("{head}it('reads', () => {{ lines(''); }});\n"));
+    check(of("told4", &[], &[("a.test.ts", &one)]), [seen, not]);
+    check(of("told5", &[("a.test.ts", &one)], &[("a.test.ts", &other)]), [seen, not]);
+    // What says nothing about it, and what cannot be read.
+    check(of("told6", &[("a.test.ts", "it('@@ -1,20 +7 @@', () => { other('@@ -1,20 +7 @@'); });\n"), ("b.test.ts", "lines('@@ -1,20 +7 @@'")], &[]), [not, not]);
+}

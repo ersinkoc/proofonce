@@ -37,7 +37,7 @@ function start(job, code) {
   // As in a module, everything is strict.
   vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: SURE });
   vm.runInContext("__load()", c, { timeout: SURE });
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, fields: job.fields, fails: job.fails, draws: job.draws, types: job.types, forwards: job.forwards });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, types: job.types, forwards: job.forwards });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   const whose = vm.runInContext("__whose", c);
   return {

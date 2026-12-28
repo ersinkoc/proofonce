@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod examples;
 mod jsx;
 
 /// What came out of the runs.
@@ -76,6 +77,8 @@ struct File<'a> {
     text: Option<&'a str>,
     test: bool,
     parsed: OnceCell<Option<Parsed<'a>>>,
+    /// What it has if it is a test.
+    examples: OnceCell<Vec<examples::Group>>,
 }
 
 struct Parsed<'a> {
@@ -152,7 +155,7 @@ impl<'a> View<'a> {
                     Before::New if old => (&f.path, None),
                     _ => (&f.path, Some(f.text.as_str())),
                 };
-                File { path: path.clone(), text, test: f.test, parsed: OnceCell::new() }
+                File { path: path.clone(), text, test: f.test, parsed: OnceCell::new(), examples: OnceCell::new() }
             })
             .collect();
         let stems = Stems::new(files.iter().enumerate().filter(|f| f.1.text.is_some()).map(|(i, f)| (i, f.path.as_path())));
@@ -171,6 +174,20 @@ impl<'a> View<'a> {
             assigned.visit_program(program);
             Some(Parsed { pieces: Pieces::of(program), assigned: assigned.0 })
         }).as_ref()
+    }
+
+    /// Texts and numbers that tests use together with this function, or else with
+    /// something else of its file.
+    fn examples(&self, at: usize, name: &str) -> Vec<Value> {
+        let about = |names: &[&str]| {
+            let tests = self.files.iter().filter(|f| f.test).filter_map(|f| Some((f, f.text.filter(|t| names.iter().any(|n| t.contains(n)))?)));
+            examples::about(names, tests.flat_map(|(f, text)| f.examples.get_or_init(|| examples::of(&f.path, text))))
+        };
+        let own = about(&[name]);
+        match (own.is_empty(), self.at(at)) {
+            (true, Some(p)) => about(&p.pieces.named.iter().map(|n| n.0.as_ref()).collect::<Vec<&str>>()),
+            _ => own,
+        }
     }
 
     fn outline(&self, i: usize) -> Option<&Outline> {
@@ -2378,8 +2395,10 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<Job, Why> {
             literals.push(l);
         }
     }
+    // A test that is gone or was changed says something about what it did before.
+    let examples = examples::some([new.examples(at, name), old.examples(at, name)].concat());
     let parts = now.tags.into_iter().filter_map(|t| t.own).collect();
-    let job = json!({ "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "literals": literals, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let job = json!({ "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     Ok(Job { text: job, parts, hidden, outside: before.outside.union(&now.outside).cloned().collect() })

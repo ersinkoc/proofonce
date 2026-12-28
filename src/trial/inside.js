@@ -15,7 +15,7 @@
   Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
   Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
-  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, merges, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest, types = {}, opened, pool, quiet = 0, asks, run, dice, dice0, failing = false;
+  let seed, numbers, texts, told, counted, fields, some, calls, functions, looked, given, kinds, lists, merged, merges, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest, types = {}, opened, pool, quiet = 0, asks, run, dice, dice0, failing = false;
   // Elements are written down as they are, and not drawn. Code that looks into one is found out.
   const elements = new WeakMap(), components = new WeakMap(), names = new WeakMap();
   const stop = () => { looked = true; throw new Error("it looks inside of an element"); };
@@ -315,13 +315,26 @@
   const any_number = () => {
     const r = random();
     if (r < .45) return below(12) - 2;
+    if (r < .55 && counted.length) return pick(counted);
     if (r < .7 && numbers.length) return pick(numbers) + pick([-1, 0, 0, 1]);
     if (r < .85) return below(2000) - 500;
     if (r < .95) return Math.round(random() * 1000) / 100;
     return pick([1e6, -1e6, .5, NOW]);
   };
   const WORDS = ["", "a", "b", "abc", "A b", " ", "x-y", "1", "42", "0", "-3", "3.5", "true", "2024-01-15", "2024-02-30T10:00:00Z", "#ff0000", "#0af", "a@b.co", "https://a.co/p?q=1", "Hello World", "äß", "a.b.c", "a,b", "<b>", "\n"];
+  // A text of a test, often with a part that is missing, there twice, or something else.
+  const example = () => {
+    const t = pick(told);
+    if (t.length < 2 || random() < .4) return t;
+    const lines = t.split("\n"), by = lines.length > 2 && random() < .6 ? "\n" : "", parts = by ? lines : [...t];
+    const from = below(parts.length), some = parts.slice(from, from + 1 + below(Math.min(parts.length - from, 8))), r = random();
+    if (r < .4) parts.splice(from, some.length);
+    else if (r < .6) parts.splice(from, 0, ...some);
+    else parts.splice(from, r < .8 ? some.length : 0, texts.length && random() < .6 ? pick(texts) : pick(WORDS));
+    return parts.join(by);
+  };
   const text = () => {
+    if (told.length && random() < .4) return example();
     const r = random();
     if (r < .5 && texts.length) return r < .3 ? pick(texts) : r < .4 ? pick(texts) + pick(WORDS) : pick(WORDS) + pick(texts);
     return r < .6 ? pick(WORDS) + pick(WORDS) : pick(WORDS);
@@ -516,6 +529,8 @@
     seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; asks = new Map(); run = i; dice = dice0 = i * 7919 + 13; failing = job.fails && i % 5 === 4; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
+    told = job.examples.filter(x => typeof x === "string");
+    counted = job.examples.filter(x => typeof x === "number");
     fields = job.fields;
     const a = [];
     for (const p of job.parameters) {

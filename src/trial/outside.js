@@ -16,9 +16,9 @@ const LARGE = "the type of a parameter is too large";
 const RUNS = 1000, AT_ONCE = 50, FEW = 100, BRIEF = 100, PATIENCE = 1500, SURE = 5000, TOTAL = 4000;
 let input = "";
 // Otherwise a letter that is more than one byte long may be cut in two.
-stdin.setEncoding("utf8").on("data", d => input += d).on("end", () => {
+stdin.setEncoding("utf8").on("data", d => input += d).on("end", async () => {
   let out;
-  try { out = compare(JSON.parse(input)); } catch (e) { out = { refused: e instanceof Refused ? e.message : late(e) ? "it takes too long" : "it does not run on its own" }; }
+  try { out = await compare(JSON.parse(input)); } catch (e) { out = { refused: e instanceof Refused ? e.message : late(e) ? "it takes too long" : "it does not run on its own" }; }
   stdout.write(JSON.stringify(out));
 });
 class Refused extends Error {}
@@ -39,13 +39,19 @@ function start(job, code) {
   vm.runInContext("__load()", c, { timeout: SURE });
   const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, fields: job.fields, fails: job.fails, draws: job.draws, types: job.types, forwards: job.forwards });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
+  const whose = vm.runInContext("__whose", c);
   return {
+    last: [], from: 0,
+    // Whose failure it is. It may be something that the code made.
+    whose: e => { const w = whose(e); return typeof w === "string" ? w : ""; },
     runs(from, count = AT_ONCE, timeout = PATIENCE) {
+      this.last = [];
+      this.from = from;
       // What waits for something goes on after that, so nothing else may have begun.
       const once = job.fails ? 1 : count;
       const parts = Array.from({ length: count / once }, (_, k) => new vm.Script(`__run(${from + k * once}, ${from + (k + 1) * once}, ${from})`));
       limited(() => { for (const part of parts) part.runInContext(c); }, timeout);
-      return JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
+      return this.last = JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
     },
     met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
     input: i => text(vm.runInContext(`__input(${i})`, c, { timeout: PATIENCE })),
@@ -86,9 +92,39 @@ const CLASS = /\uFDD4[^\uFDD5]*\uFDD5/g;
 // What was asked from outside and is part of something else that counts, and all the rest.
 const plain_call = c => c.replace(/\uFDD7[^]*$/, "").replace(/\uFDD6\d+/g, "");
 function others(x) {
-  const all = x[3].map(plain_call), given = (x[1] + x[2] + (x[6] ?? "")).replace(/\uFDD6\d+/g, "");
-  return x[3].filter((c, i) => !ID.test(c) || !given.includes(all[i]) && !all.some(o => o !== all[i] && o.includes(all[i])));
+  // Who gets the answer may still take care of its failure.
+  const all = x[3].map(c => plain_call(c.replace(/^\uFDD8(?=\uFDD4)/, ""))), given = (x[1] + x[2] + (x[6] ?? "")).replace(/\uFDD6\d+/g, "");
+  return x[3].filter((c, i) => !ID.test(c.replace(/^\uFDD8/, "")) || !given.includes(all[i]) && !all.some(o => o !== all[i] && o.includes(all[i])));
 }
+// A text without what something from outside gives.
+const HOLE = "\uFDD9";
+function holes(t) {
+  let out = "", i = 0;
+  for (const m of t.matchAll(ASKED)) {
+    if (m.index < i) continue;
+    out += t.slice(i, m.index);
+    let deep = 0, k = t.indexOf("(", m.index + m[0].length);
+    for (; k < t.length; k++) {
+      if (t[k] === '"') { for (k++; k < t.length && t[k] !== '"'; k++) if (t[k] === "\\") k++; }
+      else if (t[k] === "(") deep++;
+      else if (t[k] === ")" && --deep === 0) break;
+    }
+    i = k + 1 + (/^\uFDD6\d+/.exec(t.slice(k + 1, k + 12))?.[0].length ?? 0);
+    out += HOLE;
+  }
+  return out + t.slice(i);
+}
+// Whether `b` has values of its own where `a` has what something from outside gives, and
+// nothing else is different.
+function instead(a, b) {
+  const all = x => [x[0], x[1], x[2], ...others(x).map(c => c.replace(ID, m => JSON.parse(m.slice(1, -1)).slice(0, 2).join("/")))].join("\n");
+  const x = holes(all(a)), y = all(b);
+  if (!x.includes(HOLE)) return false;
+  const m = new RegExp("^" + x.split(HOLE).map(p => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("([^]+?)") + "$").exec(y);
+  return !!m && m.slice(1).some(v => !v.match(ASKED) && !/^(?:undefined|null)$/.test(v));
+}
+// Which function outside a call goes to.
+const goes_to = c => c.slice(0, c.indexOf("(", ID.exec(c)[0].length));
 const ID = /^\uFDD4[^\uFDD5]*\uFDD5/, ASKED = /\uFDD4\["(?:[^"\\]|\\.)*","(?:[^"\\]|\\.)*",1\]\uFDD5/g;
 const ids = x => x[1].match(CLASS) ?? [];
 const alike = (a, b) => close(a[1], b[1]) || typeof a[6] === "string" && a[6] === b[6] && ids(a).join() === ids(b).join();
@@ -110,19 +146,21 @@ function handed(a, b) {
 const unmarked = text => text.replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => { const [from, name] = JSON.parse(id); return name === "default" ? from : name; }).replace(/\uFDD6/g, "#").replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
 // Why it is not known whether these are the same, if it is not.
 function unknown(job, a, b) {
-  // Whether something from outside gives a promise is not known.
+  // Whether something from outside gives a promise is not known, if that is what it gives.
   const both = a[1] + b[1], soon = { returns: "resolves", throws: "rejects" };
-  if ((soon[a[0]] === b[0] || soon[b[0]] === a[0]) && [...a[3], ...b[3], both].some(t => t.match(ASKED)) && same(a, b.with(0, a[0]))) return "one of them always gives a promise, and whether the other does is not known";
-  // The same things from another package.
-  const plain = x => [x[0], x[1].replace(CLASS, ""), x[2].replace(CLASS, ""), x[3].map(c => c.replace(CLASS, "")), ...x.slice(4)], from_there = x => [...new Set([x[1], x[2], ...x[3].map(c => c.replace(ID, ""))].flatMap(t => t.match(ASKED) ?? []))].sort().join();
-  if (list([...a[3], a[1]].flatMap(t => t.match(ASKED) ?? [])) !== list([...b[3], b[1]].flatMap(t => t.match(ASKED) ?? [])) && same(plain(a), plain(b))) return "it asks another package now";
-  // What a package gives in one of them, and something else in the other.
-  if (from_there(a) !== from_there(b) && a[0] === b[0] && ![a, b].some(x => !from_there(x) && /^(?:undefined|null)?$/.test(x[1]) && !x[2] && !others(x).length)) return "only one of them gives what something from outside gives";
+  if ((soon[a[0]] === b[0] || soon[b[0]] === a[0]) && (/^throws|^rejects/.test(a[0]) ? [...a[3], ...b[3]].some(t => ID.test(t)) : holes(a[1]) === HOLE) && same(a, b.with(0, a[0]))) return "one of them always gives a promise, and whether the other does is not known";
+  // The same things from another package, or as `_.map` and not as `map`.
+  const change = (x, f) => [x[0], f(x[1]), f(x[2]), x[3].map(f), x[4], x[5], undefined, ...x.slice(7)];
+  const by_name = t => t.replace(ASKED, m => `\uFDD4["","${JSON.parse(m.slice(1, -1))[1]}",1]\uFDD5`), direct = t => t.replace(/","default",1\]\uFDD5\.([\w$]+)/g, '","$1",1]\uFDD5');
+  if (same(change(a, by_name), change(b, by_name))) return "it asks another package now";
+  if (same(change(a, direct), change(b, direct))) return "it takes the same from a package in another way";
+  if (instead(a, b) || instead(b, a)) return "only one of them gives what something from outside gives";
   const once = x => [x[0], x[1].replace(/\uFDD6\d+/g, ""), x[2].replace(/\uFDD6\d+/g, ""), x[3].map(c => c.replace(/\uFDD6\d+/g, "")), x[4], x[5], undefined, ...x.slice(7)];
   if (/\uFDD6/.test(both + a[2] + b[2] + list(a[3]) + list(b[3])) && same(once(a), once(b))) return "it gives another answer of the same call";
   if (same(once(a).with(3, others(a)), once(b).with(3, others(b)))) return "it asks for the same in another order, or not as often";
   // Objects with the same fields, but of a class with another name or from another file.
-  if (a[0] === b[0] && ids(a).length === ids(b).length && ids(a).join() !== ids(b).join() && close(a[1].replace(CLASS, ""), b[1].replace(CLASS, "")) && close(a[2], b[2])) return "it gives an object of another class now";
+  const no_class = t => t.replace(CLASS, m => m.match(ASKED) ? m : "");
+  if (a[0] === b[0] && ids(a).length === ids(b).length && ids(a).join() !== ids(b).join() && close(no_class(a[1]), no_class(b[1])) && close(a[2], b[2])) return "it gives an object of another class now";
   if (noise(a, b)) return "it differs by no more than rounding may do";
   const [own, other] = without_ref(a[1], b[1]);
   if (own !== a[1] || other !== b[1]) return unknown(job, a.with(1, own), b.with(1, other)) ?? (close(own, other) ? "it returns a function, or something else that cannot be compared" : undefined);
@@ -136,8 +174,8 @@ function unknown(job, a, b) {
   return job.draws ? "it draws the same, but in another way that may count" : "it gives other classes, and which of them count is not known";
 }
 function said([how, drawn, after, heard, , , plain, lists], other) {
-  const bad = heard.find(c => c.includes("\uFDD7")), told = c => unmarked(c.replace(/\uFDD7[^\uFDD8]*/, "").replace("\uFDD8", ", which nobody waits for"));
-  const failed = bad ? ` after ${unmarked(bad.replace("\uFDD8", "").replace("\uFDD7", " failed"))}` : "";
+  const bad = heard.find(c => c.includes("\uFDD7") && c[0] !== "\uFDD8"), told = c => unmarked(c.replace(/^\uFDD8([^]*)/, "nobody takes care of the failure of $1").replace(/\uFDD7[^]*/, ""));
+  const failed = bad ? ` after ${unmarked(bad.replace("\uFDD7", " failed"))}` : "";
   const result = plain ?? drawn, calls = heard.map(told).join("; ");
   const main = (how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result) + failed;
   if (how !== other[0] || !close(drawn, other[1]) || classes(lists, other[7])) return main;
@@ -156,13 +194,28 @@ function shorter(a, b) {
 // Where nobody waits for anything or takes care of errors, nothing is gained if calls fail.
 const FAILS = /\b(?:async|await|try|catch|finally|allSettled)\b|\.then\b/;
 // A promise of the code that is rejected while nobody waits for it.
-process.on("unhandledRejection", () => {});
-function compare(job) {
-  job.fails = FAILS.test(job.before) || FAILS.test(job.now);
-  const old = start(job, job.before), again = start(job, job.before);
-  let now;
+let alone = [];
+process.on("unhandledRejection", e => { alone.push(e); });
+// Which failed calls nobody took care of, in all of the versions. Node says so later.
+async function abandoned(versions) {
+  await new Promise(done => setImmediate(done));
+  for (const e of alone.splice(0)) for (const v of versions) {
+    const [, i, call] = /^(\d+) ([^]*)$/.exec(v.whose(e)) ?? [];
+    const x = call && v.last[i - v.from];
+    if (x && !x[3].includes(`\uFDD8${call}`)) x[3].push(`\uFDD8${call}`);
+  }
+  // In which order they are told does not matter.
+  for (const v of versions) for (const x of v.last) if (x[3].some(c => c[0] === "\uFDD8")) x[3] = [...x[3].filter(c => c[0] !== "\uFDD8"), ...x[3].filter(c => c[0] === "\uFDD8").sort()];
+}
+async function compare(job) {
+  // 2 if something may also catch what is thrown at once.
+  const catches = /\btry\b/;
+  job.fails = catches.test(job.before) || catches.test(job.now) ? 2 : FAILS.test(job.before) || FAILS.test(job.now) ? 1 : 0;
+  let old = start(job, job.before), again = start(job, job.before), now;
   try { now = start(job, job.now); } catch { throw new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
+  // Functions from outside whose answers are part of the result.
+  const useful = new Set();
   let runs = 0, threw = 0, short = new Map(), hidden = false, unsure;
   // How many at once: one by one as soon as some take long, as with a million rounds of a
   // loop. Those are left out.
@@ -173,6 +226,8 @@ function compare(job) {
     let a, b, c;
     try { [a, b] = [old, again].map(x => x.runs(from, step, step === 1 ? BRIEF : PATIENCE)); } catch (e) {
       if (!late(e)) throw e;
+      // What was cut off would go on in there.
+      if (job.fails) [old, again] = [start(job, job.before), start(job, job.before)];
       if (step === 1) slow++;
       else from -= step = 1;
       continue;
@@ -189,6 +244,7 @@ function compare(job) {
       }
       throw new Refused("it takes too long");
     }
+    if (job.fails) await abandoned([old, again, now]);
     for (let i = 0; i < step; i++) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
       if (a[i][0] === "cut" || c[i][0] === "cut") {
@@ -205,12 +261,24 @@ function compare(job) {
       runs++;
       if (a[i][0] === "throws" || a[i][0] === "rejects") threw++;
       if (results.size < 2 && !(job.fails && (from + i) % 5 === 4)) results.add(JSON.stringify([...a[i].slice(0, 4), a[i][7]]));
+      if (job.fails) for (const x of [a[i], c[i]]) {
+        const rest = new Set(others(x));
+        for (const call of x[3]) if (ID.test(call) && !rest.has(call)) useful.add(goes_to(call));
+      }
       if (same(a[i], c[i])) continue;
       [a[i], c[i]] = paired(a[i], c[i]);
       const why = unknown(job, a[i], c[i]);
       if (why) unsure ??= why;
       else differ.push([from + i, a[i], c[i]]);
     }
+  }
+  // Where one gave up before it asked for something that it only needs for its result, as if
+  // two lines had changed their places, nobody may notice.
+  if (useful.size) {
+    const early = x => /^throws|^rejects/.test(x[0]) ? x.with(3, x[3].filter(c => { const call = c.replace(/^\uFDD8/, ""); return !ID.test(call) || !useful.has(goes_to(call)); })) : x;
+    const left = differ.filter(([, a, c]) => !same(early(a), early(c)));
+    if (left.length < differ.length) unsure ??= "it asks for the same in another order, or not as often";
+    differ.splice(0, differ.length, ...left);
   }
   if (!differ.length) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");

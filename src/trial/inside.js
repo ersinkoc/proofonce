@@ -15,7 +15,7 @@
   Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
   Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
-  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, merges, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest, types = {}, opened, pool, quiet = 0, asks, alone, dice, dice0, failing = false;
+  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, merges, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest, types = {}, opened, pool, quiet = 0, asks, run, dice, dice0, failing = false;
   // Elements are written down as they are, and not drawn. Code that looks into one is found out.
   const elements = new WeakMap(), components = new WeakMap(), names = new WeakMap();
   const stop = () => { looked = true; throw new Error("it looks inside of an element"); };
@@ -64,14 +64,18 @@
   // An error with something that the code may look for, and how it is written.
   const failure = h => {
     const pick = (type, h) => { const all = [undefined, ...job.literals.filter(x => typeof x === type)]; return all[h % all.length]; };
-    const t = pick("string", h >>> 3), n = pick("number", h >>> 7), e = new Error(t ?? "failed");
-    if (t !== undefined) e.code = e.name = t;
-    if (n !== undefined) { e.status = e.statusCode = n; e.response = { status: n }; }
-    const said = [t === undefined ? "" : JSON.stringify(t), n ?? ""].filter(x => x !== "").join(" and ");
+    const t = pick("string", h >>> 3), other = h >>> 9 & 1 ? pick("string", h >>> 11) : t, n = pick("number", h >>> 7), e = new Error(t ?? "failed");
+    if (t !== undefined) e.name = t;
+    if (other !== undefined) e.code = other;
+    if (n !== undefined) e.status = e.statusCode = n;
+    if (n !== undefined || t !== undefined) e.response = { status: n ?? 500, data: { message: t ?? "refused", error: other ?? "not done", code: other } };
+    const said = [...new Set([t, other])].filter(x => x !== undefined).map(x => JSON.stringify(x)).concat(n ?? []).join(" and ");
     return [e, `\uFDD7${said && ` with ${said}`}`];
   };
-  // Rejected, and whether anybody waits for that.
-  const unnoticed = (list, at) => { const x = { list, at, seen: false }; if (at >= 0) alone.push(x); return () => { x.seen = true; }; };
+  // In which run, and which call, so that it can be said if nobody takes care of it.
+  const failures = new WeakMap(), of_failure = failures.get.bind(failures);
+  Object.defineProperty(globalThis, "__whose", { value: e => typeof e === "object" && e !== null ? of_failure(e) ?? "" : "" });
+  const rejection = (e, call) => { failures.set(e, `${run} ${call}`); return Promise.reject(e); };
   const rejected = new WeakMap();
   // Something from outside, as `fetch` or a function of a package. It is only written down
   // what it is asked, and nobody may look at what it gives.
@@ -88,13 +92,15 @@
         // The same call may give something else the next time, or not fail again.
         const times = (asks.get(call) ?? 0) + 1, h = hash(call, dice0 + times), bad = failing && h % 2 === 0;
         asks.set(call, times);
-        const [e, how] = bad ? failure(h) : [], at = note(calls, call + (how ?? ""));
-        if (bad && h % 4 === 0) throw e;
+        const [e, how] = bad ? failure(h) : [], shown = how && call + how;
+        note(calls, shown ?? call);
+        // It may also be a promise that is rejected, which only those see who wait for it. The
+        // two are only told apart where something may catch it at once.
+        if (bad && job.fails > 1 && h % 4 === 0) throw e;
         const why = `it looks at what \`${name === "default" ? from : name}\` gives`, all = guards[why] ??= guard(why);
-        // It may also be a promise that is rejected, which only those see who wait for it.
-        const seen = bad && unnoticed(calls, at);
-        const p = new Proxy({}, bad ? { ...all, get: (_, k) => k === "then" ? (seen(), (_, no) => { no?.(e); }) : all.get(_, k) } : all);
-        if (bad) rejected.set(p, seen);
+        const q = bad && rejection(e, shown);
+        const p = new Proxy({}, bad ? { ...all, get: (_, k) => k === "then" ? (yes, no) => q.then(yes, no) : all.get(_, k) } : all);
+        if (bad) rejected.set(p, q);
         beyond.set(p, call + (times > 1 ? `\uFDD6${times}` : ""));
         return p;
       },
@@ -415,14 +421,11 @@
           // Now and then it fails, if there is something that may take care of that.
           const times = fails ? (asks.get(call) ?? 0) + 1 : 0, luck = hash(w, start + times), bad = fails && luck % 2 === 0;
           if (fails) asks.set(call, times);
-          const [e, how] = bad ? failure(luck) : [], at = note(own, `${name}(${m.slice(1, -1)})${how ?? ""}`);
+          const [e, how] = bad ? failure(luck) : [], shown = `${name}(${m.slice(1, -1)})${how ?? ""}`;
+          note(own, shown);
           if (bad) {
             if (t.of.k !== "promise") throw e;
-            const p = Promise.reject(e), seen = unnoticed(own, at), then = Promise.prototype.then;
-            // `await` asks for the first, and an `async` function that returns it for the second.
-            Object.defineProperty(p, "constructor", { get() { if (!quiet) seen(); return Promise; } });
-            Object.defineProperty(p, "then", { get() { if (!quiet) seen(); return then; } });
-            return p;
+            return rejection(e, shown);
           }
           const keep = [seed, label, labels, origin, calls];
           // It may be called later, when another run has begun.
@@ -509,7 +512,7 @@
   // The same for all runs.
   globalThis.__job = j => { job = j; types = j.types; forwards = j.forwards; };
   const take = i => {
-    seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; asks = new Map(); alone = []; dice = dice0 = i * 7919 + 13; failing = job.fails && i % 5 === 4; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
+    seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; asks = new Map(); run = i; dice = dice0 = i * 7919 + 13; failing = job.fails && i % 5 === 4; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
     fields = job.fields;
@@ -538,8 +541,6 @@
       functions = 0;
       const end = (how, v, [looked, ended]) => {
         if (looked) how = "looks";
-        for (const x of alone) if (!x.seen) x.list[x.at] += "\uFDD8";
-        alone = [];
         if (ended) { out[i - from] = ["cut", ended, "", [], 0, ""]; return; }
         kinds = ""; lists = [];
         // First without the classes, which are compared on their own.
@@ -561,7 +562,7 @@
         continue;
       }
       if (rejected.has(r)) {
-        rejected.get(r)();
+        rejected.get(r).catch(() => {});
         end("rejects", undefined, [looked, ended]);
       } else if (!elements.has(r) && !beyond.has(r) && r instanceof Promise) {
         const until = [looked, ended];

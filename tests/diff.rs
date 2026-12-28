@@ -1297,6 +1297,21 @@ fn what_a_review_of_outside_calls_found() {
         ("export function f(u: string) { return fetch(u); }", "export async function f(u: string) { return fetch(u); }", "f not_compared one of them always gives a promise"),
         ("export function f(s: string) { window.localStorage.setItem('k', s); }", "export function f(s: string) { localStorage.setItem('k', s); }", "f no_difference_seen"),
         ("export function f(s: string) { return Promise.all([fetch(s), prisma.a.find(s)]); }", "export function f(s: string) { return Promise.all([fetch(s), prisma.a.find(s + 1)]); }", "f different"),
+        // Nobody takes care of an error any more.
+        ("export async function f(s: string, g: (s: string) => Promise<void>, log: (s: string) => void) { try { await save(s, g); } catch {} log('done'); }\nasync function save(s: string, g: (s: string) => Promise<void>) { await g(s); }", "export async function f(s: string, g: (s: string) => Promise<void>, log: (s: string) => void) { try { save(s, g); } catch {} log('done'); }\nasync function save(s: string, g: (s: string) => Promise<void>) { await g(s); }", "f different"),
+        ("export function f(s: string, g: (s: string) => Promise<void>, log: (s: string) => void) { g(s).then(() => log(s)).catch(() => {}); }", "export function f(s: string, g: (s: string) => Promise<void>, log: (s: string) => void) { g(s).then(() => log(s)); }", "f different"),
+        ("export async function f(s: string) { try { await Promise.all([prisma.a.del(s), prisma.b.del(s)]); } catch {} return 1; }", "export async function f(s: string) { try { Promise.all([prisma.a.del(s), prisma.b.del(s)]); } catch {} return 1; }", "f different"),
+        ("export async function f(s: string, g: (s: string) => Promise<string>) { try { return await g(s); } catch (e: any) { return e.response?.data?.error ?? 'failed'; } }", "export async function f(s: string, g: (s: string) => Promise<string>) { try { return await g(s); } catch (e: any) { return e.response?.data?.missing ?? 'failed'; } }", "f different"),
+        // Something else is asked for.
+        ("export function f(d: Date, n: number) { return format(d, n); }", "export function f(d: Date, n: number) { return nanoid(d, n); }", "f different"),
+        ("export function f(cb: () => void) { setTimeout(cb, 100); }", "export function f(cb: () => void) { setInterval(cb, 100); }", "f different"),
+        ("export function f(id: number, d: Date) { return { id, at: format(d, 'P') }; }", "export function f(id: number, d: Date) { return { id }; }", "f different"),
+        ("export function f(n: number, d: Date) { return { n: n + 1, at: format(d, 'P') }; }", "export function f(n: number, d: Date) { return { n: n + 2, at: 'x' }; }", "f different"),
+        ("export function f(d: Date) { return { at: format(d, 'P') }; }", "export function f(d: Date) { return { at: 'x' }; }", "f not_compared only one of them gives"),
+        ("export function f(s: string) { track(s); return s.length; }", "export async function f(s: string) { track(s); return s.length; }", "f different"),
+        ("export async function f(id: number, d: Date) { const at = format(d, 'P'); const u = await prisma.a.find(id); return { at, u }; }", "export async function f(id: number, d: Date) { const u = await prisma.a.find(id); const at = format(d, 'P'); return { at, u }; }", "f not_compared it asks for the same in another order"),
+        // A loop that does not always end.
+        ("export async function f(n: number, g: (n: number) => Promise<void>) { while (n !== 0) { await g(n); n--; } return 'done'; }", "export async function f(n: number, g: (n: number) => Promise<void>) { while (n !== 0) { await g(n); n--; } return 'end'; }", "f different"),
     ];
     std::thread::scope(|s| {
         for part in 0..4 {

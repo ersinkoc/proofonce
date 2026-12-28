@@ -75,6 +75,8 @@ pub(crate) struct Outline {
     pub imports: HashMap<String, (String, Taken)>,
     exports: HashMap<String, Export>,
     stars: Vec<String>,
+    /// Names that get a new field in such code, as in `Config.strict = true`.
+    pub set: HashSet<String>,
     /// Names in code that is run when the file is loaded.
     pub loose: HashSet<String>,
 }
@@ -164,15 +166,21 @@ impl<'a> Piece<'a, '_> {
         }
     }
 
-    pub fn used(&self, uses: &mut Uses) {
+    /// Every name that it uses from outside, and where.
+    pub fn used(&self) -> Outer {
+        let mut o = Outer::default();
         match self {
-            Piece::Function(f) => uses.visit_function(f, ScopeFlags::Function),
-            Piece::Variable(v) | Piece::Component(v, _) => uses.visit_variable_declarator(v),
-            Piece::Class(c) => uses.visit_class(c),
-            Piece::Other(d) => uses.visit_declaration(d),
-            Piece::Value(d) => uses.visit_export_default_declaration_kind(d),
-            Piece::Loose(s) => uses.visit_statement(s),
+            Piece::Function(f) => {
+                o.own = f.id.as_ref().map(|id| id.span.start);
+                o.visit_function(f, ScopeFlags::Function);
+            }
+            Piece::Variable(v) | Piece::Component(v, _) => o.visit_variable_declarator(v),
+            Piece::Class(c) => o.visit_class(c),
+            Piece::Other(d) => o.visit_declaration(d),
+            Piece::Value(d) => o.visit_export_default_declaration_kind(d),
+            Piece::Loose(s) => o.visit_statement(s),
         }
+        o
     }
 
     pub fn span(&self) -> Span {
@@ -209,14 +217,103 @@ impl<'a> Piece<'a, '_> {
     }
 }
 
-/// Every name that is mentioned. A parameter with the name of something in the file
-/// counts as well: too much is looked at rather than too little.
-pub(crate) struct Uses<'n>(pub &'n mut HashSet<String>);
+/// Finds the names that something uses and does not declare itself.
+#[derive(Default)]
+pub(crate) struct Outer {
+    pub names: HashSet<String>,
+    /// Where these names stand, and where its own name does.
+    pub at: HashSet<u32>,
+    own: Option<u32>,
+    /// From the outside in: what is declared there, what is used there, and whether it is
+    /// a function.
+    scopes: Vec<(HashSet<String>, Vec<(String, u32)>, bool)>,
+}
 
-impl<'a> Visit<'a> for Uses<'_> {
+impl Outer {
+    fn bind(&mut self, name: &str) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.0.insert(name.to_string());
+        }
+    }
+
+    fn open(&mut self, function: bool) {
+        self.scopes.push((HashSet::new(), vec![], function));
+    }
+
+    /// What a scope does not declare is looked for around it. That it may be declared
+    /// further down is known only now.
+    fn close(&mut self) {
+        let Some((declared, used, _)) = self.scopes.pop() else { return };
+        for (name, at) in used.into_iter().filter(|u| !declared.contains(&u.0)) {
+            match self.scopes.last_mut() {
+                Some(s) => s.1.push((name, at)),
+                None => {
+                    self.names.insert(name);
+                    self.at.insert(at);
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Outer {
+    fn enter_scope(&mut self, flags: ScopeFlags, _: &std::cell::Cell<Option<oxc_syntax::scope::ScopeId>>) {
+        self.open(flags.is_function() || flags.is_class_static_block());
+    }
+
+    fn leave_scope(&mut self) {
+        self.close();
+    }
+
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        self.0.insert(id.name.to_string());
-        walk::walk_identifier_reference(self, id);
+        match self.scopes.last_mut() {
+            Some(s) => s.1.push((id.name.to_string(), id.span.start)),
+            None => {
+                self.names.insert(id.name.to_string());
+                self.at.insert(id.span.start);
+            }
+        }
+    }
+
+    fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
+        // What the piece is called is known outside of it.
+        if self.scopes.is_empty() || self.own == Some(id.span.start) {
+            self.at.insert(id.span.start);
+        } else {
+            self.bind(&id.name);
+        }
+    }
+
+    fn visit_variable_declaration(&mut self, d: &VariableDeclaration<'a>) {
+        // `var` belongs to the whole function.
+        if d.kind.is_var()
+            && let Some(at) = self.scopes.iter().rposition(|s| s.2)
+        {
+            let names = d.declarations.iter().flat_map(|d| d.id.get_binding_identifiers()).map(|id| id.name.to_string());
+            self.scopes[at].0.extend(names);
+        }
+        walk::walk_variable_declaration(self, d);
+    }
+
+    fn visit_function(&mut self, f: &Function<'a>, flags: ScopeFlags) {
+        if let (FunctionType::FunctionDeclaration, Some(id)) = (f.r#type, &f.id)
+            && self.own != Some(id.span.start)
+        {
+            self.bind(&id.name);
+        }
+        walk::walk_function(self, f, flags | ScopeFlags::Function);
+    }
+
+    fn visit_class(&mut self, c: &Class<'a>) {
+        // The name of an expression is only known inside.
+        let inside = c.r#type == ClassType::ClassExpression && c.id.is_some();
+        if inside {
+            self.open(false);
+        }
+        walk::walk_class(self, c);
+        if inside {
+            self.close();
+        }
     }
 
     // Types do nothing when the code runs.
@@ -267,19 +364,18 @@ impl<'a, 'b> Pieces<'a, 'b> {
             }
         }
         for s in std::mem::take(&mut p.loose) {
-            let mut uses = HashSet::new();
-            Piece::Loose(s).used(&mut Uses(&mut uses));
+            let uses = Piece::Loose(s).used().names;
             // As in `sizes.large = 3`. A function stays the same if it is called here.
             let data = |all: &[Piece]| all.iter().any(|x| matches!(x, Piece::Variable(_)) && !x.function());
             for (_, all) in p.named.iter_mut().filter(|(name, all)| uses.contains(name) && (data(all) || changes(s, name))) {
                 all.push(Piece::Loose(s));
             }
+            p.outline.set.extend(uses.iter().filter(|n| changes(s, n)).cloned());
             p.outline.loose.extend(uses);
             p.loose.push(s);
         }
         for (name, all) in &p.named {
-            let mut uses = HashSet::new();
-            all.iter().for_each(|x| x.used(&mut Uses(&mut uses)));
+            let uses = all.iter().flat_map(|x| x.used().names).collect();
             let erased = all.iter().all(|x| x.erased());
             p.outline.declared.push(Declared { name: name.clone(), function: all.iter().any(|x| x.function()), erased, uses });
         }

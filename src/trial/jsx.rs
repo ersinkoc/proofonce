@@ -5,7 +5,7 @@ use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What a tag stands for.
 pub enum Tag {
@@ -19,7 +19,7 @@ pub enum Tag {
 
 /// The source of a piece, with all JSX in it rewritten, and with other names for some of
 /// the things that are declared outside of it.
-pub fn rewritten(text: &str, span: Span, visit: &dyn Fn(&mut Rewrite), names: &HashMap<String, String>, tag: &Tagged) -> Result<String, String> {
+pub fn rewritten(text: &str, span: Span, visit: &dyn Fn(&mut Rewrite), names: Names, tag: &Tagged) -> Result<String, String> {
     let mut r = Rewrite { text, tag, names, edits: vec![], why: None };
     visit(&mut r);
     match r.why {
@@ -31,10 +31,13 @@ pub fn rewritten(text: &str, span: Span, visit: &dyn Fn(&mut Rewrite), names: &H
 /// Says what a tag is, by its first name and those after the dots.
 type Tagged<'t> = dyn Fn(&str, &[&str]) -> Result<Tag, String> + 't;
 
+/// Other names for some, and where those stand that mean something outside.
+type Names<'t> = (&'t HashMap<String, String>, &'t HashSet<u32>);
+
 pub struct Rewrite<'t> {
     text: &'t str,
     tag: &'t Tagged<'t>,
-    names: &'t HashMap<String, String>,
+    names: Names<'t>,
     edits: Vec<(Span, String)>,
     why: Option<String>,
 }
@@ -55,6 +58,10 @@ impl Rewrite<'_> {
             at = s.end;
         }
         out + &self.text[at as usize..span.end as usize]
+    }
+
+    fn renamed(&self, name: &str, at: Span) -> Option<String> {
+        self.names.0.get(name).filter(|_| self.names.1.contains(&at.start)).cloned()
     }
 
     fn refuse(&mut self, why: String) {
@@ -195,14 +202,14 @@ impl<'a> Visit<'a> for Rewrite<'_> {
     }
 
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        if let Some(new) = self.names.get(id.name.as_str()) {
-            self.edits.push((id.span, new.clone()));
+        if let Some(new) = self.renamed(&id.name, id.span) {
+            self.edits.push((id.span, new));
         }
     }
 
     fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
-        if let Some(new) = self.names.get(id.name.as_str()) {
-            self.edits.push((id.span, new.clone()));
+        if let Some(new) = self.renamed(&id.name, id.span) {
+            self.edits.push((id.span, new));
         }
     }
 
@@ -210,7 +217,7 @@ impl<'a> Visit<'a> for Rewrite<'_> {
     fn visit_object_property(&mut self, p: &ObjectProperty<'a>) {
         match &p.value {
             Expression::Identifier(id) if p.shorthand => {
-                if let Some(new) = self.names.get(id.name.as_str()) {
+                if let Some(new) = self.renamed(&id.name, id.span) {
                     self.edits.push((p.span, format!("{}: {new}", id.name)));
                 }
             }
@@ -219,7 +226,7 @@ impl<'a> Visit<'a> for Rewrite<'_> {
     }
 
     fn visit_assignment_target_property_identifier(&mut self, p: &AssignmentTargetPropertyIdentifier<'a>) {
-        if self.names.contains_key(p.binding.name.as_str()) {
+        if self.renamed(&p.binding.name, p.binding.span).is_some() {
             self.refuse("it uses files that import each other".into());
         }
         walk::walk_assignment_target_property_identifier(self, p);

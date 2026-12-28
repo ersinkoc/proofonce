@@ -343,6 +343,8 @@ export function self(this: {{ a: number }}) {{ return this.a + {n}; }}
 export function maker(n: number) {{ return () => n + {n}; }}
 export function now(n: string) {{ return Date.now() + n.repeat({n}); }}
 export function forever(s: string) {{ while (s !== \"{n}\") {{ }} return s; }}
+export function always(s: string) {{ while (s.length > -{n}) {{ }} return s; }}
+export function slow(n: number) {{ let s = 0; for (let i = 0; i < n * 1e6; i++) s += i; return `${{s}} {n}`; }}
 export function box(b: Box) {{ return b.n + {n}; }}
 export function page(e: HTMLElement) {{ return e.id + {n}; }}
 export function wrong(s: string): string {{ return missing(s) + {n}; }}
@@ -359,7 +361,7 @@ class Box {{ n = 1; }}
         ("steps", "it is a generator"),
         ("self", "it uses `this`"),
         ("maker", "it returns a function"),
-        ("forever", "it takes too long"),
+        ("always", "it takes too long"),
         ("box", "a parameter is an object of the class `Box`"),
         ("page", "a parameter has the type `HTMLElement`"),
         ("wrong", "it uses `missing`"),
@@ -368,6 +370,10 @@ class Box {{ n = 1; }}
         let found = all.iter().find(|f| f.starts_with(&format!("{name} "))).unwrap_or_else(|| panic!("{name}: {all:#?}"));
         assert!(found.starts_with(&format!("{name} not_compared")) && found.contains(why), "{found}");
     }
+    // Only `"1"` ended it before, and now that does not either.
+    assert!(all.iter().any(|f| f.starts_with("forever different s = \"1\"")), "{all:#?}");
+    // Some of the numbers are too large for this, but not all.
+    assert!(all.iter().any(|f| f.starts_with("slow different")), "{all:#?}");
     assert!(all.iter().any(|f| f.starts_with("now different")), "the time stands still: {all:#?}");
     assert!(!marker.exists());
 }
@@ -837,7 +843,7 @@ fn files_that_import_each_other_are_run_together() {
     // Something inside has the name that something outside gets.
     let inner = parse.replace("const n = Number(s);", "const n = [s].map(clamp => Number(clamp))[0];");
     write(&dir, &[("parse.ts", &inner), ("use.ts", &use_.replace("Color(3)", "Color(300)"))]);
-    assert!(json(&dir, &[]).to_string().contains("import each other"));
+    assert!(statuses(&json(&dir, &[])).contains(&"use.ts f: different".to_string()));
 }
 
 #[test]
@@ -912,4 +918,105 @@ fn components_that_pass_on_a_ref() {
     let dir = repository("passed-memo", &[("a.tsx", &old)]);
     write(&dir, &[("a.tsx", &old.replace("a.n === b.n", "true"))]);
     assert!(!json(&dir, &[]).to_string().contains("no_difference_seen"));
+}
+
+#[test]
+fn types_are_filled_as_deep_as_they_are() {
+    let money = "type Money = { cents: number };\ntype Line = { price: Money };\ntype Cart = { lines: Line[] };\ntype User = { cart: Cart };\ntype Status = 'open' | 'done';\ntype Task = { status: Status };\ntype List = { tasks: Task[] };\ntype Board = { lists: List[] };\ntype Boards = { all: Board[] };\n";
+    let node = |n: u32| format!("interface N {{ v: number; {} }}\n", (0..n).map(|i| format!("c{i}?: N; ")).collect::<String>());
+    let point = "class Point { x: number; constructor(x: number) { this.x = x; } }\n";
+    let cases = [
+        (format!("{money}export function f(u: User) {{ let s = 0; for (const l of u.cart.lines) s += l.price.cents; return s; }}\n"), "s +=", "s -=", "f different "),
+        (format!("{money}export function f(b: Boards) {{ return b.all.map(b => b.lists.map(l => l.tasks.filter(t => t.status === 'open').length)); }}\n"), "=== 'open'", "!== 'done'", "f no_difference_seen"),
+        (format!("{}export function f(x: string | N) {{ return typeof x === 'string' ? x.length : x.v; }}\n", node(12)), ": x.v", ": x.v + 1", "f different "),
+        // What is left out is never looked at without saying so.
+        (format!("{}export function f(x: N): number {{ return x.c0?.c0?.c0?.c0 ? x.v : 0; }}\n", node(1)), "? x.v :", "? x.v + 1 :", "f no_difference_seen"),
+        (format!("{point}export function f(x: number | Point) {{ return typeof x === 'number' ? x : x.x; }}\n"), ": x.x", ": x.x + 1", "f not_compared a parameter is an object of the class `Point`"),
+        (format!("{point}export function f(x: number | Point) {{ return typeof x === 'number' ? x : x.x; }}\n"), "? x :", "? x + 1 :", "f different "),
+        // What cannot be made does not matter if nothing looks at it.
+        ("export function f(x: { el: HTMLElement | null; n: number }) { return x.n + 1; }\n".into(), "x.n + 1", "1 + x.n", "f no_difference_seen"),
+        ("export function f(x: { el: HTMLElement | null; n: number }) { return x.el ? x.el.id : x.n; }\n".into(), "x.el.id : x.n", "x.el.id : 0 + x.n", "f not_compared a parameter has the type `HTMLElement`"),
+        ("export async function f(x: { el: HTMLElement; n: number }) { await null; return x.n > 5 ? x.el.id : 1; }\n".into(), "> 5", ">= 6", "f not_compared a parameter has the type `HTMLElement`"),
+        ("export async function f(x: { el: HTMLElement; n: number }) { await null; return x.n; }\n".into(), "x.n;", "x.n + 1;", "f different "),
+        ("type S = 'a' | 'b' | 'c';\nexport function f(k: Exclude<S, 'c'>) { return k === 'a' ? 1 : 2; }\n".into(), "k === 'a' ? 1 : 2", "k === 'b' ? 2 : 1", "f no_difference_seen"),
+        ("type E = { kind: 'a'; n: number } | { kind: 'b'; s: string };\nexport function f(e: Extract<E, { kind: 'a' }>) { return e.n + 1; }\n".into(), "e.n + 1", "1 + e.n", "f no_difference_seen"),
+    ];
+    for (n, (old, from, to, want)) in cases.iter().enumerate() {
+        let all = tried(&format!("deep{n}"), old, &old.replace(from, to));
+        assert!(all.len() == 1 && all[0].starts_with(want), "{old}{all:#?}");
+    }
+}
+
+#[test]
+fn what_an_object_hides_is_not_denied() {
+    let failed = "export class Failed extends Error { status: number; constructor(status: number, m: string) { super(m); this.status = status; } }\n";
+    let unit = "let unit = 'px';\nexport class Size { n: number; constructor(n: number) { this.n = n; } text() { return this.n + unit; } }\n";
+    let names = "const names = new Map<number, string>();\nlet next = 0;\nexport class User { id: number; constructor(n: string) { this.id = next++; names.set(this.id, n); } get name() { return names.get(this.id); } }\n";
+    let another = "f not_compared it gives an object of another class now";
+    let cases = [
+        (format!("{failed}export function f(m: string) {{ return new Failed(400, m); }}\n"), "400", "404", "f different "),
+        ("export function f(m: string) { return Object.assign(new Error(m), { code: 'A' }); }\n".into(), "'A'", "'B'", "f different "),
+        ("export function f(m: string) { return new Error('bad', { cause: m }); }\n".into(), "cause: m", "cause: m + 1", "f different "),
+        ("export function f(n: number) { return Object.assign([n], { total: n }); }\n".into(), "total: n", "total: n + 1", "f different "),
+        ("export function f(s: string) { return s.match(/a/); }\n".into(), "s.match(/a/)", "/a/.exec(s)", "f no_difference_seen"),
+        (format!("{unit}export function f(n: number) {{ unit = 'px'; return new Size(n); }}\n"), "unit = 'px'; return", "unit = 'em'; return", "f not_compared it returns a function, or something else"),
+        (format!("{names}export function f(s: string) {{ return new User(s); }}\n"), "User(s)", "User(s + '!')", "f not_compared it returns a function, or something else"),
+        // Here nothing changes what the method uses.
+        (format!("{unit}export function other() {{ unit = 'em'; }}\nexport function f(n: number) {{ return new Size(n); }}\n"), "Size(n)", "Size(0 + n)", "f no_difference_seen"),
+        ("class Pt { x: number; constructor(x: number) { this.x = x; } }\nexport function f(x: number) { return new Pt(x); }\n".into(), "Pt", "Point", another),
+    ];
+    for (n, (old, from, to, want)) in cases.iter().enumerate() {
+        let all = tried(&format!("hides{n}"), old, &old.replace(from, to));
+        assert!(all.iter().any(|f| f.starts_with(want)), "{old}{all:#?}");
+    }
+    // The same name in another file is another class.
+    let point = "export class Point { x: number; constructor(x: number) { this.x = x; } size() { return this.x; } }\n";
+    let old = "import { Point } from './p1';\nexport function f(x: number) { return new Point(x); }\n";
+    let dir = repository("hides-file", &[("p1.ts", point), ("p2.ts", &point.replace("return this.x;", "return this.x * 9;")), ("a.ts", old)]);
+    write(&dir, &[("a.ts", &old.replace("p1", "p2"))]);
+    assert_eq!(users(&json(&dir, &[])), ["a.ts [f]"]);
+    // A class gets something new in another file.
+    let old = "import { Config } from './config';\nexport function f(n: number) { return Config.strict && n < 0 ? 0 : n; }\n";
+    let dir = repository("hides-static", &[("config.ts", "export class Config { static strict = false; }\n"), ("main.ts", "import { Config } from './config';\nConfig.strict = true;\n"), ("a.ts", old)]);
+    write(&dir, &[("a.ts", &old.replace("? 0", "? -1"))]);
+    assert!(json(&dir, &[]).to_string().contains("another file may change `Config`"));
+}
+
+#[test]
+fn circles_are_loaded_in_an_order_that_works() {
+    let a = "import { TABLE } from './b';\nconst START = 10;\nexport const make = (n: number) => n * START;\nexport function f(k: string) { return TABLE.x + k.length; }\n";
+    let dir = repository("circle-order", &[("a.ts", a), ("b.ts", "import { make } from './a';\nexport const TABLE = { x: make(1) };\n")]);
+    write(&dir, &[("a.ts", &a.replace("TABLE.x + k.length", "k.length + TABLE.x"))]);
+    assert!(["a.ts f: no_difference_seen", "a.ts f: same"].contains(&statuses(&json(&dir, &[]))[0].as_str()), "{:#}", json(&dir, &[]));
+    let shape = "import { Circle } from './circle';\nexport class Shape { n: number; constructor(n: number) { this.n = n; } }\nexport function make(n: number): Shape { return new Circle(n); }\n";
+    let dir = repository("circle-extends", &[("shape.ts", shape), ("circle.ts", "import { Shape } from './shape';\nexport class Circle extends Shape { round = true; }\n")]);
+    write(&dir, &[("shape.ts", &shape.replace("new Circle(n)", "new Circle(n + 1)"))]);
+    assert_eq!(statuses(&json(&dir, &[])), ["shape.ts make: different"]);
+    // `scale` is an import in one place and a parameter in another.
+    let a = "import { scale } from './b';\nimport { other } from './c';\nexport const K = 2;\nexport function f(xs: number[]) { const y = scale(3); return xs.map(scale => scale + y).concat(other(1)); }\n";
+    let b = "export function scale(n: number) { return n * 2; }\n";
+    let c = "import { K } from './a';\nfunction scale(n: number) { return n * 100; }\nexport function other(n: number) { return scale(n) + K; }\n";
+    let dir = repository("circle-shadow", &[("a.ts", a), ("b.ts", b), ("c.ts", c)]);
+    write(&dir, &[("a.ts", &a.replace("other(1)", "[other(1)]")), ("b.ts", &b.replace("n * 2", "n * 3"))]);
+    assert!(statuses(&json(&dir, &[])).contains(&"a.ts f: different".to_string()));
+}
+
+#[test]
+fn names_are_looked_up_where_they_are_used() {
+    // `rate` is a parameter in one place, a variable of a block in another, and the import in a third.
+    let old = "import { rate } from './rate';\nexport function f(n: number) { const g = (rate: number) => rate + 1; if (n > 5) { const rate = 7; return g(rate); } return rate * n; }\nexport function h(rate: number) { return `${rate}!`; }\n";
+    let rate = "export const rate = 3;\n";
+    let dir = repository("scopes", &[("a.ts", old), ("rate.ts", rate)]);
+    write(&dir, &[("rate.ts", &rate.replace('3', "4"))]);
+    // `h` has nothing to do with it.
+    let all = json(&dir, &[]);
+    assert!(all.to_string().contains("\"f\"") && !all.to_string().contains("\"h\""), "{all:#}");
+    write(&dir, &[("a.ts", &old.replace("rate + 1", "1 + rate")), ("rate.ts", rate)]);
+    assert!(["a.ts f: same", "a.ts f: no_difference_seen"].contains(&statuses(&json(&dir, &[]))[0].as_str()));
+    // A `var` of a block belongs to the function, also before it.
+    let old = "const x = 1;\nexport function f(on: boolean) { if (on) { var x = 5; } return `${x}`; }\n";
+    assert!(tried("scopes-var", old, &old.replace("`${x}`", "`${x ?? 0}`"))[0].starts_with("f different on = false"));
+    // The name of a function or class is known around it, that of an expression only inside.
+    let old = "const size = 2;\nexport function f(s: string) { const g = function size(n: number): string { return n > 0 ? s + size(n - 1) : ''; }; return g(size) + inner(); function inner() { return 'x'; } }\n";
+    assert_eq!(tried("scopes-named", old, &old.replace("g(size) + inner()", "`${g(size)}${inner()}`")), ["f no_difference_seen"]);
 }

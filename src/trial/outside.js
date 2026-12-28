@@ -12,7 +12,8 @@ for (const C of [Object, Function, Array, String, Number, Boolean, RegExp, Date,
   Object.freeze(C);
   if (C.prototype) Object.freeze(C.prototype);
 }
-const RUNS = 1000, AT_ONCE = 50, PATIENCE = 1500, SURE = 5000, TOTAL = 4000;
+const LARGE = "the type of a parameter is too large";
+const RUNS = 1000, AT_ONCE = 50, FEW = 100, BRIEF = 100, PATIENCE = 1500, SURE = 5000, TOTAL = 4000;
 let input = "";
 stdin.on("data", d => input += d).on("end", () => {
   let out;
@@ -70,7 +71,9 @@ const once = (a, b) => a[1] === "." && a[7]?.length === 1 && b[1] !== "." && b[1
 const plainly = x => { const all = [...new Set(JSON.parse(x[1]).trim().split(/\s+/))]; return [x[0], ".", x[2], x[3], x[4], x[5], x[6] ?? x[1], [{ all, sure: all, pairs: [], order: true, merged: false }]]; };
 const paired = (a, b) => once(a, b) ? [a, plainly(b)] : once(b, a) ? [plainly(a), b] : [a, b];
 // `{5}` and `5` look the same.
-const alike = (a, b) => close(a[1], b[1]) || typeof a[6] === "string" && a[6] === b[6];
+const CLASS = /\uFDD4[^\uFDD5]*\uFDD5/g;
+const ids = x => x[1].match(CLASS) ?? [];
+const alike = (a, b) => close(a[1], b[1]) || typeof a[6] === "string" && a[6] === b[6] && ids(a).join() === ids(b).join();
 const differs = (a, b) => a[0] !== b[0] || !alike(a, b) || !close(a[2], b[2]) || classes(a[7], b[7]);
 const same = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] === b[5] && listed(a[7], b[7]) && (a[7]?.length > 0 || close(a[6] ?? "", b[6] ?? ""));
 // On a page it seldom counts how often and in which order something is asked for, and
@@ -83,9 +86,11 @@ function handed(a, b) {
   const x = a.split(FUNCTION), y = b.split(FUNCTION);
   return x.length !== y.length ? a : x.map((p, i) => i % 2 ? `\uFDD2${p && y[i] ? p : y[i]}\uFDD3` : p).join("");
 }
-const unmarked = text => text.replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
+const unmarked = text => text.replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => JSON.parse(id)[1]).replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
 // Why it is not known whether these are the same, if it is not.
 function unknown(job, a, b) {
+  // Objects with the same fields, but of a class with another name or from another file.
+  if (a[0] === b[0] && ids(a).length === ids(b).length && ids(a).join() !== ids(b).join() && close(a[1].replace(CLASS, ""), b[1].replace(CLASS, "")) && close(a[2], b[2])) return "it gives an object of another class now";
   if (noise(a, b)) return "it differs by no more than rounding may do";
   const result = handed(a[1], b[1]), calls = a[3].length === b[3].length ? a[3].map((c, i) => handed(c, b[3][i])) : a[3];
   const functions = result !== a[1] || list(calls) !== list(a[3]), page = job.draws || a[7]?.length > 0;
@@ -117,15 +122,23 @@ function compare(job) {
   let now;
   try { now = start(job, job.now); } catch { throw new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
-  let runs = 0, threw = 0, hidden = false, unsure;
-  for (let from = 0; from < RUNS && Date.now() - begin < TOTAL; from += AT_ONCE) {
-    const a = old.runs(from), b = again.runs(from);
-    let c;
-    try { c = now.runs(from); } catch (e) {
+  let runs = 0, threw = 0, short = new Map(), hidden = false, unsure;
+  // How many at once: one by one as soon as some take long, as with a million rounds of a
+  // loop. Those are left out.
+  let step = AT_ONCE, slow = 0;
+  for (let from = 0; from < RUNS && Date.now() - begin < TOTAL; from += step) {
+    let a, b, c;
+    try { [a, b] = [old, again].map(x => x.runs(from, step, step === 1 ? BRIEF : PATIENCE)); } catch (e) {
+      if (!late(e)) throw e;
+      if (step === 1) slow++;
+      else from -= step = 1;
+      continue;
+    }
+    try { c = now.runs(from, step); } catch (e) {
       if (!late(e)) throw e;
       // One of these does not end any more.
       const fresh = start(job, job.now);
-      for (let i = 0; i < AT_ONCE; i++) {
+      for (let i = 0; i < step; i++) {
         try { fresh.runs(from + i, 1, SURE); } catch (e) {
           if (!late(e)) throw e;
           return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i), before: said(a[i], ["", "", "", []]), now: `not done after ${SURE / 1000} seconds` };
@@ -133,8 +146,13 @@ function compare(job) {
       }
       throw new Refused("it takes too long");
     }
-    for (let i = 0; i < AT_ONCE; i++) {
+    for (let i = 0; i < step; i++) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
+      if (a[i][0] === "cut" || c[i][0] === "cut") {
+        const why = a[i][0] === "cut" ? a[i][1] : c[i][1];
+        short.set(why, (short.get(why) ?? 0) + 1);
+        continue;
+      }
       for (const x of [a[i], c[i]]) {
         if (x[0] === "lost") throw new Refused("it uses something that is not there, or not yet");
         if (x[0] === "looks") throw new Refused("it looks inside of an element, or of a component that is not run");
@@ -154,7 +172,8 @@ function compare(job) {
   if (!differ.length) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (unsure) throw new Refused(unsure);
-    if (runs === 0) throw new Refused("it takes too long");
+    for (const [why, times] of short) if (why !== LARGE || times > runs) throw new Refused(why);
+    if (runs === 0 || slow && runs < FEW) throw new Refused("it takes too long");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
     return { runs, threw, constant: results.size === 1 && job.parameters.length > 0, met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)) };
   }

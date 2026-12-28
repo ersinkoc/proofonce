@@ -15,7 +15,7 @@
   Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
   Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
-  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, bare, within = false, label, labels, origin, plainly = false, marked = false, largest;
+  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, lists, merged, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest;
   // Elements are written down as they are, and not drawn. Code that looks into one is found out.
   const elements = new WeakMap(), components = new WeakMap(), names = new WeakMap();
   const stop = () => { looked = true; throw new Error("it looks inside of an element"); };
@@ -32,10 +32,20 @@
   const known = new Map();
   // `Slot`, of which only `Slot.Root` and the like are used.
   const holder = parts => new Proxy(Object.freeze({}), { ...closed, get: (_, k) => Object.hasOwn(parts, k) ? parts[k] : stop() });
+  // For what cannot be made, or would be too large. A run that looks at it is of no use.
+  const beyond = new WeakSet(), stands = new Map();
+  const deeper = why => {
+    if (!stands.has(why)) {
+      const stop = () => { ended = why; throw new Error("not made"); }, p = new Proxy({}, Object.fromEntries(Object.keys(closed).map(k => [k, stop])));
+      beyond.add(p);
+      stands.set(why, p);
+    }
+    return stands.get(why);
+  };
   const closed = { get: (_, k) => k === "then" || k === Symbol.isConcatSpreadable ? undefined : stop(), has: stop, ownKeys: stop, getPrototypeOf: stop, getOwnPropertyDescriptor: stop, set: stop, defineProperty: stop, deleteProperty: stop, apply: stop, construct: stop, isExtensible: stop, preventExtensions: stop, setPrototypeOf: stop };
   // Marks around numbers in a text, and around the names of functions. Nobody writes these.
   const mark = name => marked ? `\uFDD2${name}\uFDD3` : name || "a function";
-  const unmarked = (text, f) => text.replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => f ?? (name || "a function"));
+  const unmarked = (text, f) => text.replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => JSON.parse(id)[1]).replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => f ?? (name || "a function"));
   // What is drawn: no `null` and `false`, lists and fragments without their borders, texts in one.
   const drawn = (all, out = []) => {
     for (const v of all) {
@@ -97,11 +107,14 @@
   Object.defineProperty(globalThis, "__holder", { value: holder });
   // Classes of the project. What their objects do is known by the class and by the fields.
   const made = new WeakMap(), met = new Set();
+  const BASIC = new Set([Object, Array, Map, Set, RealDate, RegExp, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError].map(C => C.prototype));
   const known_class = v => {
     const p = Object.getPrototypeOf(v), c = p === null ? undefined : made.get(p), up = c && Object.getPrototypeOf(p);
-    return c && (up === Object.prototype || made.has(up)) ? c : undefined;
+    return c && (BASIC.has(up) || made.has(up)) ? c : undefined;
   };
   Object.defineProperty(globalThis, "__class", { value: (C, id, name) => { made.set(C.prototype, { id, name }); } });
+  // A class that had to be called something else keeps its name.
+  Object.defineProperty(globalThis, "__named", { value: (C, name) => { if (typeof C.name === "string") Object.defineProperty(C, "name", { value: name, configurable: true }); } });
   // `clsx` and the like: names of classes with one space between them.
   const clsx = (...all) => {
     const out = [];
@@ -222,7 +235,9 @@
   // For what is called `className`, so that `twMerge` has something to do.
   const CLASSES = ["p-1", "p-4", "px-3", "mt-2", "h-6", "w-full", "hidden", "flex", "text-sm", "text-red-500", "bg-white", "rounded", "border", "absolute", "my-own"];
   const valued = (name, kind, deep) => kind.k === "string" && NAMED.test(name) && random() < .5 ? pick(CLASSES) + (random() < .3 ? " " + pick(CLASSES) : "") : make(kind, deep);
-  const many = (deep, n, make) => Array.from({ length: deep > 5 ? 0 : below(n) }, make);
+  const many = (deep, n, make) => Array.from({ length: deep > 20 ? 0 : below(deep > 5 ? 3 : n) }, make);
+  // Too deep. Where nothing can stand instead, nothing does, so that there is less to read.
+  const far = t => t.k === "cut" && t.why === "the type of a parameter is too large";
   const make = (t, deep) => {
     switch (t.k) {
       case "number": return number();
@@ -248,19 +263,20 @@
       }
       // The same kind of value wherever the type parameter is written.
       case "some": return some === 0 ? number() : some === 1 ? text() : { id: number(), name: text() };
-      case "list": return many(deep, 6, () => make(t.of, deep + 1));
+      case "cut": return deeper(t.why);
+      case "list": return many(deep, far(t.of) ? 1 : 6, () => make(t.of, deep + 1));
       case "tuple": return t.of.map(x => make(x, deep + 1));
-      case "or": return make(pick(t.of), deep);
+      case "or": { const near = t.of.filter(x => !far(x)); return make(pick(near.length ? near : t.of), deep); }
       case "object": {
         const o = {};
         for (const [name, field, optional] of t.fields) if (field.k === "more") {
           for (const name of fields) if ((field.css ? CSS : /^[a-z]/).test(name) && !t.fields.some(f => f[0] === name) && !field.not?.includes(name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
-        } else if (!optional || deep <= 5 && random() < .6) { label = name; o[name] = valued(name, field, deep + 1); }
+        } else if (!optional || !far(field) && deep <= 20 && random() < .6) { label = name; o[name] = valued(name, field, deep + 1); }
         return o;
       }
       case "record": {
         const o = {};
-        for (let i = deep > 5 ? 0 : below(4); i > 0; i--) o[pick(["a", "b", "c", ...texts.slice(0, 8)])] = make(t.of, deep + 1);
+        for (let i = deep > 20 ? 0 : below(4); i > 0; i--) o[pick(["a", "b", "c", ...texts.slice(0, 8)])] = make(t.of, deep + 1);
         return o;
       }
       case "map": return new Map(many(deep, 5, () => [make(t.key, deep + 1), make(t.of, deep + 1)]));
@@ -319,23 +335,31 @@
     if (typeof v === "function" && names.has(v)) return plainly ? "a function" : mark(names.get(v));
     if (typeof v === "function" || typeof v === "symbol") { functions++; return typeof v === "symbol" ? "a symbol" : mark(""); }
     if (v === null || typeof v !== "object") return String(v);
+    if (beyond.has(v)) return "...";
     if (seen.includes(v)) return "itself";
     if (seen.length > 12) { functions++; return "..."; }
     if (elements.has(v)) return element(elements.get(v), seen);
     const inside = [...seen, v], all = x => Array.from(x, y => show(y, inside)).join(", ");
-    if (Array.isArray(v)) return `[${all(v)}]`;
-    if (v instanceof RealDate) return `new Date(${isNaN(v) ? "NaN" : JSON.stringify(v)})`;
-    if (v instanceof RegExp) return String(v);
-    if (v instanceof Error) return `new ${word(v.name)}(${show(v.message, inside)})`;
-    if (v instanceof Map) return `new Map([${all(v)}])`;
-    if (v instanceof Set) return `new Set([${all(v)}])`;
     if (ArrayBuffer.isView(v) && v.length !== undefined) return `new ${word(v.constructor?.name)}([${Array.from(v).join(", ")}])`;
     if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v instanceof ArrayBuffer) { functions++; return "..."; }
     // Private fields, getters of a class and what an iterator gives cannot be seen.
     const type = Object.getPrototypeOf(v), own = known_class(v);
     if (own) met.add(JSON.stringify(own.id));
-    if (!own && type !== null && type !== Object.prototype || Object.getOwnPropertySymbols(v).length) functions++;
-    const start = own ? `${own.name} {` : "{";
+    if (!own && type !== null && !BASIC.has(type) || Object.getOwnPropertySymbols(v).length) functions++;
+    const name = !own ? "" : marked ? `\uFDD4${JSON.stringify(own.id)}\uFDD5 ` : `${own.name} `;
+    // What a list, an error and so on have besides what makes them one.
+    const more = usual => {
+      const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined).sort();
+      if (v instanceof Error && Object.hasOwn(v, "cause")) names.push("cause");
+      return names.length ? ` & { ${[...new Set(names)].map(k => `${key(k)}: ${show(v[k], inside)}`).join(", ")} }` : "";
+    };
+    if (Array.isArray(v)) return `${name}[${all(v)}]${more(/^(\d+|index|input|groups|indices)$/)}`;
+    if (v instanceof RealDate) return `${name}new Date(${isNaN(v) ? "NaN" : JSON.stringify(v)})${more(/^$/)}`;
+    if (v instanceof RegExp) return name + String(v) + more(/^$/);
+    if (v instanceof Error) return `${name}new ${word(v.name)}(${show(v.message, inside)})${more(/^(name|message|stack)$/)}`;
+    if (v instanceof Map) return `${name}new Map([${all(v)}])${more(/^$/)}`;
+    if (v instanceof Set) return `${name}new Set([${all(v)}])${more(/^$/)}`;
+    const start = `${name}{`;
     const fields = Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => {
       if (bare && listed(k, v[k])) { lists.push(classes(v[k], false)); return `${key(k)}: .`; }
       const keep = within;
@@ -348,7 +372,7 @@
     return fields.length ? `${start} ${fields.join(", ")} }` : `${start}}`;
   };
   const take = (job, i) => {
-    seed = i * 7919 + 13; largest = 0; marked = false; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); bare = false; labels = Object.create(null); origin = undefined;
+    seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
     fields = job.fields;
@@ -360,14 +384,16 @@
     }
     return a;
   };
-  let out;
+  let out, waiting;
   globalThis.__run = (job, from, to) => {
     out = [];
+    waiting = [];
     for (let i = from; i < to; i++) {
       const a = take(job, i), before = show(a), heard = calls;
       functions = 0;
-      const end = (how, v) => {
+      const end = (how, v, [looked, ended]) => {
         if (looked) how = "looks";
+        if (ended) { out[i - from] = ["cut", ended, "", [], 0, ""]; return; }
         kinds = ""; lists = [];
         // First without the classes, which are compared on their own.
         bare = marked = true;
@@ -384,14 +410,23 @@
       let r;
       // Every run starts as if the file had just been loaded.
       try { r = globalThis.__load()(...a); } catch (e) {
-        end(e instanceof ReferenceError ? "lost" : e instanceof RangeError && /call stack/.test(e.message) ? "endless" : "throws");
+        end(e instanceof ReferenceError ? "lost" : e instanceof RangeError && /call stack/.test(e.message) ? "endless" : "throws", undefined, [looked, ended]);
         continue;
       }
-      if (!elements.has(r) && r instanceof Promise) r.then(v => end("resolves", v), e => end(e instanceof ReferenceError ? "lost" : "rejects"));
-      else end("returns", r);
+      if (!elements.has(r) && r instanceof Promise) {
+        const until = [looked, ended];
+        waiting.push(i - from);
+        r.then(v => end("resolves", v, until), e => end(e instanceof ReferenceError ? "lost" : "rejects", undefined, until));
+      } else end("returns", r, [looked, ended]);
     }
+    // From here on it is not known which of them it was.
+    looked = false;
+    ended = undefined;
   };
-  globalThis.__out = () => JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));
+  globalThis.__out = () => {
+    if (looked || ended) for (const i of waiting) out[i] = [looked ? "looks" : "cut", ended ?? "", "", [], 0, ""];
+    return JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));
+  };
   globalThis.__met = () => JSON.stringify([...met]);
   globalThis.__input = (job, i) => {
     const a = take(job, i), last = job.parameters.at(-1);

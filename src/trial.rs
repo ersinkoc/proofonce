@@ -2,12 +2,12 @@
 //! modules of the user are never loaded: only the function and what it needs is cut out,
 //! and only if that cannot reach anything outside of the language.
 
-use crate::changed::{Before, Name, Outline, Piece, Pieces, Project, Stems, Taken, Uses, Wrapped, follow};
+use crate::changed::{Before, Name, Outline, Piece, Pieces, Project, Stems, Taken, Wrapped, follow};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_span::{SourceType, Span};
+use oxc_span::SourceType;
 use oxc_syntax::scope::ScopeFlags;
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -41,9 +41,9 @@ const KNOWN: [&str; 54] = [
 /// How much of a type is looked at.
 const STEPS: u32 = 4000;
 /// How many parts the description of a type may have.
-const PARTS: usize = 20_000;
-/// How deep types are followed that contain themselves: less if they are too large then.
-const NESTED: [u32; 4] = [6, 4, 2, 1];
+const PARTS: usize = 5_000;
+/// How often a type may be inside of itself, and how deep objects are: less if it is too large then.
+const NESTED: [(usize, u32); 7] = [(3, 30), (2, 30), (1, 30), (1, 12), (1, 7), (1, 4), (1, 2)];
 const LARGE: &str = "the type of a parameter is too large";
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -56,6 +56,8 @@ struct View<'a> {
     alloc: &'a Allocator,
     /// Constants that code of another file does something with when that is loaded.
     shared: OnceCell<HashSet<Name>>,
+    /// The same for what gets a new field there.
+    set: OnceCell<HashSet<Name>>,
 }
 
 struct File<'a> {
@@ -135,7 +137,7 @@ impl<'a> View<'a> {
             })
             .collect();
         let stems = Stems::new(files.iter().enumerate().filter(|f| f.1.text.is_some()).map(|(i, f)| (i, f.path.as_path())));
-        View { files, stems, alloc, shared: OnceCell::new() }
+        View { files, stems, alloc, shared: OnceCell::new(), set: OnceCell::new() }
     }
 
     fn at(&self, i: usize) -> Option<&Parsed<'a>> {
@@ -276,6 +278,41 @@ impl<'a> View<'a> {
         })
     }
 
+    fn set(&self) -> &HashSet<Name> {
+        self.set.get_or_init(|| {
+            let all = (0..self.files.len()).filter(|i| !self.files[*i].test).filter_map(|i| Some((i, self.outline(i)?)));
+            all.flat_map(|(i, o)| o.imports.keys().filter(|n| o.set.contains(*n)).filter_map(move |n| self.import(i, n).ok())).collect()
+        })
+    }
+
+    /// What the code of a function gives a new value while it runs, or puts something into.
+    fn changed(&self, all: &BTreeMap<usize, Needed>) -> HashSet<Name> {
+        let mut out = HashSet::new();
+        for (i, needed) in all {
+            let text = self.files[*i].text.unwrap_or_default();
+            for piece in needed.names.iter().filter_map(|n| self.named(*i, n)).flatten() {
+                let mut assigned = Assigned(HashSet::new());
+                match piece {
+                    Piece::Function(f) => assigned.visit_function(f, ScopeFlags::Function),
+                    Piece::Variable(v) | Piece::Component(v, _) => assigned.visit_variable_declarator(v),
+                    Piece::Class(c) => assigned.visit_class(c),
+                    _ => {}
+                }
+                let span = piece.span();
+                let own = needed.names.iter().map(|n| (n, (*i, n.clone()))).chain(needed.links.iter().map(|(n, to)| (n, to.clone())));
+                out.extend(own.filter(|(n, _)| assigned.0.contains(*n) || changed_somewhere(&text[span.start as usize..span.end as usize], n)).map(|n| n.1));
+            }
+        }
+        out
+    }
+
+    /// Whether objects of a class do the same whenever their fields are the same: their
+    /// methods use nothing that is `changed`.
+    fn steady(&self, at: usize, class: &str, changed: &HashSet<Name>) -> bool {
+        let mut all = BTreeMap::new();
+        self.need(at, class, &mut all).is_ok() && !all.iter().any(|(i, needed)| needed.names.iter().any(|n| changed.contains(&(*i, n.clone()))))
+    }
+
     /// Collects everything that a name needs to run.
     fn need(&self, at: usize, name: &str, all: &mut BTreeMap<usize, Needed>) -> Result<(), Why> {
         if !all.entry(at).or_default().names.insert(name.into()) {
@@ -289,8 +326,7 @@ impl<'a> View<'a> {
             if let Some(why) = look.why {
                 return Err(why.into());
             }
-            let mut uses = HashSet::new();
-            piece.uses(&mut uses);
+            let mut uses = piece.used().names;
             // What is only the name of a tag need not run.
             uses.retain(|n| !look.tags.contains(n) || look.values.contains(n));
             let mut uses: Vec<_> = uses.into_iter().collect();
@@ -299,13 +335,11 @@ impl<'a> View<'a> {
                 let declared = self.named(at, &used).is_some_and(|p| !p.iter().all(|p| p.erased()));
                 if declared {
                     self.need(at, &used, all)?;
-                } else if look.bound.contains(&used) {
-                    // Its own, or that of a function in it.
                 } else if parsed.pieces.outline.imports.contains_key(&used) {
                     // `forwardRef` and `memo` around a component only pass it on.
                     let members = look.members.get(&used);
                     let around = |name: &str| ["forwardRef", "memo"].contains(&name);
-                    if matches!(piece, Piece::Component(..)) && !look.bound.contains(&used) {
+                    if matches!(piece, Piece::Component(..)) {
                         let model = match self.react(at, &used) {
                             Some("forwardRef" | "memo") => Some("react.memo"),
                             _ if self.all_react(at, &used) && members.is_some_and(|m| look.seen.get(&used) == Some(&m.1) && m.0.iter().all(|n| around(n))) => Some("react"),
@@ -337,7 +371,7 @@ impl<'a> View<'a> {
                         return Err(format!("`{used}` gets another value while the program runs"));
                     }
                     let object = |p: &Piece| matches!(p, Piece::Variable(v) if !p.function() && !v.init.as_ref().is_some_and(|e| e.is_literal()));
-                    if self.named(target.0, &target.1).is_some_and(|p| p.iter().any(object)) && self.shared().contains(&target) {
+                    if self.named(target.0, &target.1).is_some_and(|p| p.iter().any(object)) && self.shared().contains(&target) || self.set().contains(&target) {
                         return Err(format!("another file may change `{used}` when it is loaded"));
                     }
                     self.need(target.0, &target.1, all)?;
@@ -348,6 +382,52 @@ impl<'a> View<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Pieces of files that import each other, so that what is used while loading comes
+    /// before its use. Otherwise they stay as they are.
+    fn in_order<'p>(&'p self, all: &BTreeMap<usize, Needed>, pieces: Vec<(usize, &'p Piece<'a, 'a>)>) -> Vec<(usize, &'p Piece<'a, 'a>)> {
+        let place = |i: usize, name: &str| match all[&i].names.contains(name) {
+            true => Some((i, name.to_string())),
+            false => all[&i].links.get(name).cloned(),
+        };
+        // What a piece uses when it is loaded, also in the functions that it calls then.
+        let early = |i: usize, piece: &Piece| {
+            let mut early = Early::default();
+            early.piece(piece);
+            let mut next: Vec<Name> = early.names.iter().filter_map(|n| place(i, n)).collect();
+            let mut found: Vec<Name> = vec![];
+            while let Some(n) = next.pop() {
+                if found.contains(&n) {
+                    continue;
+                }
+                for p in self.named(n.0, &n.1).into_iter().flatten().filter(|p| p.function()) {
+                    let mut uses: Vec<_> = p.used().names.iter().filter_map(|u| place(n.0, u)).collect();
+                    uses.sort();
+                    next.extend(uses);
+                }
+                found.push(n);
+            }
+            found
+        };
+        fn visit<'x, 'a>(at: usize, view: &View<'a>, pieces: &[(usize, &'x Piece<'a, 'a>)], early: &dyn Fn(usize, &Piece) -> Vec<Name>, seen: &mut HashSet<usize>, out: &mut Vec<(usize, &'x Piece<'a, 'a>)>) {
+            if !seen.insert(at) {
+                return;
+            }
+            let (i, piece) = pieces[at];
+            for (from, name) in early(i, piece) {
+                let wanted: Vec<u32> = view.named(from, &name).into_iter().flatten().map(|p| p.span().start).collect();
+                for n in (0..pieces.len()).filter(|n| pieces[*n].0 == from && wanted.contains(&pieces[*n].1.span().start)) {
+                    visit(n, view, pieces, early, seen, out);
+                }
+            }
+            out.push(pieces[at]);
+        }
+        let (mut seen, mut out) = (HashSet::new(), vec![]);
+        for at in 0..pieces.len() {
+            visit(at, self, &pieces, &early, &mut seen, &mut out);
+        }
+        out
     }
 
     /// The function with all that it needs, as one script. `old` are the components of the
@@ -395,48 +475,60 @@ impl<'a> View<'a> {
             }
             together.iter().for_each(|(local, stand)| code += &format!("const {local} = {stand};\n"));
         }
-        for i in &order {
-            let needed = &all[i];
-            if !circle {
-                code += &format!("const __m{i} = (() => {{\n");
+        let changed = self.changed(&all);
+        let mut write = |i: usize, piece: &Piece, code: &mut String| -> Result<(), Why> {
+            let (text, names) = (self.files[i].text.expect("it was parsed"), others(i));
+            literals.piece(piece);
+            let mut look = Look::default();
+            look.piece(piece);
+            // Something inside may be called what it gets.
+            if names.values().any(|new| look.bound.contains(new)) {
+                return Err("it uses files that import each other".into());
             }
-            for (local, stand) in if circle { vec![] } else { stands(*i)? } {
-                code += &format!("const {local} = {stand};\n");
-            }
-            for (local, (from, name)) in needed.links.iter().filter(|_| !circle) {
-                code += &format!("const {local} = __m{from}.{name};\n");
-            }
-            let text = self.files[*i].text.expect("it was parsed");
-            let names = others(*i);
-            let mut pieces: BTreeMap<u32, (Span, &Piece)> = BTreeMap::new();
-            for piece in needed.names.iter().filter_map(|n| self.named(*i, n)).flatten() {
-                pieces.insert(piece.span().start, (piece.span(), piece));
-            }
-            for (span, piece) in pieces.values() {
-                literals.piece(piece);
-                let mut look = Look::default();
-                look.piece(piece);
-                // Something inside may be called the same.
-                if names.iter().any(|(local, new)| look.bound.contains(local) || look.bound.contains(new)) {
-                    return Err("it uses files that import each other".into());
-                }
-                let written = jsx::rewritten(text, *span, &|r| piece.visit(r), &names, &|name, rest| self.tag(*i, name, rest, &look.bound, old, &tags))?;
-                match piece {
-                    // The first value counts for what is changed while the program runs.
-                    Piece::Variable(_) | Piece::Component(..) => code += &format!("let {written};\n"),
-                    Piece::Class(c) => {
-                        code += &format!("{written};\n");
-                        if let Some(id) = c.id.as_ref().filter(|_| !look.hidden && !text.contains("WeakMap")) {
-                            code += &format!("__class({}, [{i}, {name}], {name});\n", global(*i, &id.name), name = Value::from(id.name.as_str()));
+            let written = jsx::rewritten(text, piece.span(), &|r| piece.visit(r), (&names, &piece.used().at), &|name, rest| self.tag(i, name, rest, &look.bound, old, &tags))?;
+            match piece {
+                // The first value counts for what is changed while the program runs.
+                Piece::Variable(_) | Piece::Component(..) => *code += &format!("let {written};\n"),
+                Piece::Class(c) => {
+                    *code += &format!("{written};\n");
+                    if let Some(id) = &c.id {
+                        let (own, new) = (Value::from(id.name.as_str()), global(i, &id.name));
+                        if new != id.name.as_str() {
+                            *code += &format!("__named({new}, {own});\n");
+                        }
+                        if !look.hidden && self.steady(i, &id.name, &changed) {
+                            *code += &format!("__class({new}, [{i}, {own}], {own});\n");
                         }
                     }
-                    Piece::Function(_) | Piece::Loose(_) => code += &format!("{written};\n"),
-                    Piece::Other(Declaration::TSEnumDeclaration(e)) => code += &format!("const {} = {};\n", global(*i, &e.id.name), object(e)?),
-                    Piece::Other(d) if matches!(d, Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_)) => {}
-                    Piece::Other(_) | Piece::Value(_) => return Err("it is written in a way that is not supported here".into()),
                 }
+                Piece::Function(_) | Piece::Loose(_) => *code += &format!("{written};\n"),
+                Piece::Other(Declaration::TSEnumDeclaration(e)) => *code += &format!("const {} = {};\n", global(i, &e.id.name), object(e)?),
+                Piece::Other(d) if matches!(d, Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_)) => {}
+                Piece::Other(_) | Piece::Value(_) => return Err("it is written in a way that is not supported here".into()),
             }
-            if !circle {
+            Ok(())
+        };
+        let pieces = |i: usize| -> Vec<&Piece<'a, 'a>> {
+            let found: BTreeMap<u32, &Piece> = all[&i].names.iter().filter_map(|n| self.named(i, n)).flatten().map(|p| (p.span().start, p)).collect();
+            found.into_values().collect()
+        };
+        if circle {
+            for (i, piece) in self.in_order(&all, order.iter().flat_map(|i| pieces(*i).into_iter().map(|p| (*i, p))).collect()) {
+                write(i, piece, &mut code)?;
+            }
+        } else {
+            for i in &order {
+                let needed = &all[i];
+                code += &format!("const __m{i} = (() => {{\n");
+                for (local, stand) in stands(*i)? {
+                    code += &format!("const {local} = {stand};\n");
+                }
+                for (local, (from, name)) in &needed.links {
+                    code += &format!("const {local} = __m{from}.{name};\n");
+                }
+                for piece in pieces(*i) {
+                    write(*i, piece, &mut code)?;
+                }
                 code += &format!("return {{ {} }};\n}})();\n", needed.names.iter().cloned().collect::<Vec<_>>().join(", "));
             }
         }
@@ -456,7 +548,7 @@ impl<'a> View<'a> {
     }
 
     /// What the parameters are.
-    fn parameters(&self, at: usize, name: &str, nested: u32) -> Result<Vec<Value>, Why> {
+    fn parameters(&self, at: usize, name: &str, nested: (usize, u32)) -> Result<Vec<Value>, Why> {
         fn peeled<'x, 'a>(e: &'x Expression<'a>) -> &'x Expression<'a> {
             match e {
                 Expression::ParenthesizedExpression(e) => peeled(&e.expression),
@@ -485,7 +577,7 @@ impl<'a> View<'a> {
                 _ => None,
             })
             .ok_or("it is not a plain function")?;
-        let kinds = Kinds { view: self, nested, steps: Cell::new(0), copied: Cell::new(0) };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0) };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
         let mut out = vec![];
         for (n, p) in parameters.items.iter().enumerate() {
@@ -595,6 +687,63 @@ impl<'a> Visit<'a> for Assigned {
         self.0.insert(it.binding.name.to_string());
         walk::walk_assignment_target_property_identifier(self, it);
     }
+}
+
+/// Names that are used when a piece is loaded, and not only when something calls it.
+#[derive(Default)]
+struct Early {
+    names: BTreeSet<String>,
+    /// How many calls are around: what is given to them may be called at once.
+    calls: u32,
+}
+
+impl Early {
+    fn piece(&mut self, piece: &Piece) {
+        match piece {
+            Piece::Variable(v) => self.visit_variable_declarator(v),
+            Piece::Class(c) => self.visit_class(c),
+            Piece::Loose(s) => self.visit_statement(s),
+            _ => {}
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Early {
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        self.names.insert(id.name.to_string());
+    }
+
+    fn visit_function(&mut self, f: &Function<'a>, flags: ScopeFlags) {
+        if self.calls > 0 {
+            walk::walk_function(self, f, flags);
+        }
+    }
+
+    fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
+        if self.calls > 0 {
+            walk::walk_arrow_function_expression(self, f);
+        }
+    }
+
+    fn visit_property_definition(&mut self, p: &PropertyDefinition<'a>) {
+        if p.r#static || self.calls > 0 {
+            walk::walk_property_definition(self, p);
+        }
+    }
+
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        self.calls += 1;
+        walk::walk_call_expression(self, c);
+        self.calls -= 1;
+    }
+
+    fn visit_new_expression(&mut self, n: &NewExpression<'a>) {
+        self.calls += 1;
+        walk::walk_new_expression(self, n);
+        self.calls -= 1;
+    }
+
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
 }
 
 /// Whether a name of a package says that it is a component, which is never missing.
@@ -920,6 +1069,11 @@ fn is(v: Value) -> Value {
     json!({ "k": "is", "v": v })
 }
 
+/// Something that cannot be made. It stands there, but nothing can look at it.
+fn unmade(why: &str) -> Value {
+    json!({ "k": "cut", "why": why })
+}
+
 type Env = HashMap<String, Value>;
 
 /// How many parts this has, counted up to `most`.
@@ -941,7 +1095,9 @@ pub fn harmless(text: &str) -> String {
 /// Says for a type which values are made for it.
 struct Kinds<'v, 'a> {
     view: &'v View<'a>,
-    nested: u32,
+    nested: (usize, u32),
+    /// The types of the project that are being looked at, from the outside in.
+    open: RefCell<Vec<Name>>,
     steps: Cell<u32>,
     /// Parts that were written again for a type parameter.
     copied: Cell<usize>,
@@ -992,10 +1148,12 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
 
     fn of(&self, at: usize, t: &TSType<'a>, env: &Env, deep: u32) -> Result<Value, Why> {
         // `[T, T]` in itself doubles with every step.
-        self.kind(at, t, env, deep).and_then(|v| match parts(&v, PARTS) < PARTS {
-            true => Ok(v),
-            false => Err(LARGE.into()),
-        })
+        match self.kind(at, t, env, deep) {
+            Ok(v) if parts(&v, PARTS) < PARTS => Ok(v),
+            // Whether it matters is known when something looks at it.
+            Err(why) if why != LARGE => Ok(unmade(&why)),
+            _ => Err(LARGE.into()),
+        }
     }
 
     fn kind(&self, at: usize, t: &TSType<'a>, env: &Env, deep: u32) -> Result<Value, Why> {
@@ -1038,12 +1196,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             }
             TSType::TSParenthesizedType(p) => of(&p.type_annotation),
             TSType::TSUnionType(u) => {
-                // One of them is enough to have something to try.
                 let all: Vec<_> = u.types.iter().map(of).collect();
                 let good: Vec<Value> = all.iter().flatten().cloned().collect();
                 match all.into_iter().find_map(|r| r.err()) {
-                    Some(why) if good.is_empty() => Err(why),
-                    _ => Ok(json!({ "k": "or", "of": good })),
+                    Some(why) => Err(why),
+                    None => Ok(json!({ "k": "or", "of": good })),
                 }
             }
             TSType::TSIntersectionType(i) => {
@@ -1051,6 +1208,9 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 let mut all: Vec<Vec<Value>> = vec![vec![]];
                 for t in &i.types {
                     let v = of(t)?;
+                    if v["k"] == "cut" {
+                        return Ok(v);
+                    }
                     let ways: Option<Vec<&Vec<Value>>> = match v["of"].as_array() {
                         Some(ways) if v["k"] == "or" => ways.iter().map(fields).collect(),
                         _ => fields(&v).map(|f| vec![f]),
@@ -1069,6 +1229,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             TSType::TSTypeOperatorType(o) => {
                 let v = of(&o.type_annotation)?;
                 match o.operator {
+                    TSTypeOperatorOperator::Keyof if v["k"] == "cut" => Ok(v),
                     TSTypeOperatorOperator::Keyof => match fields(&v) {
                         Some(all) if !all.is_empty() => Ok(json!({ "k": "or", "of": all.iter().map(|f| if f[0] == MORE { json!({ "k": "string" }) } else { is(f[0].clone()) }).collect::<Vec<_>>() })),
                         _ => kind("string"),
@@ -1084,6 +1245,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 }
                 match object["k"].as_str() {
                     Some("list" | "record") => Ok(object["of"].clone()),
+                    Some("cut") => Ok(object),
                     Some("tuple") => Ok(json!({ "k": "or", "of": object["of"] })),
                     _ => Ok(any()),
                 }
@@ -1091,6 +1253,9 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             TSType::TSTypeQuery(q) => self.query(at, q),
             TSType::TSMappedType(m) => {
                 let keys = of(&m.constraint)?;
+                if keys["k"] == "cut" {
+                    return Ok(keys);
+                }
                 let mut env = env.clone();
                 env.insert(m.key.name.to_string(), json!({ "k": "string" }));
                 let value = m.type_annotation.as_ref().map_or_else(|| Ok(any()), |t| self.of(at, t, &env, deep + 1))?;
@@ -1278,10 +1443,28 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             None => None,
         };
         let Some((at, name)) = place else { return self.standard(name, &of) };
-        if deep > self.nested {
-            // Types that contain themselves have to end somewhere.
-            return Ok(json!({ "k": "undefined" }));
+        // Types that contain themselves have to end somewhere.
+        let here = (at, name);
+        if self.open.borrow().iter().filter(|n| **n == here).count() >= self.nested.0 || deep > self.nested.1 && self.object(&here) {
+            return Ok(unmade(LARGE));
         }
+        self.open.borrow_mut().push(here.clone());
+        let found = self.declared(here, given, env, deep);
+        self.open.borrow_mut().pop();
+        found
+    }
+
+    /// Whether a type is one with parts, and not only another name for a few texts.
+    fn object(&self, (at, name): &Name) -> bool {
+        self.view.named(*at, name).into_iter().flatten().any(|p| match p {
+            Piece::Other(Declaration::TSInterfaceDeclaration(_)) => true,
+            Piece::Other(Declaration::TSTypeAliasDeclaration(t)) => matches!(t.type_annotation, TSType::TSTypeLiteral(_) | TSType::TSIntersectionType(_) | TSType::TSArrayType(_) | TSType::TSTupleType(_) | TSType::TSMappedType(_)),
+            _ => false,
+        })
+    }
+
+    fn declared(&self, (at, name): Name, given: &[&TSType<'a>], env: &Env, deep: u32) -> Result<Value, Why> {
+        let of = |n: usize| given.get(n).map_or_else(|| Ok(any()), |t| self.of(at, t, env, deep + 1));
         let bind = |types: Option<&TSTypeParameterDeclaration<'a>>| -> Result<Env, Why> {
             let mut out = Env::new();
             for (n, p) in types.iter().flat_map(|t| &t.params).enumerate() {
@@ -1306,6 +1489,9 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                             Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(id) if self.view.all_react(at, &id.name) || id.name == "React") => self.drawn(at, &m.property.name, &given, &env, deep + 1)?,
                             _ => return Err("the type of a parameter is not supported".into()),
                         };
+                        if more["k"] == "cut" {
+                            return Ok(more);
+                        }
                         all.extend(fields(&more).into_iter().flatten().cloned());
                     }
                     let own = self.members(at, &i.body.body, &env, deep)?;
@@ -1338,6 +1524,9 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             "Array" | "ReadonlyArray" | "Iterable" | "ArrayLike" => Ok(json!({ "k": "list", "of": of(0)? })),
             "Record" => {
                 let (keys, value) = (of(0)?, of(1)?);
+                if keys["k"] == "cut" {
+                    return Ok(keys);
+                }
                 Ok(match names(&keys) {
                     Some(keys) => with_fields(keys.into_iter().map(|k| json!([k, value, false]))),
                     None => json!({ "k": "record", "of": value }),
@@ -1356,7 +1545,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             "Required" => Ok(all(of(0)?, false)),
             "Readonly" | "NonNullable" | "Awaited" => of(0),
             "Pick" | "Omit" => {
-                let (object, keys) = (of(0)?, names(&of(1)?).unwrap_or_default());
+                let (object, keys) = (of(0)?, of(1)?);
+                if keys["k"] == "cut" {
+                    return Ok(keys);
+                }
+                let keys = names(&keys).unwrap_or_default();
                 Ok(match fields(&object) {
                     Some(all) => {
                         let more = all.iter().any(|f| f[0] == MORE);
@@ -1371,17 +1564,21 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                     None => object,
                 })
             }
-            "Exclude" | "Extract" | "ReturnType" | "Parameters" => Ok(any()),
+            "Exclude" | "Extract" => {
+                let (all, other) = (of(0)?, of(1)?);
+                if let Some(cut) = [&all, &other].into_iter().find(|v| v["k"] == "cut") {
+                    return Ok(cut.clone());
+                }
+                let list = |v: &Value| if v["k"] == "or" { v["of"].as_array().cloned().unwrap_or_default() } else { vec![v.clone()] };
+                let kept = list(&all).into_iter().filter(|v| list(&other).iter().any(|o| fits(v, o)) == (name == "Extract")).collect();
+                one_of(kept).ok_or("the type of a parameter is not supported".into())
+            }
             _ => Err(format!("a parameter has the type `{name}`")),
         }
     }
 }
 
 impl Piece<'_, '_> {
-    fn uses(&self, all: &mut HashSet<String>) {
-        self.used(&mut Uses(all));
-    }
-
     fn visit(&self, r: &mut jsx::Rewrite) {
         match self {
             Piece::Function(f) => r.visit_function(f, ScopeFlags::Function),
@@ -1401,7 +1598,7 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
     }
     let (first, second) = (Allocator::default(), Allocator::default());
     let (old, new) = (View::new(p, true, &first), View::new(p, false, &second));
-    let jobs: Vec<Result<(String, Vec<Drawn>), Why>> = wanted.iter().map(|(at, name)| job(&old, &new, *at, name)).collect();
+    let jobs: Vec<Result<Job, Why>> = wanted.iter().map(|(at, name)| job(&old, &new, *at, name)).collect();
     let node = usable();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = std::sync::Mutex::new(vec![Trial::Not(String::new()); jobs.len()]);
@@ -1412,8 +1609,8 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
                 while let Some((i, job)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|i| Some((i, jobs.get(i)?))) {
                     let trial = match (job, &node) {
                         (Err(why), _) | (_, Err(why)) => Trial::Not(harmless(why)),
-                        (Ok((job, draws)), Ok(())) => match compare(job) {
-                            Trial::Alike { runs, threw, constant, draws: met } => Trial::Alike { runs, threw, constant, draws: [&draws[..], &met].concat() },
+                        (Ok(job), Ok(())) => match compare(&job.text) {
+                            Trial::Alike { runs, threw, constant, draws: met } => Trial::Alike { runs, threw, constant, draws: [&job.parts[..], &met].concat() },
                             t => t,
                         },
                     };
@@ -1467,6 +1664,8 @@ fn both(a: &Value, b: &Value) -> Option<Value> {
     match (kind(a).as_str(), kind(b).as_str()) {
         // Nothing was said about it before.
         ("any", _) => Some(b.clone()),
+        ("cut", _) => Some(a.clone()),
+        (_, "cut") => Some(b.clone()),
         ("or", _) => one_of(a["of"].as_array()?.iter().filter_map(|a| both(a, b)).collect()),
         (_, "or") => {
             let all: Vec<Value> = b["of"].as_array()?.iter().filter_map(|b| both(a, b)).collect();
@@ -1505,6 +1704,48 @@ fn both(a: &Value, b: &Value) -> Option<Value> {
     }
 }
 
+/// Whether every `a` is a `b`, for what tells the parts of a union apart.
+fn fits(a: &Value, b: &Value) -> bool {
+    match (fields(a), fields(b)) {
+        (Some(x), Some(y)) => y.iter().all(|g| x.iter().any(|f| f[0] == g[0] && fits(&f[1], &g[1]))),
+        _ => both(a, b).is_some_and(|v| v == *a),
+    }
+}
+
+/// Whether the text of a file gives something new to a variable or a class of it, as in
+/// `names.set(1, "a")` or `Config.strict = true`.
+fn changed_somewhere(text: &str, name: &str) -> bool {
+    const CHANGE: [&str; 13] = ["set", "add", "delete", "clear", "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"];
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(name).any(|(at, _)| {
+        let (before, mut rest) = (&text[..at], &text[at + name.len()..]);
+        if before.ends_with(|c| part(c) || c == '.') || rest.starts_with(part) {
+            return false;
+        }
+        if before.ends_with("Object.assign(") || before.ends_with("delete ") {
+            return true;
+        }
+        let (mut steps, mut last) = (0, "");
+        loop {
+            rest = rest.trim_start_matches(['!', '?']);
+            if let Some(more) = rest.trim_start().strip_prefix('.') {
+                let end = more.find(|c| !part(c)).unwrap_or(more.len());
+                (last, rest) = more.split_at(end);
+            } else if let Some(more) = rest.strip_prefix('[') {
+                let Some(end) = more.find(']') else { return true };
+                (last, rest) = ("", &more[end + 1..]);
+            } else {
+                break;
+            }
+            steps += 1;
+        }
+        let next = rest.trim_start();
+        let assigned = next.starts_with('=') && !next.starts_with("==") && !next.starts_with("=>")
+            || ["+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "??=", "||=", "&&=", "<<=", ">>=", "++", "--"].iter().any(|o| next.starts_with(o));
+        steps > 0 && (assigned || next.starts_with('(') && CHANGE.contains(&last))
+    })
+}
+
 /// `A & B`: a field has to be given if one of them says so, and is what fits both.
 fn joined(all: Vec<Value>) -> Value {
     let mut out: Vec<Value> = vec![];
@@ -1530,7 +1771,13 @@ fn without(mut object: Value, names: &[&str]) -> Value {
     object
 }
 
-fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Drawn>), Why> {
+/// What is run, and the components in it.
+struct Job {
+    text: String,
+    parts: Vec<Drawn>,
+}
+
+fn job(old: &View, new: &View, at: usize, name: &str) -> Result<Job, Why> {
     let before = old.cut(at, name, &Tags::new()).map_err(|why| format!("before: {why}"))?;
     let now = new.cut(at, name, &before.tags).map_err(|why| format!("now: {why}"))?;
     // What has the same name has to be the same.
@@ -1542,7 +1789,7 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Dra
     if forwards(old) != forwards(new) {
         return Err("it is given its `ref` in another way now".into());
     }
-    let both_of = |nested: u32| Ok((old.parameters(at, name, nested)?, new.parameters(at, name, nested)?));
+    let both_of = |nested: (usize, u32)| Ok((old.parameters(at, name, nested)?, new.parameters(at, name, nested)?));
     let fits = |r: &Result<_, Why>| !matches!(r, Err(why) if why == LARGE);
     let (mut was, mut parameters) = NESTED.iter().map(|n| both_of(*n)).find(fits).ok_or(LARGE)??;
     // A component always gets an object, also if it takes nothing.
@@ -1589,7 +1836,7 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Dra
     }
     let parts = now.tags.into_iter().filter_map(|t| t.own).collect();
     let job = json!({ "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/inside.js")), "parameters": parameters, "literals": literals, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
-    Ok((job, parts))
+    Ok(Job { text: job, parts })
 }
 
 fn node() -> Command {

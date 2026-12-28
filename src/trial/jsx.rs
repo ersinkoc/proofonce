@@ -2,9 +2,10 @@
 //! which one it is, and what it is given, takes part in the comparison.
 
 use oxc_ast::ast::*;
-use oxc_ast_visit::Visit;
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// What a tag stands for.
 pub enum Tag {
@@ -16,9 +17,10 @@ pub enum Tag {
     Fragment,
 }
 
-/// The source of a piece, with all JSX in it rewritten.
-pub fn rewritten(text: &str, span: Span, visit: &dyn Fn(&mut Rewrite), tag: &Tagged) -> Result<String, String> {
-    let mut r = Rewrite { text, tag, edits: vec![], why: None };
+/// The source of a piece, with all JSX in it rewritten, and with other names for some of
+/// the things that are declared outside of it.
+pub fn rewritten(text: &str, span: Span, visit: &dyn Fn(&mut Rewrite), names: &HashMap<String, String>, tag: &Tagged) -> Result<String, String> {
+    let mut r = Rewrite { text, tag, names, edits: vec![], why: None };
     visit(&mut r);
     match r.why {
         Some(why) => Err(why),
@@ -32,6 +34,7 @@ type Tagged<'t> = dyn Fn(&str, &[&str]) -> Result<Tag, String> + 't;
 pub struct Rewrite<'t> {
     text: &'t str,
     tag: &'t Tagged<'t>,
+    names: &'t HashMap<String, String>,
     edits: Vec<(Span, String)>,
     why: Option<String>,
 }
@@ -44,7 +47,9 @@ fn quoted(s: &str) -> String {
 impl Rewrite<'_> {
     fn source(&self, span: Span) -> String {
         let (mut out, mut at) = (String::new(), span.start);
-        for (s, new) in &self.edits {
+        let mut edits: Vec<_> = self.edits.iter().collect();
+        edits.sort_by_key(|e| e.0.start);
+        for (s, new) in edits {
             out += &self.text[at as usize..s.start as usize];
             out += new;
             at = s.end;
@@ -58,7 +63,7 @@ impl Rewrite<'_> {
 
     /// An expression inside of JSX, which may hold more of it.
     fn inner(&mut self, e: &Expression) -> String {
-        let mut r = Rewrite { text: self.text, tag: self.tag, edits: vec![], why: None };
+        let mut r = Rewrite { text: self.text, tag: self.tag, names: self.names, edits: vec![], why: None };
         r.visit_expression(e);
         if let Some(why) = r.why.take() {
             self.refuse(why);
@@ -189,7 +194,41 @@ impl<'a> Visit<'a> for Rewrite<'_> {
         self.edits.push((f.span, new));
     }
 
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        if let Some(new) = self.names.get(id.name.as_str()) {
+            self.edits.push((id.span, new.clone()));
+        }
+    }
+
+    fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
+        if let Some(new) = self.names.get(id.name.as_str()) {
+            self.edits.push((id.span, new.clone()));
+        }
+    }
+
+    // `{ a }` is `{ a: b }` then.
+    fn visit_object_property(&mut self, p: &ObjectProperty<'a>) {
+        match &p.value {
+            Expression::Identifier(id) if p.shorthand => {
+                if let Some(new) = self.names.get(id.name.as_str()) {
+                    self.edits.push((p.span, format!("{}: {new}", id.name)));
+                }
+            }
+            _ => walk::walk_object_property(self, p),
+        }
+    }
+
+    fn visit_assignment_target_property_identifier(&mut self, p: &AssignmentTargetPropertyIdentifier<'a>) {
+        if self.names.contains_key(p.binding.name.as_str()) {
+            self.refuse("it uses files that import each other".into());
+        }
+        walk::walk_assignment_target_property_identifier(self, p);
+    }
+
     fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+    fn visit_ts_type_parameter_instantiation(&mut self, _: &TSTypeParameterInstantiation<'a>) {}
+    fn visit_ts_type_parameter_declaration(&mut self, _: &TSTypeParameterDeclaration<'a>) {}
+    fn visit_ts_class_implements(&mut self, _: &TSClassImplements<'a>) {}
 }
 
 /// Text between tags: lines are trimmed and joined with one space, empty ones are dropped.

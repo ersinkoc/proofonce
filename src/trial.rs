@@ -60,6 +60,7 @@ struct File<'a> {
     path: PathBuf,
     /// `None` if there was no such file.
     text: Option<&'a str>,
+    test: bool,
     parsed: OnceCell<Option<Parsed<'a>>>,
 }
 
@@ -128,7 +129,7 @@ impl<'a> View<'a> {
                     Before::New if old => (&f.path, None),
                     _ => (&f.path, Some(f.text.as_str())),
                 };
-                File { path: path.clone(), text, parsed: OnceCell::new() }
+                File { path: path.clone(), text, test: f.test, parsed: OnceCell::new() }
             })
             .collect();
         let stems = Stems::new(files.iter().enumerate().filter(|f| f.1.text.is_some()).map(|(i, f)| (i, f.path.as_path())));
@@ -264,7 +265,8 @@ impl<'a> View<'a> {
     fn shared(&self) -> &HashSet<Name> {
         self.shared.get_or_init(|| {
             let mut out = HashSet::new();
-            for i in 0..self.files.len() {
+            // No program loads its tests.
+            for i in (0..self.files.len()).filter(|i| !self.files[*i].test) {
                 let Some(o) = self.outline(i) else { continue };
                 out.extend(o.imports.keys().filter(|n| o.loose.contains(*n)).filter_map(|n| self.import(i, n).ok()));
             }
@@ -335,12 +337,17 @@ impl<'a> View<'a> {
         self.need(at, name, &mut all)?;
         let mut order = vec![];
         let circle = !sorted(at, &all, &mut vec![], &mut order);
-        // Files that import each other can share one scope if no name means two things.
-        let mut seen = HashSet::new();
-        let links = || all.values().flat_map(|n| &n.links);
-        if circle && !(all.values().flat_map(|n| &n.names).all(|n| seen.insert(n)) && links().all(|(local, to)| *local == to.1)) {
-            return Err("it uses files that import each other".into());
-        }
+        // Files that import each other share one scope, where every name means one thing.
+        let seen: HashSet<&String> = all.values().flat_map(|n| &n.names).collect();
+        let global = |i: usize, name: &str| match circle && (KNOWN.contains(&name) || all.values().filter(|n| n.names.contains(name)).count() > 1) {
+            true => std::iter::successors(Some(format!("{name}_{i}")), |n| Some(format!("{n}_"))).find(|n| !seen.contains(n)).unwrap_or_default(),
+            false => name.to_string(),
+        };
+        // The names in a file that are called something else there.
+        let others = |i: usize| -> HashMap<String, String> {
+            let (own, links) = (all[&i].names.iter().map(|n| (n, global(i, n))), all[&i].links.iter().map(|(local, to)| (local, global(to.0, &to.1))));
+            own.chain(links).filter(|(local, new)| circle && *local != new).map(|(local, new)| (local.clone(), new)).collect()
+        };
         let tags = RefCell::default();
         // What stands for packages, which has to mean the same in all files if they share one scope.
         let stands = |i: usize| -> Result<Vec<(String, String)>, Why> {
@@ -380,6 +387,7 @@ impl<'a> View<'a> {
                 code += &format!("const {local} = __m{from}.{name};\n");
             }
             let text = self.files[*i].text.expect("it was parsed");
+            let names = others(*i);
             let mut pieces: BTreeMap<u32, (Span, &Piece)> = BTreeMap::new();
             for piece in needed.names.iter().filter_map(|n| self.named(*i, n)).flatten() {
                 pieces.insert(piece.span().start, (piece.span(), piece));
@@ -388,12 +396,16 @@ impl<'a> View<'a> {
                 literals.piece(piece);
                 let mut look = Look::default();
                 look.piece(piece);
-                let written = jsx::rewritten(text, *span, &|r| piece.visit(r), &|name, rest| self.tag(*i, name, rest, &look.bound, old, &tags))?;
+                // Something inside may be called the same.
+                if names.iter().any(|(local, new)| look.bound.contains(local) || look.bound.contains(new)) {
+                    return Err("it uses files that import each other".into());
+                }
+                let written = jsx::rewritten(text, *span, &|r| piece.visit(r), &names, &|name, rest| self.tag(*i, name, rest, &look.bound, old, &tags))?;
                 match piece {
                     // The first value counts for what is changed while the program runs.
                     Piece::Variable(_) => code += &format!("let {written};\n"),
                     Piece::Function(_) | Piece::Class(_) | Piece::Loose(_) => code += &format!("{written};\n"),
-                    Piece::Other(Declaration::TSEnumDeclaration(e)) => code += &format!("const {} = {};\n", e.id.name, object(e)?),
+                    Piece::Other(Declaration::TSEnumDeclaration(e)) => code += &format!("const {} = {};\n", global(*i, &e.id.name), object(e)?),
                     Piece::Other(d) if matches!(d, Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_)) => {}
                     Piece::Other(_) | Piece::Value(_) => return Err("it is written in a way that is not supported here".into()),
                 }
@@ -403,7 +415,7 @@ impl<'a> View<'a> {
             }
         }
         code += &match circle {
-            true => format!("return {name};\n"),
+            true => format!("return {};\n", global(at, name)),
             false => format!("return __m{at}.{name};\n"),
         };
         Ok(Cut { code, literals: literals.values, fields: literals.fields, tags: tags.into_inner() })

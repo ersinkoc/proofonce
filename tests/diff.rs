@@ -814,3 +814,39 @@ fn what_components_are_given_is_read_closely() {
     let all = drawn("props-left-out", &old, &old.replace("size?: string }", "size?: string } = {}"));
     assert!(all[0].starts_with(same), "{all:#?}");
 }
+
+#[test]
+fn files_that_import_each_other_are_run_together() {
+    // `clamp` is another one in each file, `light` has another name in one, `{ clamp }` is
+    // short for a field, and `isNaN` is not that of the language.
+    let color = "import { parse } from './parse';\nimport { light as isLight } from './light';\nconst clamp = (n: number) => Math.min(n, 255);\nexport class Color { v: number; constructor(v: number) { this.v = v; } light() { return isLight(new Color(clamp(this.v))); } text() { return parse(String(this.v)).v; } }\n";
+    let parse = "import { Color } from './color';\nconst clamp = (n: number) => Math.max(n, 0);\nfunction isNaN(n: number) { return n !== n; }\nexport function parse(s: string) { const n = Number(s); const tools = { clamp }; return new Color(isNaN(n) ? 0 : tools.clamp(n)); }\n";
+    let light = "import { Color } from './color';\nexport function light(c: Color): boolean { return isNaN(c.v) || c.v > 128; }\n";
+    let use_ = "import { parse } from './parse';\nimport { Color } from './color';\nexport function f(s: string) { return [parse(s).light(), parse(s).text(), new Color(3).light()]; }\n";
+    let files = [("color.ts", color), ("parse.ts", parse), ("light.ts", light), ("use.ts", use_)];
+    let dir = repository("circle", &files);
+    write(&dir, &[("use.ts", &use_.replace("[parse(s).light(), parse(s).text(),", "[parse(s).light() === true, parse(s).text(),"))]);
+    assert_eq!(statuses(&json(&dir, &[])), ["use.ts f: no_difference_seen"]);
+    write(&dir, &[("use.ts", &use_.replace("Color(3)", "Color(300)"))]);
+    assert_eq!(statuses(&json(&dir, &[])), ["use.ts f: different"]);
+    // Which `clamp` it is counts.
+    write(&dir, &[("use.ts", use_), ("parse.ts", &parse.replace("Math.max(n, 0)", "Math.min(n, 255)"))]);
+    let all = json(&dir, &[]);
+    assert!(users(&all).iter().chain(&statuses(&all)).any(|f| f.contains("different")), "{all:#}");
+    // Something inside has the name that something outside gets.
+    let inner = parse.replace("const n = Number(s);", "const n = [s].map(clamp => Number(clamp))[0];");
+    write(&dir, &[("parse.ts", &inner), ("use.ts", &use_.replace("Color(3)", "Color(300)"))]);
+    assert!(json(&dir, &[]).to_string().contains("import each other"));
+}
+
+#[test]
+fn tests_change_nothing_in_the_program() {
+    let table = "export const names: Record<string, string> = { a: 'A' };\n";
+    let old = "import { names } from './table';\nexport function f(k: string) { return names[k] ?? k; }\n";
+    let test = "import { names } from './table';\ndescribe('x', () => { names.a = 'B'; });\n";
+    for (n, (file, want)) in [("table.test.ts", "a.ts f: different"), ("setup.ts", "a.ts f: not_compared")].into_iter().enumerate() {
+        let dir = repository(&format!("loaded{n}"), &[("table.ts", table), ("a.ts", old), (file, test)]);
+        write(&dir, &[("a.ts", &old.replace("?? k", "?? ''"))]);
+        assert_eq!(statuses(&json(&dir, &[])), [want]);
+    }
+}

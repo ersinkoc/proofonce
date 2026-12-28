@@ -2,7 +2,7 @@
 //! modules of the user are never loaded: only the function and what it needs is cut out,
 //! and only if that cannot reach anything outside of the language.
 
-use crate::changed::{Before, Name, Outline, Piece, Pieces, Project, Stems, Taken, Uses, follow};
+use crate::changed::{Before, Name, Outline, Piece, Pieces, Project, Stems, Taken, Uses, Wrapped, follow};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -302,6 +302,24 @@ impl<'a> View<'a> {
                 } else if look.bound.contains(&used) {
                     // Its own, or that of a function in it.
                 } else if parsed.pieces.outline.imports.contains_key(&used) {
+                    // `forwardRef` and `memo` around a component only pass it on.
+                    let members = look.members.get(&used);
+                    let around = |name: &str| ["forwardRef", "memo"].contains(&name);
+                    if matches!(piece, Piece::Component(..)) && !look.bound.contains(&used) {
+                        let model = match self.react(at, &used) {
+                            Some("forwardRef" | "memo") => Some("react.memo"),
+                            _ if self.all_react(at, &used) && members.is_some_and(|m| look.seen.get(&used) == Some(&m.1) && m.0.iter().all(|n| around(n))) => Some("react"),
+                            _ => None,
+                        };
+                        if let Some(model) = model {
+                            all.entry(at).or_default().models.insert(used, model);
+                            continue;
+                        }
+                    }
+                    // Say what it is of all that `React` has.
+                    if let (true, Some(member)) = (self.all_react(at, &used), members.and_then(|m| m.0.iter().find(|n| !around(n)))) {
+                        return Err(format!("it uses `{member}` from `react`"));
+                    }
                     if let Some(package) = self.package(at, &used) {
                         if let Some(model) = MODELS.iter().find(|m| (m.0, m.1) == package) {
                             all.entry(at).or_default().models.insert(used, model.2);
@@ -405,7 +423,7 @@ impl<'a> View<'a> {
                 let written = jsx::rewritten(text, *span, &|r| piece.visit(r), &names, &|name, rest| self.tag(*i, name, rest, &look.bound, old, &tags))?;
                 match piece {
                     // The first value counts for what is changed while the program runs.
-                    Piece::Variable(_) => code += &format!("let {written};\n"),
+                    Piece::Variable(_) | Piece::Component(..) => code += &format!("let {written};\n"),
                     Piece::Class(c) => {
                         code += &format!("{written};\n");
                         if let Some(id) = c.id.as_ref().filter(|_| !look.hidden && !text.contains("WeakMap")) {
@@ -429,6 +447,14 @@ impl<'a> View<'a> {
         Ok(Cut { code, literals: literals.values, fields: literals.fields, tags: tags.into_inner() })
     }
 
+    /// The component in `forwardRef(...)` or `memo(...)`, if this is one.
+    fn wrapped(&self, at: usize, name: &str) -> Option<Wrapped<'a, 'a>> {
+        self.named(at, name)?.iter().find_map(|p| match p {
+            Piece::Component(_, w) => Some(*w),
+            _ => None,
+        })
+    }
+
     /// What the parameters are.
     fn parameters(&self, at: usize, name: &str, nested: u32) -> Result<Vec<Value>, Why> {
         fn peeled<'x, 'a>(e: &'x Expression<'a>) -> &'x Expression<'a> {
@@ -440,10 +466,16 @@ impl<'a> View<'a> {
             }
         }
         let pieces = self.named(at, name).ok_or("it was not found")?;
+        let wrapped = self.wrapped(at, name);
         // Of several signatures the one with a body.
         let (parameters, types, whole) = pieces
             .iter()
             .find_map(|p| match p {
+                Piece::Component(v, w) => match w.function {
+                    Expression::ArrowFunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref())),
+                    Expression::FunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref())),
+                    _ => None,
+                },
                 Piece::Function(f) if f.body.is_some() => Some((&f.params, &f.type_parameters, None)),
                 Piece::Variable(v) => match peeled(v.init.as_ref()?) {
                     Expression::ArrowFunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref())),
@@ -461,12 +493,15 @@ impl<'a> View<'a> {
                 BindingPattern::BindingIdentifier(id) => id.name.to_string(),
                 _ => format!("argument {}", n + 1),
             };
+            let props = wrapped.and_then(|w| w.props).filter(|_| n == 0);
             let kind = match (&p.type_annotation, p.initializer.as_deref()) {
+                _ if n == 1 && wrapped.is_some_and(|w| w.forwards) => json!({ "k": "ref" }),
                 (Some(t), _) => kinds.of(at, &t.type_annotation, &env, 0)?,
                 (None, _) if n == 0 && whole.is_some_and(|t| kinds.component(at, &t.type_annotation)) => {
                     let props = whole.and_then(|t| given(&t.type_annotation).first().copied());
                     kinds.with_children(props.map_or_else(|| Ok(with_fields([])), |t| kinds.of(at, t, &env, 0))?)?
                 }
+                (None, _) if props.is_some() => props.map_or_else(|| Ok(any()), |t| kinds.of(at, t, &env, 0))?,
                 (None, Some(Expression::NumericLiteral(_))) => json!({ "k": "number" }),
                 (None, Some(Expression::StringLiteral(_) | Expression::TemplateLiteral(_))) => json!({ "k": "string" }),
                 (None, Some(Expression::BooleanLiteral(_))) => json!({ "k": "boolean" }),
@@ -582,6 +617,8 @@ struct Look {
     seen: HashMap<String, usize>,
     /// What is read from them, as in `Slot.Root`, and how often.
     parts: BTreeMap<String, (BTreeSet<String>, usize)>,
+    /// The same for everything that is read, as in `React.memo`.
+    members: BTreeMap<String, (BTreeSet<String>, usize)>,
     why: Option<&'static str>,
     /// Whether something in it cannot be seen from outside, as `#count`.
     hidden: bool,
@@ -594,7 +631,7 @@ impl Look {
         match piece {
             // `this` of the function itself is whatever calls it.
             Piece::Function(f) => self.function(f),
-            Piece::Variable(v) => {
+            Piece::Variable(v) | Piece::Component(v, _) => {
                 self.visit_binding_pattern(&v.id);
                 match &v.init {
                     Some(Expression::FunctionExpression(f)) => self.function(f),
@@ -610,7 +647,7 @@ impl Look {
         // Its own name means the whole, unless something inside is called the same.
         let own = match piece {
             Piece::Function(f) => f.id.as_ref().map(|id| id.name.as_str()),
-            Piece::Variable(v) => v.id.get_identifier_name().map(|n| n.as_str()),
+            Piece::Variable(v) | Piece::Component(v, _) => v.id.get_identifier_name().map(|n| n.as_str()),
             Piece::Class(c) => c.id.as_ref().map(|id| id.name.as_str()),
             _ => None,
         };
@@ -702,6 +739,11 @@ impl<'a> Visit<'a> for Look {
     }
 
     fn visit_member_expression(&mut self, m: &MemberExpression<'a>) {
+        if let (MemberExpression::StaticMemberExpression(p), Expression::Identifier(id)) = (m, m.object()) {
+            let member = self.members.entry(id.name.to_string()).or_default();
+            member.0.insert(p.property.name.to_string());
+            member.1 += 1;
+        }
         match (m, m.object().get_inner_expression()) {
             (MemberExpression::StaticMemberExpression(p), Expression::Identifier(id)) if is_component(&p.property.name) => {
                 let part = self.parts.entry(id.name.to_string()).or_default();
@@ -793,7 +835,7 @@ impl Literals {
     fn piece(&mut self, piece: &Piece) {
         match piece {
             Piece::Function(f) => self.visit_function(f, ScopeFlags::Function),
-            Piece::Variable(v) => self.visit_variable_declarator(v),
+            Piece::Variable(v) | Piece::Component(v, _) => self.visit_variable_declarator(v),
             Piece::Class(c) => self.visit_class(c),
             Piece::Loose(s) => self.visit_statement(s),
             Piece::Other(Declaration::TSEnumDeclaration(e)) => members(e).into_iter().flatten().for_each(|m| self.add(m.1)),
@@ -1103,7 +1145,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
     /// Types of React, as far as they say what a component is given.
     fn drawn(&self, at: usize, name: &str, given: &[&TSType<'a>], env: &Env, deep: u32) -> Result<Value, Why> {
         let kind = |k: &str| json!({ "k": k });
-        let style = || json!({ "k": "object", "fields": [["color", kind("string"), true], ["width", kind("number"), true], [MORE, { "k": "more" }, true]] });
+        let style = || json!({ "k": "object", "fields": [["color", kind("string"), true], ["width", kind("number"), true], [MORE, { "k": "more", "css": true }, true]] });
         if let (true, Some(TSType::TSTypeQuery(q))) = (name.starts_with("ComponentProps"), given.first())
             && let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name
             && (self.view.named(at, &id.name).is_some() || self.view.import(at, &id.name).is_ok())
@@ -1114,8 +1156,9 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             "ReactNode" | "ReactChild" | "ReactFragment" => Ok(kind("node")),
             "ReactElement" | "Element" => Ok(kind("element")),
             "FC" | "FunctionComponent" | "ComponentType" | "ElementType" | "VFC" => Ok(kind("component")),
+            "Ref" | "ForwardedRef" | "RefObject" | "MutableRefObject" | "LegacyRef" | "RefCallback" => Ok(kind("ref")),
             "Key" => Ok(json!({ "k": "or", "of": [kind("string"), kind("number")] })),
-            "CSSProperties" => Ok(json!({ "k": "object", "fields": [["color", kind("string"), true], ["width", kind("number"), true], [MORE, { "k": "more" }, true]] })),
+            "CSSProperties" => Ok(json!({ "k": "object", "fields": [["color", kind("string"), true], ["width", kind("number"), true], [MORE, { "k": "more", "css": true }, true]] })),
             "PropsWithChildren" => self.with_children(given.first().map_or_else(|| Ok(with_fields([])), |t| self.of(at, t, env, deep + 1))?),
             "ReactEventHandler" => Ok(json!({ "k": "function", "of": kind("undefined") })),
             _ if name.ends_with("EventHandler") => Ok(json!({ "k": "function", "of": kind("undefined") })),
@@ -1342,7 +1385,7 @@ impl Piece<'_, '_> {
     fn visit(&self, r: &mut jsx::Rewrite) {
         match self {
             Piece::Function(f) => r.visit_function(f, ScopeFlags::Function),
-            Piece::Variable(v) => r.visit_variable_declarator(v),
+            Piece::Variable(v) | Piece::Component(v, _) => r.visit_variable_declarator(v),
             Piece::Class(c) => r.visit_class(c),
             Piece::Other(d) => r.visit_declaration(d),
             Piece::Value(d) => r.visit_export_default_declaration_kind(d),
@@ -1443,7 +1486,7 @@ fn both(a: &Value, b: &Value) -> Option<Value> {
         }
         ("more", "more") => {
             let no: BTreeSet<&str> = [a, b].iter().flat_map(|v| v["not"].as_array()).flatten().filter_map(|n| n.as_str()).collect();
-            Some(json!({ "k": "more", "not": no }))
+            Some(json!({ "k": "more", "not": no, "css": a["css"] == true || b["css"] == true }))
         }
         ("object", "object") => {
             let (x, y) = (fields(a)?, fields(b)?);
@@ -1482,7 +1525,7 @@ fn without(mut object: Value, names: &[&str]) -> Value {
     for f in object["fields"].as_array_mut().into_iter().flatten().filter(|f| f[0] == MORE) {
         let mut no: BTreeSet<String> = f[1]["not"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(String::from).collect();
         no.extend(names.iter().map(|n| n.to_string()));
-        f[1] = json!({ "k": "more", "not": no });
+        f[1] = json!({ "k": "more", "not": no, "css": f[1]["css"] == true });
     }
     object
 }
@@ -1494,6 +1537,10 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Dra
     let from = |tags: &Tags, called: &str| tags.iter().filter(|t| t.called == called).map(|t| t.from.clone()).collect::<Vec<_>>();
     if let Some(odd) = now.tags.iter().find(|n| before.tags.iter().any(|b| b.called == n.called) && from(&now.tags, &n.called) != from(&before.tags, &n.called)) {
         return Err(format!("`{}` comes from somewhere else now", harmless(&odd.called)));
+    }
+    let forwards = |v: &View| v.wrapped(at, name).is_some_and(|w| w.forwards);
+    if forwards(old) != forwards(new) {
+        return Err("it is given its `ref` in another way now".into());
     }
     let both_of = |nested: u32| Ok((old.parameters(at, name, nested)?, new.parameters(at, name, nested)?));
     let fits = |r: &Result<_, Why>| !matches!(r, Err(why) if why == LARGE);

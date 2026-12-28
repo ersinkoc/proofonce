@@ -99,10 +99,51 @@ enum Export {
     From(String, Taken),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Wrapped<'a, 'b> {
+    pub function: &'b Expression<'a>,
+    /// The type of what it is given, if it is written with `forwardRef` or `memo`.
+    pub props: Option<&'b TSType<'a>>,
+    /// Whether it is given a `ref` of its own.
+    pub forwards: bool,
+}
+
+/// The component in `forwardRef(...)` or `memo(...)`. With a second argument, `memo` does
+/// more than that.
+fn wrapped<'a, 'b>(e: &'b Expression<'a>, imports: &HashMap<String, (String, Taken)>) -> Option<Wrapped<'a, 'b>> {
+    let Expression::CallExpression(c) = e.get_inner_expression() else { return None };
+    let from = |name: &str| imports.get(name).filter(|i| i.0 == "react").map(|i| &i.1);
+    let called = match &c.callee {
+        Expression::Identifier(id) => match from(&id.name)? {
+            Taken::Name(name) => name.as_str(),
+            _ => return None,
+        },
+        Expression::StaticMemberExpression(m) => match &m.object {
+            Expression::Identifier(id) if from(&id.name).is_some_and(|t| *t == Taken::All || *t == Taken::Name("default".into())) => m.property.name.as_str(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let forwards = called == "forwardRef";
+    if !forwards && called != "memo" {
+        return None;
+    }
+    let [one] = &c.arguments[..] else { return None };
+    let props = c.type_arguments.as_ref().and_then(|t| t.params.get(forwards as usize));
+    let one = one.as_expression()?;
+    match one.get_inner_expression() {
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => Some(Wrapped { function: one.get_inner_expression(), props, forwards }),
+        _ if !forwards => wrapped(one, imports).map(|w| Wrapped { props: w.props.or(props), ..w }),
+        _ => None,
+    }
+}
+
 /// Something with a name, as it is written.
 pub(crate) enum Piece<'a, 'b> {
     Function(&'b Function<'a>),
     Variable(&'b VariableDeclarator<'a>),
+    /// A component in `forwardRef(...)` or `memo(...)` of React.
+    Component(&'b VariableDeclarator<'a>, Wrapped<'a, 'b>),
     Class(&'b Class<'a>),
     Other(&'b Declaration<'a>),
     Value(&'b ExportDefaultDeclarationKind<'a>),
@@ -114,7 +155,7 @@ impl<'a> Piece<'a, '_> {
     fn same(&self, other: &Piece) -> bool {
         match (self, other) {
             (Piece::Function(a), Piece::Function(b)) => a.content_eq(b),
-            (Piece::Variable(a), Piece::Variable(b)) => a.kind.is_var() == b.kind.is_var() && a.id.content_eq(&b.id) && a.type_annotation.content_eq(&b.type_annotation) && a.init.content_eq(&b.init),
+            (Piece::Variable(a), Piece::Variable(b)) | (Piece::Component(a, _), Piece::Component(b, _)) => a.kind.is_var() == b.kind.is_var() && a.id.content_eq(&b.id) && a.type_annotation.content_eq(&b.type_annotation) && a.init.content_eq(&b.init),
             (Piece::Class(a), Piece::Class(b)) => a.content_eq(b),
             (Piece::Other(a), Piece::Other(b)) => a.content_eq(b),
             (Piece::Value(a), Piece::Value(b)) => a.content_eq(b),
@@ -126,7 +167,7 @@ impl<'a> Piece<'a, '_> {
     pub fn used(&self, uses: &mut Uses) {
         match self {
             Piece::Function(f) => uses.visit_function(f, ScopeFlags::Function),
-            Piece::Variable(v) => uses.visit_variable_declarator(v),
+            Piece::Variable(v) | Piece::Component(v, _) => uses.visit_variable_declarator(v),
             Piece::Class(c) => uses.visit_class(c),
             Piece::Other(d) => uses.visit_declaration(d),
             Piece::Value(d) => uses.visit_export_default_declaration_kind(d),
@@ -137,7 +178,7 @@ impl<'a> Piece<'a, '_> {
     pub fn span(&self) -> Span {
         match self {
             Piece::Function(f) => f.span,
-            Piece::Variable(v) => v.span,
+            Piece::Variable(v) | Piece::Component(v, _) => v.span,
             Piece::Class(c) => c.span,
             Piece::Other(d) => d.span(),
             Piece::Value(d) => d.span(),
@@ -160,7 +201,7 @@ impl<'a> Piece<'a, '_> {
             }
         }
         match self {
-            Piece::Function(_) => true,
+            Piece::Function(_) | Piece::Component(..) => true,
             Piece::Variable(v) => v.init.as_ref().is_some_and(value),
             Piece::Value(ExportDefaultDeclarationKind::ArrowFunctionExpression(_) | ExportDefaultDeclarationKind::FunctionDeclaration(_)) => true,
             _ => false,
@@ -218,6 +259,13 @@ impl<'a, 'b> Pieces<'a, 'b> {
     pub fn of(program: &'b Program<'a>) -> Self {
         let mut p = Pieces { named: vec![], loose: vec![], outline: Outline::default() };
         program.body.iter().for_each(|s| p.statement(s));
+        for x in p.named.iter_mut().flat_map(|n| &mut n.1) {
+            if let Piece::Variable(v) = x
+                && let Some(w) = v.init.as_ref().filter(|_| matches!(v.id, BindingPattern::BindingIdentifier(_))).and_then(|e| wrapped(e, &p.outline.imports))
+            {
+                *x = Piece::Component(v, w);
+            }
+        }
         for s in std::mem::take(&mut p.loose) {
             let mut uses = HashSet::new();
             Piece::Loose(s).used(&mut Uses(&mut uses));

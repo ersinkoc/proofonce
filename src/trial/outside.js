@@ -64,10 +64,10 @@ const list = calls => calls.join("; ");
 const lacks = (a, b) => a.sure.some(c => !b.all.includes(c));
 // Which classes there are for sure. Their order counts for nothing on a page.
 const classes = (a = [], b = []) => a.length !== b.length || a.some((x, i) => lacks(x, b[i]) || lacks(b[i], x));
-const listed = (a = [], b = []) => a.every((x, i) => x.merged === b[i].merged && (x.order || b[i].order ? x.all.join() === b[i].all.join() : [...x.all].sort().join() === [...b[i].all].sort().join()));
+const listed = (a = [], b = []) => a.every((x, i) => x.merged === b[i].merged && x.pairs.join() === b[i].pairs.join() && (x.order || b[i].order ? x.all.join() === b[i].all.join() : [...x.all].sort().join() === [...b[i].all].sort().join()));
 // A text that only one of them had merged. Which classes that takes out is not known.
 const once = (a, b) => a[1] === "." && a[7]?.length === 1 && b[1] !== "." && b[1][0] === '"';
-const plainly = x => { const all = [...new Set(JSON.parse(x[1]).trim().split(/\s+/))]; return [x[0], ".", x[2], x[3], x[4], x[5], x[6] ?? x[1], [{ all, sure: all, order: true, merged: false }]]; };
+const plainly = x => { const all = [...new Set(JSON.parse(x[1]).trim().split(/\s+/))]; return [x[0], ".", x[2], x[3], x[4], x[5], x[6] ?? x[1], [{ all, sure: all, pairs: [], order: true, merged: false }]]; };
 const paired = (a, b) => once(a, b) ? [a, plainly(b)] : once(b, a) ? [plainly(a), b] : [a, b];
 // `{5}` and `5` look the same.
 const alike = (a, b) => close(a[1], b[1]) || typeof a[6] === "string" && a[6] === b[6];

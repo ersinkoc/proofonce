@@ -141,11 +141,11 @@
     const more = (compoundVariants ?? []).flatMap(({ class: a, className: b, ...when }) => Object.entries(when).every(([k, v]) => Array.isArray(v) ? v.includes(asked[k]) : asked[k] === v) ? [a, b] : []);
     return clsx(base, own, more, given);
   };
-  Object.defineProperty(globalThis, "__classes", { value: Object.freeze({ clsx, lite, join, merge, cva }) });
-  // The classes of one element: all of them, those that count for sure, whether their
-  // order may matter, and whether `twMerge` had a look at them.
+  Object.defineProperty(globalThis, "__classes", { value: Object.freeze({ clsx, lite, join, merge, cva, react: Object.freeze({ forwardRef: f => f, memo: f => f }) }) });
+  // The classes of one element: all of them, those that count for sure, which of them take
+  // out another one, whether their order may matter besides that, and whether `twMerge` had a look at them.
   const classes = (text, page) => {
-    const words = text.trim().split(/\s+/), lost = new Set();
+    const words = text.trim().split(/\s+/), lost = new Set(), pairs = new Set();
     let touched = false;
     // What was merged may have been put into something longer.
     for (const m of merged) {
@@ -154,13 +154,19 @@
         if (!part.every((w, i) => words[at + i] === w)) continue;
         touched = true;
         const of = part.map(__tailwind.of);
-        of.forEach((o, n) => { if (of.some((later, k) => k > n && __tailwind.takes(o, later))) lost.add(at + n); });
+        of.forEach((o, n) => of.forEach((later, k) => {
+          if (k <= n || !__tailwind.takes(o, later)) return;
+          lost.add(at + n);
+          if (part[n] !== part[k]) pairs.add(`${part[n]} ${part[k]}`);
+        }));
       }
     }
     const last = new Map(words.map((w, n) => [__tailwind.plain(w), n]));
     const all = [...last.keys()].sort((a, b) => last.get(a) - last.get(b)), sure = all.filter(c => !lost.has(last.get(c)));
-    return { all, sure, order: !page || sure.length < all.length, merged: touched };
+    return { all, sure, pairs: [...pairs].sort(), order: !page, merged: touched };
   };
+  // Beginnings of what can be set in a `style`.
+  const CSS = /^(align|animation|aspect|background|border|bottom|box|clip|color|columns?|content$|cursor|direction|display$|fill|filter|flex|float|font|gap|grid|height|inset|justify|left|letter|line|list|margin|mask|max|min|object|opacity|order|outline|overflow|padding|perspective|place|pointer|position|resize|right|rotate|row|scale|stroke|tab|text|top|touch|transform|transition|translate|user|vertical|visibility|white|width|will|word|z|Webkit|Moz)([A-Z]|$)/;
   const NAMED = /^class$|^className$|ClassName$/;
   const listed = (k, v) => typeof v === "string" && (within || NAMED.test(k)) && v.trim() !== "";
   const prop = (k, v, inside) => {
@@ -248,7 +254,7 @@
       case "object": {
         const o = {};
         for (const [name, field, optional] of t.fields) if (field.k === "more") {
-          for (const name of fields) if (/^[a-z]/.test(name) && !t.fields.some(f => f[0] === name) && !field.not?.includes(name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
+          for (const name of fields) if ((field.css ? CSS : /^[a-z]/).test(name) && !t.fields.some(f => f[0] === name) && !field.not?.includes(name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
         } else if (!optional || deep <= 5 && random() < .6) { label = name; o[name] = valued(name, field, deep + 1); }
         return o;
       }
@@ -272,6 +278,8 @@
       case "component": {
         return component(`Given${++given}`);
       }
+      // It can be handed on, but nobody looks into it while drawing.
+      case "ref": return component("ref");
       case "function": {
         const start = below(1e9);
         const full = origin === undefined ? label : label === "" ? origin : `${origin}.${label}`;

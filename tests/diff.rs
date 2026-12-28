@@ -879,3 +879,37 @@ fn objects_of_classes_are_compared_by_their_fields() {
     let all = tried("type-large", &old, &old.replace("c.length : c.r", "c.length : c.r + 1"));
     assert!(all[0].starts_with("f different "), "{all:#?}");
 }
+
+#[test]
+fn components_that_pass_on_a_ref() {
+    let head = "import * as React from \"react\";\nimport { forwardRef as pass, memo } from \"react\";\nimport { clsx } from \"clsx\";\nimport { twMerge } from \"tailwind-merge\";\nconst cn = (...all: any[]) => twMerge(clsx(all));\n";
+    let card = "React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement> & { wide?: boolean }>(({ className, wide, ...props }, ref) => <div ref={ref} className={cn(\"flex p-2\", wide && \"w-full\", className)} {...props} />)";
+    let cases = [
+        (card.to_string(), card.replace("flex p-2", "p-2 flex"), "A no_difference_seen"),
+        (card.to_string(), card.replace("flex p-2", "flex p-3"), "A different "),
+        // The `ref` is lost.
+        (card.to_string(), card.replace("ref={ref} ", ""), "A different "),
+        (card.to_string(), card.replace("<div ref={ref} ", "<div ref={e => { if (typeof ref === 'function') ref(e); }} "), "A not_compared "),
+        // It is an ordinary prop with React 19.
+        (card.to_string(), "({ className, wide, ref, ...props }: React.ComponentProps<\"div\"> & { wide?: boolean }) => <div ref={ref} className={cn(\"flex p-2\", wide && \"w-full\", className)} {...props} />".into(), "A not_compared it is given its `ref` in another way now"),
+        ("memo(function A({ n }: { n: number }) { return <b>{n + 1}</b>; })".into(), "memo(({ n }: { n: number }) => <b>{1 + n}</b>)".into(), "A no_difference_seen"),
+        ("memo(({ n }: { n: number }) => <b>{n}</b>)".into(), "({ n }: { n: number }) => <b>{n + 1}</b>".into(), "A different "),
+        ("memo(pass<HTMLElement, { n: number }>(({ n }, ref) => <b ref={ref}>{n}</b>))".into(), "React.memo(pass<HTMLElement, { n: number }>(({ n }, ref) => <b ref={ref}>{n * 2}</b>))".into(), "A different "),
+        ("pass<HTMLElement, { n: number }>(({ n }, ref) => { const id = React.useId(); return <b ref={ref} id={id}>{n}</b>; })".into(), "pass<HTMLElement, { n: number }>(({ n }, ref) => { const id = React.useId(); return <b ref={ref} id={id}>{n * 2}</b>; })".into(), "A not_compared before: it uses `useId` from `react`"),
+    ];
+    std::thread::scope(|s| {
+        for part in 0..4 {
+            let (mine, head) = (cases.iter().enumerate().filter(move |c| c.0 % 4 == part), &head);
+            s.spawn(move || mine.for_each(|(n, (old, new, want))| {
+                let code = |x: &str| format!("{head}export const A = {x};\nA.displayName = \"A\";\n");
+                let all = drawn(&format!("passed{n}"), &code(old), &code(new));
+                assert!(all.len() == 1 && all[0].starts_with(want), "{old}\n{new}\n{all:#?}");
+            }));
+        }
+    });
+    // A second argument says when it is drawn again, and that is not looked at.
+    let old = format!("{head}export const A = memo(({{ n }}: {{ n: number }}) => <b>{{n}}</b>, (a, b) => a.n === b.n);\n");
+    let dir = repository("passed-memo", &[("a.tsx", &old)]);
+    write(&dir, &[("a.tsx", &old.replace("a.n === b.n", "true"))]);
+    assert!(!json(&dir, &[]).to_string().contains("no_difference_seen"));
+}

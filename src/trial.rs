@@ -10,12 +10,14 @@ use oxc_parser::Parser;
 use oxc_span::{SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 use serde_json::{Value, json};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+mod jsx;
 
 /// What came out of the runs.
 #[derive(Clone, Debug)]
@@ -23,7 +25,8 @@ pub enum Trial {
     /// One input, and what both versions do with it.
     Different { input: String, before: String, now: String, differ: u64, runs: u64 },
     /// No difference, which is no proof. `threw` of the runs only threw.
-    Alike { runs: u64, threw: u64, constant: bool },
+    /// `draws` are the components of the project that it uses, which were not run.
+    Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn> },
     Not(String),
 }
 
@@ -76,7 +79,25 @@ struct Needed {
 struct Cut {
     code: String,
     literals: Vec<Value>,
+    fields: Vec<String>,
+    tags: Tags,
 }
+
+/// A component in some code.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Component {
+    called: String,
+    /// Where it comes from.
+    from: String,
+    /// What it is in the project, and whether only a part of that is used.
+    own: Option<Drawn>,
+}
+
+type Tags = BTreeSet<Component>;
+
+/// A component of the project that was not run. `true` if a part of it is used, as in
+/// `Menu.Row`.
+pub type Drawn = (Name, bool);
 
 impl<'a> View<'a> {
     fn new(p: &'a Project, old: bool, alloc: &'a Allocator) -> View<'a> {
@@ -133,6 +154,76 @@ impl<'a> View<'a> {
         }
     }
 
+    /// Whether a name is one of React, and which.
+    fn react(&self, by: usize, name: &str) -> Option<&str> {
+        match self.outline(by)?.imports.get(name)? {
+            (from, Taken::Name(name)) if from == "react" => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Whether all of React has this name, as in `import * as React` and `import React`.
+    fn all_react(&self, by: usize, name: &str) -> bool {
+        self.outline(by).and_then(|o| o.imports.get(name)).is_some_and(|(from, taken)| from == "react" && (*taken == Taken::All || *taken == Taken::Name("default".into())))
+    }
+
+    /// Whether an import that leads nowhere may still lead to a file of the project, as it
+    /// does with `paths` or `baseUrl` in `tsconfig.json`.
+    fn perhaps_ours(&self, from: &str) -> bool {
+        if from.starts_with(['.', '/']) || from.starts_with("@/") || from.starts_with("~/") {
+            return true;
+        }
+        let rest = from.strip_prefix(['@', '#', '~', '$']).and_then(|f| f.split_once('/')).map(|f| f.1);
+        let ends: Vec<String> = [Some(from), rest].into_iter().flatten().map(|f| format!("/{}", f.trim_end_matches(".js"))).collect();
+        self.files.iter().filter(|f| f.text.is_some()).any(|f| {
+            let path = f.path.with_extension("").to_string_lossy().replace('\\', "/");
+            let path = path.strip_suffix("/index").unwrap_or(&path);
+            ends.iter().any(|e| path.ends_with(e.as_str()))
+        })
+    }
+
+    /// What a tag is, with the names after the dots. Components are not followed, so
+    /// that they need not be able to run.
+    fn tag(&self, at: usize, name: &str, rest: &[&str], bound: &HashSet<String>, old: &Tags, found: &RefCell<Tags>) -> Result<jsx::Tag, Why> {
+        let part = rest.first().copied();
+        if bound.contains(name) {
+            return Ok(jsx::Tag::Value);
+        }
+        if self.react(at, name) == Some("Fragment") || part == Some("Fragment") && self.all_react(at, name) {
+            return Ok(jsx::Tag::Fragment);
+        }
+        // `Icons.Star` is `Star` if all of a file is imported.
+        let (mut spent, mut local) = (false, name);
+        let (called, from, own) = if self.named(at, name).is_some() {
+            (name.to_string(), format!("{at} {name}"), Some((at, name.to_string())))
+        } else {
+            let (from, taken) = self.outline(at).and_then(|o| o.imports.get(name)).ok_or_else(|| format!("it uses `{name}`"))?;
+            let taken = match part {
+                Some(part) if *taken == Taken::All || self.all_react(at, name) => {
+                    (spent, local) = (true, part);
+                    Taken::Name(part.into())
+                }
+                _ => taken.clone(),
+            };
+            let place = |by: usize, from: &str| self.stems.find(&self.files[by].path, from);
+            match (place(at, from), &taken) {
+                (Some(file), _) => match &follow(file, &taken, &|i| self.outline(i), &place, &mut HashSet::new())[..] {
+                    [(i, own)] => (if own == "default" { local.into() } else { own.clone() }, format!("{i} {own}"), Some((*i, own.clone()))),
+                    _ => return Err(format!("`{local}` was not found in `{from}`")),
+                },
+                (None, _) if self.perhaps_ours(from) => return Err(format!("it uses `{local}` from `{from}`")),
+                (None, Taken::Name(own)) if own != "default" => (own.clone(), format!("{from} {own}"), None),
+                (None, _) => (local.into(), format!("{from} default"), None),
+            }
+        };
+        // Whatever it is called here, it keeps the name that it had.
+        let called = old.iter().find(|t| t.from == from).map_or(called, |t| t.called.clone());
+        // `Menu.Row` may be anything that is put there.
+        let own = own.map(|own| (own, rest.len() > spent as usize));
+        found.borrow_mut().insert(Component { called: called.clone(), from, own });
+        Ok(jsx::Tag::Named(called, spent))
+    }
+
     fn shared(&self) -> &HashSet<Name> {
         self.shared.get_or_init(|| {
             let mut out = HashSet::new();
@@ -159,6 +250,8 @@ impl<'a> View<'a> {
             }
             let mut uses = HashSet::new();
             piece.uses(&mut uses);
+            // What is only the name of a tag need not run.
+            uses.retain(|n| !look.tags.contains(n) || look.values.contains(n));
             let mut uses: Vec<_> = uses.into_iter().collect();
             uses.sort();
             for used in uses {
@@ -186,8 +279,9 @@ impl<'a> View<'a> {
         Ok(())
     }
 
-    /// The function with all that it needs, as one script.
-    fn cut(&self, at: usize, name: &str) -> Result<Cut, Why> {
+    /// The function with all that it needs, as one script. `old` are the components of the
+    /// version before.
+    fn cut(&self, at: usize, name: &str, old: &Tags) -> Result<Cut, Why> {
         let mut all = BTreeMap::new();
         self.need(at, name, &mut all)?;
         let mut order = vec![];
@@ -198,7 +292,7 @@ impl<'a> View<'a> {
         if circle && !(all.values().flat_map(|n| &n.names).all(|n| seen.insert(n)) && links().all(|(local, to)| *local == to.1)) {
             return Err("it uses files that import each other".into());
         }
-        let (mut code, mut literals) = (String::new(), Literals::default());
+        let (mut code, mut literals, tags) = (String::new(), Literals::default(), RefCell::default());
         for i in &order {
             let needed = &all[i];
             if !circle {
@@ -214,7 +308,9 @@ impl<'a> View<'a> {
             }
             for (span, piece) in pieces.values() {
                 literals.piece(piece);
-                let written = &text[span.start as usize..span.end as usize];
+                let mut look = Look::default();
+                look.piece(piece);
+                let written = jsx::rewritten(text, *span, &|r| piece.visit(r), &|name, rest| self.tag(*i, name, rest, &look.bound, old, &tags))?;
                 match piece {
                     // The first value counts for what is changed while the program runs.
                     Piece::Variable(_) => code += &format!("let {written};\n"),
@@ -232,7 +328,7 @@ impl<'a> View<'a> {
             true => format!("return {name};\n"),
             false => format!("return __m{at}.{name};\n"),
         };
-        Ok(Cut { code, literals: literals.0 })
+        Ok(Cut { code, literals: literals.values, fields: literals.fields, tags: tags.into_inner() })
     }
 
     /// What the parameters are.
@@ -247,13 +343,13 @@ impl<'a> View<'a> {
         }
         let pieces = self.named(at, name).ok_or("it was not found")?;
         // Of several signatures the one with a body.
-        let (parameters, types) = pieces
+        let (parameters, types, whole) = pieces
             .iter()
             .find_map(|p| match p {
-                Piece::Function(f) if f.body.is_some() => Some((&f.params, &f.type_parameters)),
+                Piece::Function(f) if f.body.is_some() => Some((&f.params, &f.type_parameters, None)),
                 Piece::Variable(v) => match peeled(v.init.as_ref()?) {
-                    Expression::ArrowFunctionExpression(f) => Some((&f.params, &f.type_parameters)),
-                    Expression::FunctionExpression(f) => Some((&f.params, &f.type_parameters)),
+                    Expression::ArrowFunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref())),
+                    Expression::FunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref())),
                     _ => None,
                 },
                 _ => None,
@@ -269,6 +365,10 @@ impl<'a> View<'a> {
             };
             let kind = match (&p.type_annotation, p.initializer.as_deref()) {
                 (Some(t), _) => kinds.of(at, &t.type_annotation, &env, 0)?,
+                (None, _) if n == 0 && whole.is_some_and(|t| kinds.component(at, &t.type_annotation)) => {
+                    let props = whole.and_then(|t| given(&t.type_annotation).first().copied());
+                    kinds.with_children(props.map_or_else(|| Ok(with_fields([])), |t| kinds.of(at, t, &env, 0))?)?
+                }
                 (None, Some(Expression::NumericLiteral(_))) => json!({ "k": "number" }),
                 (None, Some(Expression::StringLiteral(_) | Expression::TemplateLiteral(_))) => json!({ "k": "string" }),
                 (None, Some(Expression::BooleanLiteral(_))) => json!({ "k": "boolean" }),
@@ -368,6 +468,11 @@ impl<'a> Visit<'a> for Assigned {
 #[derive(Default)]
 struct Look {
     bound: HashSet<String>,
+    /// Those that are declared more than once.
+    again: HashSet<String>,
+    /// First names of tags, and names that are used in any other way.
+    tags: HashSet<String>,
+    values: HashSet<String>,
     why: Option<&'static str>,
     /// How many functions and classes with a `this` of their own are around.
     own: u32,
@@ -391,6 +496,16 @@ impl Look {
             Piece::Value(d) => self.visit_export_default_declaration_kind(d),
             Piece::Loose(s) => self.visit_statement(s),
         }
+        // Its own name means the whole, unless something inside is called the same.
+        let own = match piece {
+            Piece::Function(f) => f.id.as_ref().map(|id| id.name.as_str()),
+            Piece::Variable(v) => v.id.get_identifier_name().map(|n| n.as_str()),
+            Piece::Class(c) => c.id.as_ref().map(|id| id.name.as_str()),
+            _ => None,
+        };
+        if let Some(own) = own.filter(|own| !self.again.contains(*own)) {
+            self.bound.remove(own);
+        }
     }
 
     fn function(&mut self, f: &Function) {
@@ -407,7 +522,9 @@ impl Look {
 
 impl<'a> Visit<'a> for Look {
     fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
-        self.bound.insert(id.name.to_string());
+        if !self.bound.insert(id.name.to_string()) {
+            self.again.insert(id.name.to_string());
+        }
     }
 
     fn visit_function(&mut self, f: &Function<'a>, flags: ScopeFlags) {
@@ -429,12 +546,24 @@ impl<'a> Visit<'a> for Look {
         }
     }
 
-    fn visit_jsx_element(&mut self, _: &JSXElement<'a>) {
-        self.why = Some("it uses JSX");
+    fn visit_jsx_element_name(&mut self, n: &JSXElementName<'a>) {
+        match n {
+            JSXElementName::IdentifierReference(id) => {
+                self.tags.insert(id.name.to_string());
+            }
+            JSXElementName::MemberExpression(m) => match jsx::root(m) {
+                Some(id) => {
+                    self.tags.insert(id.name.to_string());
+                }
+                None => self.why = Some("it uses `this`"),
+            },
+            JSXElementName::ThisExpression(_) => self.why = Some("it uses `this`"),
+            JSXElementName::Identifier(_) | JSXElementName::NamespacedName(_) => {}
+        }
     }
 
-    fn visit_jsx_fragment(&mut self, _: &JSXFragment<'a>) {
-        self.why = Some("it uses JSX");
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        self.values.insert(id.name.to_string());
     }
 
     fn visit_import_expression(&mut self, _: &ImportExpression<'a>) {
@@ -457,7 +586,11 @@ impl<'a> Visit<'a> for Look {
 
 /// Numbers and short texts in the code: around them something happens.
 #[derive(Default)]
-struct Literals(Vec<Value>);
+struct Literals {
+    values: Vec<Value>,
+    /// Fields that are read, for objects without a type.
+    fields: Vec<String>,
+}
 
 impl Literals {
     fn piece(&mut self, piece: &Piece) {
@@ -472,8 +605,14 @@ impl Literals {
     }
 
     fn add(&mut self, v: Value) {
-        if self.0.len() < 60 && !self.0.contains(&v) {
-            self.0.push(v);
+        if self.values.len() < 60 && !self.values.contains(&v) {
+            self.values.push(v);
+        }
+    }
+
+    fn field(&mut self, name: &str) {
+        if self.fields.len() < 40 && !self.fields.iter().any(|f| f == name) {
+            self.fields.push(name.into());
         }
     }
 }
@@ -488,7 +627,51 @@ impl<'a> Visit<'a> for Literals {
     fn visit_numeric_literal(&mut self, n: &NumericLiteral<'a>) {
         self.add(plain(n.value));
     }
+
+    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
+        self.field(&m.property.name);
+        walk::walk_static_member_expression(self, m);
+    }
+
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        // `map` in `xs.map(f)` is no field.
+        match &c.callee {
+            Expression::StaticMemberExpression(m) => self.visit_expression(&m.object),
+            e => self.visit_expression(e),
+        }
+        self.visit_arguments(&c.arguments);
+    }
+
+    fn visit_binding_property(&mut self, p: &BindingProperty<'a>) {
+        if let Some(name) = p.key.static_name() {
+            self.field(&name);
+        }
+        walk::walk_binding_property(self, p);
+    }
+
+    fn visit_jsx_attribute_name(&mut self, n: &JSXAttributeName<'a>) {
+        if let JSXAttributeName::Identifier(id) = n {
+            self.field(&id.name);
+        }
+    }
+
+    fn visit_object_property(&mut self, p: &ObjectProperty<'a>) {
+        if let Some(name) = p.key.static_name() {
+            self.field(&name);
+        }
+        walk::walk_object_property(self, p);
+    }
+
+    // Nothing depends on what is only written there.
+    fn visit_jsx_attribute_value(&mut self, v: &JSXAttributeValue<'a>) {
+        if !matches!(v, JSXAttributeValue::StringLiteral(_)) {
+            walk::walk_jsx_attribute_value(self, v);
+        }
+    }
 }
+
+/// Stands for all other fields that the code may ask for, where a type has too many.
+const MORE: &str = "...";
 
 fn any() -> Value {
     json!({ "k": "any" })
@@ -522,6 +705,14 @@ struct Kinds<'v, 'a> {
     steps: Cell<u32>,
     /// Parts that were written again for a type parameter.
     copied: Cell<usize>,
+}
+
+/// The types that are given to another one, as `P` in `FC<P>`.
+fn given<'t, 'a>(t: &'t TSType<'a>) -> Vec<&'t TSType<'a>> {
+    match t {
+        TSType::TSTypeReference(r) => r.type_arguments.iter().flat_map(|a| &a.params).collect(),
+        _ => vec![],
+    }
 }
 
 /// The fields of an object: name, kind, and whether it may be missing.
@@ -628,7 +819,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 let v = of(&o.type_annotation)?;
                 match o.operator {
                     TSTypeOperatorOperator::Keyof => match fields(&v) {
-                        Some(all) if !all.is_empty() => Ok(json!({ "k": "or", "of": all.iter().map(|f| is(f[0].clone())).collect::<Vec<_>>() })),
+                        Some(all) if !all.is_empty() => Ok(json!({ "k": "or", "of": all.iter().filter(|f| f[0] != MORE).map(|f| is(f[0].clone())).collect::<Vec<_>>() })),
                         _ => kind("string"),
                     },
                     _ => Ok(v),
@@ -659,11 +850,64 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 }
             }
             TSType::TSTypeReference(r) => {
-                let TSTypeName::IdentifierReference(id) = &r.type_name else { return Err("the type of a parameter is not supported".into()) };
-                let given: Vec<&TSType<'a>> = r.type_arguments.iter().flat_map(|a| &a.params).collect();
-                self.reference(at, &id.name, &given, env, deep)
+                let given = given(t);
+                match &r.type_name {
+                    TSTypeName::IdentifierReference(id) => self.reference(at, &id.name, &given, env, deep),
+                    _ => match self.of_react(at, &r.type_name) {
+                        Some(name) => self.drawn(at, name, &given, env, deep),
+                        None => Err("the type of a parameter is not supported".into()),
+                    },
+                }
             }
             _ => Err("the type of a parameter is not supported".into()),
+        }
+    }
+
+    /// The name of a type of React, however it is written.
+    fn of_react<'t>(&'t self, at: usize, name: &'t TSTypeName<'a>) -> Option<&'t str> {
+        match name {
+            TSTypeName::IdentifierReference(id) => self.view.react(at, &id.name),
+            TSTypeName::QualifiedName(q) => match &q.left {
+                TSTypeName::IdentifierReference(id) if self.view.all_react(at, &id.name) => Some(&q.right.name),
+                // These are known without an import.
+                TSTypeName::IdentifierReference(id) if ["React", "JSX"].contains(&id.name.as_str()) && !self.view.outline(at)?.imports.contains_key(id.name.as_str()) && self.view.named(at, &id.name).is_none() => Some(&q.right.name),
+                TSTypeName::QualifiedName(q) if q.right.name == "JSX" => match &q.left {
+                    TSTypeName::IdentifierReference(id) if self.view.all_react(at, &id.name) => Some("Element"),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn component(&self, at: usize, t: &TSType<'a>) -> bool {
+        matches!(t, TSType::TSTypeReference(r) if self.of_react(at, &r.type_name).is_some_and(|n| ["FC", "FunctionComponent", "VFC"].contains(&n)))
+    }
+
+    fn with_children(&self, props: Value) -> Result<Value, Why> {
+        let all = fields(&props).ok_or("the type of a parameter is not supported")?;
+        let children = [json!(["children", { "k": "node" }, true])];
+        Ok(with_fields(children.into_iter().filter(|c| !all.iter().any(|f| f[0] == c[0])).chain(all.iter().cloned())))
+    }
+
+    /// Types of React, as far as they say what a component is given.
+    fn drawn(&self, at: usize, name: &str, given: &[&TSType<'a>], env: &Env, deep: u32) -> Result<Value, Why> {
+        let kind = |k: &str| json!({ "k": k });
+        match name {
+            "ReactNode" | "ReactChild" | "ReactFragment" => Ok(kind("node")),
+            "ReactElement" | "Element" => Ok(kind("element")),
+            "FC" | "FunctionComponent" | "ComponentType" | "ElementType" | "VFC" => Ok(kind("component")),
+            "Key" => Ok(json!({ "k": "or", "of": [kind("string"), kind("number")] })),
+            "CSSProperties" => Ok(json!({ "k": "object", "fields": [["color", kind("string"), true], ["width", kind("number"), true], [MORE, { "k": "more" }, true]] })),
+            "PropsWithChildren" => self.with_children(given.first().map_or_else(|| Ok(with_fields([])), |t| self.of(at, t, env, deep + 1))?),
+            "ReactEventHandler" => Ok(json!({ "k": "function", "of": kind("undefined") })),
+            _ if name.ends_with("EventHandler") => Ok(json!({ "k": "function", "of": kind("undefined") })),
+            _ if name.ends_with("HTMLAttributes") || ["HTMLProps", "SVGProps", "SVGAttributes", "ComponentProps", "ComponentPropsWithoutRef"].contains(&name) => Ok(json!({ "k": "object", "fields": [
+                ["children", kind("node"), true], ["className", kind("string"), true], ["disabled", kind("boolean"), true], ["id", kind("string"), true],
+                ["onClick", { "k": "function", "of": kind("undefined") }, true], ["title", kind("string"), true], [MORE, { "k": "more" }, true],
+            ] })),
+            _ => Err(format!("the type `{name}` of a parameter comes from a package")),
         }
     }
 
@@ -725,6 +969,9 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             }
             return Ok(v.clone());
         }
+        if let Some(own) = self.view.react(at, name) {
+            return self.drawn(at, own, given, env, deep);
+        }
         let of = |n: usize| given.get(n).map_or_else(|| Ok(any()), |t| self.of(at, t, env, deep + 1));
         let place = match self.view.named(at, name) {
             Some(_) => Some((at, name.to_string())),
@@ -754,9 +1001,13 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 Piece::Other(Declaration::TSInterfaceDeclaration(i)) => {
                     let env = bind(i.type_parameters.as_deref())?;
                     for e in &i.extends {
-                        let Expression::Identifier(id) = &e.expression else { return Err("the type of a parameter is not supported".into()) };
                         let given: Vec<&TSType<'a>> = e.type_arguments.iter().flat_map(|a| &a.params).collect();
-                        all.extend(fields(&self.reference(at, &id.name, &given, &env, deep + 1)?).into_iter().flatten().cloned());
+                        let more = match &e.expression {
+                            Expression::Identifier(id) => self.reference(at, &id.name, &given, &env, deep + 1)?,
+                            Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(id) if self.view.all_react(at, &id.name) || id.name == "React") => self.drawn(at, &m.property.name, &given, &env, deep + 1)?,
+                            _ => return Err("the type of a parameter is not supported".into()),
+                        };
+                        all.extend(fields(&more).into_iter().flatten().cloned());
                     }
                     let own = self.members(at, &i.body.body, &env, deep)?;
                     match fields(&own) {
@@ -808,7 +1059,16 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             "Pick" | "Omit" => {
                 let (object, keys) = (of(0)?, names(&of(1)?).unwrap_or_default());
                 Ok(match fields(&object) {
-                    Some(all) => with_fields(all.iter().filter(|f| keys.iter().any(|k| f[0] == **k) == (name == "Pick")).cloned()),
+                    Some(all) => {
+                        let more = all.iter().any(|f| f[0] == MORE);
+                        let kept = all.iter().filter(|f| keys.iter().any(|k| f[0] == **k) == (name == "Pick")).cloned();
+                        // Those that are not made must not come back with the others.
+                        let rest = keys.iter().filter(|k| more && !all.iter().any(|f| f[0] == ***k)).map(|k| match name {
+                            "Pick" => json!([k, { "k": "string" }, true]),
+                            _ => json!([k, { "k": "undefined" }, true]),
+                        });
+                        with_fields(kept.chain(rest))
+                    }
                     None => object,
                 })
             }
@@ -822,6 +1082,17 @@ impl Piece<'_, '_> {
     fn uses(&self, all: &mut HashSet<String>) {
         self.used(&mut Uses(all));
     }
+
+    fn visit(&self, r: &mut jsx::Rewrite) {
+        match self {
+            Piece::Function(f) => r.visit_function(f, ScopeFlags::Function),
+            Piece::Variable(v) => r.visit_variable_declarator(v),
+            Piece::Class(c) => r.visit_class(c),
+            Piece::Other(d) => r.visit_declaration(d),
+            Piece::Value(d) => r.visit_export_default_declaration_kind(d),
+            Piece::Loose(s) => r.visit_statement(s),
+        }
+    }
 }
 
 /// Runs both versions of these functions of the project. Each one gets a process of its own.
@@ -831,7 +1102,7 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
     }
     let (first, second) = (Allocator::default(), Allocator::default());
     let (old, new) = (View::new(p, true, &first), View::new(p, false, &second));
-    let jobs: Vec<Result<String, Why>> = wanted.iter().map(|(at, name)| job(&old, &new, *at, name)).collect();
+    let jobs: Vec<Result<(String, Vec<Drawn>), Why>> = wanted.iter().map(|(at, name)| job(&old, &new, *at, name)).collect();
     let node = usable();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = std::sync::Mutex::new(vec![Trial::Not(String::new()); jobs.len()]);
@@ -842,7 +1113,10 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
                 while let Some((i, job)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|i| Some((i, jobs.get(i)?))) {
                     let trial = match (job, &node) {
                         (Err(why), _) | (_, Err(why)) => Trial::Not(why.clone()),
-                        (Ok(job), Ok(())) => compare(job),
+                        (Ok((job, draws)), Ok(())) => match compare(job) {
+                            Trial::Alike { runs, threw, constant, .. } => Trial::Alike { runs, threw, constant, draws: draws.clone() },
+                            t => t,
+                        },
                     };
                     out.lock().expect("no thread panics here")[i] = trial;
                 }
@@ -852,26 +1126,65 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
     out.into_inner().expect("no thread panics here")
 }
 
-fn job(old: &View, new: &View, at: usize, name: &str) -> Result<String, Why> {
-    let before = old.cut(at, name).map_err(|why| format!("before: {why}"))?;
-    let now = new.cut(at, name).map_err(|why| format!("now: {why}"))?;
+/// What fits both types: fields that only one of them has are left out if nobody has to give
+/// them.
+fn both(a: &Value, b: &Value) -> Option<Value> {
+    if a == b {
+        return Some(a.clone());
+    }
+    let (x, y) = (fields(a)?, fields(b)?);
+    let find = |all: &[Value], f: &Value| all.iter().find(|g| g[0] == f[0]).cloned();
+    if y.iter().any(|f| f[2] != true && find(x, f).is_none()) {
+        return None;
+    }
+    let all: Option<Vec<_>> = x.iter().filter_map(|f| match find(y, f) {
+        Some(g) => Some(both(&f[1], &g[1]).map(|k| json!([f[0], k, f[2] == true && g[2] == true]))),
+        None if f[2] == true => None,
+        None => Some(None),
+    }).collect();
+    all.map(with_fields)
+}
+
+fn job(old: &View, new: &View, at: usize, name: &str) -> Result<(String, Vec<Drawn>), Why> {
+    let before = old.cut(at, name, &Tags::new()).map_err(|why| format!("before: {why}"))?;
+    let now = new.cut(at, name, &before.tags).map_err(|why| format!("now: {why}"))?;
+    // What has the same name has to be the same.
+    let from = |tags: &Tags, called: &str| tags.iter().filter(|t| t.called == called).map(|t| t.from.clone()).collect::<Vec<_>>();
+    if let Some(odd) = now.tags.iter().find(|n| before.tags.iter().any(|b| b.called == n.called) && from(&now.tags, &n.called) != from(&before.tags, &n.called)) {
+        return Err(format!("`{}` comes from somewhere else now", harmless(&odd.called)));
+    }
     let was = old.parameters(at, name)?;
     let mut parameters = new.parameters(at, name)?;
     // One more at the end that callers need not give is left out.
     if parameters.len() > was.len() && parameters[was.len()..].iter().all(|p| p["optional"] == true || p["rest"] == true) {
         parameters.truncate(was.len());
     }
-    let kinds = |all: &[Value]| all.iter().map(|p| (p["type"].clone(), p["rest"] == true)).collect::<Vec<_>>();
-    if kinds(&was) != kinds(&parameters) {
-        return Err("the parameters have other types now".into());
+    let other = "the parameters have other types now";
+    if was.len() != parameters.len() {
+        return Err(other.into());
     }
+    for (a, b) in was.iter().zip(&mut parameters) {
+        b["type"] = both(&a["type"], &b["type"]).filter(|_| a["rest"] == b["rest"]).ok_or(other)?;
+    }
+    // What a component gives is drawn, so `null` and `false` are the same: nothing.
+    // For other functions with JSX it depends on who uses that.
+    let (named, jsx) = (name.starts_with(|c: char| c.is_ascii_uppercase()), before.code.contains("__jsx(") || now.code.contains("__jsx("));
+    let page = match (named, jsx) {
+        (true, true) => 2,
+        _ => (jsx || named && new.files[at].path.extension().is_some_and(|e| e == "tsx")) as u8,
+    };
+    let mut fields = before.fields;
+    fields.extend(now.fields);
+    let fields: BTreeSet<String> = fields.into_iter().filter(|f| f != "length").collect();
     let mut literals = before.literals;
     for l in now.literals {
         if !literals.contains(&l) {
             literals.push(l);
         }
     }
-    Ok(json!({ "inside": include_str!("trial/inside.js"), "parameters": parameters, "literals": literals, "before": before.code, "now": now.code }).to_string())
+    let parts = now.tags.into_iter().filter_map(|t| t.own).collect();
+    let job = json!({ "inside": include_str!("trial/inside.js"), "parameters": parameters, "literals": literals, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    Ok((job, parts))
 }
 
 fn node() -> Command {
@@ -922,7 +1235,7 @@ fn compare(job: &str) -> Trial {
     }
     let (number, text) = (|k: &str| v[k].as_u64().unwrap_or(0), |k: &str| harmless(v[k].as_str().unwrap_or_default()));
     match number("differ") {
-        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true },
+        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: vec![] },
         differ => Trial::Different { input: text("input"), before: text("before"), now: text("now"), differ, runs: number("runs") },
     }
 }

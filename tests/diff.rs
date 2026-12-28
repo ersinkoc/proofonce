@@ -144,11 +144,11 @@ fn moved_new_and_removed() {
 #[test]
 fn what_cannot_be_read_is_said() {
     let dir = repository("unreadable", &[
-        ("view.tsx", "export function View(p: { n: number }) { return <b>{p.n}</b>; }\nexport function twice(n: number): number { return n * 2; }\n"),
+        ("view.tsx", "export function View(p: { n: number }) { alert(p.n); return <b>{p.n}</b>; }\nexport function twice(n: number): number { return n * 2; }\n"),
         ("bad.ts", "export function f(): number { return 1; }\n"),
     ]);
     write(&dir, &[
-        ("view.tsx", "export function View(p: { n: number }) { return <i>{p.n}</i>; }\nexport function twice(n: number): number { return n * 2; }\n"),
+        ("view.tsx", "export function View(p: { n: number }) { alert(p.n); return <i>{p.n}</i>; }\nexport function twice(n: number): number { return n * 2; }\n"),
         ("bad.ts", "export function f(): number { return\n"),
     ]);
     let all = json(&dir, &[]);
@@ -273,7 +273,7 @@ export function sum(a: number, b: number, c: number): number { return [a, b, c].
     assert!(all[1].contains("a promise of "), "{}", all[1]);
     assert!(all[3].ends_with("\"001\" / \"0001\"") || all[3].ends_with("\"002\" / \"0002\""), "{}", all[3]);
     assert!(all[4].contains("the arguments are"), "{}", all[4]);
-    assert!(all[5].contains("it calls the function with"), "{}", all[5]);
+    assert!(all[5].contains("it calls f("), "{}", all[5]);
     // Another order of additions rounds in another way, which is no difference.
     assert!(!all[7].contains("different"), "{}", all[7]);
 }
@@ -471,4 +471,158 @@ fn nothing_is_run_if_that_is_not_wanted() {
     write(&dir, &[("a.ts", "export async function f(n: number) { return n + 1; }\n")]);
     assert_eq!(statuses(&json(&dir, &[])), ["a.ts f: different"]);
     assert_eq!(statuses(&json(&dir, &["--no-run"])), ["a.ts f: not_compared"]);
+}
+
+/// What `diff` finds in one file that is written with JSX.
+fn drawn(name: &str, old: &str, new: &str) -> Vec<String> {
+    let dir = repository(name, &[("a.tsx", old)]);
+    write(&dir, &[("a.tsx", new)]);
+    let all = json(&dir, &[]);
+    all["files"][0]["functions"].as_array().unwrap_or_else(|| panic!("{all:#}")).iter().map(|f| {
+        let text = |k: &str| f[k]["code"].as_str().unwrap_or_default().to_string();
+        format!("{} {} {}{} -> {} / {}", f["name"], f["status"], f["reason"].as_str().unwrap_or_default(), text("arguments"), text("before"), text("now")).replace("\"", "")
+    }).collect()
+}
+
+const HEAD: &str = "import React, { type ReactNode, Fragment } from \"react\";\nimport { Star } from \"icons\";\nimport { Suspense } from \"react\";\nimport * as Icons from \"icons\";\nimport { Link as RouterLink } from \"router\";\nimport { Link } from \"ui\";\n";
+
+#[test]
+fn components_are_compared_by_what_they_draw() {
+    let cases = [
+        // What it says, what it is given, and which one it is.
+        ("export function A({ n }: { n: number }) { return <b>{n > 3 ? \"many\" : \"few\"}</b>; }", "n > 3", "n >= 3", "n: 3", "<b>few</b> / <b>many</b>"),
+        ("export function A(p: { on: boolean }) { return <Star filled={p.on} />; }", "={p.on}", "={!p.on}", "on: ", "<Star "),
+        ("export function A(p: { on: boolean }) { return p.on ? <Star /> : null; }", "p.on ?", "!p.on ?", "on: ", "nothing"),
+        ("export function A(p: { xs: string[] }) { return <ul>{p.xs.map(x => <li key={x}>{x}</li>)}</ul>; }", "p.xs.map", "p.xs.slice(1).map", "xs: [", "<ul />"),
+        ("export const A: React.FC<{ n: number }> = ({ n, children }) => <p title={`${n + 1}`}>{children}</p>;", "n + 1", "n + 2", "n: ", "<p title="),
+        ("export function A({ a, b }: { a: () => void; b: () => void }) { return <i onClick={a} onBlur={b} />; }", "onClick={a} onBlur={b}", "onClick={b} onBlur={a}", "a function", "<i onBlur={b} onClick={a} /> / <i onBlur={a} onClick={b} />"),
+        ("export function A(p: { data: any }) { return <b>{p.data?.city && \"in \"}</b>; }", "&& \"in \"", "|| \"in \"", "p = ", "<b"),
+        ("interface P extends React.HTMLAttributes<HTMLElement> { icon: ReactNode }\nexport function A({ icon, ...rest }: P) { return <div {...rest}>{icon}</div>; }", "{icon}<", "{icon}!<", "icon: ", "!</div>"),
+        ("export function A({ type, ...rest }: React.ComponentProps<\"input\">) { return <input type={type} {...rest} />; }", " type={type}", "", "type: ", "<input"),
+        ("export function A(p: { style: React.CSSProperties }) { return <b style={{ height: 1, ...p.style }} />; }", "height: 1, ...p.style", "...p.style, height: 1", "height: ", "<b style="),
+        ("export function A(p: { on: boolean }) { return <Star>{p.on}</Star>; }", "{p.on}", "{!p.on}", "on: ", "<Star>{true}</Star>"),
+        ("export function A(p: { on: boolean }) { return <svg focusable={false}>{p.on}</svg>; }", " focusable={false}", "", "on: ", "<svg focusable={false} />"),
+        ("export function A(p: { on: boolean }) { return<b>{p.on ? 1 : 2}</b>; }", "1 : 2", "1 : 3", "on: ", "<b>2</b> / <b>3</b>"),
+        ("export function A({ of: Of }: { of: React.ComponentType }) { return <Of a=\"1\" />; }", "a=\"1\"", "a=\"2\"", "of: ", "<Given1 a=1 /> / <Given1 a=2 />"),
+    ];
+    std::thread::scope(|s| {
+        for (n, (code, from, to, input, out)) in cases.iter().enumerate() {
+            s.spawn(move || {
+                let old = format!("{HEAD}{code}\n");
+                assert!(old.contains(from), "{old}");
+                let all = drawn(&format!("drawn{n}"), &old, &old.replace(from, to));
+                assert!(all[0].starts_with("A different ") && all[0].contains(input) && all[0].contains(out), "{all:#?}");
+            });
+        }
+    });
+}
+
+#[test]
+fn jsx_that_draws_the_same_is_not_different() {
+    let cases = [
+        ("<p>one two {p.n}</p>", "<p>\n      one\n      two {p.n}\n    </p>"),
+        ("<p></p>", "<p />"),
+        ("<p>a{\"b\"}{p.n}</p>", "<p>{`ab${p.n}`}</p>"),
+        ("<p>{p.on && <i />}</p>", "<p>{p.on ? <i /> : null}</p>"),
+        ("<p>a &amp; b&nbsp;&#99;</p>", "<p>{\"a & b\\u00a0c\"}</p>"),
+        ("<p><>a<b /></></p>", "<p><React.Fragment>a</React.Fragment><Fragment><b /></Fragment></p>"),
+        ("<p hidden className=\"a b\" title={undefined}>{/* note */}</p>", "<p className={\" a  b \"} hidden={true}></p>"),
+        ("<Star size={1}>x</Star>", "<Star {...{ size: 1 }} children=\"x\" />"),
+        ("p.on && <b>{p.n}</b>", "p.on ? <b>{p.n}</b> : null"),
+        ("<p>{[1, 2].map(n => <i key={n}>{n}</i>)}</p>", "<p>{[<i key={1}>1</i>, <i key={2}>2</i>]}</p>"),
+        ("<p tabIndex=\"0\" aria-hidden=\"true\" key=\"1\">é</p>", "<p tabIndex={0} aria-hidden key={1}>&eacute;</p>"),
+        ("<p style={p.on ? { color: \"red\" } : undefined} />", "<p style={{ color: p.on ? \"red\" : undefined }} />"),
+        ("<React.Suspense fallback=\"x\"><Icons.Star /></React.Suspense>", "<Suspense fallback=\"x\"><Star /></Suspense>"),
+        ("<Star>{p.on && <i />}</Star>", "<Star>{p.on ? <i /> : null}</Star>"),
+        ("<Link><RouterLink /></Link>", "<Link><RouterLink></RouterLink></Link>"),
+        ("<A n={p.n} on={p.on} />", "<A on={p.on} n={p.n} />"),
+        ("<p title='a\"b'>{\"<b>\"}</p>", "<p title={'a\"b'}>&lt;b&gt;</p>"),
+    ];
+    std::thread::scope(|s| {
+        for (n, (old, new)) in cases.iter().enumerate() {
+            s.spawn(move || {
+                let code = |x: &str| format!("{HEAD}export function A(p: {{ n: number; on: boolean }}) {{ return {x}; }}\n");
+                let all = drawn(&format!("redrawn{n}"), &code(old), &code(new));
+                assert_eq!(all, ["A no_difference_seen  ->  / "], "{old} {new}");
+            });
+        }
+    });
+}
+
+/// A new option that nobody gives yet makes no difference by itself.
+#[test]
+fn a_new_option_is_left_out() {
+    let old = format!("{HEAD}interface P {{ n: number; old?: string }}\nexport const A: React.FC<P> = ({{ n }}) => <b>{{n}}</b>;\nexport function f(o: P) {{ return o.n + 1; }}\n");
+    let new = old.replace("old?: string", "big?: boolean; deep?: { a: 1 }").replace("A: React.FC<P> = ({ n })", "A = ({ n, big }: P)").replace("<b>{n}", "<b className={big ? \"big\" : undefined}>{n}").replace("o.n + 1", "o.n + (o.big ? 2 : 1)");
+    let all = drawn("option", &old, &new);
+    assert!(all.len() == 2 && all.iter().all(|f| f.contains(" no_difference_seen ")), "{all:#?}");
+    let all = drawn("option2", &old, &new.replace(": undefined", ": \"small\""));
+    assert!(all[0].starts_with("A different ") && all[0].contains("<b className=small>"), "{all:#?}");
+}
+
+#[test]
+fn what_jsx_hides_is_not_denied() {
+    let hidden = "it returns a function, or something else that cannot be compared";
+    let cases = [
+        ("export function A(p: { f: (n: number) => void }) { return <i onClick={() => p.f(1)} />; }", "f(1)", "f(2)", hidden),
+        ("export function A(p: { of: React.ReactElement }) { return (p.of as any).props.x ? <i>1</i> : <b />; }", "<i>1", "<i>2", "it looks inside of an element"),
+        ("export function A(p: { of: React.ReactElement }) { try { return JSON.stringify(p.of) + <i />; } catch { return \"1\"; } }", "\"1\"", "\"2\"", "it looks inside of an element"),
+        ("export function A() { return <i>&unknown; 1</i>; }", "; 1", "; 2", "it uses the character `&unknown;`"),
+        ("export function A() { return <Lost n={1} />; }", "{1}", "{2}", "it uses `Lost`"),
+        ("export function A(p: { n: number }) { return <Star>{p.n}</Star>; }", "{p.n}", "{String(p.n)}", "it draws the same, but in another way"),
+        ("export function A(p: { t: (s: string) => string }) { return <b id={p.t(\"a\")} title={p.t(\"b\")} />; }", "id={p.t(\"a\")} title={p.t(\"b\")}", "title={p.t(\"b\")} id={p.t(\"a\")}", "it draws the same, but in another way"),
+        ("export function A(p: { on: boolean; children: ReactNode }) { return p.on && p.children; }", "p.on && p.children", "p.on ? p.children : null", "it draws the same, but in another way"),
+        ("export function A(p: { on: boolean }) { return <Star icon={p.on && <i />} />; }", "p.on && <i />", "p.on ? <i /> : null", "it draws the same, but in another way"),
+        ("export function A(p: { on: boolean }) { return <b>{p.on ? 1 : 2}</b>; }", "on: boolean", "n: number; on: boolean", "the parameters have other types now"),
+        ("import { Row } from \"./row\";\nexport function A(p: { on: boolean }) { return p.on && <Row />; }", "p.on && <Row />", "p.on ? <Row /> : null", "it uses `Row` from `./row`"),
+        ("export function A() { return <Star n={1 as number} />; }", "return <Star n={1 as number}", "const n = 1; return <Star n={n}", ""),
+    ];
+    for (n, (code, from, to, why)) in cases.iter().enumerate() {
+        let old = format!("{HEAD}{code}\n");
+        assert!(old.contains(from), "{old}");
+        let all = drawn(&format!("jsx-hidden{n}"), &old, &old.replace(from, to));
+        let start = if why.is_empty() { "A no_difference_seen" } else { "A not_compared" };
+        assert!(all[0].starts_with(start) && all[0].contains(why), "{all:#?}");
+    }
+    // The same name for something else.
+    let old = format!("{HEAD}export function A() {{ return <Star />; }}\n");
+    let all = drawn("jsx-from", &old, &old.replace("\"icons\"", "\"other-icons\"").replace("return <", "return  void 0, <"));
+    assert!(all[0].contains("not_compared `Star` comes from somewhere else now"), "{all:#?}");
+}
+
+/// Components in the result are not run, so nothing is said if one of them changed.
+#[test]
+fn a_changed_part_counts_for_the_whole() {
+    let list = "import { Row } from \"./row\";\nexport function List(p: { xs: string[] }) { return <ul>{p.xs.map(x => <Row key={x} text={x} />)}</ul>; }\n";
+    let page = "import { List } from \"./list\";\nexport function Page() { return <main><List xs={[\"a\"]} /></main>; }\n";
+    let row = "export function Row(p: { text: string }) { return <li>{p.text}</li>; }\n";
+    let dir = repository("parts", &[("src/row.tsx", row), ("src/list.tsx", list), ("src/page.tsx", page)]);
+    write(&dir, &[("src/row.tsx", &row.replace("{p.text}", "{p.text}!"))]);
+    let all = json(&dir, &[]);
+    assert_eq!(statuses(&all), ["src/row.tsx Row: different"], "{all:#}");
+    assert_eq!(users(&all), ["src/list.tsx [List]", "src/page.tsx [Page]"], "{all:#}");
+    // The list itself changed as well, but draws the same.
+    write(&dir, &[("src/list.tsx", &list.replace("p.xs.map", "[...p.xs].map"))]);
+    let all = json(&dir, &[]);
+    assert_eq!(statuses(&all), ["src/list.tsx List: not_compared", "src/row.tsx Row: different"], "{all:#}");
+    assert!(all["files"][0]["functions"][0]["reason"].as_str().unwrap().contains("the component `Row`"), "{all:#}");
+    // If the row draws the same too, all is well.
+    write(&dir, &[("src/row.tsx", &row.replace("{p.text}", "{`${p.text}`}"))]);
+    let all = json(&dir, &[]);
+    assert!(users(&all).is_empty() && !statuses(&all).iter().any(|s| !s.ends_with("no_difference_seen")), "{all:#}");
+}
+
+#[test]
+fn parts_with_a_dot_count_for_the_whole() {
+    let row = "export function Row(p: { s: string }) { return <li>{p.s}</li>; }\nexport function Menu() { return <ul />; }\nMenu.Row = Row;\n";
+    let a = |from: &str, tag: &str| format!("import {from} from \"./row\";\nexport function A(p: {{ s: string }}) {{ return p.s && <{tag} s={{p.s}} />; }}\n");
+    for (n, (from, tag)) in [("{ Menu }", "Menu.Row"), ("* as Parts", "Parts.Row"), ("* as Parts", "Parts.Menu.Row")].into_iter().enumerate() {
+        let old = a(from, tag);
+        let dir = repository(&format!("dots{n}"), &[("row.tsx", row), ("a.tsx", &old)]);
+        write(&dir, &[("row.tsx", &row.replace("{p.s}", "{p.s}!")), ("a.tsx", &old.replace("p.s &&", "!p.s ? \"\" :"))]);
+        let all = json(&dir, &[]);
+        let found = statuses(&all);
+        assert!(found.contains(&"a.tsx A: not_compared".to_string()) && found.contains(&"row.tsx Row: different".to_string()), "{all:#}");
+        assert!(all["files"][0]["functions"][0]["reason"].as_str().unwrap().contains("which may draw something else"), "{all:#}");
+    }
 }

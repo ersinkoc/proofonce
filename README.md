@@ -237,7 +237,12 @@ The exit code is 0 if everything that was compared is the same, 1 if something i
 `proofonce diff` looks at every function that changed since the last commit, or since another one, as in `proofonce diff main`. It needs no contracts, and it also says something about functions that cannot be proved:
 
 ```
-since HEAD (3d60212265)
+since HEAD (ba349f6c48)
+
+src/cart.tsx
+  ✗ Title: not the same
+      p = { name: "", tags: [""] }  ->  before: <h1 className="title" />, now: <h1 className="title">-</h1>
+      seen in 406 of 1000 trial runs
 
 src/price.ts
   ✓ shipping: the same for every input
@@ -252,7 +257,7 @@ src/price.ts
 these use something that changed, and were not compared:
   src/cart.tsx: Cart
 
-functions: 2 not the same, 1 proved to be the same, 1 without a difference, but not proved, 1 not compared
+functions: 3 not the same, 1 proved to be the same, 1 without a difference, but not proved, 1 not compared
 
 `number` was taken for whole numbers; fractions were only tried
 ```
@@ -261,13 +266,16 @@ functions: 2 not the same, 1 proved to be the same, 1 without a difference, but 
 - **`~`** is weaker than a proof: both versions were run 1000 times with arguments made from the types of the parameters and from the numbers and texts in the code, and nothing was different. A mistake that needs a rare input can still be there.
 - Only functions whose code changed are listed, not those where only comments, the layout or types did. A function that did not change itself is looked at as well if it uses something that did, also through other files. It is listed if it does something else now.
 
-**Trial runs** need Node 22.13 or newer. Your modules are never loaded: the function is cut out together with the helpers, constants and classes that it needs, also from other files, and runs in a process of its own that may not read files or start programs. Functions are left alone if they use anything outside of the language, such as `fetch`, `document`, `process`, timers, packages or JSX, and also if they use `Math.random`, `this` or `yield`, return a function, or take an object of a class or of the browser. Default exports without a name are left out as well, and so are classes with parameter properties. This keeps accidents away, but it is no protection against code that was written to do harm: do not use `diff` on a repository whose code you would not run.
+**Trial runs** need Node 22.13 or newer. Your modules are never loaded: the function is cut out together with the helpers, constants and classes that it needs, also from other files, and runs in a process of its own that may not read files or start programs. Functions are left alone if they use anything outside of the language, such as `fetch`, `document`, `process`, timers or packages, and also if they use `Math.random`, `this` or `yield`, return a function, or take an object of a class or of the browser. Default exports without a name are left out as well, and so are classes with parameter properties. This keeps accidents away, but it is no protection against code that was written to do harm: do not use `diff` on a repository whose code you would not run.
+
+**React components** are compared by what they give back: the tags, their props and the texts, written as in the example. What draws the same page counts as the same, so other line breaks, `{open && <b />}` instead of `{open ? <b /> : null}`, or a fragment more make no difference. Components inside of it, such as `<Row />`, are not run. Which one it is and what it is given is compared, and if `Row` itself may do something else now, nothing is said about those that use it. Functions that were given as props are told apart, as in `onClick={onSave}`; other functions, as in `onClick={() => save(id)}`, cannot be compared, so a component with one is only listed with `✗` or as not compared. The same goes for changes that draw the same page but may count for a component inside, such as `{String(n)}` instead of `{n}`. Names are what counts: a component with a new name is another one. Not yet: hooks such as `useState`, `className` helpers from packages, and code that looks into an element, such as `children.props`.
 
 Some things to know:
 
 - The time stands still at the start of 2026, and every run starts as if the files had just been loaded.
 - `NaN` and `Infinity` are not tried, so nothing is said if only a check such as `Number.isNaN(n)` was taken out.
-- What is compared is the result, what happens to the arguments, and how a function among them is called. That something is thrown is compared, but not what. The order of the fields of an object does not count. Fractions count as the same if they differ by less than a billionth, because `a + b + c` and `c + b + a` round in different ways.
+- What is compared is the result, what happens to the arguments, and which functions among them are called, and with what. That something is thrown is compared, but not what. The order of the fields of an object does not count. Fractions count as the same if they differ by less than a billionth, because `a + b + c` and `c + b + a` round in different ways.
+- A new field that nobody has to give, such as another optional prop, is left out of the arguments, so the runs say whether everything is as before for those who do not use it.
 - The arguments fit the types, but may be ones that your program never uses, such as a negative length. Then a difference is real, but may not matter.
 
 Imports are followed if they are relative or start with `@/` or `~/`, but not `import(...)`, other names from `paths` in `tsconfig.json`, packages or git submodules: a change there is not noticed. Functions that import from a `.json` or `.js` file that changed are named. Tests (`*.test.ts`, `*.spec.ts`, `__tests__`) and declaration files are left out. It reads git and your files, and changes nothing.

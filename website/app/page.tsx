@@ -22,7 +22,7 @@ const without = [
   {
     title: "What did I just change?",
     command: "npx proofonce diff",
-    text: "Compares every function that changed since the last commit, and those that use it. What cannot be proved is run 1000 times in both versions. Here a filter that looked useless was taken out. Good for checking what an AI refactored.",
+    text: "Compares every function that changed since the last commit, and those that use it. What cannot be proved is run 1000 times in both versions, also React components without hooks. Here a filter that looked useless was taken out. Good for checking what an AI refactored.",
     ...change,
   },
   {

@@ -29,7 +29,7 @@ function start(job, code) {
   // As in a module, everything is strict.
   vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: SURE });
   vm.runInContext("__load()", c, { timeout: SURE });
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, fields: job.fields, draws: job.draws });
   return {
     runs(from, count = AT_ONCE, timeout = PATIENCE) {
       vm.runInContext(`__run(${rest}, ${from}, ${from + count})`, c, { timeout });
@@ -47,19 +47,35 @@ function close(a, b) {
   const near = (p, q) => p[0] !== '"' && !(Number.isSafeInteger(+p) && Number.isSafeInteger(+q)) && Math.abs(p - q) <= 1e-9 * Math.max(Math.abs(p), Math.abs(q));
   return x.length === y.length && x.every((p, i) => p === y[i] || near(p, y[i]));
 }
-const same = (a, b) => a[0] === b[0] && close(a[1], b[1]) && close(a[2], b[2]) && close(a[3], b[3]);
-function said([how, result, after, calls], other) {
+const list = calls => calls.join("; ");
+const differs = (a, b) => a[0] !== b[0] || !close(a[1], b[1]) || !close(a[2], b[2]);
+const same = (a, b) => !differs(a, b) && close(list(a[3]), list(b[3])) && a[5] === b[5] && close(a[6] ?? "", b[6] ?? "");
+// On a page it seldom counts how often and in which order something is asked for, and
+// whether a component is given `false` or `null`.
+const none = x => [x[0], x[1].replaceAll("={false}", "={null}"), x[2]];
+const likely = (job, a, b) => job.draws && !differs(none(a), none(b)) && close(list([...new Set(a[3])].sort()), list([...new Set(b[3])].sort()));
+function said([how, drawn, after, heard, , , plain], other) {
+  const result = plain ?? drawn, calls = list(heard);
   const main = how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result;
-  if (how !== other[0] || !close(result, other[1])) return main;
+  if (how !== other[0] || !close(drawn, other[1])) return main;
   if (!close(after, other[2])) return `${main}, and the arguments are ${after ? after + " afterwards" : "as before"}`;
-  return `${main}, and it calls the function with ${calls || "nothing"}`;
+  return `${main}, and it calls ${calls || "no function"}`;
+}
+// Of two long texts, what is around the first and the last difference.
+function shorter(a, b) {
+  if (a.length < 300 && b.length < 300) return [a, b];
+  let from = 0, to = 0;
+  while (from < a.length && a[from] === b[from]) from++;
+  while (to < Math.min(a.length, b.length) - from && a.at(-1 - to) === b.at(-1 - to)) to++;
+  const start = Math.max(0, from - 80), end = Math.max(0, to - 80);
+  return [a, b].map(x => (start ? "... " : "") + x.slice(start, x.length - end) + (end ? " ..." : ""));
 }
 function compare(job) {
   const old = start(job, job.before), again = start(job, job.before);
   let now;
   try { now = start(job, job.now); } catch { throw new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
-  let runs = 0, threw = 0, hidden = false;
+  let runs = 0, threw = 0, hidden = false, unsure = false;
   for (let from = 0; from < RUNS && Date.now() - begin < TOTAL; from += AT_ONCE) {
     const a = old.runs(from), b = again.runs(from);
     let c;
@@ -70,7 +86,7 @@ function compare(job) {
       for (let i = 0; i < AT_ONCE; i++) {
         try { fresh.runs(from + i, 1, SURE); } catch (e) {
           if (!late(e)) throw e;
-          return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i), before: said(a[i], ["", "", "", ""]), now: `not done after ${SURE / 1000} seconds` };
+          return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i), before: said(a[i], ["", "", "", []]), now: `not done after ${SURE / 1000} seconds` };
         }
       }
       throw new Refused("it takes too long");
@@ -79,17 +95,21 @@ function compare(job) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
       for (const x of [a[i], c[i]]) {
         if (x[0] === "lost") throw new Refused("it uses something that is not there, or not yet");
+        if (x[0] === "looks") throw new Refused("it looks inside of an element");
         if (x[0] === "waits") throw new Refused("it waits for something that never comes");
         if (x[4]) hidden = true;
       }
       runs++;
       if (a[i][0] === "throws" || a[i][0] === "rejects") threw++;
       if (results.size < 2) results.add(a[i].slice(0, 4).join("\u0000"));
-      if (!same(a[i], c[i])) differ.push([from + i, a[i], c[i]]);
+      if (same(a[i], c[i])) continue;
+      if (likely(job, a[i], c[i])) unsure = true;
+      else differ.push([from + i, a[i], c[i]]);
     }
   }
   if (!differ.length) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
+    if (unsure) throw new Refused("it draws the same, but in another way that may count");
     if (runs === 0) throw new Refused("it takes too long");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
     return { runs, threw, constant: results.size === 1 && job.parameters.length > 0 };
@@ -101,6 +121,6 @@ function compare(job) {
     const long = x.input.length + x.before.length + x.now.length;
     if (!best || long < best.long) best = { ...x, long };
   }
-  const { input, before, now: after } = best;
+  const { input } = best, [before, after] = shorter(best.before, best.now);
   return { runs, threw, differ: differ.length, input, before, now: after };
 }

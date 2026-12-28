@@ -13,7 +13,7 @@ const limits = [
   },
   {
     title: "What it does for code you already have",
-    text: "proofonce same compares two versions of a file without any contract, so a rewrite can be proved to change nothing. proofonce diff looks at everything that changed since a commit. Functions that cannot be proved are run 1000 times in both versions, which finds most differences but proves nothing. proofonce split shows rules inside of large functions, such as limits and conditions, as small functions that could be proved. None of them changes your files.",
+    text: "proofonce same compares two versions of a file without any contract, so a rewrite can be proved to change nothing. proofonce diff looks at everything that changed since a commit. Functions that cannot be proved are run 1000 times in both versions, which finds most differences but proves nothing. That includes React components without hooks: it compares the tags, props and texts that they give back. proofonce split shows rules inside of large functions, such as limits and conditions, as small functions that could be proved. None of them changes your files.",
   },
   {
     title: "What “proved” means",

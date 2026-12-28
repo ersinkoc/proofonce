@@ -584,6 +584,13 @@ impl Project {
     /// All functions that use one of these, also through others, but not through those
     /// in `stop`. The first ones are only among them if they use another one.
     pub fn users(&self, of: &[Name], stop: &HashSet<Name>) -> BTreeSet<Name> {
+        let mut seen = self.all_users(of, stop);
+        seen.retain(|n| self.is_function(n));
+        seen
+    }
+
+    /// Also constants and the like.
+    pub fn all_users(&self, of: &[Name], stop: &HashSet<Name>) -> BTreeSet<Name> {
         let mut seen: BTreeSet<Name> = BTreeSet::new();
         let mut next: Vec<&Name> = of.iter().collect();
         while let Some(name) = next.pop() {
@@ -593,7 +600,6 @@ impl Project {
                 }
             }
         }
-        seen.retain(|n| self.is_function(n));
         seen
     }
 }

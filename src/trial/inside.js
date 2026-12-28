@@ -15,7 +15,62 @@
   Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
   Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
-  let seed, numbers, texts, some, calls, functions;
+  let seed, numbers, texts, fields, some, calls, functions, looked, given, kinds, label, labels, plainly = false;
+  // Elements are written down as they are, and not drawn. Code that looks into one is found out.
+  const elements = new WeakMap(), components = new WeakMap(), names = new WeakMap();
+  const stop = () => { looked = true; throw new Error("it looks inside of an element"); };
+  const closed = { get: (_, k) => k === "then" ? undefined : stop(), has: stop, ownKeys: stop, getPrototypeOf: stop, getOwnPropertyDescriptor: stop, set: stop, defineProperty: stop, deleteProperty: stop, apply: stop, construct: stop, isExtensible: stop, preventExtensions: stop, setPrototypeOf: stop };
+  // What is drawn: no `null` and `false`, lists and fragments without their borders, texts in one.
+  const drawn = (all, out = []) => {
+    for (const v of all) {
+      const e = v !== null && typeof v === "object" ? elements.get(v) : undefined;
+      if (v === null || v === undefined || typeof v === "boolean" || v === "") continue;
+      if (Array.isArray(v)) drawn(v, out);
+      else if (e && e.tag === null && !Object.keys(e.props).length) drawn(e.children, out);
+      else if (typeof v === "string" || typeof v === "number" || typeof v === "bigint") {
+        if (typeof out.at(-1) === "string") out[out.length - 1] += String(v);
+        else out.push(String(v));
+      } else out.push(v);
+    }
+    return out;
+  };
+  const LITERAL = /^(aria-|data-|(contentEditable|draggable|spellCheck|focusable|preserveAlpha|externalResourcesRequired|autoReverse)$)/;
+  // These make a field one that React keeps, even as `false`.
+  const KEPT = /^(checked|defaultChecked|open)$/;
+  // Numbers and texts look the same on the page.
+  const number_or = v => typeof v === "string" && String(+v) === v ? +v : v;
+  const jsx = (tag, { children: own, ...props }, children) => {
+    if (typeof tag === "string") {
+      // What does not get into the page.
+      for (const k of Object.keys(props)) if (props[k] === null || props[k] === false && !LITERAL.test(k) && !KEPT.test(k)) delete props[k];
+        else if (LITERAL.test(k) && (props[k] === "true" || props[k] === "false")) props[k] = props[k] === "true";
+        else props[k] = number_or(props[k]);
+      const style = props.style;
+      if (style !== null && typeof style === "object" && !elements.has(style) && Object.getPrototypeOf(style) === Object.prototype) {
+        const kept = Object.entries(style).filter(([, v]) => v !== undefined && v !== null && typeof v !== "boolean" && v !== "").map(([k, v]) => [k, number_or(v)]);
+        props.style = kept.length ? Object.fromEntries(kept) : undefined;
+      }
+      if (typeof props.className === "string") props.className = props.className.trim().split(/\s+/).join(" ") || undefined;
+    }
+    if (props.key !== undefined) props.key = number_or(props.key);
+    const e = new Proxy({}, closed), raw = children.length ? children : [own];
+    // A component may do something with `true`, and tell a number from a text.
+    const only = raw.length === 1 && Array.isArray(tag) ? raw[0] : undefined;
+    elements.set(e, { tag, props, children: only === true ? [true] : drawn(raw), number: typeof only === "number" });
+    return e;
+  };
+  Object.defineProperty(globalThis, "__jsx", { value: jsx });
+  const element = (e, inside) => {
+    const { tag, props, children } = e;
+    let name = tag;
+    kinds += e.number ? "n" : ".";
+    if (tag === null) name = "Fragment";
+    else if (Array.isArray(tag)) name = tag[0];
+    else if (typeof tag !== "string") name = components.get(tag) ?? (functions++, "Component");
+    const all = Object.keys(props).sort().filter(k => props[k] !== undefined).map(k => props[k] === true ? ` ${k}` : typeof props[k] === "string" && !/["\\\n&]/.test(props[k]) ? ` ${k}="${props[k]}"` : ` ${k}={${show(props[k], inside)}}`).join("");
+    return children.length ? `<${name}${all}>${children.map(c => piece(c, inside)).join("")}</${name}>` : `<${name}${all} />`;
+  };
+  const piece = (c, inside) => typeof c === "string" ? /^[^\s<>{}&"]([^<>{}&"\n]*[^\s<>{}&"])?$/.test(c) ? c : `{${JSON.stringify(c)}}` : elements.has(c) ? show(c, inside) : `{${show(c, inside)}}`;
   const random = () => {
     seed = seed + 0x6D2B79F5 | 0;
     let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
@@ -58,6 +113,8 @@
         if (r < .85) return many(deep, 4, () => make(t, deep + 1));
         const o = {};
         for (let i = below(4); i > 0; i--) o[pick(["a", "b", "c", "id", "name", ...texts.slice(0, 6)])] = make(t, deep + 1);
+        // Those that the code asks for.
+        if (deep < 3) for (const name of fields) if (random() < .4) o[name] = make(t, deep + 1);
         return o;
       }
       // The same kind of value wherever the type parameter is written.
@@ -67,7 +124,9 @@
       case "or": return make(pick(t.of), deep);
       case "object": {
         const o = {};
-        for (const [name, field, optional] of t.fields) if (!optional || deep <= 5 && random() < .6) o[name] = make(field, deep + 1);
+        for (const [name, field, optional] of t.fields) if (field.k === "more") {
+          for (const name of fields) if (!t.fields.some(f => f[0] === name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
+        } else if (!optional || deep <= 5 && random() < .6) { label = name; o[name] = make(field, deep + 1); }
         return o;
       }
       case "record": {
@@ -82,12 +141,23 @@
       case "error": return new Error(text());
       case "bytes": return Uint8Array.from({ length: below(8) }, () => below(256));
       case "promise": return Promise.resolve(make(t.of, deep + 1));
+      case "node": {
+        const r = random();
+        return r < .4 ? text() : r < .5 ? number() : r < .6 ? null : r < .9 ? jsx("i", {}, [text()]) : [jsx("i", {}, [text()]), text()];
+      }
+      case "element": return jsx("i", {}, [text()]);
+      case "component": {
+        const c = new Proxy(function () {}, closed);
+        components.set(c, `Given${++given}`);
+        return c;
+      }
       case "function": {
         const start = below(1e9);
+        const name = labels[label] ? `${label}#${++labels[label]}` : (labels[label] = 1, label);
         // Gives the same for the same arguments.
         const f = (...a) => {
           const w = show(a);
-          if (calls.length < 60) calls.push(w);
+          if (calls.length < 60) calls.push(`${name}(${w.slice(1, -1)})`);
           let h = start;
           for (let i = 0; i < w.length; i++) h = Math.imul(h ^ w.charCodeAt(i), 16777619);
           const keep = seed;
@@ -96,6 +166,7 @@
           seed = keep;
           return v;
         };
+        names.set(f, name);
         return f;
       }
     }
@@ -108,10 +179,13 @@
     if (typeof v === "string") return JSON.stringify(v);
     if (typeof v === "number") return Object.is(v, -0) ? "0" : String(v);
     if (typeof v === "bigint") return v + "n";
+    if (typeof v === "function" && components.has(v)) return components.get(v);
+    if (typeof v === "function" && names.has(v)) return plainly ? "a function" : names.get(v);
     if (typeof v === "function" || typeof v === "symbol") { functions++; return "a " + typeof v; }
     if (v === null || typeof v !== "object") return String(v);
     if (seen.includes(v)) return "itself";
     if (seen.length > 12) { functions++; return "..."; }
+    if (elements.has(v)) return element(elements.get(v), seen);
     const inside = [...seen, v], all = x => Array.from(x, y => show(y, inside)).join(", ");
     if (Array.isArray(v)) return `[${all(v)}]`;
     if (v instanceof RealDate) return `new Date(${isNaN(v) ? "NaN" : JSON.stringify(v)})`;
@@ -128,11 +202,13 @@
     return fields.length ? `{ ${fields.join(", ")} }` : "{}";
   };
   const take = (job, i) => {
-    seed = i * 7919 + 13; some = i % 3; calls = []; functions = 0;
+    seed = i * 7919 + 13; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; labels = Object.create(null);
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
+    fields = job.fields;
     const a = [];
     for (const p of job.parameters) {
+      label = p.name;
       if (p.rest) { const l = make(p.type, 1); a.push(...Array.isArray(l) ? l : []); break; }
       a.push(p.optional && random() < .3 ? undefined : make(p.type, 0));
     }
@@ -145,9 +221,16 @@
       const a = take(job, i), before = show(a), heard = calls;
       functions = 0;
       const end = (how, v) => {
-        const result = how === "throws" || how === "rejects" ? "" : show(v), odd = functions, after = show(a);
+        if (looked) how = "looks";
+        kinds = "";
+        // `null`, `false` and a fragment around it may count for whoever uses this, but not on a page.
+        const some = how === "returns" || how === "resolves", object = v !== null && typeof v === "object" && !Array.isArray(v) && !elements.has(v);
+        const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? drawn([v]).map(c => piece(c, [])).join("") || "nothing" : show(v), parts = kinds, count = functions;
+        const plain = loose && job.draws === 1 ? show(v) : undefined;
+        functions = count;
+        const odd = functions, after = show(a);
         // What it returns, what it made of its arguments, and how it called those that are functions.
-        out[i - from] = [how, result, after === before ? "" : after, heard.join("; "), odd];
+        out[i - from] = [how, result, after === before ? "" : after, heard, odd, parts, plain];
       };
       let r;
       // Every run starts as if the file had just been loaded.
@@ -155,15 +238,17 @@
         end(e instanceof ReferenceError ? "lost" : e instanceof RangeError && /call stack/.test(e.message) ? "endless" : "throws");
         continue;
       }
-      if (r instanceof Promise) r.then(v => end("resolves", v), e => end(e instanceof ReferenceError ? "lost" : "rejects"));
+      if (!elements.has(r) && r instanceof Promise) r.then(v => end("resolves", v), e => end(e instanceof ReferenceError ? "lost" : "rejects"));
       else end("returns", r);
     }
   };
-  globalThis.__out = () => JSON.stringify(Array.from(out, x => x || ["waits", "", "", "", 0]));
+  globalThis.__out = () => JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));
   globalThis.__input = (job, i) => {
     const a = take(job, i), last = job.parameters.at(-1);
+    plainly = true;
     const parts = a.slice(0, job.parameters.length - (last?.rest ? 1 : 0)).map((v, n) => `${job.parameters[n].name} = ${typeof v === "function" ? "a function" : show(v)}`);
     if (last?.rest) parts.push(`${last.name} = ${show(a.slice(job.parameters.length - 1))}`);
+    plainly = false;
     return parts.join(", ");
   };
 })();

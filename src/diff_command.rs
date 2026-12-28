@@ -337,6 +337,8 @@ fn compare(l: Look, run: bool, smt: &mut Smt) -> All {
     }
     let mut found: BTreeMap<usize, File> = wanted.keys().map(|i| (*i, empty(name(&p.files[*i].path)))).collect();
     look_at(&p, root, &wanted, &mut found, run, smt);
+    let touched: HashSet<Name> = p.all_users(&roots, &known).into_iter().chain(direct).collect();
+    without_changed_parts(&touched, &mut files, &mut found);
     // Whatever only uses functions that turned out to be the same is not concerned.
     let known = known.into_iter().chain(settled(&found)).collect();
     let concerned = p.users(&roots, &known);
@@ -364,6 +366,39 @@ fn compare(l: Look, run: bool, smt: &mut Smt) -> All {
     }
     let shown = |f: &File| f.error.is_some() || !f.compared.is_empty() || !f.not.is_empty() || f.changed != Changed::default();
     All { files: files.into_values().filter(shown).chain(unread).collect(), removed, users }
+}
+
+/// Components in the result of a function were not run. If one of them may do something
+/// else now, so may the function.
+fn without_changed_parts(touched: &HashSet<Name>, files: &mut BTreeMap<usize, File>, found: &mut BTreeMap<usize, File>) {
+    loop {
+        let (mut fine, mut open) = (HashSet::new(), vec![]);
+        for (i, f) in files.iter().chain(found.iter()) {
+            for (name, f) in f.found() {
+                match f {
+                    Found::Same(_, f) if !f.gaps => _ = fine.insert((*i, name.to_string())),
+                    Found::Alike(Trial::Alike { draws, .. }) => {
+                        fine.insert((*i, name.to_string()));
+                        open.push(((*i, name.to_string()), draws.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let odd: Vec<_> = open.into_iter().filter_map(|(n, draws)| Some((n, draws.into_iter().find(|(d, part)| touched.contains(d) && (*part || !fine.contains(d)))?.0))).collect();
+        if odd.is_empty() {
+            return;
+        }
+        for ((i, name), part) in odd {
+            let part = if part.1 == "default" { "default export of another file".into() } else { format!("component `{}`", part.1) };
+            let why = format!("it uses the {part}, which may draw something else now");
+            for f in [files.get_mut(&i), found.get_mut(&i)].into_iter().flatten() {
+                if let Some(t @ Trial::Alike { .. }) = f.trials.get_mut(&name) {
+                    *t = Trial::Not(why.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Proves what can be proved about these functions, and runs the others.
@@ -494,7 +529,7 @@ fn trial_text(name: &str, t: &Trial) {
             println!("      {}  ->  before: {before}, now: {now}", short(input));
             println!("      seen in {differ} of {runs} trial runs");
         }
-        Trial::Alike { runs, threw, constant } => {
+        Trial::Alike { runs, threw, constant, .. } => {
             let more = match (threw * 2 > *runs, constant) {
                 (true, _) => format!("; it threw in {threw} of them"),
                 (_, true) => "; it did the same in all of them".into(),
@@ -538,7 +573,7 @@ fn as_json(commit: &str, sha: &str, all: &All, code: u8) {
                 "name": name, "status": "different", "seen_in_trial_runs": differ, "trial_runs": runs,
                 "arguments": { "code": input }, "before": { "code": before }, "now": { "code": now },
             }),
-            Found::Alike(Trial::Alike { runs, threw, constant }) => object!({
+            Found::Alike(Trial::Alike { runs, threw, constant, .. }) => object!({
                 "name": name, "status": "no_difference_seen", "trial_runs": runs, "threw_in": threw, "always_the_same": constant,
             }),
             Found::Seen(_) | Found::Alike(_) => unreachable!("it was run"),

@@ -1158,4 +1158,12 @@ fn what_a_third_look_found() {
     let dir = repository("third-static", &[("theme.ts", theme), ("main.ts", "import { Theme } from './theme';\nTheme.use(true);\n"), ("a.ts", a)]);
     write(&dir, &[("a.ts", &a.replace("`${s}d`", "`${s}D`"))]);
     assert!(json(&dir, &[]).to_string().contains("another file may change `Theme`"));
+    // The same through a function that it exports.
+    let a = "const table = new Map<string, number>();\nexport function register(k: string, v: number) { table.set(k, v); }\nexport function f(k: string) { return table.has(k) ? `${k}!` : k; }\n";
+    let dir = repository("third-register", &[("a.ts", a), ("main.ts", "import { register } from './a';\nregister('a', 1);\n")]);
+    write(&dir, &[("a.ts", &a.replace("`${k}!`", "`${k}?`"))]);
+    assert!(json(&dir, &[]).to_string().contains("another file may change `table`"));
+    // Something new that a function gives may be changed.
+    let old = "function raw(n: number) { return { n }; }\nclass Box { n: number; constructor(n: number) { this.n = n; } twice() { const r = raw(this.n); r.n *= 2; return r.n; } }\nexport function f(n: number) { return new Box(n + 1); }\n";
+    assert_eq!(tried("third-raw", old, &old.replace("n + 1", "1 + n")), ["f no_difference_seen"]);
 }

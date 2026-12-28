@@ -309,13 +309,19 @@ impl<'a> View<'a> {
                     Piece::Variable(v) if !p.function() => v.init.as_ref().is_none_or(|e| if part { !of_literals(e) } else { !e.is_literal() && !is_format(e) }),
                     _ => false,
                 });
+                // What a function gives can be changed without harm, unless it is something that
+                // stays, as in `store().count = 1`.
+                let gives_own = |(i, n): &Name| {
+                    let all = || self.named(*i, n).into_iter().flatten();
+                    !all().any(|p| p.function()) || all().any(|p| matches!(p, Piece::Loose(_)) || p.used().names.iter().any(|u| u != n && (object(&(*i, u.clone()), false) || self.import(*i, u).is_ok_and(|to| object(&to, false)))))
+                };
                 // What functions that are written in an object do is seen there, unless they use `this`.
                 let own_functions = |(i, n): &Name| {
                     let text = |p: &Piece| self.files[*i].text.is_some_and(|t| t[p.span().start as usize..p.span().end as usize].contains("this"));
                     self.named(*i, n).is_some_and(|all| all.iter().all(|p| matches!(p, Piece::Variable(v) if matches!(v.init.as_ref().map(|e| e.get_inner_expression()), Some(Expression::ObjectExpression(_))) && !text(p))))
                 };
                 let own = needed.names.iter().map(|n| (n, (*i, n.clone()))).chain(needed.links.iter().map(|(n, to)| (n, to.clone())));
-                out.extend(own.filter(|(n, to)| used.contains(*n) && (touches.sure.contains(*n) || given && touches.maybe.contains(*n) && object(to, false) || touches.asked.contains(*n) && object(to, false) && !own_functions(to) || given && touches.parts.contains(*n) && object(to, true))).map(|n| n.1));
+                out.extend(own.filter(|(n, to)| used.contains(*n) && (touches.sure.contains(*n) && gives_own(to) || given && touches.maybe.contains(*n) && object(to, false) || touches.asked.contains(*n) && object(to, false) && !own_functions(to) || given && touches.parts.contains(*n) && object(to, true))).map(|n| n.1));
             }
         }
         out
@@ -349,6 +355,9 @@ impl<'a> View<'a> {
             for used in uses {
                 let declared = self.named(at, &used).is_some_and(|p| !p.iter().all(|p| p.erased()));
                 if declared {
+                    if self.set().contains(&(at, used.clone())) {
+                        return Err(format!("another file may change `{used}` when it is loaded"));
+                    }
                     self.need(at, &used, all)?;
                 } else if parsed.pieces.outline.imports.contains_key(&used) {
                     // `forwardRef` and `memo` around a component only pass it on.

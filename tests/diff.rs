@@ -1209,7 +1209,7 @@ fn what_is_asked_outside_is_written_down() {
         ("(d: Date) { const get = () => format(d, 'P'); return get() ? 1 : 2; }", "(d: Date) { const get = () => format(d, 'P'); return get() ? 3 : 2; }", uses),
         ("(d: Date) { return help(d) ? 1 : 2; }\nfunction help(d: Date) { return format(d, 'P'); }", "(d: Date) { return help(d) ? 3 : 2; }\nfunction help(d: Date) { return format(d, 'P'); }", uses),
         ("(s: string) { fetch(s).then(r => r.json()); return s; }", "(s: string) { fetch(s).then(r => r.text()); return s; }", uses),
-        ("(s: string) { setTimeout(() => track(s), 100); }", "(s: string) { setTimeout(() => track(s), 200); }", uses),
+        ("(s: string) { setTimeout(() => track(s), 100); }", "(s: string) { setTimeout(() => track(s), 200); }", other),
     ];
     std::thread::scope(|s| {
         for part in 0..4 {
@@ -1657,7 +1657,7 @@ fn names_from_outside_count_where_they_are_reached() {
 /// Methods that cannot be run do no harm to others, but it is said where they matter.
 #[test]
 fn other_methods_may_need_something_from_outside() {
-    let old = "import { watch } from 'fs';\nexport class Cache {\n  private items: string[] = [];\n  private timer: unknown;\n  private every = 5;\n  add(s: string) { this.items.push(s); return this.items.length; }\n  slower(n: number) { this.every = n; }\n  start() { this.timer = setInterval(() => this.add('x'), this.every).unref(); }\n  look() { const w = watch('.'); this.items.push(String(w)); }\n  running() { return this.timer !== undefined; }\n  free(n: number) { return 10 - n; }\n}\n";
+    let old = "import { watch } from 'fs';\nexport class Cache {\n  private items: string[] = [];\n  private timer: unknown;\n  private every = 5;\n  add(s: string) { this.items.push(s); return this.items.length; }\n  slower(n: number) { this.every = n; }\n  start() { this.timer = process.pid + this.every; this.add('x'); }\n  look() { const w = watch('.'); this.items.push(String(w)); }\n  running() { return this.timer !== undefined; }\n  free(n: number) { return 10 - n; }\n}\n";
     let cases = [
         ("free", "10 - n", "9 - n", "Cache.free different "),
         // Nothing that the others do has to do with it.
@@ -1738,4 +1738,76 @@ fn what_a_review_of_names_from_outside_found() {
             });
         }
     }) }
+}
+
+/// Tries all of these, a few at once, and says everything that is wrong: name, the code
+/// before, what is written there and what now, and how the first answer has to begin.
+fn all_tried(group: &str, cases: &[(&str, &str, &str, &str, &str)]) {
+    let wrong = std::sync::Mutex::new(vec![]);
+    for some in cases.chunks(4) { std::thread::scope(|t| {
+        for (name, old, from, to, want) in some {
+            let wrong = &wrong;
+            t.spawn(move || {
+                let new = old.replace(from, to);
+                assert!(*old != new, "{name}");
+                let all = tried(&format!("{group}-{name}"), old, &new);
+                if !all.first().is_some_and(|a| a.starts_with(want)) {
+                    wrong.lock().unwrap().push(format!("{name}: {all:#?}, not {want}"));
+                }
+            });
+        }
+    }) }
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Timers go off with a clock of their own, which `Date` shows as well.
+#[test]
+fn time_passes() {
+    const CACHE: &str = "export class Cache {\n  private items = new Map<string, number>();\n  private timer: ReturnType<typeof setInterval> | null;\n  constructor(private ttl = 100, every = 50) { this.timer = setInterval(() => this.clean(), every); (this.timer as any).unref?.(); }\n  private clean() { const now = Date.now(); for (const [k, end] of this.items) if (end <= now) this.items.delete(k); }\n  set(k: string) { this.items.set(k, Date.now() + this.ttl); }\n  get size() { return this.items.size; }\n  key(n: number) { return 'k' + n; }\n  stop() { if (this.timer) { clearInterval(this.timer); this.timer = null; } }\n}\n";
+    const LATER: &str = "export class Later {\n  done = 0;\n  private t: any;\n  change() { clearTimeout(this.t); this.t = setTimeout(() => { this.done++; }, 300); }\n}\n";
+    const FRESH: &str = "export class Fresh {\n  private at = 0;\n  put() { this.at = Date.now(); }\n  fresh() { return Date.now() - this.at < 1000; }\n}\n";
+    const SLEEP: &str = "const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));\nexport async function f(n: number, say: (n: number) => void) { await sleep(20); say(n); return n + 1; }\n";
+    const ASKED: &str = "export function f(cb: () => void, n: number) { setTimeout(cb, n); }\n";
+    all_tried("time", &[
+        ("key", CACHE, "'k' + n", "'k' + n + 1", "Cache.key different "),
+        ("key-same", CACHE, "return 'k' + n", "const s = 'k' + n; return s", "Cache.key no_difference_seen"),
+        // Only the timer calls it.
+        ("clean", CACHE, "end <= now", "end <= now + 40", "Cache.clean different o = new Cache("),
+        ("clean-same", CACHE, "const now = Date.now()", "const now = new Date().getTime()", "Cache.clean no_difference_seen"),
+        ("stop", CACHE, "clearInterval(this.timer); this", "this", "Cache.stop different "),
+        ("inside", LATER, "this.done++", "this.done += 2", "Later.change different o = new Later(); o.change(); wait("),
+        ("delay", LATER, "300", "400", "Later.change different "),
+        ("clear", LATER, "clearTimeout(this.t); ", "", "Later.change different "),
+        ("date", FRESH, "< 1000", "< 2000", "Fresh.fresh different "),
+        ("sleep", SLEEP, "n + 1", "n + 2", "f different "),
+        ("sleep-same", SLEEP, "n + 1", "1 + n", "f no_difference_seen"),
+        ("sleep-longer", SLEEP, "20", "30", "f different "),
+        // As long as nothing is done with them, functions only ask for timers.
+        ("asked", ASKED, "cb, n", "cb, n + 1", "f different "),
+        ("handle", ASKED, "setTimeout(cb, n);", "const t = setTimeout(() => cb(), n); t.unref();", "f no_difference_seen"),
+        ("nobody", "export function f(n: number) { const t = setTimeout(() => { if (n > 2) throw new Error('x'); }, 5); return t.hasRef(); }\n", "n > 2", "n > 3", "f different n = 3 -> true, and it calls after 5 ms; an error that nobody catches / "),
+        // What a review found.
+        ("again", "export function f(cb: (s: string) => void) { let n = 0; const t = setInterval(() => { cb('i'); if (++n === 3) clearInterval(t); else setTimeout(() => cb('t'), 10); }, 10); }\n", "const t = setInterval(() => { cb('i'); if (++n === 3) clearInterval(t); else setTimeout(() => cb('t'), 10); }, 10);", "const go = () => { cb('i'); if (++n === 3) return; setTimeout(() => cb('t'), 10); setTimeout(go, 10); }; setTimeout(go, 10);", "f no_difference_seen"),
+        ("refresh", "export class I { idle = false; private t = setTimeout(() => { this.idle = true; }, 100); touch() { this.idle = false; this.t.refresh(); } }\n", "this.t.refresh();", "clearTimeout(this.t); this.t = setTimeout(() => { this.idle = true; }, 100);", "I.touch no_difference_seen"),
+        ("never-fails", "export async function f(cb: () => void, go: () => Promise<void>) { try { setTimeout(cb, 100); await go(); } catch { return 1; } return 2; }\n", "try { setTimeout(cb, 100); await go();", "setTimeout(cb, 100); try { await go();", "f no_difference_seen"),
+        ("now", "export function f(out: number[], n: number) { out.push(n); return out; }\n", "out.push(n);", "setTimeout(() => out.push(n), 0);", "f different "),
+        ("how-long", "export function sleep(ms: number) { return new Promise<void>(done => { setTimeout(done, ms); }); }\n", ", ms);", ", ms * 1000);", "sleep different "),
+        ("method-long", "export class A { async f() { await new Promise(r => setTimeout(r, 100)); return 1; } }\n", "100", "10000", "A.f different "),
+        ("product", "export class T { private m = new Map<string, number>(); put(k: string) { this.m.set(k, Date.now() + 5 * 60 * 1000); } has(k: string) { return (this.m.get(k) ?? 0) > Date.now(); } }\n", "5 * 60", "10 * 60", "T.put different "),
+        ("race", "export async function f(p: () => Promise<number>) { let t; const late = new Promise<number>(r => { t = setTimeout(() => r(-1), 50); }); try { return await Promise.race([p(), late]); } finally { clearTimeout(t); } }\n", "r(-1)", "r(-2)", "f different "),
+        ("unused", "export function f(cb: (n: number) => void, n: number) { const t = setInterval(() => { if (n >= 3) { clearInterval(t); return; } cb(n++); }, 10); }\n", "n >= 3", "n > 3", "f different "),
+        ("many", "const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));\nexport async function f(n: 1 | 2 | 3000) { for (let i = 0; i < n; i++) await sleep(1); return n; }\n", "return n;", "return n + 0;", "f no_difference_seen"),
+        // A second one.
+        ("unread", "export function f(el: HTMLElement, cb: (n: number) => void) { setTimeout(() => { el.focus(); cb(1); }, 10); }\n", "cb(1)", "cb(2)", "f not_compared a parameter has the type `HTMLElement`"),
+        ("unread-later", "export function f(el: HTMLElement, cb: (n: number) => void) { void Promise.resolve().then(() => { el.focus(); cb(1); }); }\n", "cb(1)", "cb(2)", "f not_compared a parameter has the type `HTMLElement`"),
+        ("days", "export class S { private at = Date.now(); expired() { return Date.now() - this.at > 7 * 24 * 60 * 60 * 1000; } }\n", "7 *", "30 *", "S.expired different "),
+        ("far-off", "export function f(cb: () => void) { setTimeout(cb, 14 * 24 * 60 * 60 * 1000); }\n", "14 *", "15 *", "f different "),
+        ("left", "export function f(p: Promise<number>) { let t: any; return Promise.race([p, new Promise<never>((_, no) => { t = setTimeout(() => no(new Error('late')), 30000); })]); }\n", "30000); })]);", "30000); })]).finally(() => clearTimeout(t));", "f no_difference_seen"),
+        ("order", "async function log(n: number, cb: (n: number) => void) { await Promise.resolve(); await Promise.resolve(); cb(n); }\nconst sleep = (ms: number) => new Promise(r => setTimeout(r, ms));\nexport async function f(n: number, cb: (n: number) => void) { await sleep(10); log(n, cb).catch(() => {}); return n; }\n", "await sleep(10); log(n, cb).catch(() => {}); return n;", "return sleep(10).then(() => { log(n, cb).catch(() => {}); return n; }).then(x => x);", "f no_difference_seen"),
+        ("whose", "export class A { private n = 0; private t: any; constructor() { this.t = setInterval(() => this.tick(), 100); } read() { return this.n; } private tick() { this.n++; } }\n", "return this.n; } private tick() { this.n++;", "const v = this.n; return v; } private tick() { this.n += 2;", "A.read no_difference_seen"),
+        ("size", "export function f(size: number) { return size > 5 * 1024 * 1024; }\n", "5 *", "6 *", "f different "),
+        ("often", "export function f(cb: () => void) { return setInterval(() => cb(), 1); }\n", "() => cb()", "() => { cb(); }", "f no_difference_seen"),
+        ("number", "export function f(n: number) { return +setTimeout(() => {}, n) + n; }\n", "+ n;", "- n;", "f not_compared it looks at the number of a timer"),
+    ]);
 }

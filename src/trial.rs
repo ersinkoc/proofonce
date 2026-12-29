@@ -51,10 +51,12 @@ const KNOWN: [&str; 54] = [
 ];
 /// Names of the browser and of Node that are asked for something. They are never called:
 /// what they are asked is written down.
-const PLATFORM: [&str; 23] = [
-    "fetch", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "requestAnimationFrame", "cancelAnimationFrame", "requestIdleCallback", "cancelIdleCallback", "queueMicrotask", "localStorage",
+const PLATFORM: [&str; 16] = [
+    "fetch", "requestAnimationFrame", "cancelAnimationFrame", "requestIdleCallback", "cancelIdleCallback", "localStorage",
     "sessionStorage", "document", "window", "history", "location", "navigator", "alert", "crypto", "performance", "indexedDB",
 ];
+/// These are run with a clock of their own.
+const TIMERS: [&str; 7] = ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask"];
 /// How much of a type is looked at.
 const STEPS: u32 = 4000;
 /// How many parts the description of a type may have.
@@ -113,6 +115,8 @@ struct Needed {
     values: BTreeMap<String, BTreeSet<String>>,
     /// Names that nothing can stand for, and why. A run that comes to one of them ends there.
     far: BTreeMap<String, Why>,
+    /// Whether it sets timers.
+    timers: bool,
 }
 
 /// Small functions of packages that put the names of classes together. What they do is
@@ -132,12 +136,15 @@ const MODELS: [(&str, &str, &str); 9] = [
 struct Cut {
     code: String,
     literals: Vec<Value>,
+    large: Vec<Value>,
     fields: Vec<String>,
     tags: Tags,
     /// The classes of the project that it uses.
     classes: BTreeSet<Name>,
     /// What it asks from outside, by name.
     outside: BTreeSet<String>,
+    /// Whether timers go off in it.
+    timers: bool,
 }
 
 /// A component in some code.
@@ -492,6 +499,8 @@ impl<'a> View<'a> {
                     } else if PLATFORM.contains(&used.as_str()) && only_asked(&used).is_some() {
                         let alone = only_asked(&used) == Some(true);
                         all.entry(at).or_default().outside.insert(used.clone(), (String::new(), used.clone(), alone));
+                    } else if TIMERS.contains(&used.as_str()) {
+                        all.entry(at).or_default().timers = true;
                     } else if !KNOWN.contains(&used.as_str()) {
                         return Err(format!("it uses `{used}`"));
                     }
@@ -559,6 +568,7 @@ impl<'a> View<'a> {
     fn cut(&self, at: usize, name: &str, member: Option<&str>, old: &Tags) -> Result<Cut, Why> {
         let mut all = BTreeMap::new();
         self.need((at, name), at, name, &mut all)?;
+        let timers = all.values().any(|n| n.timers);
         // One part of a file may only call it, but another wants to know what it is.
         for n in all.values_mut() {
             let far = std::mem::take(&mut n.far);
@@ -694,7 +704,7 @@ impl<'a> View<'a> {
             true => format!("return {};\n", global(at, name)),
             false => format!("return __m{at}.{name};\n"),
         };
-        Ok(Cut { code, literals: literals.values, fields: literals.fields, tags: tags.into_inner(), classes, outside })
+        Ok(Cut { code, literals: literals.values, large: literals.large, fields: literals.fields, tags: tags.into_inner(), classes, outside, timers })
     }
 
     /// The component in `forwardRef(...)` or `memo(...)`, if this is one.
@@ -1042,6 +1052,14 @@ impl<'a> Visit<'a> for Asked {
             if given || self.outside.contains(id.name.as_str()) && self.fine.contains_key(&id.span.start) {
                 c.arguments.iter().filter_map(|a| a.as_expression()).for_each(|e| self.pass(e, false));
             }
+            // A timer does not look at what its function gives, as in `setTimeout(() => save(), 100)`.
+            if TIMERS.contains(&id.name.as_str())
+                && matches!(c.callee.get_inner_expression(), Expression::Identifier(_))
+                && let Some(Expression::ArrowFunctionExpression(f)) = c.arguments.first().and_then(|a| a.as_expression()).map(bare)
+                && let Some(e) = f.get_expression()
+            {
+                self.pass(e, true);
+            }
         }
         walk::walk_call_expression(self, c);
     }
@@ -1364,6 +1382,8 @@ struct Literals {
     values: Vec<Value>,
     /// Fields that are read, for objects without a type.
     fields: Vec<String>,
+    /// What large products give, as `24 * 60 * 60 * 1000`: only good as a time.
+    large: Vec<Value>,
 }
 
 impl Literals {
@@ -1400,6 +1420,26 @@ impl<'a> Visit<'a> for Literals {
 
     fn visit_numeric_literal(&mut self, n: &NumericLiteral<'a>) {
         self.add(plain(n.value));
+    }
+
+    fn visit_binary_expression(&mut self, b: &BinaryExpression<'a>) {
+        // `5 * 60 * 1000` is a number as well.
+        fn number(e: &Expression) -> Option<f64> {
+            match e.get_inner_expression() {
+                Expression::NumericLiteral(n) => Some(n.value),
+                Expression::BinaryExpression(b) if b.operator == BinaryOperator::Multiplication => Some(number(&b.left)? * number(&b.right)?),
+                _ => None,
+            }
+        }
+        if b.operator == BinaryOperator::Multiplication
+            && let (Some(x), Some(y)) = (number(&b.left), number(&b.right))
+        {
+            match x * y > 2e7 {
+                true => self.large.push(plain(x * y)),
+                false => self.add(plain(x * y)),
+            }
+        }
+        walk::walk_binary_expression(self, b);
     }
 
     fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
@@ -2434,6 +2474,14 @@ fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], explain: 
     let (name, member) = name.split_once('.').map_or((name, None), |(class, member)| (class, Some(member)));
     let before = old.cut(at, name, member, &Tags::new()).map_err(|why| format!("before: {why}"))?;
     let now = new.cut(at, name, member, &before.tags).map_err(|why| format!("now: {why}"))?;
+    // An object may also look at the time. Then some of the runs let it pass.
+    let looks = |c: &Cut| ["Date.now", "new Date()", "new Date;"].iter().any(|t| c.code.contains(t));
+    let looks_now = looks(&before) || looks(&now);
+    let timers = match before.timers || now.timers {
+        true => json!(true),
+        false if member.is_some() && looks_now => json!("some"),
+        false => json!(false),
+    };
     // What has the same name has to be the same.
     let from = |tags: &Tags, called: &str| tags.iter().filter(|t| t.called == called).map(|t| t.from.clone()).collect::<Vec<_>>();
     if let Some(odd) = now.tags.iter().find(|n| before.tags.iter().any(|b| b.called == n.called) && from(&now.tags, &n.called) != from(&before.tags, &n.called)) {
@@ -2473,10 +2521,13 @@ fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], explain: 
     }
     let found = Types { before: types_before, now: types, ..Types::default() };
     let parameters = agreed(was, parameters, &found)?;
-    let session = match &sessions {
+    let mut session = match &sessions {
         Some((a, b)) => a.both(b, at, name, &found)?,
         None => Value::Null,
     };
+    if timers != false && member.is_some() {
+        session["time"] = timers.clone();
+    }
     let types_now = Value::Object(found.out.into_inner());
     let given: Vec<&Value> = session["members"].as_array().into_iter().flatten().flat_map(|m| m["params"].as_array()).flatten().collect();
     // It could be compared with one that the class itself has, as `Level.HIGH`.
@@ -2507,7 +2558,8 @@ fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], explain: 
     fields.extend(now.fields);
     let fields: BTreeSet<String> = fields.into_iter().filter(|f| f != "length").collect();
     let mut literals = before.literals;
-    for l in now.literals {
+    let large = if timers != false || looks_now { [before.large, now.large].concat() } else { vec![] };
+    for l in now.literals.into_iter().chain(large) {
         if !literals.contains(&l) {
             literals.push(l);
         }
@@ -2522,7 +2574,7 @@ fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], explain: 
     let only = member.is_none_or(|m| with(old, new, &[m]).is_some_and(|code| same_code(&code, &now.code)));
     // The class as it was, but with those parts as they are now that make a difference.
     let explained = if explain.is_empty() { None } else { with(old, new, explain) };
-    let job = json!({ "mixed": mixed, "only": only, "explain": !explain.is_empty(), "explained": explained, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let job = json!({ "timers": timers, "mixed": mixed, "only": only, "explain": !explain.is_empty(), "explained": explained, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     Ok(Job { text: job, parts, hidden, outside: before.outside.union(&now.outside).cloned().collect() })

@@ -12,7 +12,7 @@ for (const C of [Object, Function, Array, String, Number, Boolean, RegExp, Date,
   Object.freeze(C);
   if (C.prototype) Object.freeze(C.prototype);
 }
-const LARGE = "the type of a parameter is too large";
+const LARGE = "the type of a parameter is too large", MANY = "it sets too many timers";
 const RUNS = 1000, AT_ONCE = 50, FEW = 100, BRIEF = 100, PATIENCE = 1500, SURE = 5000, TOTAL = 4000;
 let input = "";
 // Otherwise a letter that is more than one byte long may be cut in two.
@@ -41,9 +41,11 @@ function start(job, code) {
   const missed = vm.runInContext("__missed()", c);
   if (typeof missed === "string" && missed) throw new Refused(missed);
   if (error) throw error[0];
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, types: job.types, forwards: job.forwards, session: job.session });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, forwards: job.forwards, session: job.session });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   const whose = vm.runInContext("__whose", c);
+  // Timers go off one by one, and what waits for something goes on in between.
+  const tick = new vm.Script("__tick()"), pass = () => { while (job.timers && tick.runInContext(c) === true); };
   return {
     last: [], from: 0,
     // Whose failure it is. It may be something that the code made.
@@ -52,13 +54,19 @@ function start(job, code) {
       this.last = [];
       this.from = from;
       // What waits for something goes on after that, so nothing else may have begun.
-      const once = job.fails || job.alone ? 1 : count;
-      const parts = Array.from({ length: count / once }, (_, k) => new vm.Script(`__run(${from + k * once}, ${from + (k + 1) * once}, ${from})`));
-      limited(() => { for (const part of parts) part.runInContext(c); }, timeout);
+      const parts = [];
+      for (let i = from, to; i < from + count; i = to) {
+        to = from + count;
+        if (job.fails || job.alone || job.timers === true) to = i + 1;
+        // Every fourth run lets time pass.
+        else if (job.timers) to = i % 4 === 3 ? i + 1 : Math.min(to, i - i % 4 + 3);
+        parts.push(new vm.Script(`__run(${i}, ${to}, ${from})`));
+      }
+      limited(() => { for (const part of parts) { part.runInContext(c); pass(); } }, timeout);
       return this.last = JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
     },
     // It has come to an end before, so it needs no limit.
-    once_more: i => { vm.runInContext(`__run(${i}, ${i + 1})`, c); },
+    once_more: i => { vm.runInContext(`__run(${i}, ${i + 1})`, c); pass(); },
     where: () => vm.runInContext("__where()", c),
     reached: () => vm.runInContext("__reached()", c) === true,
     met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
@@ -181,14 +189,16 @@ function unknown(job, a, b) {
   if (functions && !page) return "it returns a function, or something else that cannot be compared";
   return job.draws ? "it draws the same, but in another way that may count" : "it gives other classes, and which of them count is not known";
 }
-function said([how, drawn, after, heard, , , plain, lists], other) {
+function said([how, drawn, after, heard, , parts, plain, lists, ...rest], other) {
+  const time = / after \d+ ms$/.exec(parts ?? "")?.[0] ?? "";
+  const until = rest[7] ? ` in ${rest[7]} ms` : "";
   const bad = heard.find(c => c.includes("\uFDD7") && c[0] !== "\uFDD8"), told = c => unmarked(c.replace(/^\uFDD8$/, "nobody takes care of an error").replace(/^\uFDD8([^]*)/, "nobody takes care of the failure of $1").replace(/\uFDD7[^]*/, ""));
   const failed = bad ? ` after ${unmarked(bad.replace("\uFDD7", " failed").replace("\uFDDA", ""))}` : "";
   const result = plain ?? drawn, calls = heard.map(told).join("; ");
-  const main = (how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result) + failed;
-  if (how !== other[0] || !close(drawn, other[1]) || classes(lists, other[7])) return main;
+  const main = (how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result) + (time && !(other[5] ?? "").endsWith(time) ? time : "") + failed;
+  if (time && !(other[5] ?? "").endsWith(time) || how !== other[0] || !close(drawn, other[1]) || classes(lists, other[7])) return main;
   if (!close(after, other[2])) return `${main}, and the arguments are ${after ? after + " afterwards" : "as before"}`;
-  return `${main}, and it calls ${calls || "no function"}`;
+  return `${main}, and it calls ${calls || `no function${until}`}`;
 }
 // The first step of a session that is not the same. -1 if all of them are.
 const STEP = "\uFDDB";
@@ -383,7 +393,7 @@ async function compare(job) {
       }
       visible ||= job.session && (a[i][10] || a[i][2] !== "" || a[i][3].length > 0 || a[i][1].split(STEP).slice(a[i][9]).some(t => !["", "undefined", "itself", "made", "a promise of undefined"].includes(t)));
       if (both) {
-        if (a[i][13] !== c[i][13]) unsure ??= "it gives an object that is not the same in what is private";
+        if ((a[i][13] ?? 0) !== (c[i][13] ?? 0)) unsure ??= "it gives an object that is not the same in what is private";
         continue;
       }
       if (a[i][12] || c[i][12]) {
@@ -413,7 +423,7 @@ async function compare(job) {
   const until = Math.min(Date.now() + 2 * TOTAL, begin + 15000);
   // If nothing else has changed, there is nobody else.
   if (job.session && !job.only) {
-    const far = differ.filter(([, a, c]) => !job.session.asked || first_step(a, c) !== a[9]), clean = far.length ? await blamed(job, far, until) : undefined, cleared = [];
+    const far = differ.filter(([, a, c]) => !job.session.asked || job.timers === true || first_step(a, c) !== a[9]), clean = far.length ? await blamed(job, far, until) : undefined, cleared = [];
     if (clean) {
       const told = differ.filter(d => !far.includes(d) || clean.own.has(d[0]));
       cleared.push(...far.filter(d => clean.others.has(d[0])));
@@ -436,7 +446,7 @@ async function compare(job) {
   if (!differ.length) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (unsure) throw new Refused(unsure);
-    for (const [why, times] of short) if (why !== LARGE || times > runs) throw new Refused(why);
+    for (const [why, times] of short) if (why !== LARGE && (why !== MANY || runs < FEW) || why === LARGE && times > runs) throw new Refused(why);
     if (near) throw new Refused(near);
     if (job.session && runs < FEW && first) throw new Refused(first);
     if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");

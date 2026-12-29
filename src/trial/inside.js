@@ -8,14 +8,17 @@
   Object.defineProperty(Error, "stackTraceLimit", { value: 0, writable: false, configurable: false });
   Error.captureStackTrace = () => {};
   const RealDate = Date, NOW = 1767225600000;
-  globalThis.Date = function Date(...a) { return new.target ? Reflect.construct(RealDate, a.length ? a : [NOW], new.target) : new RealDate(NOW).toString(); };
+  // How many milliseconds have passed, and what goes off later.
+  let clock = 0, timers = [], order = 0, gone = 0, said_at = 0, took = "", over = false, ending;
+  const time = () => NOW + clock;
+  globalThis.Date = function Date(...a) { return new.target ? Reflect.construct(RealDate, a.length ? a : [time()], new.target) : new RealDate(time()).toString(); };
   Object.setPrototypeOf(Date, RealDate);
   Date.prototype = RealDate.prototype;
-  Date.now = () => NOW;
+  Date.now = () => time();
   RealDate.prototype.constructor = Date;
   const Format = Intl.DateTimeFormat.prototype, format = Object.getOwnPropertyDescriptor(Format, "format").get, toParts = Format.formatToParts;
-  Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? NOW : d); } });
-  Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? NOW : d); };
+  Object.defineProperty(Format, "format", { configurable: true, get() { const f = format.call(this); return d => f(d === undefined ? time() : d); } });
+  Format.formatToParts = function formatToParts(d) { return toParts.call(this, d === undefined ? time() : d); };
   globalThis.console = new Proxy({}, { get: () => () => {} });
   let seed, numbers, texts, told, counted, fields, some, calls, functions, looked, given, kinds, lists, merged, merges, bare, within = false, label, labels, origin, plainly = false, marked = false, ended, largest, types = {}, opened, pool, quiet = 0, asks, run, dice, dice0, failing = false;
   // Elements are written down as they are, and not drawn. Code that looks into one is found out.
@@ -52,6 +55,8 @@
   // Calls are written down up to some number, and then counted. Gives where it stands.
   const MOST = 300;
   const note = (into, call) => {
+    // When it is asked counts as well, if time has passed.
+    if (into === calls && clock !== said_at) { said_at = clock; note(into, `after ${clock} ms`); }
     if (into.length < MOST) return into.push(call) - 1;
     into.more = (into.more ?? 0) + 1;
     // A number for all of them, so that no change among them is missed.
@@ -126,6 +131,59 @@
   } });
   // What was missing while all of it was loaded.
   Object.defineProperty(globalThis, "__missed", { value: () => { const why = reasons.has(ended) ? ended : ""; ended = undefined; return why; } });
+  // Timers go off when time passes, one by one. What they give can be kept, stopped and
+  // asked for what Node has, but its number is not known.
+  const MANY = "it sets too many timers", kept = f => function () { f(this); return this; };
+  const known_timers = new WeakMap(), of_handle = h => (typeof h === "object" && h !== null ? known_timers.get(h) : undefined) ?? {};
+  const queue = t => { timers = timers.filter(o => o !== t); t.at = clock + t.ms; t.n = ++order; timers.push(t); };
+  const handle = Object.freeze({
+    ref: kept(h => { of_handle(h).loose = false; }), unref: kept(h => { of_handle(h).loose = true; }), hasRef() { return !of_handle(this).loose; }, close: kept(h => clear(h)),
+    // One that has gone off starts again, but none that was stopped.
+    refresh: kept(h => { const t = of_handle(h); if (t.f && !t.stopped) queue(t); }),
+    [Symbol.toPrimitive]: () => never("it looks at the number of a timer"),
+  });
+  const clear = h => { const t = of_handle(h); t.stopped = true; timers = timers.filter(o => o !== t); };
+  const later = (f, ms, args, every) => {
+    const t = { f, ms, args, every, handle: Object.create(handle) };
+    queue(t);
+    known_timers.set(t.handle, t);
+    beyond.set(t.handle, "a timer");
+    return t.handle;
+  };
+  const timer = (every, soon) => (f, ...rest) => {
+    if (typeof f !== "function") throw new TypeError("The \"callback\" argument must be of type function.");
+    const ms = soon ? 0 : +rest.shift();
+    return later(f, soon ? 0 : ms >= 1 && ms <= 2147483647 ? Math.trunc(ms) : 1, rest, every);
+  };
+  for (const [name, value] of Object.entries({
+    setTimeout: timer(false), setInterval: timer(true), setImmediate: timer(false, true), clearTimeout: clear, clearInterval: clear, clearImmediate: clear,
+    queueMicrotask: f => { Promise.resolve().then(() => go_off({ f, args: [] })); },
+  })) Object.defineProperty(world, name, { value, configurable: true });
+  const go_off = t => {
+    try { t.f.apply(t.handle, t.args); } catch (e) { if (ended === undefined && !looked) note(calls, "an error that nobody catches"); }
+  };
+  // Lets the next one go off. `true` if there may be more.
+  Object.defineProperty(world, "__tick", { value: () => {
+    if (job.session ? !recent || recent.done_with : ending === null) return false;
+    const next = timers.reduce((a, b) => !a || b.at < a.at || b.at === a.at && b.n < a.n ? b : a, undefined);
+    // Some time after the end is looked at as well.
+    const until = [1000, 100000, 1e7, 3e9, 30, 1000, 100000, 3e9][run % 8];
+    if (!next || ending && next.at > until || ++gone > (ending ? 200 : 1000)) {
+      if (gone > (ending ? 200 : 1000)) over = true;
+      if (over && job.session) recent.over = true;
+      else if (over) { out[begun[0]] = ["cut", MANY, "", [], 0, ""]; waiting = []; ending = null; return false; }
+      else if (next && out[begun[0]]?.length > 8) out[begun[0]][15] = until;
+      ending?.();
+      ending = null;
+      return false;
+    }
+    clock = Math.max(clock, next.at);
+    timers = timers.filter(t => t !== next);
+    go_off(next);
+    // It may have been stopped, or started again.
+    if (next.every && !next.stopped && !timers.includes(next)) queue(next);
+    return true;
+  } });
   // The same numbers in both versions, in the order in which they are asked for.
   Math.random = () => {
     dice = Math.imul(dice ^ dice >>> 15, 0x2C1B3C6D) + 0x9E3779B9 | 0;
@@ -447,7 +505,12 @@
       case "regexp": return pick([/a/, /\d+/g, /^x/i]);
       case "error": return new Error(text());
       case "bytes": return Uint8Array.from({ length: below(8) }, () => below(256));
-      case "promise": return Promise.resolve(make(t.of, deep + 1));
+      case "promise": {
+        const v = make(t.of, deep + 1);
+        // Some come later, so that a limit of time can win.
+        const ms = job.timers === true && run % 5 === 2 ? pick([3, 5000, 1e7]) : 0;
+        return ms ? new Promise(done => { later(() => done(v), ms, [], false); }) : Promise.resolve(v);
+      }
       case "node": {
         const r = random();
         return r < .4 ? text() : r < .5 ? number() : r < .6 ? null : r < .9 ? jsx("i", {}, [text()]) : [jsx("i", {}, [text()]), text()];
@@ -592,7 +655,8 @@
   };
   let job, forwards, planned, recalled = null, around = null, inner = 0, asked = null, twice = null;
   const owned = new WeakMap(), sessions = __sessions({
-    random, pick, show: (v, seen) => show(v, seen), given_for: list => given_for(list), owned,
+    random, pick, passes: ms => new Promise(done => { later(done, ms, [], false); }),
+    durations: () => [1, 10, 1000, ...numbers, ...counted].filter(n => n >= 1 && n <= 1e10), show: (v, seen) => show(v, seen), given_for: list => given_for(list), owned,
     state: {
       // What looked at something, and what could not be made, since it was asked the last time.
       reset: () => { const was = [looked, ended, late]; looked = late = false; ended = undefined; return was; },
@@ -606,6 +670,7 @@
         [marked, functions] = had;
         return [text, count];
       },
+      clock: () => clock,
       // Which class is asked, and which object. The same goes for what others are given.
       // One that is a `Map`, a list or an error, with all that is in it.
       all: v => {
@@ -650,6 +715,7 @@
   // The same for all runs.
   globalThis.__job = j => { job = j; types = j.types; forwards = j.forwards; };
   const take = i => {
+    clock = gone = said_at = 0; took = ""; timers = []; over = false; ending = undefined;
     seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; asks = new Map(); run = i; dice = dice0 = i * 7919 + 13; failing = job.fails && i % 5 === 4; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
@@ -664,13 +730,15 @@
     recalled = null;
     return [...made, ...planned[1].steps.flatMap(step => step.args)];
   };
+  const LOOKED = "it looks inside of an element, or of a component that is not run";
   let out, waiting, recent, begun = [0, 0];
   // What looked at something it must not look at, of those that waited.
   const settle = () => {
     if (looked || ended) for (const i of waiting) out[i] = [looked ? "looks" : "cut", ended ?? "", "", [], 0, ""];
     // Something that went on after the last calls, which nobody has waited for.
-    if (reasons.has(ended)) for (let i = begun[0]; i < begun[1]; i++) {
-      if (!job.session) out[i] = ["cut", ended, "", [], 0, ""];
+    if (reasons.has(ended) || (looked || ended) && begun[1] - begun[0] === 1) for (let i = begun[0]; i < begun[1]; i++) {
+      if (!job.session) out[i] = [looked ? "looks" : "cut", ended ?? "", "", [], 0, ""];
+      else if (out[i] && !reasons.has(ended)) out[i] = recent.asked.some(m => m.target) || recent.hit >= 0 ? ["cut", ended ?? LOOKED, "", [], 0, ""] : ["void", "", "", [], 0, ""];
       else if (out[i]) out[i] = sessions.itself(recent) ? ["cut", ended, "", [], 0, ""] : blamed(ended, sessions.late_ones(recent), true);
     }
     waiting = [];
@@ -684,6 +752,7 @@
     const S = recent = { odd: 0 }, [made, steps] = planned, high = largest;
     inner = 0;
     const end = () => {
+      S.done_with = true;
       asking.delete(at);
       around = asked = null;
       const text = S.steps.join("\uFDDB"), plain = unmarked(text), after = show(a);
@@ -692,7 +761,11 @@
       // Which of the others could not be run, and whether it has to do with the one that has changed.
       if (S.how === "void") out[at] = S.far ? blamed(S.why, S.far, S.late) : ["void", "", "", [], 0, ""];
     };
-    asking.set(at, () => { S.waits?.(); S.how ??= "void"; end(); });
+    asking.set(at, () => {
+      if (S.over) { S.how = "void"; S.why = MANY; S.far = []; } else S.waits?.();
+      S.how ??= "void";
+      end();
+    });
     const r = sessions.drive(world.__load(), job.session, made, steps, S);
     if (r === undefined) end();
     else r.then(end);
@@ -715,10 +788,16 @@
         continue;
       }
       const end = (how, v, [looked, ended]) => {
+        if (job.timers) {
+          // How long it took, and what goes off after that and does something to what it gave.
+          took = clock > 0 ? ` after ${clock} ms` : "";
+          const seen = () => { const had = [marked, functions]; marked = true; const all = [how === "returns" || how === "resolves" ? show(v) : "", show(a)]; [marked, functions] = had; return all; }, then = seen();
+          ending = () => { const [x, y] = seen(); if (x !== then[0]) note(heard, `what it gave is ${x} then`); if (y !== then[1]) note(heard, `the arguments are ${y} then`); };
+        }
         if (looked) how = "looks";
         if (ended) { out[i - from] = ["cut", ended, "", [], 0, ""]; return; }
         kinds = ""; lists = [];
-        const before_it = came;
+        const before_it = came, time_taken = took;
         // First without the classes, which are compared on their own.
         bare = marked = true;
         // `null`, `false` and a fragment around it may count for whoever uses this, but not on a page.
@@ -729,7 +808,7 @@
         functions = count;
         const odd = functions, after = show(a);
         // What it returns, what it made of its arguments, and how it called those that are functions.
-        out[i - from] = [how, result, after === before ? "" : after, heard, odd, parts, plain === result ? undefined : plain, found, largest];
+        out[i - from] = [how, result, after === before ? "" : after, heard, odd, parts + time_taken, plain === result ? undefined : plain, found, largest];
         // Something in it cannot be read.
         if (came > before_it) out[i - from] = ["cut", reason_now(), "", [], 0, ""];
       };
@@ -757,6 +836,7 @@
   globalThis.__out = () => {
     settle();
     for (const end of [...asking.values()]) end();
+    out.length = Math.max(out.length, begun[1]);
     return JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));
   };
   globalThis.__met = () => JSON.stringify([...met]);

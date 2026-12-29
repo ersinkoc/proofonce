@@ -1,6 +1,6 @@
 // Objects of a class, which are asked for this and that. Part of `inside.js`, which gives
 // what it needs. Private fields are never compared: only what a caller can see counts.
-const __sessions = ({ random, pick, show, given_for, owned, state }) => {
+const __sessions = ({ random, pick, passes, durations, show, given_for, owned, state }) => {
   const NEVER = "it waits for something that never comes", LOOKS = "it looks inside of an element, or of a component that is not run";
   // Thrown if there is no other object to give.
   const MISSING = { missing: true };
@@ -19,7 +19,9 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
     const some = odd ? all : clean, targets = all.filter(m => m.target), leads = some.filter(m => m.leads), own = some.filter(m => m.own), steps = [];
     // Of a class whose own part has changed, there may be objects or not.
     const object = s.object && (!s.own || i % 4 < 2);
-    const add = (from, chain) => { if (from.length) { const m = pick(from); steps.push({ m, args: given_for(m.params ?? []), chain: random() < chain }); } };
+    // Some time may pass before that.
+    const wait = () => { if ((s.time === true || s.time && i % 4 === 3) && random() < .35) { const ms = pick(durations()); steps.push({ m: { name: "", how: "time" }, ms: Math.max(1, Math.trunc(ms) + pick([0, 0, 1, -1])), args: [], chain: false }); } };
+    const add = (from, chain) => { if (from.length) { wait(); const m = pick(from); steps.push({ m, args: given_for(m.params ?? []), chain: random() < chain }); } };
     // Something of the class itself may give an object.
     if (!object && (!s.own || random() < .5)) add(own, 0);
     for (let n = pick(s.asked ? [0, 0, 1, 1, 2, 3, 5] : [1, 2, 3, 5, 8]); n > 0; n--) add(!s.asked && leads.length && random() < .5 ? leads : some, .3);
@@ -27,6 +29,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
     // What the class itself was asked may change the objects that are made after that.
     if (s.own && s.object && random() < .5) steps.push({ m: { name: "", how: "new", own: true }, args: given_for(parameters), chain: false });
     for (let n = pick(s.own ? [0, 1, 2, 4] : [0, 1, 1, 2]); n > 0; n--) add(some, .6);
+    wait();
     return { steps, object, odd: odd && s.members.some(m => m.odd) };
   };
   // An object of the class, as far as anybody can see it.
@@ -64,6 +67,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
       if (v === null || typeof v !== "object" || !state.is_own(v, C)) { broken = maker({ m }); throw MISSING; }
       return v;
     };
+    const took = step => step.took ? ` after ${step.took} ms` : "";
     const begin = () => { before = reached; busy = true; };
     const maker = step => !step.m || step.m.how === "new" ? s.maker : step.m;
     // Notes what came out. `false` if nothing more can be said about this run.
@@ -102,7 +106,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
       if (how === "throws" || how === "rejects") {
         if (v instanceof ReferenceError) { S.how = own ? "lost" : "void"; return false; }
         if (own) S.threw = true;
-        S.steps.push(how === "rejects" ? "a promise that is rejected" : v instanceof RangeError && /call stack/.test(v.message) ? "calls itself without an end" : "throws");
+        S.steps.push(how === "rejects" ? `a promise that is rejected${took(step)}` : v instanceof RangeError && /call stack/.test(v.message) ? "calls itself without an end" : "throws");
         last = undefined;
         return true;
       }
@@ -117,7 +121,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
         return false;
       }
       if (own || step.m?.how === "all" || step.m?.how === "each") S.odd += functions;
-            S.steps.push((how === "resolves" ? "a promise of " : "") + (step.made ? "made" : text));
+            S.steps.push((how === "resolves" ? "a promise of " : "") + (step.made ? "made" : text) + took(step));
       last = is_own && !first && v !== o ? v : undefined;
       if (first) {
         o = v;
@@ -140,6 +144,23 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
       for (; n < steps.length; n++) {
         const step = steps[n], { m } = step;
         step.n = n;
+        if (m.how === "time") {
+          const on = n;
+          before = reached;
+          last = undefined;
+          return passes(step.ms).then(() => {
+            // It may have come to that part by itself.
+            if (S.hit < 0 && reached > before) S.hit = S.steps.length;
+            const [looked, ended] = state.reset();
+            if (looked || ended) {
+              S.how = (state.is_far(ended) ? itself(S) : S.hit >= 0 || S.asked.some(m => m.target)) ? "cut" : "void"; S.why = ended ?? LOOKS;
+              if (state.is_far(ended)) { S.far = late_ones(S); S.late = true; }
+              return;
+            }
+            S.steps.push("");
+            return next(on + 1);
+          });
+        }
         S.asked.push(maker(step));
         // There is nothing that could be asked for it.
         if (!m.own && o === undefined) { S.steps.push(""); S.done[n] = 2; continue; }
@@ -152,9 +173,9 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
         } catch (e) { how = "throws"; v = e; }
         busy = false;
         if (how === "returns" && state.is_promise(v)) {
-          const then = reached, on = n;
+          const then = reached, on = n, at = state.clock();
           S.waits = () => { reached = then; return note(step, how, v, true); };
-          return v.then(v => { S.waits = undefined; return note(step, "resolves", v) ? next(on + 1) : undefined; }, e => { S.waits = undefined; return note(step, "rejects", e) ? next(on + 1) : undefined; });
+          return v.then(v => { S.waits = undefined; step.took = state.clock() - at; return note(step, "resolves", v) ? next(on + 1) : undefined; }, e => { S.waits = undefined; step.took = state.clock() - at; return note(step, "rejects", e) ? next(on + 1) : undefined; });
         }
         if (!note(step, how, v)) return;
       }
@@ -184,6 +205,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
     let waited = false;
     steps.forEach((step, n) => {
       if (first + n > end || done[n] === 2) return;
+      if (step.m.how === "time") { out.push(`wait(${step.ms})`); waited = false; return; }
       const { m } = step, how = done[n] % 8, text = m.how === "new" ? `(${args(step.args)})` : `${part(m)}${m.how === "call" ? `(${args(step.args)})` : m.how === "set" ? ` = ${args(step.args) || "undefined"}` : ""}`;
       if (how === 1) out[out.length - 1] = `${waited ? `(${out.at(-1)})` : out.at(-1)}${text}`;
       else out.push((m.how === "new" ? `new ${name}` : m.own ? name : "o") + text);

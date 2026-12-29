@@ -194,8 +194,10 @@ fn strict_wants_everything_to_be_known() {
     assert_eq!(codes(), [0, 1]);
     assert_eq!(users(&json(&dir, &[])), ["a.ts [g]"]);
     git(&dir, &["checkout", "-q", "."]);
-    write(&dir, &[("b.ts", "export class Box { size = 2; }\n")]);
+    write(&dir, &[("b.ts", "export class Box { size = 1; more = 1; }\n")]);
     assert_eq!(codes(), [0, 1]);
+    write(&dir, &[("b.ts", "export class Box { size = 2; }\n")]);
+    assert_eq!(codes(), [1, 1]);
     git(&dir, &["checkout", "-q", "."]);
     std::fs::write(dir.join("c.ts"), [0xff, 0xfe, b'x']).unwrap();
     assert_eq!(codes(), [0, 1]);
@@ -1499,6 +1501,12 @@ fn parts_of_a_class_are_named() {
     assert_eq!(at("parts3", &old.replace("a() {", "m = 2; a() {")).1, "[A] [] []");
     assert_eq!(at("parts4", &old.replace("b() { return this.base(); }", "b() { return this.base(); } base() { return 5; }")).1, "[B] [B.base] []");
     assert_eq!(at("parts5", &old.replace("extends Base", "extends A")).1, "[B] [] []");
+    // A name that would say something to a terminal is not printed.
+    let odd = |n: u32| format!("export class A {{ '\\u001b[31mx\\n'() {{ return {n}; }} 'a-b'() {{ return {n}; }} }}\n");
+    let dir = repository("parts-odd", &[("a.ts", &odd(1))]);
+    write(&dir, &[("a.ts", &odd(2))]);
+    let text = run(&dir, &[]).1;
+    assert!(!text.contains('\u{1b}') && text.contains("  ✗ A.a-b: not the same\n      o = new A(); o[\"a-b\"]()  ->") && text.contains("  - changed as well: A\n"), "{text}");
     // Those of the class above are run, but not said to be another one.
     assert_eq!(at("parts6", &old.replace("return this.base();", "return this.base() + 1;")).0, ["a.ts B.b: different"]);
     let dir = repository("parts7", &[("a.ts", old)]);
@@ -1519,4 +1527,48 @@ fn private_fields_are_not_shown_to_anybody() {
     assert!(all.iter().any(|a| a == "App.open not_compared it gives an object that is not the same in what is private"), "{all:#?}");
     let all = tried("private-seen", old, &old.replace("return this.store;", "const s = this.store; s.size++; return s;"));
     assert!(all[0].starts_with("App.open different ") && all[0].contains("Store { size: 0 } / Store { size: 1 }"), "{all:#?}");
+}
+
+/// What an independent look at methods found to be missed, or said about the wrong ones.
+#[test]
+fn what_a_review_of_methods_found() {
+    let bag = "export class Bag { private items: string[] = []; add(s: string) { this.items.push(s); } clear() { this.items = []; } size() { return this.items.length; } }\n";
+    let norm = "export class Reg { private m = new Map<string, number>(); private norm(s: string) { return s; } private key(s: string) { return this.norm(s); } put(s: string, n: number) { this.m.set(this.key(s), n); } names() { return [...this.m.keys()]; } }\n";
+    let on = "type H = (n: number) => void;\nexport class Emitter { private hs = new Set<H>(); on(h: H) { this.hs.add(h); } off(h: H) { this.hs.delete(h); } emit(n: number) { for (const h of this.hs) h(n); } }\n";
+    let email = "export class Email { private constructor(private readonly v: string) {} static parse(s: string) { return s.includes('b') ? new Email(s) : null; } domain() { return this.v.split('b')[1] ?? ''; } }\n";
+    let queue = "export class Queue { private static readonly MAX = 3; private items: string[] = []; push(s: string) { if (this.items.length >= Queue.MAX) return false; this.items.push(s); return true; } }\n";
+    let one = "export class S { private static i: S | undefined; private n = 0; static get() { return (S.i ??= new S()); } inc() { return ++this.n; } }\n";
+    let id = "export class Id { private static next = 1; readonly id: number; constructor() { this.id = Id.next++; } static reset() { Id.next = 1; } }\n";
+    let lru = "export class Lru extends Map<string, number> { constructor(private max: number) { super(); } set(k: string, v: number) { super.set(k, v); if (this.size > this.max) this.delete(this.keys().next().value!); return this; } }\n";
+    let save = "export class Repo<T extends { id: string }> { private m = new Map<string, T>(); save(t: T) { this.m.set(t.id, t); } get(id: string) { return this.m.get(id); } }\n";
+    let deck = "export class Deck { private xs: number[] = []; add(n: number) { this.xs.push(n); } draw(c: CanvasRenderingContext2D) { for (const x of this.xs) c.fillRect(x, 0, 1, 1); } }\n";
+    let cases: &[(&str, &str, &[(&str, &str)], &[&str])] = &[
+        // The one that would show it was changed as well.
+        ("bag", bag, &[("this.items = []; }", "this.items.pop(); }"), ("return this.items.length;", "const { length } = this.items; return length;")], &["Bag.clear different ", "Bag.size no_difference_seen"]),
+        // Each of them would be enough.
+        ("norm", norm, &[("{ return s; }", "{ return s.toUpperCase(); }"), ("return this.norm(s);", "return this.norm(s).toUpperCase();")], &["Reg.norm not_compared something is different, but only together", "Reg.key not_compared something is different, but only together"]),
+        ("off", on, &[("this.hs.delete(h);", "")], &["Emitter.off different o = new Emitter(); o.on(x1 = a function); o.off(x1); o.emit("]),
+        ("email", email, &[(" ?? ''", "")], &["Email.domain no_difference_seen"]),
+        ("email2", email, &[(" ?? ''", " + '!'")], &["Email.domain different o = Email.parse("]),
+        ("queue", queue, &[("MAX = 3", "MAX = 1")], &["Queue.MAX different o = new Queue(); o.push("]),
+        ("single", one, &[("(S.i ??= new S())", "new S()")], &["S.get different "]),
+        ("reset", id, &[("Id.next = 1; }", "Id.next = 5; }")], &["Id.reset different Id.reset(); "]),
+        ("lru", lru, &[("this.size > this.max", "this.size > this.max + 1")], &["Lru.set different "]),
+        ("save", save, &[("this.m.set(t.id, t);", "if (!this.m.has(t.id)) this.m.set(t.id, t);")], &["Repo.save different "]),
+        ("deck", deck, &[("push(n)", "unshift(n)")], &["Deck.add not_compared nothing that a caller can see depends on it"]),
+    ];
+    std::thread::scope(|t| {
+        for (name, old, edits, want) in cases {
+            t.spawn(move || {
+                let new = edits.iter().fold(old.to_string(), |s, (a, b)| { assert!(s.contains(a), "{name}"); s.replace(a, b) });
+                let all = tried(&format!("found-{name}"), old, &new);
+                assert!(all.len() == want.len() && all.iter().zip(*want).all(|(a, w)| a.starts_with(w)), "{name}: {all:#?}");
+            });
+        }
+    });
+    // A field that is a function has to be there before another one uses it.
+    let old = "export class T { inc = (n: number) => n + 1; one = this.inc(0); }\n";
+    let dir = repository("found-order", &[("a.ts", old)]);
+    write(&dir, &[("a.ts", "export class T { one = this.inc(0); inc = (n: number) => n + 1; }\n")]);
+    assert_eq!(json(&dir, &[])["files"][0]["changed_as_well"][0], "T");
 }

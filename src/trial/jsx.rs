@@ -67,6 +67,11 @@ impl<'a> Visit<'a> for Reads<'_> {
         }
     }
 
+    fn visit_private_field_expression(&mut self, _: &PrivateFieldExpression<'a>) {
+        // It may be a method.
+        self.1 = true;
+    }
+
     fn visit_this_expression(&mut self, _: &ThisExpression) {
         self.1 = true;
     }
@@ -110,6 +115,14 @@ impl Rewrite<'_> {
         let mut ordered: Vec<&str> = new.params.items.iter().filter_map(|p| p.pattern.get_binding_identifier()).map(|id| id.name.as_str()).filter(|n| names.contains(n)).collect();
         ordered.dedup();
         let mut code: String = ordered.iter().map(|n| format!(" this.{n} = {n};")).collect();
+        // What a method needs is not looked for.
+        names.extend(c.body.body.iter().filter_map(|e| match e {
+            ClassElement::MethodDefinition(m) => match &m.key {
+                PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }));
         // Those that need one of these, and all after them, get their values later.
         let given: HashSet<&str> = new.params.items.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| id.name.as_str()).collect();
         let mut late = false;

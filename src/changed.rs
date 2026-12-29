@@ -569,7 +569,8 @@ pub(crate) fn part(e: &ClassElement) -> Option<(String, bool)> {
     };
     match key {
         PropertyKey::PrivateIdentifier(id) => Some((format!("#{}", id.name), own)),
-        key => key.static_name().map(|n| (n.to_string(), own)),
+        // The name is printed, so it must not say anything to a terminal.
+        key => key.static_name().map(|n| (n.to_string(), own)).filter(|n| crate::trial::harmless(&n.0) == n.0),
     }
 }
 
@@ -615,7 +616,11 @@ impl Changed {
             match a.iter().find(|p| p.0 == *key).map(|p| &p.1) {
                 Some(was) if was.len() == now.len() && was.iter().zip(now).all(|(a, b)| same(a, b)) => {}
                 _ if twice(key) => all = false,
-                Some(was) if function(was) == function(now) => self.functions.push(full),
+                Some(was) if function(was) == function(now) => {
+                    // `f = () => ...` belongs to each object, and can be taken out of it.
+                    all &= was.iter().zip(now).all(|(a, b)| matches!(a, ClassElement::PropertyDefinition(_)) == matches!(b, ClassElement::PropertyDefinition(_)));
+                    self.functions.push(full);
+                }
                 None if function(now) => {
                     all &= quiet(key);
                     self.added.push(full);
@@ -632,8 +637,9 @@ impl Changed {
                 false => all = false,
             }
         }
-        // Fields get their values in the order in which they are written.
-        let order = |p: &Parts, other: &Parts| p.iter().filter(|p| !function(&p.1) && other.iter().any(|o| o.0 == p.0)).map(|p| p.0.clone()).collect::<Vec<_>>();
+        // Fields get their values in the order in which they are written, also functions.
+        let field = |all: &[&ClassElement]| all.iter().any(|e| matches!(e, ClassElement::PropertyDefinition(_)));
+        let order = |p: &Parts, other: &Parts| p.iter().filter(|p| field(&p.1) && other.iter().any(|o| o.0 == p.0)).map(|p| p.0.clone()).collect::<Vec<_>>();
         all && order(&a, &b) == order(&b, &a)
     }
 }

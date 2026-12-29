@@ -11,6 +11,7 @@ struct Member<'a, 'b> {
     how: &'static str,
     /// Whether it can be used from outside.
     open: bool,
+    hidden: bool,
     /// The file and the class that it is written in.
     from: (usize, &'b Class<'a>),
     params: Option<&'b FormalParameters<'a>>,
@@ -48,7 +49,12 @@ pub(super) struct Session {
     pub types: Value,
     members: Vec<Value>,
     /// The kind of the part that has changed, or that it is not there.
-    target: Option<&'static str>,
+    target: Vec<&'static str>,
+    /// Whether anybody may make an object of it.
+    object: bool,
+    /// Whether it is a `Map`, a list or something else of the language as well.
+    basic: bool,
+    inner: Vec<String>,
     own: bool,
     /// What that part uses of its object, and all that objects have but what has changed.
     uses: HashSet<String>,
@@ -113,7 +119,7 @@ impl<'a> View<'a> {
                 // What is written further down goes before what is above.
                 if !out[..before].iter().any(|m| m.name == name && m.own == own) {
                     let open = !hidden && !name.starts_with(['_', '#']);
-                    out.push(Member { name, own, how, open, from: (at, class), params, types, uses: uses.0 });
+                    out.push(Member { name, own, how, open, hidden, from: (at, class), params, types, uses: uses.0 });
                 }
             };
             let hidden = |a: Option<TSAccessibility>| matches!(a, Some(TSAccessibility::Private | TSAccessibility::Protected));
@@ -137,7 +143,7 @@ impl<'a> View<'a> {
                             MethodDefinitionKind::Get => "get",
                             MethodDefinitionKind::Set => "set",
                         };
-                        add(name, own, how, hidden(m.accessibility) || how == "new", Some(&m.value.params), m.value.type_parameters.as_deref(), uses, &mut out);
+                        add(name, own, how, hidden(m.accessibility), Some(&m.value.params), m.value.type_parameters.as_deref(), uses, &mut out);
                     }
                     ClassElement::PropertyDefinition(p) if !p.declare => match field_function(p) {
                         Some(Expression::FunctionExpression(f)) => add(name, own, "call", hidden(p.accessibility), Some(&f.params), f.type_parameters.as_deref(), uses, &mut out),
@@ -152,9 +158,19 @@ impl<'a> View<'a> {
         out
     }
 
+    /// Whether a class extends one of the language.
+    fn of_language(&self, at: usize, name: &str) -> bool {
+        let mut top = (at, name.to_string());
+        for _ in 0..20 {
+            let Some(up) = self.parent(&top) else { break };
+            top = up;
+        }
+        self.class(top.0, &top.1).is_some_and(|c| c.super_class.is_some())
+    }
+
     /// Fields that only the class itself may read, as far as the types say.
     pub(super) fn private_fields(&self, at: usize, name: &str) -> Vec<String> {
-        self.all_members(at, name).into_iter().filter(|m| m.how == "read" && !m.own && !m.open).map(|m| m.name).collect()
+        self.all_members(at, name).into_iter().filter(|m| !m.own && !m.open).map(|m| m.name).collect()
     }
 
     pub(super) fn parent(&self, (at, name): &Name) -> Option<Name> {
@@ -171,6 +187,8 @@ impl<'a> View<'a> {
         let all = self.all_members(at, name);
         let found = all.iter().find(|m| m.name == target && std::ptr::eq(m.from.1, class));
         let own = found.is_some_and(|m| m.own);
+        let maker = all.iter().find(|m| m.how == "new");
+        let object = !class.r#abstract && maker.is_none_or(|m| !m.hidden);
         if class.r#abstract && !own {
             return Err("it belongs to an abstract class".into());
         }
@@ -179,7 +197,13 @@ impl<'a> View<'a> {
             let (at, class) = m.from;
             kinds.steps.set(0);
             let env = kinds.generic(at, class.type_parameters.as_deref(), &Env::new(), 0);
-            let env = kinds.generic(at, m.types, &env, 0);
+            let mut env = kinds.generic(at, m.types, &env, 0);
+            // `T extends { id: string }` has more than that, or nobody would ask for a type.
+            for v in env.values_mut() {
+                if let Some(all) = fields(v).filter(|all| !all.is_empty() && !all.iter().any(|f| f[0] == "more")) {
+                    *v = with_fields(all.iter().cloned().chain([json!(["more", { "k": "number" }, true])]));
+                }
+            }
             kinds.list(at, m.params.expect("it is a function"), &env, &|_, _| None)
         };
         // Which parts lead to one of these, also through others.
@@ -194,9 +218,14 @@ impl<'a> View<'a> {
             }
         };
         let (leads, odd) = (reach(&|n| n == target), reach(&|n| n != target && others.contains(n)));
-        let made = match all.iter().find(|m| m.how == "new") {
-            Some(m) if !own => listed(m)?,
-            _ => vec![],
+        let (made, object) = match maker {
+            Some(m) if object => match listed(m) {
+                Ok(made) => (made, true),
+                // The class itself can be asked all the same.
+                Err(why) if own && why != LARGE => (vec![], false),
+                Err(why) => return Err(why),
+            },
+            _ => (vec![], object),
         };
         let mut members = vec![];
         for m in all.iter().filter(|m| (m.open || m.name == target) && m.how != "new") {
@@ -210,9 +239,11 @@ impl<'a> View<'a> {
             }
             members.push(v);
         }
+        let mut hows: Vec<_> = all.iter().filter(|m| m.name == target && std::ptr::eq(m.from.1, class)).map(|m| m.how).collect();
+        hows.sort();
         let uses = all.iter().filter(|m| m.name == target).flat_map(|m| m.uses.iter().cloned()).collect();
         let steady = all.iter().map(|m| m.name.clone()).filter(|n| !others.contains(n)).collect();
-        Ok(Session { made, types: kinds.types()?, members, target: found.map(|m| m.how), own, uses, steady })
+        Ok(Session { made, types: kinds.types()?, members, target: hows, object, basic: self.of_language(at, name), inner: self.private_fields(at, name), own, uses, steady })
     }
 }
 
@@ -266,10 +297,15 @@ impl Session {
         }
         // If nobody can use it from outside, others may come to it.
         let asked = members.iter().any(|m| m["target"] == true && m["open"] == true && m["how"] != "read");
+        let inner = [&self.inner[..], &now.inner].concat();
         // Whether each version of it could stand among the others of the other version.
         let alone = self.uses.union(&now.uses).all(|n| self.steady.contains(n) && now.steady.contains(n));
-        let always = matches!(self.target, Some("new" | "read"));
+        let always = matches!(self.target[..], ["new" | "read"]);
+        let object = self.object && now.object;
+        if !object && !members.iter().any(|m| m["own"] == true && m["open"] == true) {
+            return Err("nobody outside of the class can make an object of it".into());
+        }
         members.retain(|m| m["open"] == true);
-        Ok(json!({ "id": class, "object": !self.own, "members": members, "asked": asked, "always": always, "alone": alone }))
+        Ok(json!({ "id": class, "object": object, "own": self.own, "basic": self.basic || now.basic, "inner": inner, "members": members, "asked": asked, "always": always, "alone": alone }))
     }
 }

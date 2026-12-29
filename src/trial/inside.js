@@ -351,7 +351,7 @@
   const needs = (t, deep) => far(t, deep) || t.k === "object" && t.fields.some(([, f, optional]) => !optional && needs(f, deep + 1)) || t.k === "tuple" && t.of.some(x => needs(x, deep + 1)) || t.k === "or" && t.of.every(x => needs(x, deep));
   const again = (kind, make) => {
     if (recalled === null) return make();
-    const all = recalled[kind];
+    const all = recalled[kind] ??= [];
     if (all.length && random() < .4) return pick(all);
     const v = make();
     all.push(v);
@@ -403,7 +403,7 @@
         // Also objects are given twice now and then, as `item` that is in `items`.
         if (!shapes.has(t)) shapes.set(t, JSON.stringify(t));
         const same = pool[shapes.get(t)] ??= [], o = {};
-        if (deep < 3 && same.length && random() < .12) return pick(same);
+        if (deep < 3 && same.length && random() < (recalled === null ? .12 : .4)) return pick(same);
         for (const [name, field, optional] of t.fields) if (field.k === "more") {
           // React keeps `key` for itself, and `ref` if there is a parameter for it.
           for (const name of fields) if (name === "key" || name === "ref") {
@@ -422,7 +422,7 @@
       }
       case "map": return new Map(many(deep, 5, () => [make(t.key, deep + 1), make(t.of, deep + 1)]));
       case "set": return new Set(many(deep, 5, () => make(t.of, deep + 1)));
-      case "date": return new Date(NOW + Math.floor((random() - .5) * pick([1e5, 1e8, 1e10, 1e12])));
+      case "date": return again("date", () => new Date(NOW + Math.floor((random() - .5) * pick([1e5, 1e8, 1e10, 1e12]))));
       case "regexp": return pick([/a/, /\d+/g, /^x/i]);
       case "error": return new Error(text());
       case "bytes": return Uint8Array.from({ length: below(8) }, () => below(256));
@@ -437,7 +437,7 @@
       }
       // It can be handed on, but nobody looks into it while drawing.
       case "ref": return random() < .3 ? null : component("ref");
-      case "function": {
+      case "function": return again(`function ${JSON.stringify(t.of)}`, () => {
         const start = below(1e9), own = calls, fails = failing;
         const name = named();
         // Gives the same for the same arguments.
@@ -470,7 +470,7 @@
         };
         names.set(f, name);
         return f;
-      }
+      });
     }
     throw new Error("kind " + t.k);
   };
@@ -522,7 +522,7 @@
     const more = usual => {
       // Nearly all lists have nothing else, and there are many.
       if (Array.isArray(v) && v.length && Object.keys(v).at(-1) === String(v.length - 1)) return "";
-      const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined).sort();
+      const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined && !(job.session && (own ? own.inner : job.session.inner).includes(k))).sort();
       if (v instanceof Error && Object.hasOwn(v, "cause") && v.cause !== undefined) names.push("cause");
       if (v instanceof AggregateError) names.push("errors");
       return names.length ? ` & { ${[...new Set(names)].map(k => `${key(k)}: ${show(v[k], inside)}`).join(", ")} }` : "";
@@ -573,6 +573,14 @@
         return [text, count];
       },
       // Which class is asked, and which object. The same goes for what others are given.
+      // One that is a `Map`, a list or an error, with all that is in it.
+      all: v => {
+        const had = [marked, functions, around];
+        marked = true; around = null;
+        const text = show(v);
+        [marked, functions, around] = had;
+        return [text, 0];
+      },
       about: (C, s, o) => { around = [C, s, o]; },
       is_own: (v, C) => !beyond.has(v) && !elements.has(v) && v instanceof C,
       is_promise: v => v !== null && typeof v === "object" && !elements.has(v) && !beyond.has(v) && v instanceof Promise,
@@ -599,11 +607,11 @@
     fields = job.fields;
     if (!job.session) return given_for(job.parameters);
     // What was put in is asked for again.
-    recalled = { number: [], string: [] };
+    recalled = Object.create(null);
     const made = job.session.object ? given_for(job.parameters) : [];
-    planned = [made, sessions.plan(job.session, i)];
+    planned = [made, sessions.plan(job.session, i, job.parameters)];
     recalled = null;
-    return [...made, ...planned[1].flatMap(step => step.args)];
+    return [...made, ...planned[1].steps.flatMap(step => step.args)];
   };
   let out, waiting;
   // What looked at something it must not look at, of those that waited.
@@ -616,13 +624,13 @@
   // One object and what it is asked. Those that wait at the end are in `asking`.
   let asking = new Map();
   const session = (at, i, a, before, heard) => {
-    const S = { odd: 0, reads: [] }, [made, steps] = planned, high = largest;
+    const S = { odd: 0 }, [made, steps] = planned, high = largest;
     inner = 0;
     const end = () => {
       asking.delete(at);
       around = null;
       const text = S.steps.join("\uFDDB"), plain = unmarked(text), after = show(a);
-      out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.calls.map(s => !!s.chained), S.calls.some(s => s.m.odd), inner];
+      out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.done, steps.odd, inner];
       if (S.how === "cut") out[at] = ["cut", S.why, "", [], 0, ""];
     };
     asking.set(at, () => { S.waits?.(); S.how ??= "void"; end(); });
@@ -686,13 +694,11 @@
     return JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));
   };
   globalThis.__met = () => JSON.stringify([...met]);
-  globalThis.__input = (i, upto, chained) => {
+  globalThis.__input = (i, upto, done) => {
     if (job.session) {
       take(i);
-      const [made, calls] = planned;
-      calls.forEach((step, n) => { step.chained = chained[n]; });
       plainly = true;
-      const text = sessions.written({ calls, reads: job.session.members.filter(m => (m.how === "read" || m.how === "get") && !m.odd && (m.own || job.session.object)) }, job.session, made, upto, job.session.id[1]);
+      const text = sessions.written(planned[1], job.session, planned[0], upto, done, job.session.id[1]);
       plainly = false;
       return text;
     }

@@ -30,7 +30,8 @@ pub enum Trial {
     /// No difference, which is no proof. `threw` of the runs only threw.
     /// `draws` are the components of the project that it uses, which were not run, and
     /// the classes of which it gives objects.
-    Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn>, outside: Vec<String> },
+    /// `shared` if there was one, but none that comes from this part of a class alone.
+    Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn>, outside: Vec<String>, shared: bool },
     Not(String),
 }
 
@@ -2088,7 +2089,7 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
                         (Err(why), _) | (_, Err(why)) => Trial::Not(harmless(why)),
                         (Ok(job), Ok(())) => match compare(&job.text) {
                             Trial::Alike { .. } if job.hidden.is_some() => Trial::Not(harmless(job.hidden.as_deref().unwrap_or_default())),
-                            Trial::Alike { runs, threw, constant, draws: met, .. } => Trial::Alike { runs, threw, constant, draws: [&job.parts[..], &met].concat(), outside: job.outside.clone() },
+                            Trial::Alike { runs, threw, constant, draws: met, shared, .. } => Trial::Alike { runs, threw, constant, draws: [&job.parts[..], &met].concat(), outside: job.outside.clone(), shared },
                             Trial::Different { input, before, now, differ, runs, .. } => Trial::Different { input, before, now, differ, runs, outside: job.outside.clone() },
                             t => t,
                         },
@@ -2098,7 +2099,16 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
             });
         }
     });
-    out.into_inner().expect("no thread panics here")
+    let mut out = out.into_inner().expect("no thread panics here");
+    // If each part of a class says that it was another one, nobody has said what it is.
+    let class = |n: &Name| n.1.split_once('.').map(|(class, _)| (n.0, class.to_string()));
+    let said: HashSet<_> = wanted.iter().zip(&out).filter(|(_, t)| matches!(t, Trial::Different { .. })).filter_map(|(n, _)| class(n)).collect();
+    for (n, t) in wanted.iter().zip(&mut out) {
+        if matches!(t, Trial::Alike { shared: true, .. }) && class(n).is_some_and(|c| !said.contains(&c)) {
+            *t = Trial::Not("something is different, but only together with others that have changed as well".into());
+        }
+    }
+    out
 }
 
 /// Whether nothing at all may be given for this.
@@ -2504,7 +2514,7 @@ fn compare(job: &str) -> Trial {
     }
     let (number, text) = (|k: &str| v[k].as_u64().unwrap_or(0), |k: &str| harmless(v[k].as_str().unwrap_or_default()));
     match number("differ") {
-        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: v["met"].as_array().into_iter().flatten().filter_map(|m| Some(((m[0].as_u64()? as usize, m[1].as_str()?.to_string()), false))).collect(), outside: vec![] },
+        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: v["met"].as_array().into_iter().flatten().filter_map(|m| Some(((m[0].as_u64()? as usize, m[1].as_str()?.to_string()), false))).collect(), outside: vec![], shared: v["shared"] == true },
         differ => Trial::Different { input: text("input"), before: text("before"), now: text("now"), differ, runs: number("runs"), outside: vec![] },
     }
 }

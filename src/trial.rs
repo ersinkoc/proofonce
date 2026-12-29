@@ -36,6 +36,11 @@ pub enum Trial {
     Not(String),
 }
 
+/// Whether this says that a difference was seen, but not which part of a class makes it.
+pub fn is_seen(why: &str) -> bool {
+    ["something is different, but only together with", "it differs only after calls of"].iter().any(|s| why.starts_with(s))
+}
+
 /// The language itself, without anything that can reach out of it.
 const KNOWN: [&str; 54] = [
     "Array", "ArrayBuffer", "BigInt", "Boolean", "DataView", "Date", "Error", "EvalError", "Float32Array", "Float64Array", "Infinity", "Int16Array", "Int32Array", "Int8Array", "Intl", "JSON", "Map",

@@ -1404,8 +1404,8 @@ fn methods_are_compared_on_objects() {
         ("type", "private items = new", "private items: Map<string, V> = new", &[]),
     ];
     // Each of them has a repository of its own, so they need not wait for each other.
-    std::thread::scope(|t| {
-        for (name, from, to, want) in cases {
+    for some in cases.chunks(4) { std::thread::scope(|t| {
+        for (name, from, to, want) in some {
             t.spawn(move || {
                 let (dir, new) = (format!("methods-{name}"), CACHE.replace(from, to));
                 assert!(new != CACHE, "{name}");
@@ -1415,10 +1415,10 @@ fn methods_are_compared_on_objects() {
                     return assert_eq!(statuses(&json(&dir, &[])), [""; 0], "{name}");
                 }
                 let all = tried(&dir, CACHE, &new);
-                assert!(all.len() == want.len() && all.iter().zip(want).all(|(a, w)| a.starts_with(w)), "{name}: {all:#?}");
+                assert!(all.len() == want.len() && all.iter().zip(*want).all(|(a, w)| a.starts_with(w)), "{name}: {all:#?}");
             });
         }
-    });
+    }) }
 }
 
 /// A field that nobody can see, or another name for one, is no difference.
@@ -1579,15 +1579,24 @@ fn what_a_review_of_methods_found() {
         ("save", save, &[("this.m.set(t.id, t);", "if (!this.m.has(t.id)) this.m.set(t.id, t);")], &["Repo.save different "]),
         ("deck", deck, &[("push(n)", "unshift(n)")], &["Deck.add not_compared nothing that a caller can see depends on it"]),
     ];
-    std::thread::scope(|t| {
-        for (name, old, edits, want) in cases {
+    for some in cases.chunks(4) { std::thread::scope(|t| {
+        for (name, old, edits, want) in some {
             t.spawn(move || {
                 let new = edits.iter().fold(old.to_string(), |s, (a, b)| { assert!(s.contains(a), "{name}"); s.replace(a, b) });
                 let all = tried(&format!("found-{name}"), old, &new);
                 assert!(all.len() == want.len() && all.iter().zip(*want).all(|(a, w)| a.starts_with(w)), "{name}: {all:#?}");
             });
         }
-    });
+    }) }
+    // Only a space in a text has changed besides, which is a change.
+    let old = "export class Csv { private xs: string[] = []; add(s: string) { this.xs.push(s); } private by() { return ', '; } line() { return this.xs.join(this.by()); } count() { return this.xs.length; } }\n";
+    let new = old.replace("', '", "','").replace("this.xs.push(s);", "const x = s; this.xs.push(x);");
+    let all = tried("found-space", old, &new);
+    assert!(all[0] == "Csv.add no_difference_seen" && all[1].starts_with("Csv.by different "), "{all:#?}");
+    // A difference was seen, so this is not fine.
+    let dir = repository("found-exit", &[("a.ts", norm)]);
+    write(&dir, &[("a.ts", &norm.replace("{ return s; }", "{ return s.toUpperCase(); }").replace("return this.norm(s);", "return this.norm(s).toUpperCase();"))]);
+    assert_eq!(json(&dir, &[])["exit_code"], 1);
     // A field that is a function has to be there before another one uses it.
     let old = "export class T { inc = (n: number) => n + 1; one = this.inc(0); }\n";
     let dir = repository("found-order", &[("a.ts", old)]);

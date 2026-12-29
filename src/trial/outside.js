@@ -395,7 +395,7 @@ async function compare(job) {
   // Whoever waits for all of this does so for 20 seconds.
   const until = Math.min(Date.now() + 2 * TOTAL, begin + 15000);
   // If nothing else has changed, there is nobody else.
-  const plain = t => t.replace(/\s+/g, "");
+  const plain = t => t.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\s+/g, (_, text) => text ?? " ");
   if (job.session && (!job.mixed || plain(job.mixed) !== plain(job.before))) {
     const far = differ.filter(([, a, c]) => !job.session.asked || first_step(a, c) !== a[9]), clean = far.length ? await blamed(job, far, until) : undefined;
     if (clean) {

@@ -241,7 +241,7 @@ struct All {
 impl All {
     fn code(&self, strict: bool) -> u8 {
         let found: Vec<_> = self.files.iter().flat_map(|f| f.found()).collect();
-        let different = found.iter().any(|f| matches!(f.1, Found::Different(..) | Found::Seen(_)));
+        let different = found.iter().any(|f| matches!(f.1, Found::Different(..) | Found::Seen(_)) || matches!(f.1, Found::Nothing(why) if trial::is_seen(why)));
         let unclear = !self.users.is_empty()
             || !self.removed.is_empty()
             || found.iter().any(|f| match &f.1 {

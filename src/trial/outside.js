@@ -37,7 +37,7 @@ function start(job, code) {
   // As in a module, everything is strict.
   vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: SURE });
   vm.runInContext("__load()", c, { timeout: SURE });
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, types: job.types, forwards: job.forwards });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, types: job.types, forwards: job.forwards, session: job.session });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   const whose = vm.runInContext("__whose", c);
   return {
@@ -48,15 +48,16 @@ function start(job, code) {
       this.last = [];
       this.from = from;
       // What waits for something goes on after that, so nothing else may have begun.
-      const once = job.fails ? 1 : count;
+      const once = job.fails || job.alone ? 1 : count;
       const parts = Array.from({ length: count / once }, (_, k) => new vm.Script(`__run(${from + k * once}, ${from + (k + 1) * once}, ${from})`));
       limited(() => { for (const part of parts) part.runInContext(c); }, timeout);
       return this.last = JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
     },
     // It has come to an end before, so it needs no limit.
     once_more: i => { vm.runInContext(`__run(${i}, ${i + 1})`, c); },
+    reached: () => vm.runInContext("__reached()", c) === true,
     met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
-    input: i => text(vm.runInContext(`__input(${i})`, c, { timeout: PATIENCE })),
+    input: (i, upto = -1, chained = []) => text(vm.runInContext(`__input(${i}, ${upto}, ${JSON.stringify(chained)})`, c, { timeout: PATIENCE })),
   };
 }
 // Only what was rounded has that many digits. `1.10` and `1.1` in a text are not the same.
@@ -184,6 +185,22 @@ function said([how, drawn, after, heard, , , plain, lists], other) {
   if (!close(after, other[2])) return `${main}, and the arguments are ${after ? after + " afterwards" : "as before"}`;
   return `${main}, and it calls ${calls || "no function"}`;
 }
+// The first step of a session that is not the same. -1 if all of them are.
+const STEP = "\uFDDB";
+function first_step(a, b) {
+  const x = a[1].split(STEP), y = b[1].split(STEP);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if (x[i] === undefined || y[i] === undefined || !close(x[i], y[i]) && unmarked(x[i]) !== unmarked(y[i])) return i;
+  return -1;
+}
+// What both versions do at that step.
+function said_at(a, b, k) {
+  if (k < 0) return [said(a.with(1, "the same").with(6, undefined), b.with(1, "the same")), said(b.with(1, "the same").with(6, undefined), a.with(1, "the same"))];
+  const one = x => {
+    const bad = x[3].find(c => c.includes("\uFDD7") && c[0] !== "\uFDD8");
+    return unmarked(x[1].split(STEP)[k] ?? "nothing") + (bad ? ` after ${unmarked(bad.replace("\uFDD7", " failed").replace("\uFDDA", ""))}` : "");
+  };
+  return [one(a), one(b)];
+}
 // Of two long texts, what is around the first and the last difference.
 function shorter(a, b) {
   if (a.length < 300 && b.length < 300) return [a, b];
@@ -219,22 +236,56 @@ async function abandoned(versions) {
   // In which order they are told does not matter.
   for (const v of versions) for (const x of v.last) if (x[3].some(c => c[0] === "\uFDD8")) x[3] = [...x[3].filter(c => c[0] !== "\uFDD8"), ...x[3].filter(c => c[0] === "\uFDD8").sort()];
 }
+// Runs the class as it is now, but with only this part as it was. If that does the same as
+// now in all of these runs, the difference comes from the others. If it does what was done
+// before, the difference comes from this part.
+function blamed(job, all) {
+  const out = { others: false, own: [], not: new Set(), looked: 0 };
+  if (!job.mixed) return out;
+  // It is not marked in there where that part begins.
+  const all_read = { ...job, session: { ...job.session, unmarked: true } };
+  let mixed;
+  try { mixed = start(all_read, job.mixed); } catch { return out; }
+  const begin = Date.now();
+  out.others = true;
+  for (const [i, before, now] of all) {
+    if (Date.now() - begin > TOTAL) { out.others = false; break; }
+    out.looked++;
+    let x;
+    try { [x] = mixed.runs(i, 1, now ? PATIENCE : BRIEF); } catch (e) {
+      if (!late(e)) throw e;
+      mixed = start(all_read, job.mixed);
+      if (now) { out.others = false; out.looked--; }
+      continue;
+    }
+    if (now && x[0] === "returns" && same(x, now)) { out.not.add(i); continue; }
+    out.others = false;
+    if (!now || x[0] !== "returns" || !job.session.alone || unknown(job, x, now)) continue;
+    const k = first_step(x, now);
+    if (k >= 0 && k === first_step(before, now) && x[1].split(STEP)[k] === before[1].split(STEP)[k]) out.own.push([i, before, now]);
+  }
+  return out;
+}
 async function compare(job) {
   // 2 if something may also catch what is thrown at once. Comments and texts say nothing.
   const code = [job.before, job.now].join("\n").replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[^]*?\*\//g, " ");
   job.fails = /\btry\b|\.(?:catch|then)\b/.test(code) ? 2 : FAILS.test(code) ? 1 : 0;
+  // Something that waits goes on later.
+  job.alone = !!job.session && /\bPromise\b/.test(code);
   let old = start(job, job.before), again = start(job, job.before), now;
   try { now = start(job, job.now); } catch { throw new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
   // Functions from outside whose answers are part of the result.
   const useful = new Set();
   let runs = 0, threw = 0, short = new Map(), hidden = false, unsure;
+  // Runs that differ after something else was asked that has changed as well.
+  const others_too = [];
   // How many at once: one by one as soon as some take long, as with a million rounds of a
   // loop. Those are left out.
   let step = AT_ONCE, slow = 0;
   // A computer that is busy gets more time, up to a few runs.
   let from = 0;
-  for (; from < RUNS && Date.now() - begin < (runs < FEW ? 3 : 1) * TOTAL; from += step) {
+  for (; from < (job.session && runs < FEW ? 4 : 1) * RUNS && Date.now() - begin < (runs < FEW ? 3 : 1) * TOTAL; from += step) {
     let a, b, c;
     try { [a, b] = [old, again].map(x => x.runs(from, step, step === 1 ? BRIEF : PATIENCE)); } catch (e) {
       if (!late(e)) throw e;
@@ -244,14 +295,26 @@ async function compare(job) {
       else from -= step = 1;
       continue;
     }
-    try { c = now.runs(from, step); } catch (e) {
+    try { c = now.runs(from, step, job.session && step === 1 ? BRIEF : PATIENCE); } catch (e) {
       if (!late(e)) throw e;
+      if (job.session && step > 1) {
+        // One by one, to know what was asked.
+        now = start(job, job.now);
+        from -= step = 1;
+        continue;
+      }
+      if (job.session && (a[0][12] || !now.reached())) {
+        // Only if it came to it, it may be the reason.
+        if (now.reached()) others_too.push([from, a[0]]);
+        now = start(job, job.now);
+        continue;
+      }
       // One of these does not end any more.
       const fresh = start(job, job.now);
       for (let i = 0; i < step; i++) {
         try { fresh.runs(from + i, 1, SURE); } catch (e) {
           if (!late(e)) throw e;
-          return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i), before: said(a[i], ["", "", "", []]), now: `not done after ${SURE / 1000} seconds` };
+          return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i, -1, a[i][11]), before: job.session ? "done" : said(a[i], ["", "", "", []]), now: `not done after ${SURE / 1000} seconds` };
         }
       }
       throw new Refused("it takes too long");
@@ -259,6 +322,8 @@ async function compare(job) {
     if (job.fails) await abandoned([old, again, now]);
     for (let i = 0; i < step; i++) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
+      // Nothing is known about it if no call came to it.
+      if (job.session && (a[i][0] === "void" || c[i][0] === "void" || a[i][0] !== "cut" && c[i][0] !== "cut" && a[i][0] !== "lost" && c[i][0] !== "lost" && a[i][9] < 0 && c[i][9] < 0)) continue;
       if (a[i][0] === "cut" || c[i][0] === "cut") {
         const why = a[i][0] === "cut" ? a[i][1] : c[i][1];
         short.set(why, (short.get(why) ?? 0) + 1);
@@ -270,14 +335,24 @@ async function compare(job) {
         if (x[0] === "waits") throw new Refused("it waits for something that never comes");
         if (x[4]) hidden = true;
       }
+      const both = same(a[i], c[i]), k = job.session && !both ? first_step(a[i], c[i]) : -1, hit = job.session ? Math.min(...[a[i][9], c[i][9]].filter(n => n >= 0)) : -1;
+      // Until then it was something else that is not the same.
+      if (k >= 0 && k < hit) continue;
       runs++;
-      if (a[i][0] === "throws" || a[i][0] === "rejects") threw++;
-      if (results.size < 2 && !(job.fails && (from + i) % 5 === 4)) results.add(JSON.stringify([...a[i].slice(0, 4), a[i][7]]));
+      if (a[i][0] === "throws" || a[i][0] === "rejects" || a[i][10]) threw++;
+      if (results.size < 2 && !(job.fails && (from + i) % 5 === 4)) results.add(JSON.stringify(job.session ? a[i][1].split(STEP).slice(a[i][9]) : [...a[i].slice(0, 4), a[i][7]]));
       if (job.fails) for (const x of [a[i], c[i]]) {
         const rest = new Set(others(x));
         for (const call of x[3]) if (ID.test(call) && !rest.has(call)) useful.add(goes_to(call));
       }
-      if (same(a[i], c[i])) continue;
+      if (both) {
+        if (a[i][13] !== c[i][13]) unsure ??= "it gives an object that is not the same in what is private";
+        continue;
+      }
+      if (a[i][12] || c[i][12]) {
+        others_too.push([from + i, a[i], c[i]]);
+        continue;
+      }
       [a[i], c[i]] = paired(a[i], c[i]);
       const why = unknown(job, a[i], c[i]);
       if (why) unsure ??= why;
@@ -294,18 +369,32 @@ async function compare(job) {
     if (left.length < differ.length) unsure ??= "it asks for the same in another order, or not as often";
     differ.splice(0, differ.length, ...left);
   }
+  // The object may not be the same from the beginning, or somebody else asked for it later.
+  // What the method itself gives has changed, wherever that comes from.
+  if (job.session && differ.length) {
+    const far = differ.filter(([, a, c]) => !job.session.asked || first_step(a, c) !== a[9]);
+    const { not, looked } = far.length ? blamed(job, far.slice(0, 60)) : { not: new Set() };
+    // If it was never the reason, it is not for the rest of them either.
+    const gone = new Set(not.size && not.size === looked ? far : far.filter(d => not.has(d[0])));
+    differ.splice(0, differ.length, ...differ.filter(d => !gone.has(d)));
+  }
+  const blame = !differ.length && others_too.length ? blamed(job, others_too) : undefined;
+  if (blame) differ.push(...blame.own);
   if (!differ.length) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (unsure) throw new Refused(unsure);
+    if (blame && !blame.others) throw new Refused("it differs only after calls of others that have changed as well");
     for (const [why, times] of short) if (why !== LARGE || times > runs) throw new Refused(why);
-    if (runs === 0 || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
+    if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
+    if (job.session && runs < FEW) throw new Refused(runs ? "it was hardly ever reached" : "no call from outside came to it");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
-    return { runs, threw, constant: results.size === 1 && job.parameters.length > 0, met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)) };
+    return { runs, threw, constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };
   }
   // The one that is read most easily.
   let best;
   for (const [i, a, c] of differ.slice(0, 300)) {
-    const x = { input: old.input(i), before: said(a, c), now: said(c, a) };
+    const k = job.session ? first_step(a, c) : -1, [before, now] = job.session ? said_at(a, c, k) : [said(a, c), said(c, a)];
+    const x = { input: old.input(i, k, a[11]), before, now };
     const long = x.input.length + x.before.length + x.now.length;
     if (!best || long < best.long) best = { ...x, long };
   }

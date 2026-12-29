@@ -407,19 +407,25 @@ fn without_changed_parts(p: &Project, touched: &HashSet<Name>, roots: &HashSet<N
 fn look_at(p: &Project, root: &Path, wanted: &BTreeMap<usize, Vec<String>>, files: &mut BTreeMap<usize, File>, run: bool, smt: &mut Smt) {
     for (i, names) in wanted.iter().filter(|w| !w.1.is_empty()) {
         let file = files.get_mut(i).expect("it is there");
-        match versions(p, *i, root, &names.iter().cloned().collect(), smt) {
+        // Nothing is proved about parts of classes, as in `Cart.add`.
+        let (parts, names): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| n.contains('.'));
+        file.not.extend(parts.into_iter().map(|n| (n.clone(), "it is part of a class, which is only compared in trial runs".into())));
+        if names.is_empty() {
+            continue;
+        }
+        match versions(p, *i, root, &names.iter().map(|n| n.to_string()).collect(), smt) {
             Ok(mut c) => {
-                for n in names {
-                    match c.functions.iter().find(|f| f.name == *n).map(|f| &f.outcome) {
-                        Some(Outcome::Refused(why)) => file.not.push((n.clone(), why.clone())),
+                for n in &names {
+                    match c.functions.iter().find(|f| f.name == **n).map(|f| &f.outcome) {
+                        Some(Outcome::Refused(why)) => file.not.push((n.to_string(), why.clone())),
                         Some(_) => {}
-                        None => file.not.push((n.clone(), "it is not a function that can be verified".into())),
+                        None => file.not.push((n.to_string(), "it is not a function that can be verified".into())),
                     }
                 }
                 c.functions.retain(|f| !matches!(f.outcome, Outcome::Refused(_)));
                 file.compared.push(c);
             }
-            Err(why) => file.not.extend(names.iter().map(|n| (n.clone(), why.clone()))),
+            Err(why) => file.not.extend(names.iter().map(|n| (n.to_string(), why.clone()))),
         }
     }
     if !run {

@@ -196,7 +196,7 @@
     const p = Object.getPrototypeOf(v), c = p === null ? undefined : made.get(p), up = c && Object.getPrototypeOf(p);
     return c && (BASIC.has(up) || made.has(up)) ? c : undefined;
   };
-  Object.defineProperty(globalThis, "__class", { value: (C, id, name) => { made.set(C.prototype, { id, name }); } });
+  Object.defineProperty(globalThis, "__class", { value: (C, id, name, inner) => { made.set(C.prototype, { id, name, inner }); } });
   // A class that had to be called something else keeps its name.
   Object.defineProperty(globalThis, "__named", { value: (C, name) => { if (typeof C.name === "string") Object.defineProperty(C, "name", { value: name, configurable: true }); } });
   // `clsx` and the like: names of classes with one space between them.
@@ -349,10 +349,28 @@
   const far = (t, deep) => t.k === "cut" && t.why === LARGE && (!t.type || deep > 9 || opened > 40);
   // Whether something that is too deep has to be in it, as in a sum of sums.
   const needs = (t, deep) => far(t, deep) || t.k === "object" && t.fields.some(([, f, optional]) => !optional && needs(f, deep + 1)) || t.k === "tuple" && t.of.some(x => needs(x, deep + 1)) || t.k === "or" && t.of.every(x => needs(x, deep));
+  const again = (kind, make) => {
+    if (recalled === null) return make();
+    const all = recalled[kind];
+    if (all.length && random() < .4) return pick(all);
+    const v = make();
+    all.push(v);
+    return v;
+  };
+  let owns = 0;
   const make = (t, deep) => {
     switch (t.k) {
-      case "number": return number();
-      case "string": return text();
+      case "number": return again("number", number);
+      case "string": return again("string", text);
+      // Another object of the class that is asked, which is made when it is needed.
+      case "own": {
+        if (owns > 0) { ended = "it needs too many objects of its class"; return undefined; }
+        const o = Object.freeze({});
+        owns++;
+        owned.set(o, given_for(job.parameters));
+        owns--;
+        return o;
+      }
       case "boolean": return random() < .5;
       case "is": return t.v;
       case "null": return null;
@@ -380,7 +398,7 @@
         return deeper(t.why, t.name, t.group);
       case "list": return many(deep, far(t.of, deep + 1) ? 1 : opened && deep > 2 ? 3 : 6, () => make(t.of, deep + 1));
       case "tuple": return t.of.map(x => make(x, deep + 1));
-      case "or": { const near = t.of.filter(x => !needs(x, deep)); return make(pick(near.length ? near : t.of), deep); }
+      case "or": { const near = t.of.filter(x => !needs(x, deep) && !(owns > 0 && x.k === "own")); return make(pick(near.length ? near : t.of), deep); }
       case "object": {
         // Also objects are given twice now and then, as `item` that is in `items`.
         if (!shapes.has(t)) shapes.set(t, JSON.stringify(t));
@@ -456,6 +474,12 @@
     }
     throw new Error("kind " + t.k);
   };
+  // What a class is made of in the end, as `Map` in `class Cache extends Map`.
+  const base = C => {
+    let p = C.prototype;
+    while (p !== null && !BASIC.has(p)) p = Object.getPrototypeOf(p);
+    return p === Object.prototype ? null : p;
+  };
   const word = name => /^[A-Za-z_$][\w$]*$/.test(name) ? name : "Object";
   const keys = new Map();
   const key = k => {
@@ -477,7 +501,13 @@
     if (typeof v === "function" || typeof v === "symbol") { functions++; return typeof v === "symbol" ? "a symbol" : mark(""); }
     if (v === null || typeof v !== "object") return String(v);
     if (beyond.has(v)) return marked ? beyond.get(v) : unmarked(beyond.get(v));
+    if (owned.has(v)) return `new ${job.session.id[1]}(${owned.get(v).map(x => show(x, seen)).join(", ")})`;
     if (seen.includes(v)) return "itself";
+    if (around !== null) {
+      const [C, s, o] = around;
+      if (o !== undefined && v === o) return "itself";
+      if (v instanceof C && !BASIC.has(base(C))) return sessions.seen_as(v, seen, C, s);
+    }
     if (seen.length > 12) { functions++; return "..."; }
     if (elements.has(v)) return element(elements.get(v), seen);
     const inside = [...seen, v], all = x => Array.from(x, y => show(y, inside)).join(", ");
@@ -508,10 +538,17 @@
     for (const k of Object.keys(v).sort()) {
       const value = v[k];
       if (value === undefined) continue;
+      // What a caller cannot read is compared, but no difference that anybody could name.
+      if (own && job.session && own.inner.includes(k)) { hidden_in(k, value, inside); continue; }
       if (!bare) { fields.push(`${key(k)}: ${written_out(value, inside)}`); continue; }
       fields.push(field(k, value, inside));
     }
     return fields.length ? `${start} ${fields.join(", ")} }` : `${start}}`;
+  };
+  // A number for all that was left out, in whichever order.
+  const hidden_in = (k, value, inside) => {
+    const text = `${k} ${written_out(value, inside)}`;
+    inner = inner + hash(text, 7) >>> 0;
   };
   const field = (k, value, inside) => {
     if (listed(k, value)) { lists.push(classes(value, false)); return `${key(k)}: .`; }
@@ -522,7 +559,35 @@
     within = keep;
     return `${key(k)}: ${text}`;
   };
-  let job, forwards;
+  let job, forwards, planned, recalled = null, around = null, inner = 0;
+  const owned = new WeakMap(), sessions = __sessions({
+    random, pick, show: (v, seen) => show(v, seen), given_for: list => given_for(list), owned,
+    state: {
+      // What looked at something, and what could not be made, since it was asked the last time.
+      reset: () => { const was = [looked, ended]; looked = false; ended = undefined; return was; },
+      shown: (v, itself) => {
+        const had = [marked, functions];
+        marked = true; functions = 0;
+        const text = itself ? "itself" : show(v), count = functions;
+        [marked, functions] = had;
+        return [text, count];
+      },
+      // Which class is asked, and which object. The same goes for what others are given.
+      about: (C, s, o) => { around = [C, s, o]; },
+      is_own: (v, C) => !beyond.has(v) && !elements.has(v) && v instanceof C,
+      is_promise: v => v !== null && typeof v === "object" && !elements.has(v) && !beyond.has(v) && v instanceof Promise,
+    },
+  });
+  // Arguments for these parameters.
+  const given_for = list => {
+    const a = [];
+    for (const p of list) {
+      label = p.name;
+      if (p.rest) { const l = make(p.type, 1); a.push(...Array.isArray(l) ? l : []); break; }
+      a.push(p.optional && random() < .3 ? undefined : make(p.type, 0));
+    }
+    return a;
+  };
   // The same for all runs.
   globalThis.__job = j => { job = j; types = j.types; forwards = j.forwards; };
   const take = i => {
@@ -532,13 +597,13 @@
     told = job.examples.filter(x => typeof x === "string");
     counted = job.examples.filter(x => typeof x === "number");
     fields = job.fields;
-    const a = [];
-    for (const p of job.parameters) {
-      label = p.name;
-      if (p.rest) { const l = make(p.type, 1); a.push(...Array.isArray(l) ? l : []); break; }
-      a.push(p.optional && random() < .3 ? undefined : make(p.type, 0));
-    }
-    return a;
+    if (!job.session) return given_for(job.parameters);
+    // What was put in is asked for again.
+    recalled = { number: [], string: [] };
+    const made = job.session.object ? given_for(job.parameters) : [];
+    planned = [made, sessions.plan(job.session, i)];
+    recalled = null;
+    return [...made, ...planned[1].flatMap(step => step.args)];
   };
   let out, waiting;
   // What looked at something it must not look at, of those that waited.
@@ -548,13 +613,38 @@
     looked = false;
     ended = undefined;
   };
+  // One object and what it is asked. Those that wait at the end are in `asking`.
+  let asking = new Map();
+  const session = (at, i, a, before, heard) => {
+    const S = { odd: 0, reads: [] }, [made, steps] = planned, high = largest;
+    inner = 0;
+    const end = () => {
+      asking.delete(at);
+      around = null;
+      const text = S.steps.join("\uFDDB"), plain = unmarked(text), after = show(a);
+      out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.calls.map(s => !!s.chained), S.calls.some(s => s.m.odd), inner];
+      if (S.how === "cut") out[at] = ["cut", S.why, "", [], 0, ""];
+    };
+    asking.set(at, () => { S.waits?.(); S.how ??= "void"; end(); });
+    const r = sessions.drive(globalThis.__load(), job.session, made, steps, S);
+    if (r === undefined) end();
+    else r.then(end);
+  };
   // The runs of one batch, which begins with `first`, may come in parts.
   globalThis.__run = (start, to, first = start) => {
     const from = first;
-    if (start === first) { out = []; waiting = []; } else settle();
+    if (start === first) { out = []; waiting = []; asking.clear(); } else settle();
     for (let i = start; i < to; i++) {
       const a = take(i), before = show(a), heard = calls;
       functions = 0;
+      if (job.session) {
+        // What could not even be made says nothing.
+        if (ended) { out[i - from] = ["void", "", "", [], 0, ""]; ended = undefined; }
+        else session(i - from, i, a, before, heard);
+        looked = false;
+        ended = undefined;
+        continue;
+      }
       const end = (how, v, [looked, ended]) => {
         if (looked) how = "looks";
         if (ended) { out[i - from] = ["cut", ended, "", [], 0, ""]; return; }
@@ -592,10 +682,20 @@
   };
   globalThis.__out = () => {
     settle();
+    for (const end of [...asking.values()]) end();
     return JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));
   };
   globalThis.__met = () => JSON.stringify([...met]);
-  globalThis.__input = i => {
+  globalThis.__input = (i, upto, chained) => {
+    if (job.session) {
+      take(i);
+      const [made, calls] = planned;
+      calls.forEach((step, n) => { step.chained = chained[n]; });
+      plainly = true;
+      const text = sessions.written({ calls, reads: job.session.members.filter(m => (m.how === "read" || m.how === "get") && !m.odd && (m.own || job.session.object)) }, job.session, made, upto, job.session.id[1]);
+      plainly = false;
+      return text;
+    }
     const a = take(i), last = job.parameters.at(-1);
     plainly = true;
     const parts = a.slice(0, job.parameters.length - (last?.rest ? 1 : 0)).map((v, n) => `${job.parameters[n].name} = ${typeof v === "function" ? "a function" : show(v)}`);

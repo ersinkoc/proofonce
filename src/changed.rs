@@ -47,8 +47,11 @@ pub struct Project {
 /// What is written in another way in one file.
 #[derive(Debug, Default, PartialEq)]
 pub struct Changed {
-    /// Functions that both versions have, in their order.
+    /// Functions that both versions have, in their order, and parts of classes, as in
+    /// `Cart.add`.
     pub functions: Vec<String>,
+    /// Classes of which every part that changed is named in `functions`, `gone` or `added`.
+    pub classes: Vec<String>,
     /// Constants, classes, enums and imports. Types are left out: they do nothing when the
     /// code runs.
     pub others: Vec<String>,
@@ -64,7 +67,7 @@ pub struct Changed {
 impl Changed {
     /// All names that may stand for something else now.
     pub fn names(&self) -> impl Iterator<Item = String> {
-        [&self.functions, &self.others, &self.gone, &self.added, &self.leading].into_iter().flatten().cloned()
+        [&self.functions, &self.classes, &self.others, &self.gone, &self.added, &self.leading].into_iter().flatten().cloned()
     }
 }
 
@@ -548,6 +551,93 @@ fn says_the_name(s: &Statement) -> bool {
     matches!(a.left.as_member_expression(), Some(MemberExpression::StaticMemberExpression(m)) if m.property.name == "displayName" && m.object.is_identifier_reference())
 }
 
+/// The class, if there is nothing else of that name.
+fn class<'a, 'b>(all: &[Piece<'a, 'b>]) -> Option<&'b Class<'a>> {
+    match all {
+        [Piece::Class(c)] => Some(c),
+        _ => None,
+    }
+}
+
+/// What a part of a class is called, if that is written there, and if it belongs to the
+/// class itself. `None` for what has no name, as a `static` block.
+pub(crate) fn part(e: &ClassElement) -> Option<(String, bool)> {
+    let (key, own) = match e {
+        ClassElement::MethodDefinition(m) => (&m.key, m.r#static),
+        ClassElement::PropertyDefinition(p) => (&p.key, p.r#static),
+        _ => return None,
+    };
+    match key {
+        PropertyKey::PrivateIdentifier(id) => Some((format!("#{}", id.name), own)),
+        key => key.static_name().map(|n| (n.to_string(), own)),
+    }
+}
+
+/// The function that is written as the value of a field.
+pub(crate) fn field_function<'a, 'b>(p: &'b PropertyDefinition<'a>) -> Option<&'b Expression<'a>> {
+    p.value.as_ref().map(|e| e.get_inner_expression()).filter(|e| matches!(e, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)))
+}
+
+impl Changed {
+    /// Notes the parts of a class that are not the same. Gives whether that is all.
+    fn parts(&mut self, name: &str, was: &Class, now: &Class) -> bool {
+        type Parts<'a, 'b> = Vec<((String, bool), Vec<&'b ClassElement<'a>>)>;
+        fn parts<'a, 'b>(c: &'b Class<'a>) -> (Parts<'a, 'b>, Vec<&'b ClassElement<'a>>) {
+            let (mut out, mut rest): (Parts, Vec<_>) = (vec![], vec![]);
+            for e in &c.body.body {
+                match part(e) {
+                    Some(key) => match out.iter_mut().find(|p| p.0 == key) {
+                        Some(p) => p.1.push(e),
+                        None => out.push((key, vec![e])),
+                    },
+                    None => rest.push(e),
+                }
+            }
+            (out, rest)
+        }
+        let function = |all: &[&ClassElement]| all.iter().all(|e| match e {
+            ClassElement::PropertyDefinition(p) => field_function(p).is_some(),
+            _ => true,
+        });
+        // The type of a field does nothing when the code runs.
+        let same = |a: &ClassElement, b: &ClassElement| match (a, b) {
+            (ClassElement::PropertyDefinition(x), ClassElement::PropertyDefinition(y)) => x.value.content_eq(&y.value) && x.decorators.content_eq(&y.decorators) && x.declare == y.declare,
+            _ => a.content_eq(b),
+        };
+        let ((a, more), (b, others)) = (parts(was), parts(now));
+        let mut all = was.super_class.content_eq(&now.super_class) && was.decorators.content_eq(&now.decorators) && more.len() == others.len() && more.iter().zip(&others).all(|(a, b)| a.content_eq(b));
+        // Something of the class itself and of its objects may have one name.
+        let twice = |k: &(String, bool)| [&a, &b].iter().any(|p| p.iter().any(|p| p.0.0 == k.0 && p.0.1 != k.1));
+        // These do something without being called, and others may be there already.
+        let quiet = |k: &(String, bool)| was.super_class.is_none() && now.super_class.is_none() && !["constructor", "toString", "toJSON", "valueOf", "toLocaleString"].contains(&k.0.as_str());
+        for (key, now) in &b {
+            let full = format!("{name}.{}", key.0);
+            match a.iter().find(|p| p.0 == *key).map(|p| &p.1) {
+                Some(was) if was.len() == now.len() && was.iter().zip(now).all(|(a, b)| same(a, b)) => {}
+                _ if twice(key) => all = false,
+                Some(was) if function(was) == function(now) => self.functions.push(full),
+                None if function(now) => {
+                    all &= quiet(key);
+                    self.added.push(full);
+                }
+                _ => all = false,
+            }
+        }
+        for (key, was) in a.iter().filter(|p| !b.iter().any(|q| q.0 == p.0)) {
+            match function(was) && !twice(key) {
+                true => {
+                    all &= quiet(key);
+                    self.gone.push(format!("{name}.{}", key.0));
+                }
+                false => all = false,
+            }
+        }
+        // Fields get their values in the order in which they are written.
+        let order = |p: &Parts, other: &Parts| p.iter().filter(|p| !function(&p.1) && other.iter().any(|o| o.0 == p.0)).map(|p| p.0.clone()).collect::<Vec<_>>();
+        all && order(&a, &b) == order(&b, &a)
+    }
+}
+
 /// All pieces of a file, those with one name together.
 pub(crate) struct Pieces<'a, 'b> {
     pub named: Vec<(String, Vec<Piece<'a, 'b>>)>,
@@ -873,6 +963,12 @@ impl Project {
                 Some(_) if function => out.functions.push(name.clone()),
                 None if function => out.added.push(name.clone()),
                 _ if d.erased => {}
+                Some(was) => match (class(was), class(now)) {
+                    (Some(x), Some(y)) => {
+                        if out.parts(name, x, y) { &mut out.classes } else { &mut out.others }.push(name.clone());
+                    }
+                    _ => out.others.push(name.clone()),
+                },
                 _ => out.others.push(name.clone()),
             }
         }

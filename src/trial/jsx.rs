@@ -18,10 +18,18 @@ pub enum Tag {
 }
 
 /// The source of a piece, with all JSX in it rewritten, and with other names for some of
-/// the things that are declared outside of it.
-pub fn rewritten(text: &str, span: Span, visit: &dyn Fn(&mut Rewrite), names: Names, tag: &Tagged) -> Result<String, String> {
-    let mut r = Rewrite { text, tag, names, edits: vec![], why: None };
+/// the things that are declared outside of it. `more` is put in as well.
+pub fn rewritten(text: &str, span: Span, visit: &dyn Fn(&mut Rewrite), names: Names, tag: &Tagged, more: Vec<(Span, String)>) -> Result<String, String> {
+    let mut r = Rewrite { text, tag, names, edits: more, why: None };
+    let given: Vec<Span> = r.edits.iter().map(|e| e.0).filter(|s| !s.is_empty()).collect();
+    let first = r.edits.len();
     visit(&mut r);
+    // What was put there is written already.
+    let mut at = 0;
+    r.edits.retain(|e| {
+        at += 1;
+        at <= first || !given.iter().any(|g| g.start <= e.0.start && e.0.end <= g.end)
+    });
     match r.why {
         Some(why) => Err(why),
         None => Ok(r.source(span)),
@@ -47,7 +55,95 @@ fn quoted(s: &str) -> String {
     Value::from(s).to_string().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
 }
 
+/// Whether something is read from `this` that has one of these names, or `this` is used in
+/// any other way.
+struct Reads<'n>(&'n HashSet<&'n str>, bool);
+
+impl<'a> Visit<'a> for Reads<'_> {
+    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
+        match &m.object {
+            Expression::ThisExpression(_) => self.1 |= self.0.contains(m.property.name.as_str()),
+            e => self.visit_expression(e),
+        }
+    }
+
+    fn visit_this_expression(&mut self, _: &ThisExpression) {
+        self.1 = true;
+    }
+}
+
+/// Whether one of these names is used.
+struct Named<'n>(&'n HashSet<&'n str>, bool);
+
+impl<'a> Visit<'a> for Named<'_> {
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        self.1 |= self.0.contains(id.name.as_str());
+    }
+}
+
 impl Rewrite<'_> {
+    /// `constructor(private max: number)` is more than a type, which Node does not read:
+    /// it makes a field, before the other fields get their values.
+    fn fields_of_constructor(&mut self, c: &Class) {
+        let Some(new) = c.body.body.iter().find_map(|e| match e {
+            ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor && m.value.body.is_some() => Some(&m.value),
+            _ => None,
+        }) else { return };
+        let mut names = HashSet::new();
+        for p in new.params.items.iter().filter(|p| p.accessibility.is_some() || p.readonly || p.r#override) {
+            let at = p.pattern.span().start;
+            self.edits.push((Span::new(p.span.start, at), String::new()));
+            names.extend(p.pattern.get_binding_identifier().map(|id| id.name.as_str()));
+        }
+        if names.is_empty() {
+            return;
+        }
+        let Some(body) = &new.body else { return };
+        let after = match c.super_class {
+            None => Some(body.span.start + 1),
+            Some(_) => body.statements.iter().find_map(|s| match s {
+                Statement::ExpressionStatement(s) if matches!(&s.expression, Expression::CallExpression(c) if matches!(c.callee, Expression::Super(_))) => Some(s.span.end),
+                _ => None,
+            }),
+        };
+        let Some(after) = after else { return self.refuse("a constructor is written in a way that is not supported here".into()) };
+        let mut ordered: Vec<&str> = new.params.items.iter().filter_map(|p| p.pattern.get_binding_identifier()).map(|id| id.name.as_str()).filter(|n| names.contains(n)).collect();
+        ordered.dedup();
+        let mut code: String = ordered.iter().map(|n| format!(" this.{n} = {n};")).collect();
+        // Those that need one of these, and all after them, get their values later.
+        let given: HashSet<&str> = new.params.items.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| id.name.as_str()).collect();
+        let mut late = false;
+        for e in &c.body.body {
+            let ClassElement::PropertyDefinition(p) = e else { continue };
+            let Some(value) = p.value.as_ref().filter(|_| !p.r#static) else { continue };
+            if matches!(value.get_inner_expression(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) {
+                continue;
+            }
+            let mut reads = Reads(&names, false);
+            reads.visit_expression(value);
+            late |= reads.1;
+            if !late {
+                continue;
+            }
+            let mut clash = Named(&given, false);
+            clash.visit_expression(value);
+            let key = match &p.key {
+                PropertyKey::StaticIdentifier(id) => format!(".{}", id.name),
+                PropertyKey::PrivateIdentifier(id) => format!(".#{}", id.name),
+                PropertyKey::StringLiteral(s) => format!("[{}]", quoted(&s.value)),
+                _ => return self.refuse("a field is written in a way that is not supported here".into()),
+            };
+            if clash.1 {
+                return self.refuse("a field and a parameter of the constructor use the same name".into());
+            }
+            let new = self.inner(value);
+            code += &format!(" this{key} = {new};");
+            let from = p.type_annotation.as_ref().map_or(p.key.span().end, |t| t.span.end);
+            self.edits.push((Span::new(from, value.span().end), String::new()));
+        }
+        self.edits.push((Span::new(after, after), code));
+    }
+
     fn source(&self, span: Span) -> String {
         let (mut out, mut at) = (String::new(), span.start);
         let mut edits: Vec<_> = self.edits.iter().collect();
@@ -191,6 +287,21 @@ fn parts<'b>(m: &'b JSXMemberExpression, out: &mut Vec<&'b str>) {
 }
 
 impl<'a> Visit<'a> for Rewrite<'_> {
+    fn visit_class(&mut self, c: &Class<'a>) {
+        let before = self.edits.len();
+        self.fields_of_constructor(c);
+        let moved: Vec<Span> = self.edits[before..].iter().map(|e| e.0).filter(|s| !s.is_empty()).collect();
+        let done = self.edits.len();
+        walk::walk_class(self, c);
+        // What is inside of something that moved was written there.
+        let inside = |s: &Span| moved.iter().any(|m| m.start <= s.start && s.end <= m.end);
+        let mut at = 0;
+        self.edits.retain(|e| {
+            at += 1;
+            at <= done || !inside(&e.0)
+        });
+    }
+
     fn visit_jsx_element(&mut self, e: &JSXElement<'a>) {
         let new = self.element(e);
         self.edits.push((e.span, new));

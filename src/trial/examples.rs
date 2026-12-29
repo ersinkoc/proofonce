@@ -21,6 +21,8 @@ const LONG: usize = 2_000;
 pub struct Group {
     /// Also those in the functions inside of it.
     names: HashSet<String>,
+    /// What is read from something, as `get` in `cache.get("a")`.
+    parts: HashSet<String>,
     values: Vec<Value>,
 }
 
@@ -39,9 +41,13 @@ pub fn of(path: &Path, text: &str) -> Vec<Group> {
 
 /// What the tests say together with one of these names: the smallest functions first,
 /// because there it is most likely meant for it.
-pub fn about<'g>(names: &[&str], groups: impl Iterator<Item = &'g Group>) -> Vec<Value> {
-    let mut all: Vec<&Group> = groups.filter(|g| names.iter().any(|n| g.names.contains(*n))).collect();
-    all.sort_by_key(|g| g.names.len());
+///
+/// An object of a class is often made in one place and used in another one, so for a
+/// `member` all functions of the files count, and those that use it come first.
+pub fn about<'g>(names: &[&str], member: Option<&str>, groups: impl Iterator<Item = &'g Group>) -> Vec<Value> {
+    let named = |g: &Group| names.iter().any(|n| g.names.contains(*n));
+    let mut all: Vec<&Group> = groups.filter(|g| member.is_some() || named(g)).collect();
+    all.sort_by_key(|g| (member.is_some_and(|m| !g.parts.contains(m)), g.names.len()));
     some(all.iter().flat_map(|g| g.values.iter().cloned()).collect())
 }
 
@@ -70,7 +76,9 @@ impl Reader {
         self.open.push(Group::default());
         look(self);
         let g = self.open.pop().expect("just put there");
-        self.open.last_mut().expect("the file itself").names.extend(g.names.iter().cloned());
+        let around = self.open.last_mut().expect("the file itself");
+        around.names.extend(g.names.iter().cloned());
+        around.parts.extend(g.parts.iter().cloned());
         self.done.push(g);
     }
 }
@@ -119,6 +127,11 @@ impl<'a> Visit<'a> for Reader {
 
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
         self.open.last_mut().expect("the file itself").names.insert(id.name.to_string());
+    }
+
+    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
+        self.open.last_mut().expect("the file itself").parts.insert(m.property.name.to_string());
+        walk::walk_static_member_expression(self, m);
     }
 
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {

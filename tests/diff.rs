@@ -1364,3 +1364,159 @@ fn texts_of_the_tests_are_tried() {
     // What says nothing about it, and what cannot be read.
     check(of("told6", &[("a.test.ts", "it('@@ -1,20 +7 @@', () => { other('@@ -1,20 +7 @@'); });\n"), ("b.test.ts", "lines('@@ -1,20 +7 @@'")], &[]), [not, not]);
 }
+
+const CACHE: &str = "\
+export class Cache<V> {
+  private items = new Map<string, V>();
+  private readonly half = this.max / 2;
+  constructor(private max: number = 3, public name?: string) {}
+  get size() { return this.items.size; }
+  get(key: string): V | undefined { return this.items.get(key); }
+  set(key: string, v: V): this { this.items.set(key, v); this.#trim(); return this; }
+  #trim() { while (this.max >= 0 && this.items.size > this.max) this.items.delete(this.items.keys().next().value!); }
+  has(key: string) { return this.items.has(key); }
+  set limit(n: number) { this.max = n; }
+  below(n: number) { return n < this.half; }
+  static of(n: number) { return new Cache<number>(n); }
+  async load(key: string, f: (k: string) => Promise<V>) { const v = await f(key); this.set(key, v); return v; }
+  equals(o: Cache<V>) { return o.size === this.size; }
+}
+";
+
+/// The object is made and asked for this and that before the method that has changed.
+#[test]
+fn methods_are_compared_on_objects() {
+    let cases = [
+        ("get", "return this.items.get(key); }", "const v = this.items.get(key); return v; }", &["Cache.get no_difference_seen"][..]),
+        ("get2", "return this.items.get(key); }", "return this.items.get(key) || undefined; }", &["Cache.get different o = new Cache("]),
+        ("private", "this.items.size > this.max)", "this.items.size > this.max + 1)", &["Cache.#trim different o = new Cache("]),
+        ("getter", "return this.items.size; }", "return this.items.size + 1; }", &["Cache.size different "]),
+        ("setter", "this.max = n;", "this.max = n + 1;", &["Cache.limit different o = new Cache("]),
+        ("static", "new Cache<number>(n)", "new Cache<number>(n, 'x')", &["Cache.of different Cache.of("]),
+        ("async", "this.set(key, v); return v;", "return v;", &["Cache.load different o = new Cache("]),
+        ("other", "o.size === this.size", "o.size <= this.size", &["Cache.equals different o = new Cache("]),
+        // A field that needs what the constructor is given.
+        ("field", "this.max / 2", "this.max / 2 + 1", &["Cache.half different o = new Cache("]),
+        ("new", "max: number = 3", "max: number = 2", &["Cache.constructor different o = new Cache("]),
+        // Only the type of a field, which does nothing.
+        ("type", "private items = new", "private items: Map<string, V> = new", &[]),
+    ];
+    // Each of them has a repository of its own, so they need not wait for each other.
+    std::thread::scope(|t| {
+        for (name, from, to, want) in cases {
+            t.spawn(move || {
+                let (dir, new) = (format!("methods-{name}"), CACHE.replace(from, to));
+                assert!(new != CACHE, "{name}");
+                if want.is_empty() {
+                    let dir = repository(&dir, &[("a.ts", CACHE)]);
+                    write(&dir, &[("a.ts", &new)]);
+                    return assert_eq!(statuses(&json(&dir, &[])), [""; 0], "{name}");
+                }
+                let all = tried(&dir, CACHE, &new);
+                assert!(all.len() == want.len() && all.iter().zip(want).all(|(a, w)| a.starts_with(w)), "{name}: {all:#?}");
+            });
+        }
+    });
+}
+
+/// A field that nobody can see, or another name for one, is no difference.
+#[test]
+fn only_what_a_caller_can_see_counts() {
+    let old = "export class Money {\n  private cents: number;\n  constructor(n: number) { this.cents = Math.round(n); }\n  add(o: Money) { return new Money(this.cents + o.cents); }\n  twice() { return new Money(this.cents * 2); }\n  text() { return `${this.cents} ct`; }\n  all() { return [this, this.twice()]; }\n}\n";
+    let new = old.replace("cents", "amount").replace("private amount: number;", "private amount: number;\n  private made = Math.random();");
+    let all = tried("inner", old, &new);
+    assert_eq!(all.len(), 4, "{all:#?}");
+    assert!(all.iter().all(|a| a.ends_with(" no_difference_seen")), "{all:#?}");
+    // What it gives is asked as well.
+    let all = tried("chained", old, &old.replace("this.cents * 2", "this.cents * 3"));
+    assert_eq!(all.len(), 1);
+    assert!(all[0].starts_with("Money.twice different o = new Money(") && all[0].contains("o.twice().text() -> \""), "{all:#?}");
+    // Of a public field it is seen.
+    let all = tried("public", &old.replace("private", "public"), &old.replace("private", "public").replace("this.cents * 2", "this.cents * 3"));
+    assert!(all[0].contains(".twice() -> Money { cents: "), "{all:#?}");
+}
+
+/// If two have changed, it is said which of them does something else.
+#[test]
+fn a_difference_belongs_to_the_method_that_makes_it() {
+    let old = "export class Bag {\n  private all: string[] = [];\n  put(s: string) { this.all.push(s); return this; }\n  count() { return this.all.length; }\n  first() { return this.all[0]; }\n}\n";
+    let new = old.replace("this.all.push(s);", "this.all.push(s, s);").replace("return this.all.length;", "const n = this.all.length; return n;").replace("this.all[0]", "this.all.at(-1)");
+    let all = tried("whose", old, &new);
+    assert!(all[0].starts_with("Bag.put different ") && all[1] == "Bag.count no_difference_seen", "{all:#?}");
+    // Nothing is ever in it without `put`, which has changed as well.
+    assert!(all[2].starts_with("Bag.first different ") && all[2].contains(".first() -> "), "{all:#?}");
+    // Both work with a list that is called something else now, so they cannot be told apart.
+    let renamed = old.replace("all", "list").replace("this.list.push(s);", "this.list.push(s, s);");
+    let all = tried("whose-renamed", old, &renamed);
+    assert!(all.iter().any(|a| a.starts_with("Bag.put different ") || a.starts_with("Bag.put not_compared it differs only after")), "{all:#?}");
+    assert!(all.iter().all(|a| !a.starts_with("Bag.count different") && !a.starts_with("Bag.first different")), "{all:#?}");
+    // The object is another one from the beginning, which is nothing that `twice` does.
+    let sum = "export class Sum {\n  n: number;\n  constructor(s: string) { this.n = this.read(s); }\n  private read(s: string) { return this.count(s); }\n  private count(s: string) { return s.length; }\n  twice() { return 2; }\n  half() { return this.n / 2; }\n}\n";
+    let all = tried("whose-new", sum, &sum.replace("return s.length;", "return s.length + 1;").replace("return 2;", "const two = 2; return two;").replace("return this.count(s);", "const n = this.count(s); return n;").replace("return this.n / 2;", "const n = this.n; return n / 2;"));
+    assert!(all[0] == "Sum.read no_difference_seen" && all[1].starts_with("Sum.count different o = new Sum(") && all[2] == "Sum.twice no_difference_seen" && all[3].starts_with("Sum.half different "), "{all:#?}");
+    // One that does not end any more is not blamed on the others.
+    let all = tried("whose-endless", old, &old.replace("return this.all.length;", "const n = this.all.length; return n;").replace("this.all.push(s);", "while (this.all.length > 1); this.all.push(s);"));
+    assert!(all[0].starts_with("Bag.put different ") && all[0].ends_with(" -> done / not done after 5 seconds") && all[1] == "Bag.count no_difference_seen", "{all:#?}");
+}
+
+/// Why nothing can be said about some.
+#[test]
+fn methods_that_cannot_be_compared_say_why() {
+    let cases = [
+        ("abstract", "export abstract class A { n = 1; f(s: string) { return s + this.n; } }\n", "s + this.n", "this.n + s", "A.f not_compared it belongs to an abstract class"),
+        ("unused", "export class A { private f(s: string) { return s; } g() { return 1; } }\n", "return s;", "return s + 1;", "A.f not_compared no call from outside came to it"),
+        ("throws", "export class A { constructor() { throw new Error(); } f(s: string) { return s; } }\n", "return s;", "return s + 1;", "A.f not_compared no call from outside came to it"),
+        ("throws2", "export class A { f(s: string) { JSON.parse('{'); return s; } }\n", "return s;", "return s + 1;", "A.f not_compared it threw for all arguments that were tried"),
+        ("function", "export class A { f(s: string) { return () => s; } }\n", "=> s", "=> s + 1", "A.f not_compared it returns a function, or something else that cannot be compared"),
+        ("waits", "export class A { f(s: string) { return new Promise(() => s); } }\n", "=> s", "=> s + 1", "A.f not_compared it waits for something that never comes"),
+        ("outside", "export class A { f(s: string) { return process.env[s]; } }\n", "env[s]", "env[s + 1]", "A.f not_compared before: it uses `process`"),
+        ("types", "export class A { f(s: string) { return s; } }\n", "f(s: string)", "f(s: number)", "A.f not_compared the parameters have other types now"),
+        ("kind", "export class A { private n = 1; get f() { return this.n; } }\n", "get f()", "f()", "A.f not_compared it is another part of the class now"),
+    ];
+    for (name, old, from, to, want) in cases {
+        assert_eq!(tried(&format!("why-{name}"), old, &old.replace(from, to)), [want]);
+    }
+    // Others that never end do no harm, and what nobody can read is not said.
+    let old = "export class A { wait() { return new Promise(() => {}); } hook() { return () => 1; } f(s: string) { return s; } }\n";
+    assert_eq!(tried("why-others", old, &old.replace("return s;", "return `${s}`;")), ["A.f no_difference_seen"]);
+}
+
+/// Every part of a class that changed is said, or else the class itself.
+#[test]
+fn parts_of_a_class_are_named() {
+    let old = "class Base { n = 1; base() { return this.n; } }\nexport class A { n = 1; a() { return this.n; } b() { return 2; } }\nexport class B extends Base { b() { return this.base(); } }\n";
+    let at = |name: &str, new: &str| {
+        let dir = repository(name, &[("a.ts", old)]);
+        write(&dir, &[("a.ts", new)]);
+        let all = json(&dir, &[]);
+        let f = &all["files"][0];
+        (statuses(&all), format!("{} {} {}", f["changed_as_well"], f["new"], f["removed"]).replace('"', ""))
+    };
+    let (seen, others) = at("parts1", &old.replace("b() { return 2; }", "b() { return 3; } c() { return 3; }"));
+    assert_eq!((seen, others.as_str()), (vec!["a.ts A.b: different".to_string()], "[] [A.c] []"));
+    assert_eq!(at("parts2", &old.replace("b() { return 2; }", "")).1, "[] [] [A.b]");
+    // A new field, and something that may stand for one that is there already.
+    assert_eq!(at("parts3", &old.replace("a() {", "m = 2; a() {")).1, "[A] [] []");
+    assert_eq!(at("parts4", &old.replace("b() { return this.base(); }", "b() { return this.base(); } base() { return 5; }")).1, "[B] [B.base] []");
+    assert_eq!(at("parts5", &old.replace("extends Base", "extends A")).1, "[B] [] []");
+    // Those of the class above are run, but not said to be another one.
+    assert_eq!(at("parts6", &old.replace("return this.base();", "return this.base() + 1;")).0, ["a.ts B.b: different"]);
+    let dir = repository("parts7", &[("a.ts", old)]);
+    write(&dir, &[("a.ts", &old.replace("return 2;", "return 3;"))]);
+    assert_eq!(json(&dir, &["--no-run"])["files"][0]["functions"][0]["reason"], "it is part of a class, which is only compared in trial runs");
+    let (code, text) = run(&dir, &[]);
+    assert!(code == 1 && text.contains("  ✗ A.b: not the same\n      o = new A(); o.b()  ->  before: 2, now: 3\n"), "{text}");
+}
+
+/// Others are given the object, or give one of another class: what is private in it is not said.
+#[test]
+fn private_fields_are_not_shown_to_anybody() {
+    let old = "class Store { private rows: string[] = []; size = 0; add(s: string) { this.rows.push(s); this.size++; } }\nexport class App {\n  private store = new Store();\n  constructor(private hook: (a: App) => number) {}\n  start(s: string) { this.store.add(s); return this.hook(this); }\n  open() { return this.store; }\n}\n";
+    let new = old.replace("store", "stock").replace("return this.hook(this);", "const n = this.hook(this); return n;");
+    assert_eq!(tried("private-given", old, &new), ["App.start no_difference_seen", "App.open no_difference_seen"]);
+    let new = old.replace("rows", "lines").replace("return this.store;", "const s = this.store; return s;");
+    let all = tried("private-other", old, &new);
+    assert!(all.iter().any(|a| a == "App.open not_compared it gives an object that is not the same in what is private"), "{all:#?}");
+    let all = tried("private-seen", old, &old.replace("return this.store;", "const s = this.store; s.size++; return s;"));
+    assert!(all[0].starts_with("App.open different ") && all[0].contains("Store { size: 0 } / Store { size: 1 }"), "{all:#?}");
+}

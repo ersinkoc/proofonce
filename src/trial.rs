@@ -7,7 +7,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 mod examples;
 mod jsx;
+mod sessions;
 
 /// What came out of the runs.
 #[derive(Clone, Debug)]
@@ -178,10 +179,10 @@ impl<'a> View<'a> {
 
     /// Texts and numbers that tests use together with this function, or else with
     /// something else of its file.
-    fn examples(&self, at: usize, name: &str) -> Vec<Value> {
+    fn examples(&self, at: usize, name: &str, member: Option<&str>) -> Vec<Value> {
         let about = |names: &[&str]| {
             let tests = self.files.iter().filter(|f| f.test).filter_map(|f| Some((f, f.text.filter(|t| names.iter().any(|n| t.contains(n)))?)));
-            examples::about(names, tests.flat_map(|(f, text)| f.examples.get_or_init(|| examples::of(&f.path, text))))
+            examples::about(names, member, tests.flat_map(|(f, text)| f.examples.get_or_init(|| examples::of(&f.path, text))))
         };
         let own = about(&[name]);
         match (own.is_empty(), self.at(at)) {
@@ -410,7 +411,7 @@ impl<'a> View<'a> {
                     false => PLATFORM.contains(&n),
                 })
                 .collect();
-            let only_asked = |used: &str| asked.get_or_init(|| Asked::of(piece, top == (at, name), &outside)).all(used);
+            let only_asked = |used: &str| asked.get_or_init(|| Asked::of(piece, top == (at, name) && !matches!(piece, Piece::Class(_)), &outside)).all(used);
             for used in uses.iter().cloned() {
                 let declared = self.named(at, &used).is_some_and(|p| !p.iter().all(|p| p.erased()));
                 if declared {
@@ -524,9 +525,10 @@ impl<'a> View<'a> {
         out
     }
 
-    /// The function with all that it needs, as one script. `old` are the components of the
+    /// The function with all that it needs, as one script. `was` is how a part of a class
+    /// was written before, to have only that as it was. `old` are the components of the
     /// version before.
-    fn cut(&self, at: usize, name: &str, old: &Tags) -> Result<Cut, Why> {
+    fn cut(&self, at: usize, name: &str, member: Option<&str>, was: Option<&str>, old: &Tags) -> Result<Cut, Why> {
         let mut all = BTreeMap::new();
         self.need((at, name), at, name, &mut all)?;
         // They may look at what it passes on.
@@ -589,7 +591,14 @@ impl<'a> View<'a> {
             if names.values().any(|new| look.bound.contains(new)) {
                 return Err("it uses files that import each other".into());
             }
-            let written = jsx::rewritten(text, piece.span(), &|r| piece.visit(r), (&names, &piece.used().at), &|name, rest| self.tag(i, name, rest, &look.bound, old, &tags))?;
+            let marks = match (piece, member) {
+                (Piece::Class(c), Some(member)) if i == at && c.id.as_ref().is_some_and(|id| id.name == name) => match was {
+                    Some(was) => sessions::as_before(c, member, was),
+                    None => sessions::marks(c, member),
+                },
+                _ => vec![],
+            };
+            let written = jsx::rewritten(text, piece.span(), &|r| piece.visit(r), (&names, &piece.used().at), &|name, rest| self.tag(i, name, rest, &look.bound, old, &tags), marks)?;
             match piece {
                 // The first value counts for what is changed while the program runs.
                 Piece::Variable(_) | Piece::Component(..) => *code += &format!("let {written};\n"),
@@ -601,7 +610,7 @@ impl<'a> View<'a> {
                             *code += &format!("__named({new}, {own});\n");
                         }
                         if !look.hidden && self.steady(i, &id.name, &changed) {
-                            *code += &format!("__class({new}, [{i}, {own}], {own});\n");
+                            *code += &format!("__class({new}, [{i}, {own}], {own}, {});\n", Value::from(self.private_fields(i, &id.name)));
                         }
                     }
                 }
@@ -712,35 +721,21 @@ impl<'a> View<'a> {
             .ok_or("it is not a plain function")?;
         let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0) };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
-        let mut out = vec![];
-        for (n, p) in parameters.items.iter().enumerate() {
-            let name = match &p.pattern {
-                BindingPattern::BindingIdentifier(id) => id.name.to_string(),
-                _ => format!("argument {}", n + 1),
-            };
+        // What is known about a component, where its parameters say nothing.
+        let known = |n: usize, p: &FormalParameter<'a>| -> Option<Result<Value, Why>> {
             let props = wrapped.and_then(|w| w.props).filter(|_| n == 0);
-            let kind = match (&p.type_annotation, p.initializer.as_deref()) {
-                _ if n == 1 && wrapped.is_some_and(|w| w.forwards) => json!({ "k": "ref" }),
-                (Some(t), _) => kinds.of(at, &t.type_annotation, &env, 0)?,
-                (None, _) if n == 0 && whole.is_some_and(|t| kinds.component(at, &t.type_annotation)) => {
+            match &p.type_annotation {
+                _ if n == 1 && wrapped.is_some_and(|w| w.forwards) => Some(Ok(json!({ "k": "ref" }))),
+                Some(_) => None,
+                None if n == 0 && whole.is_some_and(|t| kinds.component(at, &t.type_annotation)) => {
                     let props = whole.and_then(|t| given(&t.type_annotation).first().copied());
-                    kinds.with_children(kinds.whole(props.map_or_else(|| Ok(with_fields([])), |t| kinds.of(at, t, &env, 0))?, 0)?)?
+                    let props = props.map_or_else(|| Ok(with_fields([])), |t| kinds.of(at, t, &env, 0));
+                    Some(props.and_then(|p| kinds.whole(p, 0)).and_then(|p| kinds.with_children(p)))
                 }
-                (None, _) if props.is_some() => props.map_or_else(|| Ok(any()), |t| kinds.of(at, t, &env, 0))?,
-                (None, Some(Expression::NumericLiteral(_))) => json!({ "k": "number" }),
-                (None, Some(Expression::StringLiteral(_) | Expression::TemplateLiteral(_))) => json!({ "k": "string" }),
-                (None, Some(Expression::BooleanLiteral(_))) => json!({ "k": "boolean" }),
-                _ => any(),
-            };
-            out.push(json!({ "name": name, "type": kind, "optional": p.optional || p.initializer.is_some() }));
-        }
-        if let Some(rest) = &parameters.rest {
-            let kind = match &rest.type_annotation {
-                Some(t) => kinds.of(at, &t.type_annotation, &env, 0)?,
-                None => json!({ "k": "list", "of": any() }),
-            };
-            out.push(json!({ "name": "rest", "type": kind, "rest": true }));
-        }
+                None => props.map(|t| kinds.of(at, t, &env, 0)),
+            }
+        };
+        let out = kinds.list(at, parameters, &env, &known)?;
         Ok((out, kinds.types()?))
     }
 }
@@ -1504,7 +1499,38 @@ fn names(v: &Value) -> Option<Vec<String>> {
     }
 }
 
+/// Says something about a parameter by its place, before its type is asked.
+type Known<'k, 'a> = dyn Fn(usize, &FormalParameter<'a>) -> Option<Result<Value, Why>> + 'k;
+
 impl<'v, 'a: 'v> Kinds<'v, 'a> {
+    /// What each parameter is.
+    fn list(&self, at: usize, parameters: &FormalParameters<'a>, env: &Env, known: &Known<'_, 'a>) -> Result<Vec<Value>, Why> {
+        let mut out = vec![];
+        for (n, p) in parameters.items.iter().enumerate() {
+            let name = match &p.pattern {
+                BindingPattern::BindingIdentifier(id) => id.name.to_string(),
+                _ => format!("argument {}", n + 1),
+            };
+            let kind = match (known(n, p), &p.type_annotation, p.initializer.as_deref()) {
+                (Some(kind), ..) => kind?,
+                (_, Some(t), _) => self.of(at, &t.type_annotation, env, 0)?,
+                (_, None, Some(Expression::NumericLiteral(_))) => json!({ "k": "number" }),
+                (_, None, Some(Expression::StringLiteral(_) | Expression::TemplateLiteral(_))) => json!({ "k": "string" }),
+                (_, None, Some(Expression::BooleanLiteral(_))) => json!({ "k": "boolean" }),
+                _ => any(),
+            };
+            out.push(json!({ "name": name, "type": kind, "optional": p.optional || p.initializer.is_some() }));
+        }
+        if let Some(rest) = &parameters.rest {
+            let kind = match &rest.type_annotation {
+                Some(t) => self.of(at, &t.type_annotation, env, 0)?,
+                None => json!({ "k": "list", "of": any() }),
+            };
+            out.push(json!({ "name": "rest", "type": kind, "rest": true }));
+        }
+        Ok(out)
+    }
+
     fn generic(&self, at: usize, types: Option<&TSTypeParameterDeclaration<'a>>, env: &Env, deep: u32) -> Env {
         let mut env = env.clone();
         for p in types.iter().flat_map(|t| &t.params) {
@@ -1896,15 +1922,6 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         })
     }
 
-    fn parent(&self, (at, name): &Name) -> Option<Name> {
-        let class = self.view.named(*at, name)?.iter().find_map(|p| if let Piece::Class(c) = p { Some(*c) } else { None })?;
-        let Some(Expression::Identifier(id)) = &class.super_class else { return None };
-        match self.view.named(*at, &id.name) {
-            Some(_) => Some((*at, id.name.to_string())),
-            None => self.view.import(*at, &id.name).ok(),
-        }
-    }
-
     fn declared(&self, (at, name): Name, given: &[Value], deep: u32) -> Result<Value, Why> {
         let bind = |types: Option<&TSTypeParameterDeclaration<'a>>| -> Result<Env, Why> {
             let mut out = Env::new();
@@ -1952,7 +1969,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                     v["class"] = json!([at, name]);
                     // One of a class may also stand where one of its parent is wanted.
                     let (mut top, mut steps) = ((at, name.clone()), 0);
-                    while let Some(up) = self.parent(&top).filter(|_| steps < 20) {
+                    while let Some(up) = self.view.parent(&top).filter(|_| steps < 20) {
                         (top, steps) = (up, steps + 1);
                     }
                     v["group"] = format!("{} {}", top.0, top.1).into();
@@ -2055,7 +2072,10 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
     }
     let (first, second) = (Allocator::default(), Allocator::default());
     let (old, new) = (View::new(p, true, &first), View::new(p, false, &second));
-    let jobs: Vec<Result<Job, Why>> = wanted.iter().map(|(at, name)| job(&old, &new, *at, name)).collect();
+    let jobs: Vec<Result<Job, Why>> = wanted.iter().map(|(at, name)| {
+        let others: Vec<&str> = wanted.iter().filter(|w| w.0 == *at && w.1 != *name).map(|w| w.1.as_str()).collect();
+        job(&old, &new, *at, name, &others)
+    }).collect();
     let node = usable();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = std::sync::Mutex::new(vec![Trial::Not(String::new()); jobs.len()]);
@@ -2305,44 +2325,9 @@ fn without(mut object: Value, names: &[&str]) -> Value {
     object
 }
 
-/// What is run, and the components in it.
-struct Job {
-    text: String,
-    parts: Vec<Drawn>,
-    /// Something else that has changed and that no run can show.
-    hidden: Option<Why>,
-    outside: Vec<String>,
-}
-
-fn job(old: &View, new: &View, at: usize, name: &str) -> Result<Job, Why> {
-    let before = old.cut(at, name, &Tags::new()).map_err(|why| format!("before: {why}"))?;
-    let now = new.cut(at, name, &before.tags).map_err(|why| format!("now: {why}"))?;
-    // What has the same name has to be the same.
-    let from = |tags: &Tags, called: &str| tags.iter().filter(|t| t.called == called).map(|t| t.from.clone()).collect::<Vec<_>>();
-    if let Some(odd) = now.tags.iter().find(|n| before.tags.iter().any(|b| b.called == n.called) && from(&now.tags, &n.called) != from(&before.tags, &n.called)) {
-        return Err(format!("`{}` comes from somewhere else now", harmless(&odd.called)));
-    }
-    let forwards = |v: &View| v.wrapped(at, name).is_some_and(|w| w.forwards);
-    if forwards(old) != forwards(new) {
-        return Err("it is given its `ref` in another way now".into());
-    }
-    if old.asks_for_ref(at, name) || new.asks_for_ref(at, name) {
-        return Err("it asks what kind of `ref` it is given".into());
-    }
-    let both_of = |nested: (usize, u32)| Ok((old.parameters(at, name, nested)?, new.parameters(at, name, nested)?));
-    // Small parts that are looked up are better than large ones, of which every run makes many.
-    let size = |all: &(Vec<Value>, Value)| all.0.iter().chain([&all.1]).map(|v| parts(v, PARTS)).sum::<usize>();
-    let fits = |r: &Result<_, Why>| match r {
-        Ok((a, b)) => size(a).max(size(b)) < COMFORT,
-        Err(why) => why != LARGE,
-    };
-    let ((mut was, types_before), (mut parameters, types)) = NESTED.iter().map(|n| both_of(*n)).find(fits).unwrap_or_else(|| both_of(NESTED[NESTED.len() - 1]))?;
-    // A component always gets an object, also if it takes nothing.
-    let options = |p: &Value| fields(&p["type"]).is_some_and(|all| all.iter().all(|f| f[2] == true));
-    if was.is_empty() && parameters.len() == 1 && options(&parameters[0]) && name.starts_with(|c: char| c.is_ascii_uppercase()) {
-        was.push(json!({ "name": parameters[0]["name"], "type": without(with_fields([]), &[]), "optional": false }));
-        parameters[0]["optional"] = false.into();
-    }
+/// What can be given to both versions of a function.
+fn agreed(was: Vec<Value>, now: Vec<Value>, found: &Types) -> Result<Vec<Value>, Why> {
+    let (mut parameters, was) = (now, was);
     // One more at the end that callers need not give is left out.
     if parameters.len() > was.len() && parameters[was.len()..].iter().all(|p| p["optional"] == true || p["rest"] == true) {
         parameters.truncate(was.len());
@@ -2355,16 +2340,76 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<Job, Why> {
     if was.len() != parameters.len() {
         return Err(other.into());
     }
-    let found = Types { before: types_before, now: types, ..Types::default() };
     for (a, b) in was.iter().zip(&mut parameters) {
         // Who had to give it before still does.
         let optional = a["optional"] == true && (b["optional"] == true || takes_nothing(&b["type"]));
         b["type"] = found.both(&a["type"], &with_nothing(&b["type"], &b["optional"])).filter(|_| a["rest"] == b["rest"]).ok_or(other)?;
         b["optional"] = optional.into();
     }
+    Ok(parameters)
+}
+
+/// What is run, and the components in it.
+struct Job {
+    text: String,
+    parts: Vec<Drawn>,
+    /// Something else that has changed and that no run can show.
+    hidden: Option<Why>,
+    outside: Vec<String>,
+}
+
+/// `others` are the names in this file that have changed as well.
+fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str]) -> Result<Job, Why> {
+    let (name, member) = name.split_once('.').map_or((name, None), |(class, member)| (class, Some(member)));
+    let before = old.cut(at, name, member, None, &Tags::new()).map_err(|why| format!("before: {why}"))?;
+    let now = new.cut(at, name, member, None, &before.tags).map_err(|why| format!("now: {why}"))?;
+    // What has the same name has to be the same.
+    let from = |tags: &Tags, called: &str| tags.iter().filter(|t| t.called == called).map(|t| t.from.clone()).collect::<Vec<_>>();
+    if let Some(odd) = now.tags.iter().find(|n| before.tags.iter().any(|b| b.called == n.called) && from(&now.tags, &n.called) != from(&before.tags, &n.called)) {
+        return Err(format!("`{}` comes from somewhere else now", harmless(&odd.called)));
+    }
+    let forwards = |v: &View| v.wrapped(at, name).is_some_and(|w| w.forwards);
+    if forwards(old) != forwards(new) {
+        return Err("it is given its `ref` in another way now".into());
+    }
+    if old.asks_for_ref(at, name) || new.asks_for_ref(at, name) {
+        return Err("it asks what kind of `ref` it is given".into());
+    }
+    // Small parts that are looked up are better than large ones, of which every run makes many.
+    fn fitting<T>(both: impl Fn((usize, u32)) -> Result<(T, T), Why>, size: impl Fn(&T) -> usize) -> Result<(T, T), Why> {
+        let fits = |r: &Result<(T, T), Why>| match r {
+            Ok((a, b)) => size(a).max(size(b)) < COMFORT,
+            Err(why) => why != LARGE,
+        };
+        NESTED.iter().map(|n| both(*n)).find(fits).unwrap_or_else(|| both(NESTED[NESTED.len() - 1]))
+    }
+    let (mut was, types_before, mut parameters, types, sessions);
+    if let Some(member) = member {
+        let others = others.iter().filter_map(|n| n.strip_prefix(name)?.strip_prefix('.')).filter(|n| *n != member).map(String::from).collect();
+        let (a, b) = fitting(|n| Ok((old.session(at, name, member, &others, n)?, new.session(at, name, member, &others, n)?)), |s| s.size())?;
+        (was, types_before, parameters, types) = (a.made.clone(), a.types.clone(), b.made.clone(), b.types.clone());
+        sessions = Some((a, b));
+    } else {
+        let size = |all: &(Vec<Value>, Value)| all.0.iter().chain([&all.1]).map(|v| parts(v, PARTS)).sum::<usize>();
+        ((was, types_before), (parameters, types)) = fitting(|n| Ok((old.parameters(at, name, n)?, new.parameters(at, name, n)?)), size)?;
+        sessions = None;
+    }
+    // A component always gets an object, also if it takes nothing.
+    let options = |p: &Value| fields(&p["type"]).is_some_and(|all| all.iter().all(|f| f[2] == true));
+    if member.is_none() && was.is_empty() && parameters.len() == 1 && options(&parameters[0]) && name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        was.push(json!({ "name": parameters[0]["name"], "type": without(with_fields([]), &[]), "optional": false }));
+        parameters[0]["optional"] = false.into();
+    }
+    let found = Types { before: types_before, now: types, ..Types::default() };
+    let parameters = agreed(was, parameters, &found)?;
+    let session = match &sessions {
+        Some((a, b)) => a.both(b, at, name, &found)?,
+        None => Value::Null,
+    };
     let types_now = Value::Object(found.out.into_inner());
+    let given: Vec<&Value> = session["members"].as_array().into_iter().flatten().flat_map(|m| m["params"].as_array()).flatten().collect();
     // It could be compared with one that the class itself has, as `Level.HIGH`.
-    let mut kinds: Vec<&Value> = parameters.iter().map(|p| &p["type"]).chain(types_now.as_object().into_iter().flat_map(|t| t.values())).collect();
+    let mut kinds: Vec<&Value> = parameters.iter().chain(given).map(|p| &p["type"]).chain(types_now.as_object().into_iter().flat_map(|t| t.values())).collect();
     while let Some(v) = kinds.pop() {
         if let (Some(i), Some(n)) = (v["class"][0].as_u64(), v["class"][1].as_str())
             && [&before, &now].iter().any(|c| c.classes.contains(&(i as usize, n.to_string())))
@@ -2381,6 +2426,7 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<Job, Why> {
     // For other functions with JSX it depends on who uses that.
     let (named, jsx) = (name.starts_with(|c: char| c.is_ascii_uppercase()), before.code.contains("__jsx(") || now.code.contains("__jsx("));
     let page = match (named, jsx) {
+        _ if member.is_some() => 0,
         (true, true) => 2,
         // Such as one that only passes its children on.
         (true, false) if parameters.iter().any(|p| p["type"].to_string().contains("\"k\":\"node\"")) => 2,
@@ -2396,9 +2442,15 @@ fn job(old: &View, new: &View, at: usize, name: &str) -> Result<Job, Why> {
         }
     }
     // A test that is gone or was changed says something about what it did before.
-    let examples = examples::some([new.examples(at, name), old.examples(at, name)].concat());
+    let examples = examples::some([new.examples(at, name, member), old.examples(at, name, member)].concat());
     let parts = now.tags.into_iter().filter_map(|t| t.own).collect();
-    let job = json!({ "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    // The class as it is now, but with this part as it was: so it is known whose difference it is.
+    let mixed = member.filter(|_| session["always"] != true).and_then(|m| {
+        let was = old.text_of(at, name, m)?;
+        // Only if it is there as it was, or a difference would be taken for one of the others.
+        Some(new.cut(at, name, Some(m), Some(&was), &before.tags).ok()?.code).filter(|code| code.contains(&was))
+    });
+    let job = json!({ "mixed": mixed, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     Ok(Job { text: job, parts, hidden, outside: before.outside.union(&now.outside).cloned().collect() })

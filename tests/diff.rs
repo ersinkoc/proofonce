@@ -703,8 +703,8 @@ fn classes_are_compared_as_react_and_tailwind_read_them() {
         ("<Star classNames={{ root: \"flex p-2\" }} />", "<Star classNames={{ root: \"p-2 flex\" }} />", unsure),
         ("<Star classNames={{ root: \"flex p-2\" }} />", "<Star classNames={{ root: \"flex p-3\" }} />", "A different "),
         ("<b>{[Slot.Root, X].map(I => <I />)}</b>", "<b><Slot.Root /><X /></b>", same),
-        ("<b>{Star === p.icon ? 1 : 2}</b>", "<b>{2}</b>", "A not_compared before: it uses `Star` from `icons`"),
-        ("<b>{p.on && Star}</b>", "<b>{p.on ? Star : null}</b>", "A not_compared before: it uses `Star` from `icons`"),
+        ("<b>{Star === p.icon ? 1 : 2}</b>", "<b>{2}</b>", "A not_compared it uses `Star` from `icons`"),
+        ("<b>{p.on && Star}</b>", "<b>{p.on ? Star : null}</b>", "A not_compared it uses `Star` from `icons`"),
         // `p-4` wins over `p-2`, but that is for the package to say.
         ("<b className={cn(\"p-2 flex p-4\")} />", "<b className={cn(\"flex p-4\")} />", unsure),
         ("<b className={cn(\"text-sm text-red-500\")} />", "<b className={cn(\"text-red-500 text-sm\")} />", same),
@@ -713,7 +713,7 @@ fn classes_are_compared_as_react_and_tailwind_read_them() {
         // A component may merge what it is given.
         ("<Star className=\"flex p-2\" />", "<Star className=\"p-2 flex\" />", unsure),
         ("<b title={String(p.on ? Star : Moon)} />", "<b title={`${p.on ? Star : Moon}`} />", "A not_compared it looks inside of an element, or of a component"),
-        ("<b title={Star.name} />", "<b title={Star.name + 1} />", "A not_compared before: it uses `Star` from `icons`"),
+        ("<b title={Star.name} />", "<b title={Star.name + 1} />", "A not_compared it uses `Star` from `icons`"),
     ];
     std::thread::scope(|s| {
         for part in 0..4 {
@@ -904,7 +904,7 @@ fn components_that_pass_on_a_ref() {
         ("memo(function A({ n }: { n: number }) { return <b>{n + 1}</b>; })".into(), "memo(({ n }: { n: number }) => <b>{1 + n}</b>)".into(), "A no_difference_seen"),
         ("memo(({ n }: { n: number }) => <b>{n}</b>)".into(), "({ n }: { n: number }) => <b>{n + 1}</b>".into(), "A different "),
         ("memo(pass<HTMLElement, { n: number }>(({ n }, ref) => <b ref={ref}>{n}</b>))".into(), "React.memo(pass<HTMLElement, { n: number }>(({ n }, ref) => <b ref={ref}>{n * 2}</b>))".into(), "A different "),
-        ("pass<HTMLElement, { n: number }>(({ n }, ref) => { const id = React.useId(); return <b ref={ref} id={id}>{n}</b>; })".into(), "pass<HTMLElement, { n: number }>(({ n }, ref) => { const id = React.useId(); return <b ref={ref} id={id}>{n * 2}</b>; })".into(), "A not_compared before: it uses `useId` from `react`"),
+        ("pass<HTMLElement, { n: number }>(({ n }, ref) => { const id = React.useId(); return <b ref={ref} id={id}>{n}</b>; })".into(), "pass<HTMLElement, { n: number }>(({ n }, ref) => { const id = React.useId(); return <b ref={ref} id={id}>{n * 2}</b>; })".into(), "A not_compared it uses `useId` from `react`"),
     ];
     std::thread::scope(|s| {
         for part in 0..4 {
@@ -1176,7 +1176,7 @@ fn what_a_third_look_found() {
 #[test]
 fn what_is_asked_outside_is_written_down() {
     let head = "import { format } from 'date-fns';\nimport prisma from 'prisma';\nimport * as bcrypt from 'bcrypt';\nimport { track } from './track-package';\n".replace("./track-package", "track");
-    let (same, other, uses) = ("f no_difference_seen", "f different ", "f not_compared before: it uses `");
+    let (same, other, uses) = ("f no_difference_seen", "f different ", "f not_compared it uses `");
     let cases = [
         // What it is asked, and what it gives as it is.
         ("(d: Date) { return format(d, 'yyyy-MM-dd'); }", "(d: Date) { const s = format(d, 'yyyy-MM-dd'); return s; }", same),
@@ -1471,7 +1471,7 @@ fn methods_that_cannot_be_compared_say_why() {
         ("throws2", "export class A { f(s: string) { JSON.parse('{'); return s; } }\n", "return s;", "return s + 1;", "A.f not_compared it threw for all arguments that were tried"),
         ("function", "export class A { f(s: string) { return () => s; } }\n", "=> s", "=> s + 1", "A.f not_compared it returns a function, or something else that cannot be compared"),
         ("waits", "export class A { f(s: string) { return new Promise(() => s); } }\n", "=> s", "=> s + 1", "A.f not_compared it waits for something that never comes"),
-        ("outside", "export class A { f(s: string) { return process.env[s]; } }\n", "env[s]", "env[s + 1]", "A.f not_compared before: it uses `process`"),
+        ("outside", "export class A { f(s: string) { return process.env[s]; } }\n", "env[s]", "env[s + 1]", "A.f not_compared it uses `process`"),
         ("types", "export class A { f(s: string) { return s; } }\n", "f(s: string)", "f(s: number)", "A.f not_compared the parameters have other types now"),
         ("kind", "export class A { private n = 1; get f() { return this.n; } }\n", "get f()", "f()", "A.f not_compared it is another part of the class now"),
     ];
@@ -1620,4 +1620,122 @@ fn what_a_review_of_methods_found() {
     let dir = repository("found-order", &[("a.ts", old)]);
     write(&dir, &[("a.ts", "export class T { one = this.inc(0); inc = (n: number) => n + 1; }\n")]);
     assert_eq!(json(&dir, &[])["files"][0]["changed_as_well"][0], "T");
+}
+
+/// Something that nothing is known about only counts for the runs that come to it.
+#[test]
+fn names_from_outside_count_where_they_are_reached() {
+    let cases = [
+        // The difference is seen before it comes to it.
+        ("branch", "export function f(n: number) { if (n > 2) return process.pid; return n; }", "return n;", "return n + 1;", "f different "),
+        // Nothing is said if some runs come to it, also if the error is caught.
+        ("same", "export function f(n: number) { if (n > 2) return process.pid; return n; }", "return n;", "return n + 0;", "f not_compared it uses `process`"),
+        ("caught", "export function f(n: number) { try { process.exit(); } catch {} return n; }", "return n;", "return n + 1;", "f not_compared it uses `process`"),
+        ("typeof", "export function f(n: number) { return typeof window === 'undefined' ? n : 2; }", "? n", "? n + 1", "f not_compared it uses `window`"),
+        ("set", "export function f(n: number) { counter = n; return n; }", "return n;", "return n + 1;", "f not_compared it uses `counter`"),
+        ("global", "export function f(n: number) { return globalThis.x ?? n; }", "?? n", "?? n + 1", "f not_compared it uses `globalThis`"),
+        ("function", "export function f(n: number) { return new Function('return 1')() + n; }", "+ n", "- n", "f not_compared it uses `Function`"),
+        ("import", "export async function f(n: number) { if (n > 2) { const m = await import('fs'); return m.x; } return n; }", "return n;", "return n + 1;", "f different "),
+        ("meta", "export function f(n: number) { return import.meta.url + n; }", "+ n", "+ n + 1", "f not_compared it uses `import.meta`"),
+        // Only one of the two versions comes to it.
+        ("now", "export function f(n: number) { return n; }", "return n;", "return Buffer.from([n]).length;", "f not_compared it uses `Buffer`"),
+        // As soon as the file is loaded.
+        ("loaded", "const HOME = process.env.HOME;\nexport function f(n: number) { return n > 2 ? HOME : n; }", ": n;", ": n + 1;", "f different "),
+        ("loaded2", "const on = home();\nfunction home() { return process.pid; }\nexport function f(n: number) { return n > 2 ? on : n; }", ": n;", ": n + 1;", "f not_compared it uses `process`"),
+        ("helper", "import { readFileSync } from 'fs';\nfunction read(n: number) { return readFileSync('x').length + n; }\nexport function f(n: number) { return n > 2 ? read(n) : n; }", ": n;", ": n + 1;", "f different "),
+    ];
+    for some in cases.chunks(4) { std::thread::scope(|t| {
+        for (name, old, from, to, want) in some {
+            t.spawn(move || {
+                let all = tried(&format!("far-{name}"), old, &old.replace(from, to));
+                assert!(all.len() == 1 && all[0].starts_with(want), "{name}: {all:#?}");
+            });
+        }
+    }) }
+}
+
+/// Methods that cannot be run do no harm to others, but it is said where they matter.
+#[test]
+fn other_methods_may_need_something_from_outside() {
+    let old = "import { watch } from 'fs';\nexport class Cache {\n  private items: string[] = [];\n  private timer: unknown;\n  private every = 5;\n  add(s: string) { this.items.push(s); return this.items.length; }\n  slower(n: number) { this.every = n; }\n  start() { this.timer = setInterval(() => this.add('x'), this.every).unref(); }\n  look() { const w = watch('.'); this.items.push(String(w)); }\n  running() { return this.timer !== undefined; }\n  free(n: number) { return 10 - n; }\n}\n";
+    let cases = [
+        ("free", "10 - n", "9 - n", "Cache.free different "),
+        // Nothing that the others do has to do with it.
+        ("alike", "return 10 - n;", "const m = 10 - n; return m;", "Cache.free no_difference_seen"),
+        // `look` puts something into the same list.
+        ("list", "return this.items.length;", "const n = this.items.length; return n;", "Cache.add not_compared it depends on `"),
+        // Only `start` could show it, or change what is seen.
+        ("read", "this.every = n;", "this.every = n + 1;", "Cache.slower not_compared "),
+        ("seen", "return this.timer !== undefined;", "return this.timer === 1;", "Cache.running not_compared "),
+    ];
+    std::thread::scope(|t| {
+        for (name, from, to, want) in cases {
+            t.spawn(move || {
+                let all = tried(&format!("far-methods-{name}"), old, &old.replace(from, to));
+                assert!(all.len() == 1 && all[0].starts_with(want), "{name}: {all:#?}");
+            });
+        }
+    });
+    let dir = repository("far-methods-said", &[("a.ts", old)]);
+    write(&dir, &[("a.ts", &old.replace("return 10 - n;", "const m = 10 - n; return m;"))]);
+    let all = json(&dir, &[]);
+    assert_eq!(all["files"][0]["functions"][0]["not_run"].to_string(), "[\"look\",\"start\"]", "{all:#}");
+}
+
+/// What a review found: nothing is said if a method that cannot be run may matter, and nothing
+/// is made up where something from outside is reached later.
+#[test]
+fn what_a_review_of_names_from_outside_found() {
+    let class = |more: &str, body: &str| format!("{more}export class P {{\n  {body}\n  label() {{ return this.on ? 'on' : 'off'; }}\n  free(n: number) {{ return n + 1; }}\n}}\n");
+    let on = |start: &str| class("", &format!("private on = false;\n  {start}"));
+    let label = ("'on' :", "'ON' :");
+    let none = "P.label not_compared it depends on `start`, which cannot be run";
+    let helper = "function mark(p: any, n: number) { p.on = n > 0; }\n";
+    let cases: Vec<(&str, String, (&str, &str), &str)> = vec![
+        ("async", on("async start() { this.on = process.pid > 0; }"), label, none),
+        ("later", on("async start() { await null; this.on = process.pid > 0; }"), label, "P.label not_compared something goes on after a call that cannot be run: it uses `process`"),
+        ("nobody", on("start() { void this.go(); }\n  private async go() { await null; this.on = process.pid > 0; }"), label, "P.label not_compared "),
+        ("assign", on("start() { Object.assign(this, { on: true, pid: process.pid }); }"), label, none),
+        ("given", class(helper, "on = false;\n  start() { mark(this, process.pid); }"), label, none),
+        ("maker", on("constructor(s?: string) { this.on = s === undefined; if (s) process.chdir(s); }"), ("'on' :", "`on` :"), "P.label not_compared it depends on `constructor`, which cannot be run"),
+        ("variable", "let on = false;\nexport class P {\n  start() { on = process.pid > 0; }\n  label() { return on ? 'on' : 'off'; }\n}\n".into(), label, none),
+        ("default", "export class P {\n  constructor(private step: number = 1) {}\n  start() { return process.pid + this.step; }\n}\n".into(), ("= 1", "= 2"), "P.constructor not_compared it depends on `start`, which cannot be run"),
+        ("base", "export class P extends Map<string, number> {\n  start() { this.set('pid', process.pid); }\n  label() { return this.size ? 'on' : 'off'; }\n}\n".into(), label, none),
+        // Those that have nothing to do with it are compared.
+        ("free", on("async start() { this.on = process.pid > 0; }\n  get pid() { return process.pid; }"), ("n + 1", "n + 2"), "P.free different "),
+        ("free2", on("async start() { this.on = process.pid > 0; }\n  get pid() { return process.pid; }"), ("return n + 1;", "const m = n + 1; return m;"), "P.free no_difference_seen"),
+        // What is caught is not taken for an answer.
+        ("caught", "export class P {\n  async load(n: number) { try { return process.version + n; } catch { return 'none'; } }\n}\n".into(), ("'none'", "'nothing'"), "P.load not_compared it uses `process`"),
+        ("import", "export class P {\n  async load(n: number) { await import('./x'); return n + 1; }\n}\n".into(), ("await import('./x'); ", ""), "P.load not_compared it uses `import(...)`"),
+        // A second one: what is caught stays known, also if an object is shown after that.
+        ("shown", "export class P {\n  total = 0;\n  copy(cb: (p: P) => void) { let v = 'none'; try { v = process.platform; } catch {} cb(new P()); return v === 'none' ? 'a' : 'b'; }\n}\n".into(), ("'a'", "'c'"), "P.copy not_compared it uses `process`"),
+        ("itself", "export class P {\n  sent = 0;\n  flush(all: number[]) { if (all.length > 1) Promise.resolve(all).then(a => { if (process.env.QUIET !== '1') this.sent += a.length; }); }\n  async done() { await null; await null; }\n}\n".into(), ("a.length;", "a.length + 1;"), "P.flush not_compared it uses `process`"),
+        ("function", on("start() { boot(v => { this.on = v; }); }\n  async ping() { await null; }") + "async function boot(f: (v: boolean) => void) { await null; f(process.pid > 0); }\n", label, "P.label not_compared "),
+        ("bound", on("private turn: (n: number) => void;\n  constructor() { this.turn = this.set.bind(this); }\n  private set(n: number) { this.on = n > 0; }\n  start() { this.turn(process.pid); }"), label, none),
+        ("handed", "export class P {\n  private s = { on: false };\n  state() { return this.s; }\n  start() { this.state().on = process.pid > 0; }\n  label() { return this.s.on ? 'on' : 'off'; }\n}\n".into(), label, none),
+        ("other", "export class P {\n  private static all: P[] = [];\n  private on = false;\n  constructor() { P.all.push(this); }\n  static start() { for (const p of this.all) p.on = process.pid > 0; }\n  label() { return this.on ? 'on' : 'off'; }\n}\n".into(), label, none),
+        ("const", "const S = { flags: new Map<string, boolean>() } as const;\nexport class P {\n  start() { S.flags.set('on', process.pid > 0); }\n  label() { return S.flags.get('on') ? 'on' : 'off'; }\n}\n".into(), label, none),
+        ("field", "export class P {\n  private on = Math.random() < .5 ? process.pid > 0 : false;\n  label() { return this.on ? 'on' : 'off'; }\n}\n".into(), label, "P.label not_compared it depends on `constructor`, which cannot be run"),
+        ("each", "export class P {\n  private items: number[] = [];\n  add(n: number) { this.items.push(n); }\n  [Symbol.iterator]() { return (process.env.SORTED ? [] : this.items)[Symbol.iterator](); }\n}\n".into(), ("push(n)", "push(n + 1)"), "P.add not_compared it depends on `[Symbol.iterator]`, which cannot be run"),
+        // A third one: functions of the file, methods of another object, and what is shown.
+        ("static", "function opened(n: number) { P.count += n > 0 ? 1 : 0; }\nexport class P {\n  static count = 0;\n  start() { opened(process.pid); }\n  label() { return P.count > 0 ? 'on' : 'off'; }\n}\n".into(), label, none),
+        ("another", on("private mark(n: number) { this.on = n > 0; }\n  start(p: P) { p.mark(process.pid); return p; }"), label, none),
+        ("listener", "export class P {\n  private state = { on: false };\n  private hooks: ((n: number) => void)[] = [];\n  constructor() { this.hooks.push(n => { const { state } = this; state.on = n > 0; }); }\n  start() { this.hooks.forEach(h => h(process.pid)); }\n  label() { return this.state.on ? 'on' : 'off'; }\n}\n".into(), label, none),
+        ("innocent", on("async start() { await null; process.exit(1); }"), ("return n + 1;", "const m = n + 1; return m;"), "P.free no_difference_seen"),
+        ("getter", on("status() { return { ok: true, get pid() { return process.pid; } }; }"), ("n + 1", "n + 2"), "P.free different "),
+        ("throws", on("status() { return { ok: true, get pid() { throw new Error('no'); } }; }"), ("n + 1", "n + 2"), "P.free different "),
+        ("gives", "export function f(n: number) { return { n, get pid() { return process.pid; } }; }\n".into(), ("{ n,", "{ n: n + 1,"), "f not_compared it uses `process`"),
+        ("after", "export function f(o: number[]) { Promise.resolve().then(() => { o.push(process.pid + 1); }); return o.length; }\n".into(), ("+ 1", "+ 2"), "f not_compared it uses `process`"),
+    ];
+    for some in cases.chunks(4) { std::thread::scope(|t| {
+        for (name, old, (from, to), want) in some {
+            t.spawn(move || {
+                let new = old.replace(from, to);
+                assert!(*old != new, "{name}");
+                let all = tried(&format!("far-review-{name}"), old, &new);
+                // Functions that use the class may be listed after it.
+                assert!(all[0].starts_with(want), "{name}: {all:#?}");
+            });
+        }
+    }) }
 }

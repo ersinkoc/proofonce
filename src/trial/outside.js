@@ -36,7 +36,11 @@ function start(job, code) {
   vm.runInContext(job.inside, c);
   // As in a module, everything is strict.
   vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: SURE });
-  vm.runInContext("__load()", c, { timeout: SURE });
+  let error;
+  try { vm.runInContext("__load()", c, { timeout: SURE }); } catch (e) { error = [e]; }
+  const missed = vm.runInContext("__missed()", c);
+  if (typeof missed === "string" && missed) throw new Refused(missed);
+  if (error) throw error[0];
   const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, types: job.types, forwards: job.forwards, session: job.session });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   const whose = vm.runInContext("__whose", c);
@@ -295,13 +299,16 @@ async function compare(job) {
   // Something that waits goes on later.
   job.alone = !!job.session && /\bPromise\b/.test(code);
   let old = start(job, job.before), again = start(job, job.before), now;
-  try { now = start(job, job.now); } catch { throw new Refused("before it could be loaded on its own, and now it cannot"); }
+  try { now = start(job, job.now); } catch (e) { throw e instanceof Refused ? e : new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
   // Functions from outside whose answers are part of the result.
   const useful = new Set();
   let runs = 0, threw = 0, short = new Map(), hidden = false, unsure, visible = false;
   // Runs that differ after something else was asked that has changed as well.
   const others_too = [];
+  // Other parts of the class that could not be run, and the first that matters here.
+  const left = new Set();
+  let near, first;
   // How many at once: one by one as soon as some take long, as with a million rounds of a
   // loop. Those are left out.
   let step = AT_ONCE, slow = 0;
@@ -344,6 +351,13 @@ async function compare(job) {
     if (job.fails) await abandoned([old, again, now]);
     for (let i = 0; i < step; i++) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
+      const blame = (all, why) => { for (const [name, is_near, late] of all) { left.add(name); if (is_near) near ??= late ? `something goes on after a call that cannot be run${why}` : `it depends on \`${name}\`, which cannot be run${why}`; } };
+      for (const x of [a[i], c[i]]) {
+        if (x[0] === "void" && x[1]) { first ??= x[1]; blame(JSON.parse(x[2]), `: ${x[1]}`); }
+        else if (x[14]) blame(x[14], "");
+      }
+      // Something could only be read in one of them.
+      if (a[i][14] && c[i][14] && a[i][14].join() !== c[i][14].join()) continue;
       // Nothing is known about it if no call came to it.
       if (job.session && (a[i][0] === "void" || c[i][0] === "void" || a[i][0] !== "cut" && c[i][0] !== "cut" && a[i][0] !== "lost" && c[i][0] !== "lost" && a[i][9] < 0 && c[i][9] < 0)) continue;
       if (a[i][0] === "cut" || c[i][0] === "cut") {
@@ -423,11 +437,13 @@ async function compare(job) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (unsure) throw new Refused(unsure);
     for (const [why, times] of short) if (why !== LARGE || times > runs) throw new Refused(why);
+    if (near) throw new Refused(near);
+    if (job.session && runs < FEW && first) throw new Refused(first);
     if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
     if (job.session && runs < FEW) throw new Refused(runs ? "it was hardly ever reached" : "no call that was tried came to it");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
     if (job.session && !visible) throw new Refused("nothing that a caller can see depends on it");
-    return { runs, threw, shared, constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };
+    return { runs, threw, shared, left: [...left].sort(), constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };
   }
   // The one that is read most easily.
   let best;

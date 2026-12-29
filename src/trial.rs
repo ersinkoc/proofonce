@@ -32,7 +32,8 @@ pub enum Trial {
     /// `draws` are the components of the project that it uses, which were not run, and
     /// the classes of which it gives objects.
     /// `shared` if there was one, but none that comes from this part of a class alone.
-    Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn>, outside: Vec<String>, shared: bool },
+    /// `left` are other parts of the class that could not be run.
+    Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn>, outside: Vec<String>, shared: bool, left: Vec<String> },
     Not(String),
 }
 
@@ -97,7 +98,7 @@ struct Parsed<'a> {
 }
 
 /// What is needed from one file, and what it takes from others under which name.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Needed {
     names: BTreeSet<String>,
     links: BTreeMap<String, Name>,
@@ -110,6 +111,8 @@ struct Needed {
     again: bool,
     /// Components from packages that are not drawn here but handed on, as in `{ icon: Zap }`.
     values: BTreeMap<String, BTreeSet<String>>,
+    /// Names that nothing can stand for, and why. A run that comes to one of them ends there.
+    far: BTreeMap<String, Why>,
 }
 
 /// Small functions of packages that put the names of classes together. What they do is
@@ -386,7 +389,7 @@ impl<'a> View<'a> {
     /// methods use nothing that is `changed`.
     fn steady(&self, at: usize, class: &str, changed: &HashSet<Name>) -> bool {
         let mut all = BTreeMap::new();
-        self.need((at, class), at, class, &mut all).is_ok() && !all.iter().any(|(i, needed)| needed.names.iter().any(|n| changed.contains(&(*i, n.clone()))))
+        self.need((at, class), at, class, &mut all).is_ok() && !all.iter().any(|(i, needed)| !needed.far.is_empty() || needed.names.iter().any(|n| changed.contains(&(*i, n.clone()))))
     }
 
     /// Collects everything that a name needs to run.
@@ -420,67 +423,84 @@ impl<'a> View<'a> {
                 })
                 .collect();
             let only_asked = |used: &str| asked.get_or_init(|| Asked::of(piece, top == (at, name) && !matches!(piece, Piece::Class(_)), &outside)).all(used);
+            // What is needed as soon as the file is loaded has to be there.
+            let mut early = Early::default();
+            early.piece(piece);
+            let at_once = |used: &str| match piece {
+                Piece::Function(_) | Piece::Component(..) => false,
+                Piece::Variable(_) | Piece::Class(_) | Piece::Loose(_) => early.names.contains(used),
+                Piece::Other(_) | Piece::Value(_) => true,
+            };
             for used in uses.iter().cloned() {
-                let declared = self.named(at, &used).is_some_and(|p| !p.iter().all(|p| p.erased()));
-                if declared {
-                    if self.set().contains(&(at, used.clone())) {
-                        return Err(format!("another file may change `{used}` when it is loaded"));
-                    }
-                    self.need(top, at, &used, all)?;
-                } else if parsed.pieces.outline.imports.contains_key(&used) {
-                    // `forwardRef` and `memo` around a component only pass it on.
-                    let members = look.members.get(&used);
-                    let around = |name: &str| ["forwardRef", "memo"].contains(&name);
-                    if matches!(piece, Piece::Component(..)) {
-                        let model = match self.react(at, &used) {
-                            Some("forwardRef" | "memo") => Some("react.memo"),
-                            _ if self.all_react(at, &used) && members.is_some_and(|m| look.seen.get(&used) == Some(&m.1) && m.0.iter().all(|n| around(n))) => Some("react"),
-                            _ => None,
-                        };
-                        if let Some(model) = model {
-                            all.entry(at).or_default().models.insert(used, model);
-                            continue;
+                let kept = (!KNOWN.contains(&used.as_str()) && !at_once(&used)).then(|| all.clone());
+                let mut one = || -> Result<(), Why> {
+                    let declared = self.named(at, &used).is_some_and(|p| !p.iter().all(|p| p.erased()));
+                    if declared {
+                        if self.set().contains(&(at, used.clone())) {
+                            return Err(format!("another file may change `{used}` when it is loaded"));
                         }
-                    }
-                    if let Some((from, own)) = self.from_outside(at, &used)
-                        && from != "react"
-                        && !MODELS.iter().any(|m| m.0 == from)
-                        && let Some(alone) = only_asked(&used)
-                    {
-                        all.entry(at).or_default().outside.insert(used, (from, own, alone));
-                        continue;
-                    }
-                    // Say what it is of all that `React` has.
-                    if let (true, Some(member)) = (self.all_react(at, &used), members.and_then(|m| m.0.iter().find(|n| !around(n)))) {
-                        return Err(format!("it uses `{member}` from `react`"));
-                    }
-                    if let Some(package) = self.package(at, &used) {
-                        if let Some(model) = MODELS.iter().find(|m| (m.0, m.1) == package) {
-                            all.entry(at).or_default().models.insert(used, model.2);
-                            continue;
+                        self.need(top, at, &used, all)?;
+                    } else if parsed.pieces.outline.imports.contains_key(&used) {
+                        // `forwardRef` and `memo` around a component only pass it on.
+                        let members = look.members.get(&used);
+                        let around = |name: &str| ["forwardRef", "memo"].contains(&name);
+                        if matches!(piece, Piece::Component(..)) {
+                            let model = match self.react(at, &used) {
+                                Some("forwardRef" | "memo") => Some("react.memo"),
+                                _ if self.all_react(at, &used) && members.is_some_and(|m| look.seen.get(&used) == Some(&m.1) && m.0.iter().all(|n| around(n))) => Some("react"),
+                                _ => None,
+                            };
+                            if let Some(model) = model {
+                                all.entry(at).or_default().models.insert(used.clone(), model);
+                                return Ok(());
+                            }
                         }
-                        let parts = look.parts.get(&used);
-                        // Either all of it is handed on, or parts of it.
-                        if is_component(&used) && package.0 != "react" && !look.acted.contains(&used) && parts.is_none_or(|p| look.seen.get(&used) == Some(&p.1)) {
-                            all.entry(at).or_default().values.entry(used).or_default().extend(parts.into_iter().flat_map(|p| &p.0).cloned());
-                            continue;
+                        if let Some((from, own)) = self.from_outside(at, &used)
+                            && from != "react"
+                            && !MODELS.iter().any(|m| m.0 == from)
+                            && let Some(alone) = only_asked(&used)
+                        {
+                            all.entry(at).or_default().outside.insert(used.clone(), (from, own, alone));
+                            return Ok(());
                         }
+                        // Say what it is of all that `React` has.
+                        if let (true, Some(member)) = (self.all_react(at, &used), members.and_then(|m| m.0.iter().find(|n| !around(n)))) {
+                            return Err(format!("it uses `{member}` from `react`"));
+                        }
+                        if let Some(package) = self.package(at, &used) {
+                            if let Some(model) = MODELS.iter().find(|m| (m.0, m.1) == package) {
+                                all.entry(at).or_default().models.insert(used.clone(), model.2);
+                                return Ok(());
+                            }
+                            let parts = look.parts.get(&used);
+                            // Either all of it is handed on, or parts of it.
+                            if is_component(&used) && package.0 != "react" && !look.acted.contains(&used) && parts.is_none_or(|p| look.seen.get(&used) == Some(&p.1)) {
+                                all.entry(at).or_default().values.entry(used.clone()).or_default().extend(parts.into_iter().flat_map(|p| &p.0).cloned());
+                                return Ok(());
+                            }
+                        }
+                        let target = self.import(at, &used)?;
+                        if self.at(target.0).is_some_and(|p| p.assigned.contains(&target.1)) {
+                            return Err(format!("`{used}` gets another value while the program runs"));
+                        }
+                        let object = |p: &Piece| matches!(p, Piece::Variable(v) if !p.function() && !v.init.as_ref().is_some_and(|e| e.is_literal()));
+                        if self.named(target.0, &target.1).is_some_and(|p| p.iter().any(object)) && self.shared().contains(&target) || self.set().contains(&target) {
+                            return Err(format!("another file may change `{used}` when it is loaded"));
+                        }
+                        self.need(top, target.0, &target.1, all)?;
+                        all.entry(at).or_default().links.insert(used.clone(), target);
+                    } else if PLATFORM.contains(&used.as_str()) && only_asked(&used).is_some() {
+                        let alone = only_asked(&used) == Some(true);
+                        all.entry(at).or_default().outside.insert(used.clone(), (String::new(), used.clone(), alone));
+                    } else if !KNOWN.contains(&used.as_str()) {
+                        return Err(format!("it uses `{used}`"));
                     }
-                    let target = self.import(at, &used)?;
-                    if self.at(target.0).is_some_and(|p| p.assigned.contains(&target.1)) {
-                        return Err(format!("`{used}` gets another value while the program runs"));
-                    }
-                    let object = |p: &Piece| matches!(p, Piece::Variable(v) if !p.function() && !v.init.as_ref().is_some_and(|e| e.is_literal()));
-                    if self.named(target.0, &target.1).is_some_and(|p| p.iter().any(object)) && self.shared().contains(&target) || self.set().contains(&target) {
-                        return Err(format!("another file may change `{used}` when it is loaded"));
-                    }
-                    self.need(top, target.0, &target.1, all)?;
-                    all.entry(at).or_default().links.insert(used, target);
-                } else if PLATFORM.contains(&used.as_str()) && only_asked(&used).is_some() {
-                    let alone = only_asked(&used) == Some(true);
-                    all.entry(at).or_default().outside.insert(used.clone(), (String::new(), used, alone));
-                } else if !KNOWN.contains(&used.as_str()) {
-                    return Err(format!("it uses `{used}`"));
+                    Ok(())
+                };
+                if let Err(why) = one() {
+                    // What was found on the way is not needed any more.
+                    *all = kept.ok_or_else(|| why.clone())?;
+                    all.entry(at).or_default().far.insert(used, why);
                 }
             }
         }
@@ -539,6 +559,14 @@ impl<'a> View<'a> {
     fn cut(&self, at: usize, name: &str, member: Option<&str>, old: &Tags) -> Result<Cut, Why> {
         let mut all = BTreeMap::new();
         self.need((at, name), at, name, &mut all)?;
+        // One part of a file may only call it, but another wants to know what it is.
+        for n in all.values_mut() {
+            let far = std::mem::take(&mut n.far);
+            n.models.retain(|name, _| !far.contains_key(name));
+            n.outside.retain(|name, _| !far.contains_key(name));
+            n.values.retain(|name, _| !far.contains_key(name));
+            n.far = far;
+        }
         // They may look at what it passes on.
         if all.values().any(|n| n.again)
             && let Some(o) = all.values().flat_map(|n| n.outside.values()).find(|o| !o.2)
@@ -579,6 +607,16 @@ impl<'a> View<'a> {
             Ok(out)
         };
         let (mut code, mut literals) = (String::new(), Literals::default());
+        let mut far: BTreeMap<&str, &str> = BTreeMap::new();
+        for (name, why) in all.values().flat_map(|n| &n.far) {
+            far.entry(name).or_insert(why);
+        }
+        if circle && all.values().any(|n| far.keys().any(|f| n.names.contains(*f) || n.links.contains_key(*f) || n.outside.contains_key(*f) || n.models.contains_key(*f) || n.values.contains_key(*f))) {
+            return Err("it uses files that import each other".into());
+        }
+        if !far.is_empty() {
+            code += &format!("__far({});\n", json!(far));
+        }
         if circle {
             let mut together: BTreeMap<String, String> = BTreeMap::new();
             for (local, stand) in order.iter().map(|i| stands(*i)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
@@ -1306,12 +1344,11 @@ impl<'a> Visit<'a> for Look {
         walk::walk_tagged_template_expression(self, t);
     }
 
-    fn visit_import_expression(&mut self, _: &ImportExpression<'a>) {
-        self.why = Some("it uses `import(...)`");
-    }
-
-    fn visit_meta_property(&mut self, _: &MetaProperty<'a>) {
-        self.why = Some("it uses `import.meta` or `new.target`");
+    fn visit_meta_property(&mut self, m: &MetaProperty<'a>) {
+        // A run that comes to `import.meta` ends there.
+        if m.meta.name != "import" {
+            self.why = Some("it uses `new.target`");
+        }
     }
 
     fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
@@ -2121,7 +2158,7 @@ fn run_all(jobs: &[Result<Job, Why>], node: &Result<(), Why>) -> Vec<Trial> {
                         (Err(why), _) | (_, Err(why)) => Trial::Not(harmless(why)),
                         (Ok(job), Ok(())) => match compare(&job.text) {
                             Trial::Alike { .. } if job.hidden.is_some() => Trial::Not(harmless(job.hidden.as_deref().unwrap_or_default())),
-                            Trial::Alike { runs, threw, constant, draws: met, shared, .. } => Trial::Alike { runs, threw, constant, draws: [&job.parts[..], &met].concat(), outside: job.outside.clone(), shared },
+                            Trial::Alike { runs, threw, constant, draws: met, shared, left, .. } => Trial::Alike { runs, threw, constant, draws: [&job.parts[..], &met].concat(), outside: job.outside.clone(), shared, left },
                             Trial::Different { input, before, now, differ, runs, .. } => Trial::Different { input, before, now, differ, runs, outside: job.outside.clone() },
                             t => t,
                         },
@@ -2549,7 +2586,7 @@ fn compare(job: &str) -> Trial {
     }
     let (number, text) = (|k: &str| v[k].as_u64().unwrap_or(0), |k: &str| harmless(v[k].as_str().unwrap_or_default()));
     match number("differ") {
-        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: v["met"].as_array().into_iter().flatten().filter_map(|m| Some(((m[0].as_u64()? as usize, m[1].as_str()?.to_string()), false))).collect(), outside: vec![], shared: v["shared"] == true },
+        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: v["met"].as_array().into_iter().flatten().filter_map(|m| Some(((m[0].as_u64()? as usize, m[1].as_str()?.to_string()), false))).collect(), outside: vec![], shared: v["shared"] == true, left: v["left"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(harmless).collect() },
         differ => Trial::Different { input: text("input"), before: text("before"), now: text("now"), differ, runs: number("runs"), outside: vec![] },
     }
 }

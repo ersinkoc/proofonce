@@ -156,6 +156,10 @@ impl Rewrite<'_> {
         let mut edits: Vec<_> = self.edits.iter().collect();
         edits.sort_by_key(|e| e.0.start);
         for (s, new) in edits {
+            // Something around it was written in another way.
+            if s.start < at {
+                continue;
+            }
             out += &self.text[at as usize..s.start as usize];
             out += new;
             at = s.end;
@@ -317,6 +321,17 @@ impl<'a> Visit<'a> for Rewrite<'_> {
     fn visit_jsx_fragment(&mut self, f: &JSXFragment<'a>) {
         let new = self.fragment(&f.children);
         self.edits.push((f.span, new));
+    }
+
+    /// A run that comes to one of these ends there.
+    fn visit_import_expression(&mut self, e: &ImportExpression<'a>) {
+        self.edits.push((e.span, "__never(\"it uses `import(...)`\")".into()));
+    }
+
+    fn visit_meta_property(&mut self, m: &MetaProperty<'a>) {
+        if m.meta.name == "import" {
+            self.edits.push((m.span, "__never(\"it uses `import.meta`\")".into()));
+        }
     }
 
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {

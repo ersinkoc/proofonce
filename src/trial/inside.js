@@ -1,6 +1,8 @@
 // Runs inside of an empty context: makes arguments, calls the function, and writes down
 // what came out. Nothing here can reach files, the network or the time of day.
 (() => {
+  // Code may have a name for it that ends a run.
+  const world = globalThis;
   // Stack traces lead to the functions outside.
   Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: false, configurable: false });
   Object.defineProperty(Error, "stackTraceLimit", { value: 0, writable: false, configurable: false });
@@ -109,6 +111,21 @@
     return way("");
   };
   Object.defineProperty(globalThis, "__outside", { value: outside });
+  // Names that nothing is known about, as `process`. Whoever comes to one of them has come to
+  // an end, also with `typeof`, or if the error is caught.
+  const closed_names = new Set(), reasons = new Set();
+  // Whether it was something that went on after the call.
+  let late = false, came = 0;
+  const never = why => { reasons.add(why); ended = why; came++; late ||= !sessions.is_busy(); throw new Error("not made"); };
+  Object.defineProperty(globalThis, "__never", { value: never });
+  Object.defineProperty(globalThis, "__far", { value: names => {
+    for (const name in names) if (!closed_names.has(name)) {
+      closed_names.add(name);
+      Object.defineProperty(world, name, { get: () => never(names[name]), set: () => never(names[name]) });
+    }
+  } });
+  // What was missing while all of it was loaded.
+  Object.defineProperty(globalThis, "__missed", { value: () => { const why = reasons.has(ended) ? ended : ""; ended = undefined; return why; } });
   // The same numbers in both versions, in the order in which they are asked for.
   Math.random = () => {
     dice = Math.imul(dice ^ dice >>> 15, 0x2C1B3C6D) + 0x9E3779B9 | 0;
@@ -549,7 +566,8 @@
     const start = `${name}{`;
     const fields = [];
     for (const k of Object.keys(v).sort()) {
-      const value = v[k];
+      let value;
+      try { value = v[k]; } catch { fields.push(`${key(k)}: throws`); continue; }
       if (value === undefined) continue;
       // What a caller cannot read is compared, but no difference that anybody could name.
       if (own && job.session && own.inner.includes(k)) { hidden_in(k, value, inside); continue; }
@@ -577,7 +595,10 @@
     random, pick, show: (v, seen) => show(v, seen), given_for: list => given_for(list), owned,
     state: {
       // What looked at something, and what could not be made, since it was asked the last time.
-      reset: () => { const was = [looked, ended]; looked = false; ended = undefined; return was; },
+      reset: () => { const was = [looked, ended, late]; looked = late = false; ended = undefined; return was; },
+      // If something could not be read, that is all there is to it.
+      keep: () => [ended, late, came],
+      unread: kept => { if (came === kept[2]) return false; const why = ended; [ended, late] = kept; return why; },
       shown: (v, itself) => {
         const had = [marked, functions];
         marked = true; functions = 0;
@@ -595,6 +616,7 @@
         [marked, functions, around] = had;
         return [text, count];
       },
+      is_far: why => reasons.has(why),
       about: (C, s, o) => { around = [C, s, o]; asked = C; },
       // Whatever is in there more than once gets a name, because it is the same one.
       name: all => {
@@ -642,35 +664,45 @@
     recalled = null;
     return [...made, ...planned[1].steps.flatMap(step => step.args)];
   };
-  let out, waiting;
+  let out, waiting, recent, begun = [0, 0];
   // What looked at something it must not look at, of those that waited.
   const settle = () => {
     if (looked || ended) for (const i of waiting) out[i] = [looked ? "looks" : "cut", ended ?? "", "", [], 0, ""];
+    // Something that went on after the last calls, which nobody has waited for.
+    if (reasons.has(ended)) for (let i = begun[0]; i < begun[1]; i++) {
+      if (!job.session) out[i] = ["cut", ended, "", [], 0, ""];
+      else if (out[i]) out[i] = sessions.itself(recent) ? ["cut", ended, "", [], 0, ""] : blamed(ended, sessions.late_ones(recent), true);
+    }
     waiting = [];
-    looked = false;
+    looked = late = false;
     ended = undefined;
   };
   // One object and what it is asked. Those that wait at the end are in `asking`.
   let asking = new Map();
+  const blamed = (why, all, late) => ["void", why, JSON.stringify(all.map(m => [m.name || "[Symbol.iterator]", m.near, late])), [], 0, ""];
   const session = (at, i, a, before, heard) => {
-    const S = { odd: 0 }, [made, steps] = planned, high = largest;
+    const S = recent = { odd: 0 }, [made, steps] = planned, high = largest;
     inner = 0;
     const end = () => {
       asking.delete(at);
       around = asked = null;
       const text = S.steps.join("\uFDDB"), plain = unmarked(text), after = show(a);
-      out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.done, steps.odd, inner];
+      out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.done, steps.odd, inner, S.unread.map(m => [m.name || "[Symbol.iterator]", m.near])];
       if (S.how === "cut") out[at] = ["cut", S.why, "", [], 0, ""];
+      // Which of the others could not be run, and whether it has to do with the one that has changed.
+      if (S.how === "void") out[at] = S.far ? blamed(S.why, S.far, S.late) : ["void", "", "", [], 0, ""];
     };
     asking.set(at, () => { S.waits?.(); S.how ??= "void"; end(); });
-    const r = sessions.drive(globalThis.__load(), job.session, made, steps, S);
+    const r = sessions.drive(world.__load(), job.session, made, steps, S);
     if (r === undefined) end();
     else r.then(end);
   };
+  const reason_now = () => ended;
   // The runs of one batch, which begins with `first`, may come in parts.
   globalThis.__run = (start, to, first = start) => {
     const from = first;
     if (start === first) { out = []; waiting = []; asking.clear(); } else settle();
+    begun = [start - from, to - from];
     for (let i = start; i < to; i++) {
       const a = take(i), before = show(a), heard = calls;
       functions = 0;
@@ -678,14 +710,15 @@
         // What could not even be made says nothing.
         if (ended) { out[i - from] = ["void", "", "", [], 0, ""]; ended = undefined; }
         else session(i - from, i, a, before, heard);
-        looked = false;
-        ended = undefined;
+        // The first call may go on.
+        if (!asking.has(i - from)) { looked = late = false; ended = undefined; }
         continue;
       }
       const end = (how, v, [looked, ended]) => {
         if (looked) how = "looks";
         if (ended) { out[i - from] = ["cut", ended, "", [], 0, ""]; return; }
         kinds = ""; lists = [];
+        const before_it = came;
         // First without the classes, which are compared on their own.
         bare = marked = true;
         // `null`, `false` and a fragment around it may count for whoever uses this, but not on a page.
@@ -697,10 +730,12 @@
         const odd = functions, after = show(a);
         // What it returns, what it made of its arguments, and how it called those that are functions.
         out[i - from] = [how, result, after === before ? "" : after, heard, odd, parts, plain === result ? undefined : plain, found, largest];
+        // Something in it cannot be read.
+        if (came > before_it) out[i - from] = ["cut", reason_now(), "", [], 0, ""];
       };
       let r;
       // Every run starts as if the file had just been loaded.
-      try { r = globalThis.__load()(...a); } catch (e) {
+      try { r = world.__load()(...a); } catch (e) {
         end(e instanceof ReferenceError ? "lost" : e instanceof RangeError && /call stack/.test(e.message) ? "endless" : "throws", undefined, [looked, ended]);
         continue;
       }
@@ -713,9 +748,11 @@
         r.then(v => end("resolves", v, until), e => end(e instanceof ReferenceError ? "lost" : "rejects", undefined, until));
       } else end("returns", r, [looked, ended]);
     }
-    // From here on it is not known which of them it was.
-    looked = false;
-    ended = undefined;
+    // From here on it is not known which of them it was, unless there is only one.
+    if (!asking.size) {
+      looked = late = false;
+      ended = undefined;
+    }
   };
   globalThis.__out = () => {
     settle();

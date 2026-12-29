@@ -545,13 +545,16 @@ fn trial_text(name: &str, t: &Trial) {
             println!("      {}  ->  before: {before}, now: {now}", short(input));
             println!("      seen in {differ} of {runs} trial runs{}", not_called(outside));
         }
-        Trial::Alike { runs, threw, constant, outside, .. } => {
+        Trial::Alike { runs, threw, constant, outside, left, .. } => {
             let more = match (threw * 2 > *runs, constant) {
                 (true, _) => format!("; it threw in {threw} of them"),
                 (_, true) => "; it did the same in all of them".into(),
                 _ => String::new(),
             };
             println!("  ~ {name}: no difference in {runs} trial runs, which is no proof{more}{}", not_called(outside));
+            if !left.is_empty() {
+                println!("      calls of {} were left out: they cannot be run here", left.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "));
+            }
         }
         Trial::Not(_) => {}
     }
@@ -589,8 +592,8 @@ fn as_json(commit: &str, sha: &str, all: &All, code: u8) {
                 "name": name, "status": "different", "seen_in_trial_runs": differ, "trial_runs": runs,
                 "arguments": { "code": input }, "before": { "code": before }, "now": { "code": now }, "not_called": outside,
             }),
-            Found::Alike(Trial::Alike { runs, threw, constant, outside, .. }) => object!({
-                "name": name, "status": "no_difference_seen", "trial_runs": runs, "threw_in": threw, "always_the_same": constant, "not_called": outside,
+            Found::Alike(Trial::Alike { runs, threw, constant, outside, left, .. }) => object!({
+                "name": name, "status": "no_difference_seen", "trial_runs": runs, "threw_in": threw, "always_the_same": constant, "not_called": outside, "not_run": left,
             }),
             Found::Seen(_) | Found::Alike(_) => unreachable!("it was run"),
             Found::Nothing(why) => object!({ "name": name, "status": "not_compared", "reason": why }),

@@ -18,6 +18,125 @@ struct Member<'a, 'b> {
     types: Option<&'b TSTypeParameterDeclaration<'a>>,
     /// Other parts of the object that it uses.
     uses: HashSet<String>,
+    touches: Touches,
+}
+
+/// What a part of a class has to do with, to know whether two of them can matter to each other.
+#[derive(Default, Clone)]
+struct Touches {
+    /// Names of the class itself and of those above it.
+    own: Vec<String>,
+    /// Parts of the object, or of the class.
+    parts: HashSet<String>,
+    /// Other names, as those of variables of the file.
+    names: HashSet<String>,
+    /// All of the object is used, or in a way that does not say what: anything may happen to it.
+    all: bool,
+    /// Parts that are called, and those of other objects.
+    called: HashSet<String>,
+    others: HashSet<String>,
+    /// How many functions are around, and whether one of them uses the object: it may be kept
+    /// and called by others.
+    deep: u32,
+    kept: bool,
+    /// It may come to something that cannot be run.
+    far: bool,
+}
+
+impl Touches {
+    fn is_own(&self, e: &Expression) -> bool {
+        match e.get_inner_expression() {
+            Expression::ThisExpression(_) => true,
+            Expression::Identifier(id) => self.own.iter().any(|n| *n == id.name.as_str()),
+            _ => false,
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Touches {
+    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
+        self.kept |= self.deep > 0 && self.is_own(&m.object);
+        match self.is_own(&m.object) {
+            // From there it may come to all of the class.
+            true if m.property.name == "constructor" => self.all = true,
+            true => _ = self.parts.insert(m.property.name.to_string()),
+            false => {
+                self.others.insert(m.property.name.to_string());
+                walk::walk_static_member_expression(self, m);
+            }
+        }
+    }
+
+    fn visit_private_field_expression(&mut self, m: &PrivateFieldExpression<'a>) {
+        self.kept |= self.deep > 0;
+        self.parts.insert(format!("#{}", m.field.name));
+        if !self.is_own(&m.object) {
+            walk::walk_private_field_expression(self, m);
+        }
+    }
+
+    fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
+        // `const { a, b } = this`.
+        if let (BindingPattern::ObjectPattern(o), Some(e)) = (&d.id, &d.init)
+            && self.is_own(e)
+            && o.rest.is_none()
+            && o.properties.iter().all(|p| p.key.static_name().is_some())
+        {
+            self.kept |= self.deep > 0;
+            self.parts.extend(o.properties.iter().filter_map(|p| p.key.static_name()).map(|n| n.to_string()));
+            o.properties.iter().for_each(|p| self.visit_binding_pattern(&p.value));
+            return;
+        }
+        walk::walk_variable_declarator(self, d);
+    }
+
+    fn visit_return_statement(&mut self, r: &ReturnStatement<'a>) {
+        // `return this;` does nothing to it.
+        if !matches!(r.argument.as_ref().map(|e| e.get_inner_expression()), Some(Expression::ThisExpression(_))) {
+            walk::walk_return_statement(self, r);
+        }
+    }
+
+    fn visit_this_expression(&mut self, _: &ThisExpression) {
+        self.all = true;
+    }
+
+    fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
+        self.deep += 1;
+        walk::walk_arrow_function_expression(self, f);
+        self.deep -= 1;
+    }
+
+    fn visit_super(&mut self, _: &Super) {
+        self.all = true;
+    }
+
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        match self.own.iter().any(|n| *n == id.name.as_str()) {
+            true => self.all = true,
+            false => _ = self.names.insert(id.name.to_string()),
+        }
+    }
+
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        match c.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) if self.is_own(&m.object) => _ = self.called.insert(m.property.name.to_string()),
+            Expression::PrivateFieldExpression(m) => _ = self.called.insert(format!("#{}", m.field.name)),
+            _ => {}
+        }
+        walk::walk_call_expression(self, c);
+    }
+
+    fn visit_import_expression(&mut self, e: &ImportExpression<'a>) {
+        self.far = true;
+        walk::walk_import_expression(self, e);
+    }
+
+    fn visit_meta_property(&mut self, _: &MetaProperty<'a>) {
+        self.far = true;
+    }
+
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
 }
 
 /// Parts of `this` that are used.
@@ -60,6 +179,9 @@ pub(super) struct Session {
     /// What that part uses of its object, and all that objects have but what has changed.
     uses: HashSet<String>,
     steady: HashSet<String>,
+    /// Whether that part has to do with how an object is made.
+    /// And whether that may come to something that cannot be run.
+    maker: (bool, bool),
 }
 
 /// Where something has to be put into the code, so that it is known when that part runs.
@@ -118,6 +240,61 @@ impl<'a> View<'a> {
         Some(View { files, stems: self.stems.clone(), alloc: self.alloc, shared: self.shared.clone(), set: self.set.clone() })
     }
 
+    /// Variables of files that are used, also through functions, and that are more than a number
+    /// or a text: what one part does to them can be seen by another.
+    /// Also which parts of other objects are used there, and whether something in it is one of
+    /// the names in `far`. Nothing if it comes to one of these `classes`, or if that is not known.
+    fn variables(&self, mut next: Vec<Name>, classes: &[Name], far: &HashSet<Name>) -> Option<Touches> {
+        // Values that nobody can change.
+        fn plain(e: &Expression) -> bool {
+            match e {
+                Expression::RegExpLiteral(_) => false,
+                Expression::ArrayExpression(a) => a.elements.iter().all(|e| e.as_expression().is_some_and(plain)),
+                Expression::ObjectExpression(o) => o.properties.iter().all(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if !p.computed && plain(&p.value))),
+                Expression::UnaryExpression(u) => plain(&u.argument),
+                Expression::TemplateLiteral(t) => t.expressions.is_empty(),
+                e => e.is_literal(),
+            }
+        }
+        let fixed = |e: &Expression| match e {
+            Expression::TSAsExpression(a) => a.type_annotation.is_const_type_reference() && plain(&a.expression),
+            Expression::ArrayExpression(_) | Expression::ObjectExpression(_) => false,
+            e => plain(e),
+        };
+        let (mut out, mut touched, mut seen) = (HashSet::new(), Touches::default(), HashSet::new());
+        while let Some((at, name)) = next.pop() {
+            touched.far |= far.contains(&(at, name.clone()));
+            let declared = self.named(at, &name).is_some();
+            let (at, name) = match self.import(at, &name) {
+                _ if declared => (at, name),
+                Ok(to) => to,
+                // All of a file, or something that is not found: anything may be in there.
+                Err(_) if self.outline(at).is_some_and(|o| o.imports.contains_key(&name)) && self.from_outside(at, &name).is_none() => return None,
+                Err(_) => continue,
+            };
+            if classes.contains(&(at, name.clone())) {
+                return None;
+            }
+            if !seen.insert((at, name.clone())) {
+                continue;
+            }
+            for p in self.named(at, &name).into_iter().flatten().filter(|p| !p.erased()) {
+                let fixed = matches!(p, Piece::Variable(v) if v.init.as_ref().is_some_and(&fixed));
+                if !p.function() && !matches!(p, Piece::Other(_)) && (!fixed || self.at(at).is_some_and(|f| f.assigned.contains(&name))) {
+                    // `const { get, set } = signal();` is one.
+                    out.insert(format!("{at} {}", p.span().start));
+                }
+                match p {
+                    Piece::Function(f) => touched.visit_function(f, ScopeFlags::Function),
+                    Piece::Variable(v) => touched.visit_variable_declarator(v),
+                    _ => {}
+                }
+                next.extend(p.used().names.iter().map(|n| (at, n.clone())));
+            }
+        }
+        Some(Touches { names: out, ..touched })
+    }
+
     /// Whether something of a class can be gone through with `for ... of`.
     fn iterates(&self, at: usize, name: &str) -> bool {
         let mut next = Some((at, name.to_string()));
@@ -139,16 +316,29 @@ impl<'a> View<'a> {
     /// Everything that objects of a class have, also from the classes above it.
     fn all_members(&self, at: usize, name: &str) -> Vec<Member<'a, 'a>> {
         let mut out: Vec<Member> = vec![];
+        // What the class and those above it are called.
+        let mut names = vec![name.to_string()];
+        let mut top = (at, name.to_string());
+        while names.len() < 40
+            && let Some(up) = self.parent(&top)
+        {
+            names.push(up.1.clone());
+            // It may have another name in this file.
+            if let Some(Expression::Identifier(id)) = self.class(top.0, &top.1).and_then(|c| c.super_class.as_ref()) {
+                names.push(id.name.to_string());
+            }
+            top = up;
+        }
         let mut next = Some((at, name.to_string()));
         for _ in 0..20 {
             let Some((at, name)) = next.take() else { break };
             let Some(class) = self.class(at, &name) else { break };
             let before = out.len();
-            let add = |name: String, own, how, hidden: bool, params, types, uses: Uses, out: &mut Vec<Member<'a, 'a>>| {
+            let add = |name: String, own, how, hidden: bool, params, types, (uses, touches): (Uses, Touches), out: &mut Vec<Member<'a, 'a>>| {
                 // What is written further down goes before what is above.
                 if !out[..before].iter().any(|m| m.name == name && m.own == own) {
                     let open = !hidden && !name.starts_with(['_', '#']);
-                    out.push(Member { name, own, how, open, hidden, from: (at, class), params, types, uses: uses.0 });
+                    out.push(Member { name, own, how, open, hidden, from: (at, class), params, types, uses: uses.0, touches });
                 }
             };
             let hidden = |a: Option<TSAccessibility>| matches!(a, Some(TSAccessibility::Private | TSAccessibility::Protected));
@@ -156,6 +346,9 @@ impl<'a> View<'a> {
                 let Some((name, own)) = part(e) else { continue };
                 let mut uses = Uses::default();
                 uses.visit_class_element(e);
+                let mut touches = Touches { own: names.clone(), ..Touches::default() };
+                touches.visit_class_element(e);
+                let mut uses = (uses, touches);
                 match e {
                     ClassElement::MethodDefinition(m) if m.value.body.is_some() => {
                         let how = match m.kind {
@@ -163,7 +356,8 @@ impl<'a> View<'a> {
                                 // `constructor(public name: string)` makes a field.
                                 for p in m.value.params.items.iter().filter(|p| p.accessibility.is_some() || p.readonly) {
                                     if let Some(id) = p.pattern.get_binding_identifier() {
-                                        add(id.name.to_string(), false, "read", hidden(p.accessibility), None, None, Uses::default(), &mut out);
+                                        uses.1.parts.insert(id.name.to_string());
+                                        add(id.name.to_string(), false, "read", hidden(p.accessibility), None, None, Default::default(), &mut out);
                                     }
                                 }
                                 "new"
@@ -247,6 +441,69 @@ impl<'a> View<'a> {
             }
         };
         let (leads, odd) = (reach(&|n| n == target), reach(&|n| n != target && others.contains(n)));
+        // Whether one of these may see what the other one does, or change what it sees. It is no
+        // only if that is plain. Methods that anybody can call are asked on their own.
+        let basic = self.of_language(at, name);
+        let mut classes = vec![(at, name.to_string())];
+        while classes.len() < 20
+            && let Some(up) = self.parent(&classes[classes.len() - 1])
+        {
+            classes.push(up);
+        }
+        let mut needed = BTreeMap::new();
+        self.need((at, name), at, name, &mut needed)?;
+        let far: HashSet<Name> = needed.into_iter().flat_map(|(i, n)| n.far.into_keys().map(move |n| (i, n))).collect();
+        let touched = |from: &[&Member]| {
+            let (mut out, mut next, mut seen) = (Touches::default(), from.iter().map(|m| m.name.clone()).collect::<Vec<_>>(), HashSet::new());
+            let (mut names, mut others): (Vec<Name>, HashSet<String>) = (vec![], HashSet::new());
+            // Methods that only the class may call are followed on other objects as well.
+            let hidden = |others: &HashSet<String>| others.iter().filter(|o| all.iter().any(|m| m.name == **o && m.how == "call" && !m.open)).cloned().collect::<Vec<_>>();
+            while let Some(n) = next.pop() {
+                if !seen.insert(n.clone()) {
+                    continue;
+                }
+                let mut found = false;
+                for m in all.iter().filter(|m| m.name == n) {
+                    found = true;
+                    if m.how != "call" {
+                        out.parts.insert(n.clone());
+                    }
+                    // What a field holds may do anything if it is called.
+                    out.kept |= m.touches.kept;
+                    out.all |= m.touches.all || m.touches.called.iter().any(|c| all.iter().any(|o| o.name == *c && matches!(o.how, "read" | "get")));
+                    names.extend(m.touches.names.iter().map(|n| (m.from.0, n.clone())));
+                    next.extend(m.touches.parts.iter().cloned());
+                    out.far |= m.touches.far;
+                    others.extend(m.touches.others.iter().cloned());
+                    next.extend(hidden(&m.touches.others));
+                }
+                // Something that a `Map` or a list has itself, or that nobody has declared.
+                if !found {
+                    out.parts.insert(if basic { "*".into() } else { n });
+                }
+            }
+            match self.variables(names, &classes, &far) {
+                Some(more) => {
+                    out.names = more.names;
+                    out.far |= more.far;
+                    out.all |= !hidden(&more.others).is_empty();
+                    others.extend(more.others);
+                }
+                None => (out.all, out.far) = (true, true),
+            }
+            // Something of another object, which may be one of this class.
+            out.parts.extend(others.into_iter().filter(|o| all.iter().any(|m| m.name == *o && m.how != "call")));
+            out
+        };
+        // Making an object also gives the fields their values.
+        let making: Vec<&Member> = all.iter().filter(|m| m.how == "new" || m.how == "read" && !m.own).collect();
+        let made_of = touched(&making);
+        let near = |a: &Member, b: &Touches| {
+            let a = touched(&[a]);
+            let shared = |x: &Touches, y: &Touches| !x.names.is_disjoint(&made_of.names) && !y.parts.is_empty();
+            b.all || (made_of.kept || made_of.all) && !b.parts.is_empty() || a.all && !(b.parts.is_empty() && b.names.is_empty()) || !a.parts.is_disjoint(&b.parts) || !a.names.is_disjoint(&b.names) || shared(&a, b) || shared(b, &a)
+        };
+        let changed = found.or_else(|| all.iter().find(|m| m.name == target));
         let (made, object) = match maker {
             Some(m) if object => match listed(m) {
                 Ok(made) => (made, true),
@@ -258,7 +515,7 @@ impl<'a> View<'a> {
         };
         let mut members = vec![];
         for m in all.iter().filter(|m| (m.open || m.name == target) && m.how != "new") {
-            let mut v = json!({ "name": m.name, "own": m.own, "how": m.how, "open": m.open, "target": m.name == target, "leads": leads.contains(m.name.as_str()), "odd": m.name != target && (others.contains(&m.name) || odd.contains(m.name.as_str())) });
+            let mut v = json!({ "name": m.name, "own": m.own, "how": m.how, "open": m.open, "target": m.name == target, "leads": leads.contains(m.name.as_str()), "far": touched(&[m]).far, "near": m.name != target && (leads.contains(m.name.as_str()) && changed.is_none_or(|c| !c.open || c.how == "read") || changed.is_none_or(|c| near(c, &touched(&[m])))), "odd": m.name != target && (others.contains(&m.name) || odd.contains(m.name.as_str())) });
             if m.params.is_some() {
                 match listed(m) {
                     Ok(p) => v["params"] = p.into(),
@@ -272,7 +529,7 @@ impl<'a> View<'a> {
         hows.sort();
         let uses = all.iter().filter(|m| m.name == target).flat_map(|m| m.uses.iter().cloned()).collect();
         let steady = all.iter().map(|m| m.name.clone()).filter(|n| !others.contains(n)).collect();
-        Ok(Session { made, types: kinds.types()?, members, target: hows, object, basic: self.of_language(at, name), inner: self.private_fields(at, name), iterates: self.iterates(at, name), own, uses, steady })
+        Ok(Session { made, types: kinds.types()?, members, target: hows, object, basic: self.of_language(at, name), inner: self.private_fields(at, name), iterates: self.iterates(at, name), own, uses, steady, maker: (changed.is_none_or(|c| near(c, &made_of)), made_of.far) })
     }
 }
 
@@ -302,7 +559,7 @@ impl Session {
         for a in &self.members {
             let Some(b) = now.members.iter().find(|b| ["name", "own", "how"].iter().all(|k| a[*k] == b[*k])) else { continue };
             let mut m = b.clone();
-            for k in ["odd", "leads"] {
+            for k in ["odd", "leads", "near", "far"] {
                 m[k] = (a[k] == true || b[k] == true).into();
             }
             m["open"] = (a["open"] == true && b["open"] == true).into();
@@ -335,6 +592,6 @@ impl Session {
             return Err("nobody outside of the class can make an object of it".into());
         }
         members.retain(|m| m["open"] == true);
-        Ok(json!({ "id": class, "object": object, "own": self.own, "basic": self.basic || now.basic, "inner": inner, "iterates": self.iterates && now.iterates, "members": members, "asked": asked, "always": always, "alone": alone }))
+        Ok(json!({ "id": class, "object": object, "own": self.own, "basic": self.basic || now.basic, "inner": inner, "iterates": self.iterates && now.iterates, "members": members, "asked": asked, "always": always, "alone": alone, "maker": { "name": "constructor", "near": self.maker.0 || now.maker.0, "far": self.maker.1 || now.maker.1 } }))
     }
 }

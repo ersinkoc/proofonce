@@ -4,12 +4,13 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
   const NEVER = "it waits for something that never comes", LOOKS = "it looks inside of an element, or of a component that is not run";
   // Thrown if there is no other object to give.
   const MISSING = { missing: true };
-  let reached = 0, current;
+  // `busy` is what is being asked right now, and not something that goes on later.
+  let reached = 0, current, busy = false;
   Object.defineProperty(globalThis, "__hit", { value: () => { reached++; } });
   globalThis.__reached = () => reached > 0;
   globalThis.__where = () => current.steps.length;
   // What can be read from an object at the end, and for one that is a `Map` all that is in it.
-  const readable = (s, odd) => [...s.members.filter(m => (m.how === "read" || m.how === "get") && (odd || !m.odd)), ...s.basic ? [{ name: "", how: "all" }] : s.iterates ? [{ name: "", how: "each" }] : []];
+  const readable = (s, odd) => [...s.members.filter(m => (m.how === "read" || m.how === "get") && (odd || !m.odd)), ...s.basic ? [{ name: "", how: "all" }] : s.iterates ? [{ name: "", how: "each", near: true }] : []];
   // What is asked for in one run. `odd` parts come to others that have changed as well. Many
   // runs do without them, so that it is known whose difference it is.
   const some_of = o => { const out = []; for (const x of o) if (out.push(x) >= 50) break; return out; };
@@ -33,41 +34,66 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
     if (inside.some(o => o instanceof C)) return `${C.name} {...}`;
     const keep = reached, all = [];
     for (const m of s.members) if ((m.how === "read" || m.how === "get") && !m.own && !m.odd && !m.target) {
+      const kept = state.keep();
       let text;
       try { const x = v[m.name]; if (x === undefined) continue; text = show(x, [...inside, v]); } catch { text = "throws"; }
+      // Nobody knows what it would be.
+      if (state.unread(kept)) { if (current && !current.unread.includes(m)) current.unread.push(m); continue; }
       all.push(`${m.name}: ${text}`);
     }
     reached = keep;
     return all.length ? `${C.name} { ${all.join(", ")} }` : `${C.name} {}`;
   };
+  // Those that something that went on later may come from.
+  const late_ones = S => { const all = S.asked.filter(m => m.far); return all.length ? all : S.asked; };
+  // Whether something that went on later can only be said to come from the changed part.
+  const itself = S => late_ones(S).some(m => m.target) && !late_ones(S).some(m => m.near);
   // Does all of that. Gives a promise if something has to be waited for.
   const drive = (C, s, made, { steps, object, odd }, S) => {
     current = S;
-    S.steps = []; S.hit = -1; S.threw = false; S.done = steps.map(() => 0);
+    S.steps = []; S.asked = []; S.unread = []; S.hit = -1; S.threw = false; S.done = steps.map(() => 0);
     state.about(C, s, undefined);
-    let o, last, before = reached = 0;
+    let o, last, broken, before = reached = 0;
     // Another object of the class is made as a caller could do it.
     const real = v => owned.has(v) ? another(owned.get(v)) : Array.isArray(v) && v.some(x => owned.has(x)) ? v.map(real) : v;
     const another = ({ m, args }) => {
       let v;
       const keep = reached;
-      try { v = m ? C[m.name](...args.map(real)) : new C(...args.map(real)); } catch { throw MISSING; }
+      try { v = m ? C[m.name](...args.map(real)) : new C(...args.map(real)); } catch { broken = maker({ m }); throw MISSING; }
       reached = keep;
-      if (v === null || typeof v !== "object" || !state.is_own(v, C)) throw MISSING;
+      if (v === null || typeof v !== "object" || !state.is_own(v, C)) { broken = maker({ m }); throw MISSING; }
       return v;
     };
-    const begin = () => { before = reached; };
+    const begin = () => { before = reached; busy = true; };
+    const maker = step => !step.m || step.m.how === "new" ? s.maker : step.m;
     // Notes what came out. `false` if nothing more can be said about this run.
     const note = (step, how, v, never) => {
+      busy = false;
       const is_own = how !== "throws" && how !== "rejects" && v !== null && typeof v === "object" && state.is_own(v, C), first = is_own && o === undefined;
       // Whatever is there from the beginning is there now.
       if (first && s.always && !s.own) reached++;
       if (S.hit < 0 && (step.m?.target || reached > before)) S.hit = S.steps.length;
-      if (how === "throws" && v === MISSING) { S.how = "void"; return false; }
-      const own = S.hit === S.steps.length || step.m?.target, [looked, ended] = state.reset();
+      if (how === "throws" && v === MISSING) {
+        S.how = "void";
+        const [, ended] = state.reset();
+        // It is one of the arguments that could not be made.
+        if (state.is_far(ended)) { S.why = ended; S.far = [broken]; }
+        return false;
+      }
+      const own = S.hit === S.steps.length || step.m?.target, [looked, ended, late] = state.reset();
       if (looked || ended || never) {
         S.how = own ? "cut" : "void";
         S.why = never ? NEVER : ended ?? LOOKS;
+        if (!own && !never && state.is_far(ended)) {
+          // Something that went on later may come from any of those before.
+          const m = maker(step);
+          // What goes on later may come from any of those before.
+          S.far = late ? late_ones(S) : [m];
+          S.late = late;
+          if (late && itself(S)) S.how = "cut";
+          // What is only read at the end can be left out.
+          if (step.last && !late) { S.unread.push(m); S.steps.push(""); return true; }
+        }
         // What came before has been seen, if that was enough.
         if (!own && S.hit >= 0 && never) S.how = "returns";
         return false;
@@ -80,7 +106,16 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
         last = undefined;
         return true;
       }
+      const kept = state.keep();
       const [text, functions] = step.m?.how === "all" ? state.all(v) : state.shown(step.made ? undefined : v, v === o && o !== undefined);
+      // It gave something that cannot be read.
+      const why = state.unread(kept);
+      if (why) {
+        const m = maker(step);
+        if (step.last && !own) { S.unread.push(m); S.steps.push(""); return true; }
+        S.how = own ? "cut" : "void"; S.why = why; S.far = [m]; S.late = false;
+        return false;
+      }
       if (own || step.m?.how === "all" || step.m?.how === "each") S.odd += functions;
             S.steps.push((how === "resolves" ? "a promise of " : "") + (step.made ? "made" : text));
       last = is_own && !first && v !== o ? v : undefined;
@@ -97,7 +132,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
         if (!m.own && o === undefined) { S.steps.push(""); continue; }
         let how = "returns", v;
         try { v = m.how === "all" ? o : m.how === "each" ? some_of(o) : (m.own ? C : o)[m.name]; } catch (e) { how = "throws"; v = e; }
-        if (!note({ m }, how, v)) return;
+        if (!note({ m, last: true }, how, v)) return;
       }
       S.how = "returns";
     };
@@ -105,6 +140,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
       for (; n < steps.length; n++) {
         const step = steps[n], { m } = step;
         step.n = n;
+        S.asked.push(maker(step));
         // There is nothing that could be asked for it.
         if (!m.own && o === undefined) { S.steps.push(""); S.done[n] = 2; continue; }
         const on = m.own ? C : step.chain && last ? (S.done[n] = 1, last) : o;
@@ -114,6 +150,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
           const args = step.args.map(real);
           v = m.how === "new" ? new C(...args) : m.how === "call" ? on[m.name](...args) : m.how !== "set" ? on[m.name] : void (on[m.name] = args[0]);
         } catch (e) { how = "throws"; v = e; }
+        busy = false;
         if (how === "returns" && state.is_promise(v)) {
           const then = reached, on = n;
           S.waits = () => { reached = then; return note(step, how, v, true); };
@@ -124,6 +161,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
       finish();
     };
     if (object) {
+      S.asked.push(s.maker);
       begin();
       let how = "returns", v;
       try { v = new C(...made.map(real)); } catch (e) { how = "throws"; v = e; }
@@ -158,5 +196,5 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
     state.name(null);
     return out.join("; ");
   };
-  return { plan, drive, written, seen_as };
+  return { plan, drive, written, seen_as, itself, late_ones, is_busy: () => busy };
 };

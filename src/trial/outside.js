@@ -258,7 +258,10 @@ async function blamed(job, all, until) {
     if (same(x, now)) return out.others.add(i);
     if (unknown(job, x, now)) return out.open++;
     const k = first_step(x, now);
-    out.own.set(i, k >= 0 && x[1].split(STEP)[k] === before[1].split(STEP)[k] ? k : undefined);
+    // Only what was done before says that it is from here. Its text may not fit any more.
+    if (k >= 0 && x[1].split(STEP)[k] === before[1].split(STEP)[k]) out.own.set(i, k);
+    else if (k < 0) out.own.set(i, undefined);
+    else out.open++;
   };
   const one = async d => {
     if (Date.now() > until) return out.open++;
@@ -395,28 +398,28 @@ async function compare(job) {
   // Whoever waits for all of this does so for 20 seconds.
   const until = Math.min(Date.now() + 2 * TOTAL, begin + 15000);
   // If nothing else has changed, there is nobody else.
-  const plain = t => t.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\s+/g, (_, text) => text ?? " ");
-  if (job.session && (!job.mixed || plain(job.mixed) !== plain(job.before))) {
-    const far = differ.filter(([, a, c]) => !job.session.asked || first_step(a, c) !== a[9]), clean = far.length ? await blamed(job, far, until) : undefined;
+  if (job.session && !job.only) {
+    const far = differ.filter(([, a, c]) => !job.session.asked || first_step(a, c) !== a[9]), clean = far.length ? await blamed(job, far, until) : undefined, cleared = [];
     if (clean) {
-      shared = clean.others.size > 0;
-      // What could not be told is not said to be from here if so much is known to be from there.
-      const told = d => !far.includes(d) || clean.own.has(d[0]) || !shared;
-      if (!differ.some(d => !clean.others.has(d[0]) && told(d)) && differ.length > clean.others.size) unsure ??= OTHERS;
-      differ.splice(0, differ.length, ...differ.filter(d => !clean.others.has(d[0]) && told(d)).map(([i, a, c]) => [i, a, c, clean.own.has(i) ? clean.own.get(i) : first_step(a, c) === a[9] ? a[9] : undefined]));
+      const told = differ.filter(d => !far.includes(d) || clean.own.has(d[0]));
+      cleared.push(...far.filter(d => clean.others.has(d[0])));
+      if (!told.length && clean.open) unsure ??= OTHERS;
+      differ.splice(0, differ.length, ...told.map(([i, a, c]) => [i, a, c, clean.own.has(i) ? clean.own.get(i) : first_step(a, c) === a[9] ? a[9] : undefined]));
     }
     if (!differ.length && others_too.length) {
       const b = await blamed(job, others_too, until);
       // Each of them can stand among the others only if both know the same parts.
       if (job.session.alone) differ.push(...others_too.filter(d => b.own.get(d[0]) >= 0).map(d => [...d, b.own.get(d[0])]));
       if (!differ.length && (b.own.size || b.open)) unsure ??= OTHERS;
-      shared ||= b.others.size > 0;
+      cleared.push(...others_too.filter(d => b.others.has(d[0])));
+    }
+    shared = cleared.length > 0;
+    if (job.explain && shared && !differ.length && !unsure) {
+      const known = job.explained ? await blamed({ ...job, mixed: job.explained }, cleared, until) : undefined;
+      if (known?.others.size !== cleared.length) unsure = TOGETHER;
     }
   } else if (job.session) differ.push(...others_too.filter(d => d[2]));
-  // All of them together are the reason, or some of them.
-  if (job.together && (differ.length || unsure === OTHERS)) throw new Refused(TOGETHER);
   if (!differ.length) {
-    if (job.together && !shared) throw new Refused(TOGETHER);
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (unsure) throw new Refused(unsure);
     for (const [why, times] of short) if (why !== LARGE || times > runs) throw new Refused(why);

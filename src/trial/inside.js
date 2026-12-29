@@ -604,7 +604,8 @@
           times.set(v, (times.get(v) ?? 0) + 1);
           if (times.get(v) > 1 || deep > 6 || typeof v === "function") return;
           if (owned.has(v)) owned.get(v).args.forEach(x => count(x, deep + 1));
-          else if (Array.isArray(v)) v.forEach(x => count(x, deep + 1));
+          else if (Array.isArray(v) || v instanceof Set) v.forEach(x => count(x, deep + 1));
+          else if (v instanceof Map) v.forEach((x, k) => { count(k, deep + 1); count(x, deep + 1); });
           else if (Object.getPrototypeOf(v) === Object.prototype) for (const d of Object.values(Object.getOwnPropertyDescriptors(v))) count(d.value, deep + 1);
         };
         all.forEach(v => count(v, 0));

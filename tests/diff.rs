@@ -1588,6 +1588,24 @@ fn what_a_review_of_methods_found() {
             });
         }
     }) }
+    // The other half is not in the class, and `len` has nothing to do with it.
+    let half = "const norm = { f: (s: string) => s };\nexport class C { private a: string[] = []; add(s: string) { this.a.push(norm.f(this.key(s))); } private key(s: string) { return `${s}`; } all() { return this.a.join(); } len() { return this.a.length; } }\n";
+    let all = tried("found-half", half, &half.replace("=> s }", "=> s.trim() }").replace("return `${s}`;", "return s.trim();").replace("this.a.length;", "this.a.length + 1;"));
+    assert!(all[0].starts_with("C.key not_compared something is different, but only together") && all[1].starts_with("C.len different "), "{all:#?}");
+    // Its old text cannot run any more, but the constructor makes the difference.
+    let gone = "function clean(s: string) { return s.trim(); }\nexport class S { private t = ''; constructor(public n: number) {} tag(s: string) { this.t = clean(s); } get show() { return this.t; } }\n";
+    let all = tried("found-gone", gone, &gone.replace("function clean(s: string) { return s.trim(); }\n", "").replace("clean(s)", "s.trim()").replace("(public n: number) {}", "(public n: number) { this.n = n + 1; }"));
+    assert!(all.iter().any(|a| a.starts_with("S.constructor different ")) && all.iter().any(|a| a.starts_with("S.tag not_compared it differs only after calls of others")), "{all:#?}");
+    let all = tried("found-gone2", gone, &gone.replace("function clean(s: string) { return s.trim(); }\n", "").replace("clean(s)", "s.trim() + '!'"));
+    assert!(all.iter().any(|a| a.starts_with("S.tag different ")), "{all:#?}");
+    // Also a space in a regular expression.
+    let split = "export class T { private t = ''; set(s: string) { this.t = s; } private parts() { return this.t.split(/ /); } count() { return this.parts().length; } }\n";
+    let all = tried("found-regexp", split, &split.replace("/ /", "/  /").replace("this.t = s;", "const v = s; this.t = v;"));
+    assert!(all[0] == "T.set no_difference_seen" && all[1].starts_with("T.parts different "), "{all:#?}");
+    // Fields that need what the constructor is given, in the order that TypeScript gives them, without any `;`.
+    let area = "class P { m = 1 }\nclass C extends P {\n  private calc = () => this.n * 2\n  b = this.calc()\n  constructor(k: string, private n: number) {\n    super()\n  }\n}\nexport function area(n: number) { return new C('', n).b }\nexport function keys(n: number) { return Object.keys(new C('', n)).join() }\n";
+    let all = tried("found-area", area, &area.replace("return new C('', n).b", "return new C('', n).b + 1").replace("new C('', n)).join()", "new C('', n)).join('-')"));
+    assert!(all[0].starts_with("area different ") && !all[0].contains("NaN") && all[1].contains("\"m,n,calc,b\" / "), "{all:#?}");
     // Only a space in a text has changed besides, which is a change.
     let old = "export class Csv { private xs: string[] = []; add(s: string) { this.xs.push(s); } private by() { return ', '; } line() { return this.xs.join(this.by()); } count() { return this.xs.length; } }\n";
     let new = old.replace("', '", "','").replace("this.xs.push(s);", "const x = s; this.xs.push(x);");

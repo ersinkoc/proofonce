@@ -72,6 +72,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
         if (!own && S.hit >= 0 && never) S.how = "returns";
         return false;
       }
+      if ((how === "resolves" || how === "rejects") && step.n !== undefined) S.done[step.n] += 8;
       if (how === "throws" || how === "rejects") {
         if (v instanceof ReferenceError) { S.how = own ? "lost" : "void"; return false; }
         if (own) S.threw = true;
@@ -81,8 +82,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
       }
       const [text, functions] = step.m?.how === "all" ? state.all(v) : state.shown(step.made ? undefined : v, v === o && o !== undefined);
       if (own || step.m?.how === "all" || step.m?.how === "each") S.odd += functions;
-      if (how === "resolves" && step.n !== undefined) S.done[step.n] += 8;
-      S.steps.push((how === "resolves" ? "a promise of " : "") + (step.made ? "made" : text));
+            S.steps.push((how === "resolves" ? "a promise of " : "") + (step.made ? "made" : text));
       last = is_own && !first && v !== o ? v : undefined;
       if (first) {
         o = v;

@@ -7,7 +7,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_span::{ContentEq, GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -2078,34 +2078,32 @@ pub fn run(p: &Project, names: &[Name]) -> Vec<Trial> {
     let (first, second) = (Allocator::default(), Allocator::default());
     let (old, new) = (View::new(p, true, &first), View::new(p, false, &second));
     let node = usable();
-    let all = |wanted: &[&Name], together: &dyn Fn(&Name) -> Vec<String>| {
+    let all = |wanted: &[&Name], explain: &dyn Fn(&Name) -> Vec<String>| {
         let jobs: Vec<Result<Job, Why>> = wanted.iter().map(|n| {
             let others: Vec<&str> = names.iter().filter(|w| w.0 == n.0 && w.1 != n.1).map(|w| w.1.as_str()).collect();
-            let together = together(n);
-            job(&old, &new, n.0, &n.1, &others, &together.iter().map(String::as_str).collect::<Vec<_>>())
+            let explain = explain(n);
+            job(&old, &new, n.0, &n.1, &others, &explain.iter().map(String::as_str).collect::<Vec<_>>())
         }).collect();
         run_all(&jobs, &node)
     };
     let mut out = all(&names.iter().collect::<Vec<_>>(), &|_| vec![]);
     let class = |n: &Name| n.1.split_once('.').map(|(class, _)| (n.0, class.to_string()));
-    // One by one they have nothing to do with it. That may still be wrong for all of them, as
-    // if two do the same to a text.
-    let mut cleared: HashMap<Name, Vec<String>> = HashMap::new();
-    for (n, _) in names.iter().zip(&out).filter(|(_, t)| matches!(t, Trial::Alike { shared: true, .. })) {
-        cleared.entry(class(n).expect("a part of a class")).or_default().extend(n.1.split_once('.').map(|p| p.1.to_string()));
+    // Some have nothing to do with a difference that was seen. Then those that make one have to
+    // explain it, or it is there only because of several, as if two do the same to a text.
+    let mut said: HashMap<Name, Vec<String>> = HashMap::new();
+    for (n, _) in names.iter().zip(&out).filter(|(_, t)| matches!(t, Trial::Different { .. })) {
+        if let (Some(c), Some((_, part))) = (class(n), n.1.split_once('.')) {
+            said.entry(c).or_default().push(part.into());
+        }
     }
-    cleared.retain(|_, all| all.len() > 1);
-    let of = |n: &Name| class(n).and_then(|c| cleared.get(&c)).cloned().unwrap_or_default();
-    let again: Vec<usize> = (0..names.len()).filter(|i| matches!(out[*i], Trial::Alike { shared: true, .. }) && !of(&names[*i]).is_empty()).collect();
+    let of = |n: &Name| class(n).and_then(|c| said.get(&c)).cloned().unwrap_or_default();
+    let shared: Vec<usize> = (0..names.len()).filter(|i| matches!(out[*i], Trial::Alike { shared: true, .. })).collect();
+    let (again, nobody): (Vec<usize>, Vec<usize>) = shared.into_iter().partition(|i| !of(&names[*i]).is_empty());
     for (i, t) in again.iter().zip(all(&again.iter().map(|i| &names[*i]).collect::<Vec<_>>(), &of)) {
         out[*i] = t;
     }
-    // If each part of a class says that it was another one, nobody has said what it is.
-    let said: HashSet<_> = names.iter().zip(&out).filter(|(_, t)| matches!(t, Trial::Different { .. })).filter_map(|(n, _)| class(n)).collect();
-    for (n, t) in names.iter().zip(&mut out) {
-        if matches!(t, Trial::Alike { shared: true, .. }) && class(n).is_some_and(|c| !said.contains(&c)) {
-            *t = Trial::Not("something is different, but only together with others that have changed as well".into());
-        }
+    for i in nobody {
+        out[i] = Trial::Not("something is different, but only together with others that have changed as well".into());
     }
     out
 }
@@ -2393,9 +2391,9 @@ struct Job {
     outside: Vec<String>,
 }
 
-/// `others` are the names in this file that have changed as well. `together` are parts of one
-/// class that are asked whether all of them have nothing to do with a difference.
-fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], together: &[&str]) -> Result<Job, Why> {
+/// `others` are the names in this file that have changed as well. `explain` are other
+/// parts of the class, which may be the reason for everything that is seen.
+fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], explain: &[&str]) -> Result<Job, Why> {
     let (name, member) = name.split_once('.').map_or((name, None), |(class, member)| (class, Some(member)));
     let before = old.cut(at, name, member, &Tags::new()).map_err(|why| format!("before: {why}"))?;
     let now = new.cut(at, name, member, &before.tags).map_err(|why| format!("now: {why}"))?;
@@ -2481,14 +2479,26 @@ fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], together:
     let examples = examples::some([new.examples(at, name, member), old.examples(at, name, member)].concat());
     let parts = now.tags.into_iter().filter_map(|t| t.own).collect();
     // The class as it is now, but with this part as it was: so it is known whose difference it is.
-    let mixed = member.and_then(|m| {
-        let parts = if together.is_empty() { &[m][..] } else { together };
-        Some(new.with_parts(old, at, name, parts)?.cut(at, name, Some(m), &before.tags).ok()?.code)
-    });
-    let job = json!({ "mixed": mixed, "together": !together.is_empty(), "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let with = |to: &View, from: &View, parts: &[&str]| Some(to.with_parts(from, at, name, parts)?.cut(at, name, member, &before.tags).ok()?.code);
+    let mixed = member.and_then(|m| with(new, old, &[m]));
+    // Whether nothing else has changed that this needs.
+    let only = member.is_none_or(|m| with(old, new, &[m]).is_some_and(|code| same_code(&code, &now.code)));
+    // The class as it was, but with those parts as they are now that make a difference.
+    let explained = if explain.is_empty() { None } else { with(old, new, explain) };
+    let job = json!({ "mixed": mixed, "only": only, "explain": !explain.is_empty(), "explained": explained, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     Ok(Job { text: job, parts, hidden, outside: before.outside.union(&now.outside).cloned().collect() })
+}
+
+/// Whether two texts are the same code, whatever its layout is.
+fn same_code(a: &str, b: &str) -> bool {
+    let alloc = Allocator::default();
+    let read = |t| Parser::new(&alloc, alloc.alloc_str(t), SourceType::ts().with_module(false)).parse();
+    // The last line is a `return`, which a file cannot have.
+    let around = |t: &str| format!("(() => {{ {t} }})();");
+    let (x, y) = (read(&around(a)), read(&around(b)));
+    a == b || x.errors.is_empty() && y.errors.is_empty() && !x.panicked && !y.panicked && x.program.body.content_eq(&y.program.body)
 }
 
 fn node() -> Command {

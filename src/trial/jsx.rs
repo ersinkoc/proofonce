@@ -59,6 +59,12 @@ impl<'a> Visit<'a> for Reads<'_> {
         }
     }
 
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        // What that needs is not looked for, and it may come from a class above.
+        self.1 |= matches!(c.callee.get_inner_expression().as_member_expression().map(|m| m.object()), Some(Expression::ThisExpression(_) | Expression::Super(_)));
+        walk::walk_call_expression(self, c);
+    }
+
     fn visit_private_field_expression(&mut self, _: &PrivateFieldExpression<'a>) {
         // It may be a method.
         self.1 = true;
@@ -106,15 +112,11 @@ impl Rewrite<'_> {
         let Some(after) = after else { return self.refuse("a constructor is written in a way that is not supported here".into()) };
         let mut ordered: Vec<&str> = new.params.items.iter().filter_map(|p| p.pattern.get_binding_identifier()).map(|id| id.name.as_str()).filter(|n| names.contains(n)).collect();
         ordered.dedup();
-        let mut code: String = ordered.iter().map(|n| format!(" this.{n} = {n};")).collect();
-        // What a method needs is not looked for.
-        names.extend(c.body.body.iter().filter_map(|e| match e {
-            ClassElement::MethodDefinition(m) => match &m.key {
-                PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-                _ => None,
-            },
-            _ => None,
-        }));
+        // They are there before the other fields, also for whoever lists them.
+        let first = c.body.span.start + 1;
+        self.edits.push((Span::new(first, first), ordered.iter().map(|n| format!(" {n};")).collect()));
+        // Without it, `super()` may have no `;` at its end.
+        let mut code: String = std::iter::once(";".to_string()).chain(ordered.iter().map(|n| format!(" this.{n} = {n};"))).collect();
         // Those that need one of these, and all after them, get their values later.
         let given: HashSet<&str> = new.params.items.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| id.name.as_str()).collect();
         let mut late = false;
@@ -144,7 +146,7 @@ impl Rewrite<'_> {
             let new = self.inner(value);
             code += &format!(" this{key} = {new};");
             let from = p.type_annotation.as_ref().map_or(p.key.span().end, |t| t.span.end);
-            self.edits.push((Span::new(from, value.span().end), String::new()));
+            self.edits.push((Span::new(from, value.span().end), ";".into()));
         }
         self.edits.push((Span::new(after, after), code));
     }

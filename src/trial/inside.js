@@ -367,7 +367,11 @@
         if (owns > 0) { ended = "it needs too many objects of its class"; return undefined; }
         const o = Object.freeze({});
         owns++;
-        owned.set(o, given_for(job.parameters));
+        // If nobody may use `new`, the class itself has to give one.
+        const ways = job.session.object ? [undefined] : job.session.members.filter(m => m.own && m.how === "call" && !m.params.some(p => p.type.k === "own"));
+        if (!ways.length) { owns--; ended = "nobody outside of the class can make an object of it"; return undefined; }
+        const m = pick(ways);
+        owned.set(o, { m, args: given_for(m ? m.params : job.parameters) });
         owns--;
         return o;
       }
@@ -493,6 +497,15 @@
   };
   const written_out = (v, seen = []) => {
     if (v === unread) return "...";
+    if (twice !== null && twice.times.get(v) > 1) {
+      if (twice.names.has(v)) return twice.names.get(v);
+      twice.names.set(v, `x${twice.names.size + 1}`);
+      const { times } = twice, name = twice.names.get(v), n = times.get(v);
+      times.set(v, 1);
+      const text = written_out(v, seen);
+      times.set(v, n);
+      return `${name} = ${text}`;
+    }
     if (typeof v === "string") return JSON.stringify(v);
     if (typeof v === "number") return Object.is(v, -0) ? "0" : String(v);
     if (typeof v === "bigint") return v + "n";
@@ -501,7 +514,7 @@
     if (typeof v === "function" || typeof v === "symbol") { functions++; return typeof v === "symbol" ? "a symbol" : mark(""); }
     if (v === null || typeof v !== "object") return String(v);
     if (beyond.has(v)) return marked ? beyond.get(v) : unmarked(beyond.get(v));
-    if (owned.has(v)) return `new ${job.session.id[1]}(${owned.get(v).map(x => show(x, seen)).join(", ")})`;
+    if (owned.has(v)) { const { m, args } = owned.get(v), name = job.session.id[1]; return `${m ? `${name}.${m.name}` : `new ${name}`}(${args.map(x => show(x, seen)).join(", ")})`; }
     if (seen.includes(v)) return "itself";
     if (around !== null) {
       const [C, s, o] = around;
@@ -514,7 +527,7 @@
     if (ArrayBuffer.isView(v) && v.length !== undefined) return `new ${word(v.constructor?.name)}([${Array.from(v).join(", ")}])`;
     if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v instanceof ArrayBuffer) { functions++; return "..."; }
     // Private fields, getters of a class and what an iterator gives cannot be seen.
-    const type = Object.getPrototypeOf(v), own = known_class(v);
+    const type = Object.getPrototypeOf(v), own = asked !== null && v instanceof asked ? { id: job.session.id, name: job.session.id[1], inner: job.session.inner } : known_class(v);
     if (own) met.add(JSON.stringify(own.id));
     if (!own && type !== null && !BASIC.has(type) || Object.getOwnPropertySymbols(v).length) functions++;
     const name = !own ? "" : marked ? `\uFDD4${JSON.stringify(own.id)}\uFDD5 ` : `${own.name} `;
@@ -522,7 +535,7 @@
     const more = usual => {
       // Nearly all lists have nothing else, and there are many.
       if (Array.isArray(v) && v.length && Object.keys(v).at(-1) === String(v.length - 1)) return "";
-      const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined && !(job.session && (own ? own.inner : job.session.inner).includes(k))).sort();
+      const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined && !(job.session && own?.inner.includes(k))).sort();
       if (v instanceof Error && Object.hasOwn(v, "cause") && v.cause !== undefined) names.push("cause");
       if (v instanceof AggregateError) names.push("errors");
       return names.length ? ` & { ${[...new Set(names)].map(k => `${key(k)}: ${show(v[k], inside)}`).join(", ")} }` : "";
@@ -559,7 +572,7 @@
     within = keep;
     return `${key(k)}: ${text}`;
   };
-  let job, forwards, planned, recalled = null, around = null, inner = 0;
+  let job, forwards, planned, recalled = null, around = null, inner = 0, asked = null, twice = null;
   const owned = new WeakMap(), sessions = __sessions({
     random, pick, show: (v, seen) => show(v, seen), given_for: list => given_for(list), owned,
     state: {
@@ -577,11 +590,26 @@
       all: v => {
         const had = [marked, functions, around];
         marked = true; around = null;
-        const text = show(v);
+        functions = 0;
+        const text = show(v), count = functions;
         [marked, functions, around] = had;
-        return [text, 0];
+        return [text, count];
       },
-      about: (C, s, o) => { around = [C, s, o]; },
+      about: (C, s, o) => { around = [C, s, o]; asked = C; },
+      // Whatever is in there more than once gets a name, because it is the same one.
+      name: all => {
+        if (all === null) { twice = null; return; }
+        const times = new Map(), count = (v, deep) => {
+          if (typeof v !== "function" && (v === null || typeof v !== "object") || elements.has(v) || beyond.has(v) || components.has(v)) return;
+          times.set(v, (times.get(v) ?? 0) + 1);
+          if (times.get(v) > 1 || deep > 6 || typeof v === "function") return;
+          if (owned.has(v)) owned.get(v).args.forEach(x => count(x, deep + 1));
+          else if (Array.isArray(v)) v.forEach(x => count(x, deep + 1));
+          else if (Object.getPrototypeOf(v) === Object.prototype) for (const d of Object.values(Object.getOwnPropertyDescriptors(v))) count(d.value, deep + 1);
+        };
+        all.forEach(v => count(v, 0));
+        twice = { times, names: new Map() };
+      },
       is_own: (v, C) => !beyond.has(v) && !elements.has(v) && v instanceof C,
       is_promise: v => v !== null && typeof v === "object" && !elements.has(v) && !beyond.has(v) && v instanceof Promise,
     },
@@ -628,7 +656,7 @@
     inner = 0;
     const end = () => {
       asking.delete(at);
-      around = null;
+      around = asked = null;
       const text = S.steps.join("\uFDDB"), plain = unmarked(text), after = show(a);
       out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.done, steps.odd, inner];
       if (S.how === "cut") out[at] = ["cut", S.why, "", [], 0, ""];

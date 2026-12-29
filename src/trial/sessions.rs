@@ -55,6 +55,7 @@ pub(super) struct Session {
     /// Whether it is a `Map`, a list or something else of the language as well.
     basic: bool,
     inner: Vec<String>,
+    iterates: bool,
     own: bool,
     /// What that part uses of its object, and all that objects have but what has changed.
     uses: HashSet<String>,
@@ -88,19 +89,47 @@ pub(super) fn marks(c: &Class, target: &str) -> Vec<(Span, String)> {
     out
 }
 
-/// Puts these parts, as they were written before, in the place of what they are now.
-pub(super) fn as_before(c: &Class, target: &str, old: &str) -> Vec<(Span, String)> {
-    let all = c.body.body.iter().filter(|e| part(e).is_some_and(|p| p.0 == target));
-    all.enumerate().map(|(n, e)| (e.span(), if n == 0 { old.to_string() } else { String::new() })).collect()
-}
-
 impl<'a> View<'a> {
-    /// A part of a class as it is written, with all that has the same name.
-    pub(super) fn text_of(&self, at: usize, class: &str, target: &str) -> Option<String> {
-        let (text, class) = (self.files[at].text?, self.class(at, class)?);
-        let all = class.body.body.iter().filter(|e| part(e).is_some_and(|p| p.0 == target)).map(|e| e.span());
-        // A field may have no `;` at its end.
-        Some(all.map(|s| format!("{}\n", &text[s.start as usize..s.end as usize])).collect())
+    /// All files as they are, but with these parts of a class as they are written in `old`.
+    pub(super) fn with_parts(&self, old: &View, at: usize, class: &str, parts: &[&str]) -> Option<View<'a>> {
+        let (was, now) = (old.class(at, class)?, self.class(at, class)?);
+        let (from, text) = (old.files[at].text?, self.files[at].text?);
+        let spans = |c: &Class, name: &str| c.body.body.iter().filter(|e| part(e).is_some_and(|p| p.0 == name)).map(|e| e.span()).collect::<Vec<_>>();
+        let mut edits: Vec<(Span, String)> = vec![];
+        for name in parts {
+            let written: String = spans(was, name).iter().map(|s| format!("{}\n", &from[s.start as usize..s.end as usize])).collect();
+            let places = spans(now, name);
+            if written.is_empty() || places.is_empty() {
+                return None;
+            }
+            edits.extend(places.into_iter().enumerate().map(|(n, s)| (s, if n == 0 { written.clone() } else { String::new() })));
+        }
+        edits.sort_by_key(|e| e.0.start);
+        let (mut out, mut done) = (String::new(), 0);
+        for (s, new) in edits {
+            out += &text[done..s.start as usize];
+            out += &new;
+            done = s.end as usize;
+        }
+        out += &text[done..];
+        let text: &'a str = self.alloc.alloc_str(&out);
+        let mut files = self.files.clone();
+        files[at] = File { text: Some(text), parsed: Rc::default(), examples: Rc::default(), ..files[at].clone() };
+        Some(View { files, stems: self.stems.clone(), alloc: self.alloc, shared: self.shared.clone(), set: self.set.clone() })
+    }
+
+    /// Whether something of a class can be gone through with `for ... of`.
+    fn iterates(&self, at: usize, name: &str) -> bool {
+        let mut next = Some((at, name.to_string()));
+        for _ in 0..20 {
+            let Some(here) = next.take() else { break };
+            let own = |e: &ClassElement| matches!(e, ClassElement::MethodDefinition(m) if matches!(&m.key, PropertyKey::StaticMemberExpression(k) if k.property.name == "iterator" && k.object.is_specific_id("Symbol")));
+            if self.class(here.0, &here.1).is_some_and(|c| c.body.body.iter().any(own)) {
+                return true;
+            }
+            next = self.parent(&here);
+        }
+        false
     }
 
     fn class(&self, at: usize, name: &str) -> Option<&'a Class<'a>> {
@@ -243,7 +272,7 @@ impl<'a> View<'a> {
         hows.sort();
         let uses = all.iter().filter(|m| m.name == target).flat_map(|m| m.uses.iter().cloned()).collect();
         let steady = all.iter().map(|m| m.name.clone()).filter(|n| !others.contains(n)).collect();
-        Ok(Session { made, types: kinds.types()?, members, target: hows, object, basic: self.of_language(at, name), inner: self.private_fields(at, name), own, uses, steady })
+        Ok(Session { made, types: kinds.types()?, members, target: hows, object, basic: self.of_language(at, name), inner: self.private_fields(at, name), iterates: self.iterates(at, name), own, uses, steady })
     }
 }
 
@@ -306,6 +335,6 @@ impl Session {
             return Err("nobody outside of the class can make an object of it".into());
         }
         members.retain(|m| m["open"] == true);
-        Ok(json!({ "id": class, "object": object, "own": self.own, "basic": self.basic || now.basic, "inner": inner, "members": members, "asked": asked, "always": always, "alone": alone }))
+        Ok(json!({ "id": class, "object": object, "own": self.own, "basic": self.basic || now.basic, "inner": inner, "iterates": self.iterates && now.iterates, "members": members, "asked": asked, "always": always, "alone": alone }))
     }
 }

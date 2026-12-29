@@ -21,15 +21,7 @@ pub enum Tag {
 /// the things that are declared outside of it. `more` is put in as well.
 pub fn rewritten(text: &str, span: Span, visit: &dyn Fn(&mut Rewrite), names: Names, tag: &Tagged, more: Vec<(Span, String)>) -> Result<String, String> {
     let mut r = Rewrite { text, tag, names, edits: more, why: None };
-    let given: Vec<Span> = r.edits.iter().map(|e| e.0).filter(|s| !s.is_empty()).collect();
-    let first = r.edits.len();
     visit(&mut r);
-    // What was put there is written already.
-    let mut at = 0;
-    r.edits.retain(|e| {
-        at += 1;
-        at <= first || !given.iter().any(|g| g.start <= e.0.start && e.0.end <= g.end)
-    });
     match r.why {
         Some(why) => Err(why),
         None => Ok(r.source(span)),

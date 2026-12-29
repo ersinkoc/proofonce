@@ -2,16 +2,19 @@
 // what it needs. Private fields are never compared: only what a caller can see counts.
 const __sessions = ({ random, pick, show, given_for, owned, state }) => {
   const NEVER = "it waits for something that never comes", LOOKS = "it looks inside of an element, or of a component that is not run";
+  // Thrown if there is no other object to give.
+  const MISSING = { missing: true };
   let reached = 0, current;
   Object.defineProperty(globalThis, "__hit", { value: () => { reached++; } });
   globalThis.__reached = () => reached > 0;
   globalThis.__where = () => current.steps.length;
   // What can be read from an object at the end, and for one that is a `Map` all that is in it.
-  const readable = (s, odd) => [...s.members.filter(m => (m.how === "read" || m.how === "get") && (odd || !m.odd)), ...s.basic ? [{ name: "", how: "all" }] : []];
+  const readable = (s, odd) => [...s.members.filter(m => (m.how === "read" || m.how === "get") && (odd || !m.odd)), ...s.basic ? [{ name: "", how: "all" }] : s.iterates ? [{ name: "", how: "each" }] : []];
   // What is asked for in one run. `odd` parts come to others that have changed as well. Many
   // runs do without them, so that it is known whose difference it is.
+  const some_of = o => { const out = []; for (const x of o) if (out.push(x) >= 50) break; return out; };
   const plan = (s, i, parameters) => {
-    const all = s.members.filter(m => m.how !== "read"), clean = all.filter(m => !m.odd), odd = i % 2 === 1 || !s.asked && !s.always && !clean.some(m => m.leads);
+    const all = s.members.filter(m => m.how !== "read" || !s.object && m.own && !m.target), clean = all.filter(m => !m.odd), odd = i % 2 === 1 || !s.asked && !s.always && !clean.some(m => m.leads);
     const some = odd ? all : clean, targets = all.filter(m => m.target), leads = some.filter(m => m.leads), own = some.filter(m => m.own), steps = [];
     // Of a class whose own part has changed, there may be objects or not.
     const object = s.object && (!s.own || i % 4 < 2);
@@ -43,7 +46,16 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
     S.steps = []; S.hit = -1; S.threw = false; S.done = steps.map(() => 0);
     state.about(C, s, undefined);
     let o, last, before = reached = 0;
-    const real = v => owned.has(v) ? new C(...owned.get(v).map(real)) : Array.isArray(v) && v.some(x => owned.has(x)) ? v.map(real) : v;
+    // Another object of the class is made as a caller could do it.
+    const real = v => owned.has(v) ? another(owned.get(v)) : Array.isArray(v) && v.some(x => owned.has(x)) ? v.map(real) : v;
+    const another = ({ m, args }) => {
+      let v;
+      const keep = reached;
+      try { v = m ? C[m.name](...args.map(real)) : new C(...args.map(real)); } catch { throw MISSING; }
+      reached = keep;
+      if (v === null || typeof v !== "object" || !state.is_own(v, C)) throw MISSING;
+      return v;
+    };
     const begin = () => { before = reached; };
     // Notes what came out. `false` if nothing more can be said about this run.
     const note = (step, how, v, never) => {
@@ -51,6 +63,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
       // Whatever is there from the beginning is there now.
       if (first && s.always && !s.own) reached++;
       if (S.hit < 0 && (step.m?.target || reached > before)) S.hit = S.steps.length;
+      if (how === "throws" && v === MISSING) { S.how = "void"; return false; }
       const own = S.hit === S.steps.length || step.m?.target, [looked, ended] = state.reset();
       if (looked || ended || never) {
         S.how = own ? "cut" : "void";
@@ -67,22 +80,23 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
         return true;
       }
       const [text, functions] = step.m?.how === "all" ? state.all(v) : state.shown(step.made ? undefined : v, v === o && o !== undefined);
-      if (own) S.odd += functions;
+      if (own || step.m?.how === "all" || step.m?.how === "each") S.odd += functions;
+      if (how === "resolves" && step.n !== undefined) S.done[step.n] += 8;
       S.steps.push((how === "resolves" ? "a promise of " : "") + (step.made ? "made" : text));
       last = is_own && !first && v !== o ? v : undefined;
       if (first) {
         o = v;
         state.about(C, s, o);
-        if (step.n !== undefined) S.done[step.n] = 3;
+        if (step.n !== undefined) S.done[step.n] += 3;
       }
       return true;
     };
     const finish = () => {
-      if (S.hit >= 0 || s.unmarked) for (const m of readable(s, odd)) {
+      if (S.hit >= 0) for (const m of readable(s, odd)) {
         begin();
         if (!m.own && o === undefined) { S.steps.push(""); continue; }
         let how = "returns", v;
-        try { v = m.how === "all" ? o : (m.own ? C : o)[m.name]; } catch (e) { how = "throws"; v = e; }
+        try { v = m.how === "all" ? o : m.how === "each" ? some_of(o) : (m.own ? C : o)[m.name]; } catch (e) { how = "throws"; v = e; }
         if (!note({ m }, how, v)) return;
       }
       S.how = "returns";
@@ -98,7 +112,7 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
         begin();
         try {
           const args = step.args.map(real);
-          v = m.how === "new" ? new C(...args) : m.how === "call" ? on[m.name](...args) : m.how === "get" ? on[m.name] : void (on[m.name] = args[0]);
+          v = m.how === "new" ? new C(...args) : m.how === "call" ? on[m.name](...args) : m.how !== "set" ? on[m.name] : void (on[m.name] = args[0]);
         } catch (e) { how = "throws"; v = e; }
         if (how === "returns" && state.is_promise(v)) {
           const then = reached, on = n;
@@ -122,30 +136,26 @@ const __sessions = ({ random, pick, show, given_for, owned, state }) => {
   };
   // As it would be written, up to the step where something is seen. `done` says how each of
   // them went: 1 for one that was asked of what came before, 2 if it was left out, and 3 if
-  // it gave the object.
+  // it gave the object. 8 more if it was waited for.
   const written = ({ steps, object, odd }, s, made, upto, done, name) => {
     const end = upto < 0 ? Infinity : upto, first = object ? 1 : 0, calls = steps.filter((_, n) => first + n <= end && done[n] !== 2);
-    // What is given more than once has a name, because it is the same one.
-    const seen = new Map(), names = new Map();
-    for (const v of [...object ? made : [], ...calls.flatMap(step => step.args)]) if (typeof v === "function" || v !== null && typeof v === "object") seen.set(v, (seen.get(v) ?? 0) + 1);
-    const arg = v => {
-      if (names.has(v)) return names.get(v);
-      const text = typeof v === "function" ? "a function" : show(v);
-      if (!(seen.get(v) > 1)) return text;
-      names.set(v, `x${names.size + 1}`);
-      return `${names.get(v)} = ${text}`;
-    };
-    const args = all => { const a = [...all]; while (a.length && a.at(-1) === undefined) a.pop(); return a.map(arg).join(", "); };
+    state.name([...object ? made : [], ...calls.flatMap(step => step.args)]);
+    const args = all => { const a = [...all]; while (a.length && a.at(-1) === undefined) a.pop(); return a.map(v => show(v)).join(", "); };
     const out = [], part = m => m.name === "" ? "" : /^[A-Za-z_$#][\w$]*$/.test(m.name) ? `.${m.name}` : `[${JSON.stringify(m.name)}]`;
     if (object) out.push(end === 0 ? `new ${name}(${args(made)})` : `o = new ${name}(${args(made)})`);
+    let waited = false;
     steps.forEach((step, n) => {
       if (first + n > end || done[n] === 2) return;
-      const { m } = step, text = m.how === "new" ? `(${args(step.args)})` : `${part(m)}${m.how === "call" ? `(${args(step.args)})` : m.how === "set" ? ` = ${args(step.args) || "undefined"}` : ""}`;
-      if (done[n] === 1) out[out.length - 1] += text;
-      else out.push((done[n] === 3 && first + n < end ? "o = " : "") + (m.how === "new" ? `new ${name}` : m.own ? name : "o") + text);
+      const { m } = step, how = done[n] % 8, text = m.how === "new" ? `(${args(step.args)})` : `${part(m)}${m.how === "call" ? `(${args(step.args)})` : m.how === "set" ? ` = ${args(step.args) || "undefined"}` : ""}`;
+      if (how === 1) out[out.length - 1] = `${waited ? `(${out.at(-1)})` : out.at(-1)}${text}`;
+      else out.push((m.how === "new" ? `new ${name}` : m.own ? name : "o") + text);
+      waited = done[n] >= 8;
+      if (waited) out[out.length - 1] = `await ${out.at(-1)}`;
+      if (how === 3 && first + n < end) out[out.length - 1] = `o = ${out.at(-1)}`;
     });
     const m = readable(s, odd)[end - first - steps.length];
-    if (m) out.push((m.own ? name : "o") + part(m));
+    if (m) out.push(m.how === "each" ? "[...o]" : (m.own ? name : "o") + part(m));
+    state.name(null);
     return out.join("; ");
   };
   return { plan, drive, written, seen_as };

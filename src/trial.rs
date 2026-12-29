@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod examples;
@@ -65,22 +66,23 @@ type Why = String;
 /// All files at one time.
 struct View<'a> {
     files: Vec<File<'a>>,
-    stems: Stems,
+    stems: Rc<Stems>,
     alloc: &'a Allocator,
     /// Constants that code of another file does something with when that is loaded.
-    shared: OnceCell<HashSet<Name>>,
+    shared: Rc<OnceCell<HashSet<Name>>>,
     /// The same for what gets a new field there.
-    set: OnceCell<HashSet<Name>>,
+    set: Rc<OnceCell<HashSet<Name>>>,
 }
 
+#[derive(Clone)]
 struct File<'a> {
     path: PathBuf,
     /// `None` if there was no such file.
     text: Option<&'a str>,
     test: bool,
-    parsed: OnceCell<Option<Parsed<'a>>>,
+    parsed: Rc<OnceCell<Option<Parsed<'a>>>>,
     /// What it has if it is a test.
-    examples: OnceCell<Vec<examples::Group>>,
+    examples: Rc<OnceCell<Vec<examples::Group>>>,
 }
 
 struct Parsed<'a> {
@@ -157,11 +159,11 @@ impl<'a> View<'a> {
                     Before::New if old => (&f.path, None),
                     _ => (&f.path, Some(f.text.as_str())),
                 };
-                File { path: path.clone(), text, test: f.test, parsed: OnceCell::new(), examples: OnceCell::new() }
+                File { path: path.clone(), text, test: f.test, parsed: Rc::default(), examples: Rc::default() }
             })
             .collect();
         let stems = Stems::new(files.iter().enumerate().filter(|f| f.1.text.is_some()).map(|(i, f)| (i, f.path.as_path())));
-        View { files, stems, alloc, shared: OnceCell::new(), set: OnceCell::new() }
+        View { files, stems: Rc::new(stems), alloc, shared: Rc::default(), set: Rc::default() }
     }
 
     fn at(&self, i: usize) -> Option<&Parsed<'a>> {
@@ -526,10 +528,10 @@ impl<'a> View<'a> {
         out
     }
 
-    /// The function with all that it needs, as one script. `was` is how a part of a class
-    /// was written before, to have only that as it was. `old` are the components of the
+    /// The function with all that it needs, as one script. `member` is
+    /// the part of a class that is noted when it runs. `old` are the components of the
     /// version before.
-    fn cut(&self, at: usize, name: &str, member: Option<&str>, was: Option<&str>, old: &Tags) -> Result<Cut, Why> {
+    fn cut(&self, at: usize, name: &str, member: Option<&str>, old: &Tags) -> Result<Cut, Why> {
         let mut all = BTreeMap::new();
         self.need((at, name), at, name, &mut all)?;
         // They may look at what it passes on.
@@ -593,10 +595,7 @@ impl<'a> View<'a> {
                 return Err("it uses files that import each other".into());
             }
             let marks = match (piece, member) {
-                (Piece::Class(c), Some(member)) if i == at && c.id.as_ref().is_some_and(|id| id.name == name) => match was {
-                    Some(was) => sessions::as_before(c, member, was),
-                    None => sessions::marks(c, member),
-                },
+                (Piece::Class(c), Some(member)) if i == at && c.id.as_ref().is_some_and(|id| id.name == name) => sessions::marks(c, member),
                 _ => vec![],
             };
             let written = jsx::rewritten(text, piece.span(), &|r| piece.visit(r), (&names, &piece.used().at), &|name, rest| self.tag(i, name, rest, &look.bound, old, &tags), marks)?;
@@ -2067,17 +2066,47 @@ impl Piece<'_, '_> {
 }
 
 /// Runs both versions of these functions of the project. Each one gets a process of its own.
-pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
-    if wanted.is_empty() {
+pub fn run(p: &Project, names: &[Name]) -> Vec<Trial> {
+    if names.is_empty() {
         return vec![];
     }
     let (first, second) = (Allocator::default(), Allocator::default());
     let (old, new) = (View::new(p, true, &first), View::new(p, false, &second));
-    let jobs: Vec<Result<Job, Why>> = wanted.iter().map(|(at, name)| {
-        let others: Vec<&str> = wanted.iter().filter(|w| w.0 == *at && w.1 != *name).map(|w| w.1.as_str()).collect();
-        job(&old, &new, *at, name, &others)
-    }).collect();
     let node = usable();
+    let all = |wanted: &[&Name], together: &dyn Fn(&Name) -> Vec<String>| {
+        let jobs: Vec<Result<Job, Why>> = wanted.iter().map(|n| {
+            let others: Vec<&str> = names.iter().filter(|w| w.0 == n.0 && w.1 != n.1).map(|w| w.1.as_str()).collect();
+            let together = together(n);
+            job(&old, &new, n.0, &n.1, &others, &together.iter().map(String::as_str).collect::<Vec<_>>())
+        }).collect();
+        run_all(&jobs, &node)
+    };
+    let mut out = all(&names.iter().collect::<Vec<_>>(), &|_| vec![]);
+    let class = |n: &Name| n.1.split_once('.').map(|(class, _)| (n.0, class.to_string()));
+    // One by one they have nothing to do with it. That may still be wrong for all of them, as
+    // if two do the same to a text.
+    let mut cleared: HashMap<Name, Vec<String>> = HashMap::new();
+    for (n, _) in names.iter().zip(&out).filter(|(_, t)| matches!(t, Trial::Alike { shared: true, .. })) {
+        cleared.entry(class(n).expect("a part of a class")).or_default().extend(n.1.split_once('.').map(|p| p.1.to_string()));
+    }
+    cleared.retain(|_, all| all.len() > 1);
+    let of = |n: &Name| class(n).and_then(|c| cleared.get(&c)).cloned().unwrap_or_default();
+    let again: Vec<usize> = (0..names.len()).filter(|i| matches!(out[*i], Trial::Alike { shared: true, .. }) && !of(&names[*i]).is_empty()).collect();
+    for (i, t) in again.iter().zip(all(&again.iter().map(|i| &names[*i]).collect::<Vec<_>>(), &of)) {
+        out[*i] = t;
+    }
+    // If each part of a class says that it was another one, nobody has said what it is.
+    let said: HashSet<_> = names.iter().zip(&out).filter(|(_, t)| matches!(t, Trial::Different { .. })).filter_map(|(n, _)| class(n)).collect();
+    for (n, t) in names.iter().zip(&mut out) {
+        if matches!(t, Trial::Alike { shared: true, .. }) && class(n).is_some_and(|c| !said.contains(&c)) {
+            *t = Trial::Not("something is different, but only together with others that have changed as well".into());
+        }
+    }
+    out
+}
+
+/// Runs these. Each one gets a process of its own.
+fn run_all(jobs: &[Result<Job, Why>], node: &Result<(), Why>) -> Vec<Trial> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = std::sync::Mutex::new(vec![Trial::Not(String::new()); jobs.len()]);
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 8);
@@ -2085,7 +2114,7 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
         for _ in 0..threads.min(jobs.len()) {
             s.spawn(|| {
                 while let Some((i, job)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|i| Some((i, jobs.get(i)?))) {
-                    let trial = match (job, &node) {
+                    let trial = match (job, node) {
                         (Err(why), _) | (_, Err(why)) => Trial::Not(harmless(why)),
                         (Ok(job), Ok(())) => match compare(&job.text) {
                             Trial::Alike { .. } if job.hidden.is_some() => Trial::Not(harmless(job.hidden.as_deref().unwrap_or_default())),
@@ -2099,16 +2128,7 @@ pub fn run(p: &Project, wanted: &[Name]) -> Vec<Trial> {
             });
         }
     });
-    let mut out = out.into_inner().expect("no thread panics here");
-    // If each part of a class says that it was another one, nobody has said what it is.
-    let class = |n: &Name| n.1.split_once('.').map(|(class, _)| (n.0, class.to_string()));
-    let said: HashSet<_> = wanted.iter().zip(&out).filter(|(_, t)| matches!(t, Trial::Different { .. })).filter_map(|(n, _)| class(n)).collect();
-    for (n, t) in wanted.iter().zip(&mut out) {
-        if matches!(t, Trial::Alike { shared: true, .. }) && class(n).is_some_and(|c| !said.contains(&c)) {
-            *t = Trial::Not("something is different, but only together with others that have changed as well".into());
-        }
-    }
-    out
+    out.into_inner().expect("no thread panics here")
 }
 
 /// Whether nothing at all may be given for this.
@@ -2368,11 +2388,12 @@ struct Job {
     outside: Vec<String>,
 }
 
-/// `others` are the names in this file that have changed as well.
-fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str]) -> Result<Job, Why> {
+/// `others` are the names in this file that have changed as well. `together` are parts of one
+/// class that are asked whether all of them have nothing to do with a difference.
+fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], together: &[&str]) -> Result<Job, Why> {
     let (name, member) = name.split_once('.').map_or((name, None), |(class, member)| (class, Some(member)));
-    let before = old.cut(at, name, member, None, &Tags::new()).map_err(|why| format!("before: {why}"))?;
-    let now = new.cut(at, name, member, None, &before.tags).map_err(|why| format!("now: {why}"))?;
+    let before = old.cut(at, name, member, &Tags::new()).map_err(|why| format!("before: {why}"))?;
+    let now = new.cut(at, name, member, &before.tags).map_err(|why| format!("now: {why}"))?;
     // What has the same name has to be the same.
     let from = |tags: &Tags, called: &str| tags.iter().filter(|t| t.called == called).map(|t| t.from.clone()).collect::<Vec<_>>();
     if let Some(odd) = now.tags.iter().find(|n| before.tags.iter().any(|b| b.called == n.called) && from(&now.tags, &n.called) != from(&before.tags, &n.called)) {
@@ -2455,12 +2476,11 @@ fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str]) -> Result
     let examples = examples::some([new.examples(at, name, member), old.examples(at, name, member)].concat());
     let parts = now.tags.into_iter().filter_map(|t| t.own).collect();
     // The class as it is now, but with this part as it was: so it is known whose difference it is.
-    let mixed = member.filter(|_| session["always"] != true).and_then(|m| {
-        let was = old.text_of(at, name, m)?;
-        // Only if it is there as it was, or a difference would be taken for one of the others.
-        Some(new.cut(at, name, Some(m), Some(&was), &before.tags).ok()?.code).filter(|code| code.contains(&was))
+    let mixed = member.and_then(|m| {
+        let parts = if together.is_empty() { &[m][..] } else { together };
+        Some(new.with_parts(old, at, name, parts)?.cut(at, name, Some(m), &before.tags).ok()?.code)
     });
-    let job = json!({ "mixed": mixed, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let job = json!({ "mixed": mixed, "together": !together.is_empty(), "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     Ok(Job { text: job, parts, hidden, outside: before.outside.union(&now.outside).cloned().collect() })

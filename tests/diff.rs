@@ -1466,8 +1466,8 @@ fn a_difference_belongs_to_the_method_that_makes_it() {
 fn methods_that_cannot_be_compared_say_why() {
     let cases = [
         ("abstract", "export abstract class A { n = 1; f(s: string) { return s + this.n; } }\n", "s + this.n", "this.n + s", "A.f not_compared it belongs to an abstract class"),
-        ("unused", "export class A { private f(s: string) { return s; } g() { return 1; } }\n", "return s;", "return s + 1;", "A.f not_compared no call from outside came to it"),
-        ("throws", "export class A { constructor() { throw new Error(); } f(s: string) { return s; } }\n", "return s;", "return s + 1;", "A.f not_compared no call from outside came to it"),
+        ("unused", "export class A { private f(s: string) { return s; } g() { return 1; } }\n", "return s;", "return s + 1;", "A.f not_compared no call that was tried came to it"),
+        ("throws", "export class A { constructor() { throw new Error(); } f(s: string) { return s; } }\n", "return s;", "return s + 1;", "A.f not_compared no call that was tried came to it"),
         ("throws2", "export class A { f(s: string) { JSON.parse('{'); return s; } }\n", "return s;", "return s + 1;", "A.f not_compared it threw for all arguments that were tried"),
         ("function", "export class A { f(s: string) { return () => s; } }\n", "=> s", "=> s + 1", "A.f not_compared it returns a function, or something else that cannot be compared"),
         ("waits", "export class A { f(s: string) { return new Promise(() => s); } }\n", "=> s", "=> s + 1", "A.f not_compared it waits for something that never comes"),
@@ -1542,7 +1542,29 @@ fn what_a_review_of_methods_found() {
     let lru = "export class Lru extends Map<string, number> { constructor(private max: number) { super(); } set(k: string, v: number) { super.set(k, v); if (this.size > this.max) this.delete(this.keys().next().value!); return this; } }\n";
     let save = "export class Repo<T extends { id: string }> { private m = new Map<string, T>(); save(t: T) { this.m.set(t.id, t); } get(id: string) { return this.m.get(id); } }\n";
     let deck = "export class Deck { private xs: number[] = []; add(n: number) { this.xs.push(n); } draw(c: CanvasRenderingContext2D) { for (const x of this.xs) c.fillRect(x, 0, 1, 1); } }\n";
+    let money = "export class Money { private constructor(private readonly c: number) {} static cents(n: number) { return new Money(Math.round(n)); } add(o: Money) { return new Money(this.c + o.c); } show() { return this.c / 4; } }\n";
+    let slug = "export class Slug { constructor(private s: string) {} private a(s: string) { return s; } private b(s: string) { return `${s}`; } text() { return this.b(this.a(this.s)); } len() { return this.s.length; } }\n";
+    let reg = "export class Reg extends Map<string, (n: number) => number> { add(k: string, k2: number) { this.set(k, n => n + k2); } }\n";
+    let tags = "export class Tags { private a: string[] = []; add(s: string) { this.a.push(s); } get size() { return this.a.length; } [Symbol.iterator]() { return this.a[Symbol.iterator](); } }\n";
+    let hits = "export class C extends Map<string, number> { private hits = 0; constructor(n: number) { super(); this.hits = n; } stats() { return this.hits; } }\n";
+    let step = "const STEP = 1;\nexport class C { private n: number; constructor(k: number) { this.n = k; } get() { return this.n * STEP; } }\n";
+    let queue2 = "export class Q { private t = ''; constructor(private f: (n: number) => Promise<void>) {} send(n: number) { this.f(n).then(() => {}); } tag(s: string) { this.t = s; } label() { return this.t; } }\n";
+    let group = "export class G { constructor(private xs: { id: number }[]) {} drop(x: { id: number }) { this.xs = this.xs.filter(y => y !== x); } count() { return this.xs.length; } }\n";
+    let single = "export class S { static readonly instance = new S(); private n = 0; private constructor() {} inc() { return ++this.n; } }\n";
+    let later = "export class Db { private constructor(private n: string) {} static async open(n: string) { return new Db(n); } name() { return this.n; } }\n";
     let cases: &[(&str, &str, &[(&str, &str)], &[&str])] = &[
+        ("money", money, &[("this.c + o.c", "this.c - o.c")], &["Money.add different o = Money.cents("]),
+        ("money2", money, &[("return new Money(this.c + o.c);", "if (o.c === undefined) throw new Error(); return new Money(this.c + o.c);")], &["Money.add no_difference_seen"]),
+        // That another one changed as well does not explain it.
+        ("slug", slug, &[("{ return s; }", "{ return s.toLowerCase(); }"), ("return `${s}`;", "return s.toLowerCase();"), ("s.length", "s.length + 1")], &["Slug.a not_compared something is different, but only together", "Slug.b not_compared something is different, but only together", "Slug.len different "]),
+        ("reg", reg, &[("n + k2", "n - k2")], &["Reg.add not_compared it returns a function"]),
+        ("tags", tags, &[("push(s)", "unshift(s)")], &["Tags.add different "]),
+        ("hits", hits, &[("private hits", "#hits"), ("this.hits", "this.#hits")], &["C.constructor no_difference_seen", "C.stats no_difference_seen"]),
+        ("step", step, &[("STEP = 1", "STEP = 2"), ("{ this.n = k; }", "{ const s = k; this.n = s; }")], &["C.constructor not_compared something is different, but only together"]),
+        ("unhandled", queue2, &[("this.f(n)", "this.f(n + 1)"), ("this.t = s;", "const v = s; this.t = v;")], &["Q.send different ", "Q.tag no_difference_seen"]),
+        ("group", group, &[("y !== x", "y.id !== x.id")], &["G.drop different o = new G(["]),
+        ("instance", single, &[("++this.n", "(this.n += 2)")], &["S.inc different o = S.instance; o.inc() -> 1 / 2"]),
+        ("async-open", later, &[("return this.n;", "return this.n + '!';")], &["Db.name different o = await Db.open("]),
         // The one that would show it was changed as well.
         ("bag", bag, &[("this.items = []; }", "this.items.pop(); }"), ("return this.items.length;", "const { length } = this.items; return length;")], &["Bag.clear different ", "Bag.size no_difference_seen"]),
         // Each of them would be enough.

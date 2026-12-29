@@ -237,18 +237,17 @@ async function abandoned(versions) {
   // In which order they are told does not matter.
   for (const v of versions) for (const x of v.last) if (x[3].some(c => c[0] === "\uFDD8")) x[3] = [...x[3].filter(c => c[0] !== "\uFDD8"), ...x[3].filter(c => c[0] === "\uFDD8").sort()];
 }
+const TOGETHER = "something is different, but only together with others that have changed as well";
 const OTHERS = "it differs only after calls of others that have changed as well";
 // Runs the class as it is now, but with only this part as it was. Where that does the same as
 // now, the difference comes from the others. Where it does not, it comes from this part, and
 // the step is given at which that is seen.
-function blamed(job, all) {
+async function blamed(job, all, until) {
   const out = { others: new Set(), own: new Map(), open: 0 };
   if (!job.mixed) return { ...out, open: all.length };
-  // It is not marked in there where that part begins.
-  const all_read = { ...job, session: { ...job.session, unmarked: true } };
   let mixed;
-  try { mixed = start(all_read, job.mixed); } catch { return { ...out, open: all.length }; }
-  const begin = Date.now(), batches = new Map();
+  try { mixed = start(job, job.mixed); } catch { return { ...out, open: all.length }; }
+  const batches = new Map();
   for (const d of all) {
     const from = d[2] ? d[0] - d[0] % AT_ONCE : -1 - d[0];
     batches.set(from, [...batches.get(from) ?? [], d]);
@@ -261,21 +260,28 @@ function blamed(job, all) {
     const k = first_step(x, now);
     out.own.set(i, k >= 0 && x[1].split(STEP)[k] === before[1].split(STEP)[k] ? k : undefined);
   };
-  const one = d => {
-    if (Date.now() - begin > 2 * TOTAL) return out.open++;
-    try { judge(d, mixed.runs(d[0], 1, d[2] ? PATIENCE : BRIEF)[0]); } catch (e) {
+  const one = async d => {
+    if (Date.now() > until) return out.open++;
+    try {
+      const [x] = mixed.runs(d[0], 1, d[2] ? PATIENCE : BRIEF);
+      if (job.fails) await abandoned([mixed]);
+      judge(d, x);
+    } catch (e) {
       if (!late(e)) throw e;
-      mixed = start(all_read, job.mixed);
+      mixed = start(job, job.mixed);
       judge(d, undefined);
     }
   };
   for (const [from, some] of batches) {
     let rows;
-    if (from >= 0 && some.length > 1 && Date.now() - begin < 2 * TOTAL) try { rows = mixed.runs(from); } catch (e) {
+    if (from >= 0 && some.length > 1 && Date.now() < until) try {
+      rows = mixed.runs(from);
+      if (job.fails) await abandoned([mixed]);
+    } catch (e) {
       if (!late(e)) throw e;
-      mixed = start(all_read, job.mixed);
+      mixed = start(job, job.mixed);
     }
-    for (const d of some) rows ? judge(d, rows[d[0] - from]) : one(d);
+    for (const d of some) rows ? judge(d, rows[d[0] - from]) : await one(d);
   }
   return out;
 }
@@ -386,26 +392,36 @@ async function compare(job) {
   // The object may not be the same from the beginning, or somebody else asked for it later.
   // What the method itself gives has changed, wherever that comes from.
   let shared = false;
-  if (job.session && !job.session.always) {
-    const far = differ.filter(([, a, c]) => !job.session.asked || first_step(a, c) !== a[9]), clean = far.length ? blamed(job, far) : undefined;
+  // Whoever waits for all of this does so for 20 seconds.
+  const until = Math.min(Date.now() + 2 * TOTAL, begin + 15000);
+  // If nothing else has changed, there is nobody else.
+  const plain = t => t.replace(/\s+/g, "");
+  if (job.session && (!job.mixed || plain(job.mixed) !== plain(job.before))) {
+    const far = differ.filter(([, a, c]) => !job.session.asked || first_step(a, c) !== a[9]), clean = far.length ? await blamed(job, far, until) : undefined;
     if (clean) {
       shared = clean.others.size > 0;
-      differ.splice(0, differ.length, ...differ.filter(d => !clean.others.has(d[0])).map(([i, a, c]) => [i, a, c, clean.own.get(i)]));
+      // What could not be told is not said to be from here if so much is known to be from there.
+      const told = d => !far.includes(d) || clean.own.has(d[0]) || !shared;
+      if (!differ.some(d => !clean.others.has(d[0]) && told(d)) && differ.length > clean.others.size) unsure ??= OTHERS;
+      differ.splice(0, differ.length, ...differ.filter(d => !clean.others.has(d[0]) && told(d)).map(([i, a, c]) => [i, a, c, clean.own.has(i) ? clean.own.get(i) : first_step(a, c) === a[9] ? a[9] : undefined]));
     }
     if (!differ.length && others_too.length) {
-      const b = blamed(job, others_too);
+      const b = await blamed(job, others_too, until);
       // Each of them can stand among the others only if both know the same parts.
       if (job.session.alone) differ.push(...others_too.filter(d => b.own.get(d[0]) >= 0).map(d => [...d, b.own.get(d[0])]));
       if (!differ.length && (b.own.size || b.open)) unsure ??= OTHERS;
       shared ||= b.others.size > 0;
     }
-  } else if (others_too.length) unsure ??= OTHERS;
+  } else if (job.session) differ.push(...others_too.filter(d => d[2]));
+  // All of them together are the reason, or some of them.
+  if (job.together && (differ.length || unsure === OTHERS)) throw new Refused(TOGETHER);
   if (!differ.length) {
+    if (job.together && !shared) throw new Refused(TOGETHER);
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (unsure) throw new Refused(unsure);
     for (const [why, times] of short) if (why !== LARGE || times > runs) throw new Refused(why);
     if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
-    if (job.session && runs < FEW) throw new Refused(runs ? "it was hardly ever reached" : "no call from outside came to it");
+    if (job.session && runs < FEW) throw new Refused(runs ? "it was hardly ever reached" : "no call that was tried came to it");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
     if (job.session && !visible) throw new Refused("nothing that a caller can see depends on it");
     return { runs, threw, shared, constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };

@@ -24,6 +24,8 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     const add = (from, chain) => { if (from.length) { wait(); const m = pick(from); steps.push({ m, args: given_for(m.params ?? []), chain: random() < chain }); } };
     // Something of the class itself may give an object.
     if (!object && (!s.own || random() < .5)) add(own, 0);
+    // What others may wait for comes first in half of the runs.
+    if (object && i % 4 > 1) add(some.filter(m => m.opens), 0);
     for (let n = pick(s.asked ? [0, 0, 1, 1, 2, 3, 5] : [1, 2, 3, 5, 8]); n > 0; n--) add(!s.asked && leads.length && random() < .5 ? leads : some, .3);
     if (s.asked) for (let n = random() < .3 ? 2 : 1; n > 0; n--) add(targets, .3);
     // What the class itself was asked may change the objects that are made after that.
@@ -51,6 +53,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
   const late_ones = S => { const all = S.asked.filter(m => m.far); return all.length ? all : S.asked; };
   // Whether something that went on later can only be said to come from the changed part.
   const itself = S => late_ones(S).some(m => m.target) && !late_ones(S).some(m => m.near);
+  const offered = (o, path) => { try { return typeof path.reduce((o, k) => o[k], o) === "function"; } catch { state.reset(); return false; } };
   // Does all of that. Gives a promise if something has to be waited for.
   const drive = (C, s, made, { steps, object, odd }, S) => {
     current = S;
@@ -88,8 +91,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
       if (looked || ended || never) {
         S.how = own ? "cut" : "void";
         S.why = never ? NEVER : ended ?? LOOKS;
-        if (!own && !never && state.is_far(ended)) {
-          // Something that went on later may come from any of those before.
+        if (!own && (!never || S.hit < 0)) {
           const m = maker(step);
           // What goes on later may come from any of those before.
           S.far = late ? late_ones(S) : [m];
@@ -164,12 +166,14 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
         S.asked.push(maker(step));
         // There is nothing that could be asked for it.
         if (!m.own && o === undefined) { S.steps.push(""); S.done[n] = 2; continue; }
-        const on = m.own ? C : step.chain && last ? (S.done[n] = 1, last) : o;
+        // Nothing is handed out before somebody has asked for that.
+        if (m.path && !offered(o, m.path)) { S.steps.push(""); S.done[n] = 2; continue; }
+        const on = m.path ? o : m.own ? C : step.chain && last ? (S.done[n] = 1, last) : o;
         let how = "returns", v;
         begin();
         try {
           const args = step.args.map(real);
-          v = m.how === "new" ? new C(...args) : m.how === "call" ? on[m.name](...args) : m.how !== "set" ? on[m.name] : void (on[m.name] = args[0]);
+          v = m.how === "new" ? new C(...args) : m.path ? m.path.slice(0, -1).reduce((o, k) => o[k], on)[m.path.at(-1)](...args) : m.how === "call" ? on[m.name](...args) : m.how !== "set" ? on[m.name] : void (on[m.name] = args[0]);
         } catch (e) { how = "throws"; v = e; }
         busy = false;
         if (how === "returns" && state.is_promise(v)) {
@@ -200,7 +204,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     const end = upto < 0 ? Infinity : upto, first = object ? 1 : 0, calls = steps.filter((_, n) => first + n <= end && done[n] !== 2);
     state.name([...object ? made : [], ...calls.flatMap(step => step.args)]);
     const args = all => { const a = [...all]; while (a.length && a.at(-1) === undefined) a.pop(); return a.map(v => show(v)).join(", "); };
-    const out = [], part = m => m.name === "" ? "" : /^[A-Za-z_$#][\w$]*$/.test(m.name) ? `.${m.name}` : `[${JSON.stringify(m.name)}]`;
+    const out = [], part = m => m.path ? `.${m.path.join(".")}` : m.name === "" ? "" : /^[A-Za-z_$#][\w$]*$/.test(m.name) ? `.${m.name}` : `[${JSON.stringify(m.name)}]`;
     if (object) out.push(end === 0 ? `new ${name}(${args(made)})` : `o = new ${name}(${args(made)})`);
     let waited = false;
     steps.forEach((step, n) => {

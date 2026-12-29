@@ -1577,7 +1577,7 @@ fn what_a_review_of_methods_found() {
         ("reset", id, &[("Id.next = 1; }", "Id.next = 5; }")], &["Id.reset different Id.reset(); "]),
         ("lru", lru, &[("this.size > this.max", "this.size > this.max + 1")], &["Lru.set different "]),
         ("save", save, &[("this.m.set(t.id, t);", "if (!this.m.has(t.id)) this.m.set(t.id, t);")], &["Repo.save different "]),
-        ("deck", deck, &[("push(n)", "unshift(n)")], &["Deck.add not_compared nothing that a caller can see depends on it"]),
+        ("deck", deck, &[("push(n)", "unshift(n)")], &["Deck.add not_compared it depends on `draw`, which cannot be run"]),
     ];
     for some in cases.chunks(4) { std::thread::scope(|t| {
         for (name, old, edits, want) in some {
@@ -1810,4 +1810,113 @@ fn time_passes() {
         ("often", "export function f(cb: () => void) { return setInterval(() => cb(), 1); }\n", "() => cb()", "() => { cb(); }", "f no_difference_seen"),
         ("number", "export function f(n: number) { return +setTimeout(() => {}, n) + n; }\n", "+ n;", "- n;", "f not_compared it looks at the number of a timer"),
     ]);
+}
+
+/// A method that cannot be run is in nobody's way if both only read what they share.
+#[test]
+fn reading_is_no_change() {
+    // `start` cannot be run, and `label` was written in another way.
+    let class = |fields: &str, start: &str, label: &str| format!("export class P {{\n  {fields}\n  start() {{ {start} }}\n  label(n: number) {{ return {label}; }}\n}}\n");
+    let same = "P.label no_difference_seen";
+    let refused = "P.label not_compared it depends on `start`, which cannot be run";
+    let cases = [
+        ("text", class("constructor(private readonly name: string) {}", "process.stdout.write(this.name);", "this.name + n"), same),
+        ("literal", class("private step = 2;", "process.exit(this.step);", "this.step * n"), same),
+        ("option", class("constructor(private o: { level: 'a' | 'b'; tags: string[] }) {}", "if (this.o.level === 'a') process.exit(this.o.tags.length);", "`${this.o.level}${n}`"), same),
+        ("list", class("private all: string[] = ['a'];", "if (this.all.includes('b')) process.exit(1); process.exit(0);", "this.all.length + n"), same),
+        // One of them changes it.
+        ("set", class("private step = 2;", "this.step = process.pid;", "this.step * n"), refused),
+        ("more", class("private step = 2;", "this.step += process.pid;", "this.step * n"), refused),
+        ("part", class("private o = { n: 1 };", "this.o.n = process.pid;", "this.o.n * n"), refused),
+        ("push", class("private all: number[] = [];", "this.all.push(process.pid);", "this.all.length + n"), refused),
+        ("taken", class("private all: number[] = [];", "const { all } = this; all.push(process.pid);", "this.all.length + n"), refused),
+        ("index", class("private all: number[] = [];", "this.all[0] = process.pid;", "this.all.length + n"), refused),
+        ("given", class("private o: { n: number } = { n: 1 };", "Object.assign(this.o, { n: process.pid });", "this.o.n * n"), refused),
+        ("unknown", class("private o: any = {};", "process.exit(this.o.n);", "this.o.n * n"), refused),
+        // What the changed one does is only seen in the other.
+        ("other-way", "export class P {\n  private step = 2;\n  start() { return process.pid + this.step; }\n  label(n: number) { this.step = n + 1; }\n}\n".to_string(), refused),
+    ];
+    let texts: Vec<(&str, String, &str, &str, &str)> = cases.iter().map(|(name, old, want)| (*name, old.clone(), "label(n: number) {", "label(n: number) { void 0;", *want)).collect();
+    all_tried("reading", &texts.iter().map(|c| (c.0, c.1.as_str(), c.2, c.3, c.4)).collect::<Vec<_>>());
+}
+
+/// Methods that are handed out in a field, or that wait for another one.
+#[test]
+fn methods_are_reached_as_a_program_would_do_it() {
+    const API: &str = "interface Api { add(s: string): number; size(): number; first(): string | undefined }\nexport class Plugin {\n  private all: string[] = [];\n  api!: Api;\n  install() { this.api = { add: this.add.bind(this), size: () => this.all.length, first: () => this.first() }; }\n  private add(s: string) { this.all.push(s); return this.all.length; }\n  private first() { return this.all[0]; }\n}\n";
+    const READY: &str = "export class Kernel {\n  private ready = false;\n  private all: number[] = [];\n  init() { if (this.ready) throw new Error('twice'); this.ready = true; }\n  a() { return 1; }\n  b() { return 2; }\n  c() { return 3; }\n  d() { return 4; }\n  e() { return 5; }\n  f() { return 6; }\n  private need() { if (!this.ready) throw new Error('not yet'); }\n  sum() { this.need(); return this.all.reduce((x, y) => x + y, 0); }\n  push(n: number) { this.need(); this.all.push(n); return this.all.length; }\n}\n";
+    const BOUND: &str = "export class Counter {\n  private n = 0;\n  api!: { up(k: number): number };\n  install() { this.api = { up: this.up.bind(this) }; }\n  up(k: number) { this.n += k; return this.n; }\n  down(k: number) { this.n -= k; return this.n; }\n}\n";
+    let (frozen, nested) = (API.replace("{ add: this.add.bind(this)", "Object.freeze({ add: this.add.bind(this)").replace("this.first() };", "this.first() });"), API.replace("api!: Api", "api!: { v1: Api }").replace("this.api = {", "this.api = { v1: {").replace("this.first() };", "this.first() } };"));
+    let maybe = API.replace("install() { this.api = {", "install(on: boolean) { if (on) this.api = {");
+    all_tried("reached", &[
+        ("api", API, "this.all.push(s);", "this.all.push(s, s);", "Plugin.add different o = new Plugin(); o.install(); o.api.add("),
+        ("api-arrow", API, "this.all[0]", "this.all.at(-1)", "Plugin.first different "),
+        ("api-same", API, "return this.all[0]", "const s = this.all[0]; return s", "Plugin.first no_difference_seen"),
+        ("api-frozen", &frozen, "this.all[0]", "this.all.at(-1)", "Plugin.first different "),
+        ("api-nested", &nested, "this.all[0]", "this.all.at(-1)", "Plugin.first different "),
+        ("api-maybe", &maybe, "this.all[0]", "this.all.at(-1)", "Plugin.first different "),
+        ("api-bound", BOUND, "this.up.bind(this)", "this.down.bind(this)", "Counter.install different "),
+        ("ready", READY, "x + y", "x - y", "Kernel.sum different o = new Kernel(); o.init(); "),
+        ("ready-same", READY, "return this.all.length;", "const k = this.all.length; return k;", "Kernel.push no_difference_seen"),
+    ]);
+}
+
+/// What a review of reading and writing found.
+#[test]
+fn what_a_review_of_reading_and_writing_found() {
+    let class = |fields: &str, start: &str, label: &str| format!("export class P {{\n  {fields}\n  start() {{ {start} process.stdout.write('x'); }}\n  label(n: number) {{ return {label} ? 'on' : 'off'; }}\n}}\n");
+    let sure = class("private count?: number = 0;", "this.count!++;", "(this.count ?? 0) > 0");
+    let cast = class("private mode: string | number = '';", "(this.mode as string) = 'a';", "this.mode !== ''");
+    let given = "export class P {\n  constructor(private level: string) { if (level === 'debug') process.stdout.write('on'); }\n  label(n: number) { return this.level === 'debug' ? 'on' : 'off'; }\n}\n";
+    let taken = "export class P {\n  private mode = '';\n  label(n: number) { return this.mode !== '' ? 'on' : 'off'; }\n  set(m: number) { this.mode = String(m); }\n}\n";
+    let other_type = taken.replace("set(m: number)", "set(m: string)").replace("'on'", "'ON'");
+    let apart = "export class P {\n  private mode = '';\n  label(n: number) { return n > 0 ? 'on' : 'off'; }\n  set(m: number) { this.mode = String(m); }\n}\n";
+    let apart_now = apart.replace("set(m: number)", "set(m: string)").replace("n > 0", "0 < n");
+    let hidden = "export interface O { a: number }\nexport class P {\n  private x = 0;\n  api = { add: this.add.bind(this) };\n  private add(o: O) { this.x += o.a; return this.x; }\n  go(o: O) { return this.add(o); }\n}\n";
+    let more = hidden.replace("a: number", "a: number; b: number").replace("+= o.a", "+= o.a + o.b");
+    let open = hidden.replace("private add", "add");
+    let union = "export type O = { kind: 'a'; n: number } | { kind: 'b'; s: string };\nexport function label(o: O): string { return o.kind === 'a' ? String(o.n) : o.s; }\n";
+    let named = "interface A { kind: 'a'; n: number }\ninterface B { kind: 'b'; s: string }\nexport function label(o: A | B): string { return o.kind === 'a' ? String(o.n) : o.s; }\n";
+    let wider = |t: &str| t.replace("s: string }", "s: string; t: number }").replace(": o.s;", ": o.s + '!';");
+    all_tried("read-write", &[
+        ("own-type", &open, "add(o: O)", "add(o: string)", "P.add not_compared the parameters have other types now"),
+        ("own-type-hidden", hidden, hidden, &more, "P.add not_compared "),
+        ("union", union, union, &wider(union), "label not_compared the parameters have other types now"),
+        ("union-named", named, named, &wider(named), "label not_compared the parameters have other types now"),
+        // One that is gone is not tried.
+        ("union-less", union, union, &union.replace(" | { kind: 'b'; s: string };", ";").replace("o.kind === 'a'", "'a' === o.kind"), "label no_difference_seen"),
+        ("sure", &sure, "'on'", "'ON'", "P.label not_compared it depends on `start`"),
+        ("cast", &cast, "'on'", "'ON'", "P.label not_compared it depends on `start`"),
+        ("given", given, "'on' : 'off'", "'ON' : 'off'", "P.label not_compared it depends on `constructor`"),
+        ("other-type", taken, taken, &other_type, "P.label not_compared it may depend on `set`, whose parameters have other types now"),
+        ("other-type-apart", apart, apart, &apart_now, "P.label no_difference_seen"),
+    ]);
+}
+
+/// What a second review of that found: how a field says its functions are called, and
+/// members that were left out without a word.
+#[test]
+fn what_a_second_review_of_fields_with_functions_found() {
+    const OVER: &str = "export interface Api { add(s: string): number; add(n: number): number }\nexport class P {\n  private all: string[] = [];\n  api!: Api;\n  install() { this.api = { add: this.add.bind(this) }; }\n  private add(x: string | number): number { this.all.push(String(x)); return typeof x === 'number' ? x * 2 : this.all.length; }\n}\n";
+    const NULL: &str = "export class P {\n  private all: string[] = [];\n  api: { add(s: string): number } | null = null;\n  install() { this.api = { add: this.add.bind(this) }; }\n  private add(s: string, quiet?: boolean) { this.all.push(s); return quiet ? 0 : this.all.length; }\n}\n";
+    const ALIAS: &str = "export interface Item { id: string }\nexport type Api = { put(x: Item): string };\nexport class P {\n  api?: Api;\n  install() { this.api = { put: x => this.put(x) }; }\n  private put(x: Item) { return 'item ' + x.id; }\n}\n";
+    const PACKAGE: &str = "import type { Plugin } from 'some-package';\nexport class P {\n  private active = false;\n  label() { return this.active ? 'on' : 'off'; }\n  use(p: Plugin) { this.active = p !== undefined; }\n}\n";
+    const LOOKS: &str = "export class P {\n  private active = false;\n  private w = 0;\n  label() { return this.active ? 'on' : 'off'; }\n  mount(el: HTMLElement) { this.w = el.offsetWidth; this.active = true; }\n}\n";
+    const NEVER: &str = "export class P {\n  private active = false;\n  label() { return this.active ? 'on' : 'off'; }\n  async hold() { this.active = true; await new Promise<void>(() => {}); }\n}\n";
+    const SIZE: &str = "export class P {\n  private items: string[] = [];\n  add(s: string) { this.items.push(s); this.size++; return s; }\n  size = 0;\n}\n";
+    let getter = SIZE.replace("size = 0;", "get size() { return this.items.length; }").replace("this.items.push(s); this.size++;", "if (!this.items.includes(s)) this.items.push(s);");
+    let given = ALIAS.replace("Api = { put(x: Item): string }", "Api<T> = { put(x: T): string }").replace("api?: Api;", "api?: Api<Item>;");
+    all_tried("fields", &[
+        ("overloads", OVER, "x * 2", "x * 3", "P.add different "),
+        ("null", NULL, "quiet ? 0", "quiet ? -1", "P.add no_difference_seen"),
+        ("alias", ALIAS, "'item ' + x.id", "`item ${x.id.toString()}`", "P.put no_difference_seen"),
+        ("given", &given, "'item ' + x.id", "`item ${x.id.toString()}`", "P.put not_compared "),
+        ("package", PACKAGE, "'on'", "'ON'", "P.label not_compared it may depend on `use`, which is not tried"),
+        ("any", &NULL.replace("{ add(s: string): number } | null", "any"), "this.all.push(s);", "this.all.push(s, s);", "P.add different "),
+        ("any-name", &NULL.replace("{ add(s: string): number } | null", "Record0 | null").replace("export class", "type Record0 = { [name: string]: (s: string) => number };\nexport class"), "this.all.push(s);", "this.all.push(s, s);", "P.add different "),
+        ("never", NEVER, "'on'", "'ON'", "P.label not_compared it depends on `hold`"),
+        ("looks", LOOKS, "'on'", "'ON'", "P.label not_compared it depends on `mount`"),
+    ]);
+    let all = tried("fields-getter", SIZE, &getter);
+    assert!(!all.iter().any(|a| a.starts_with("P.add no_difference_seen")), "{all:#?}");
 }

@@ -2323,6 +2323,18 @@ impl Types {
         out
     }
 
+    /// Whether two objects with the same `kind` do not go together.
+    fn apart(&self, a: &Value, b: &Value) -> bool {
+        let whole = |v: &Value, all: &Value| v["type"].as_str().and_then(|t| all.get(t)).unwrap_or(v).clone();
+        let tags = |v: &Value| -> Vec<(Value, Value)> { fields(v).into_iter().flatten().filter(|f| f[1]["k"] == "is").map(|f| (f[0].clone(), f[1]["v"].clone())).collect() };
+        let (Some(x), Some(y)) = (a["of"].as_array(), b["of"].as_array()) else { return false };
+        x.iter().any(|a| {
+            let mine = tags(&whole(a, &self.before));
+            let same: Vec<&Value> = y.iter().filter(|b| !mine.is_empty() && { let theirs = tags(&whole(b, &self.now)); mine.iter().all(|t| theirs.contains(t)) }).collect();
+            !same.is_empty() && same.iter().all(|b| self.both(a, b).is_none())
+        })
+    }
+
     fn compared(&self, a: &Value, b: &Value) -> Option<Value> {
         if b["k"] == "any" || a == b && !looks_up(a) {
             return Some(self.keep(a, true));
@@ -2341,6 +2353,8 @@ impl Types {
             (_, "cut") if b["type"].is_string() && self.now.get(b["type"].as_str()?).is_some() => self.both(a, &self.now[b["type"].as_str()?]),
             ("cut", "or") => b["of"].as_array()?.iter().find_map(|b| self.both(a, b)),
             ("cut", k) => (a["why"] == LARGE && a["flat"] != true && matches!(k, "object" | "record")).then(|| self.keep(a, true)),
+            // `{ kind: "b", ... }` is there in both, but nothing goes with both of them.
+            ("or", "or") if self.apart(a, b) => None,
             ("or", _) => one_of(a["of"].as_array()?.iter().filter_map(|a| self.both(a, b)).collect()),
             (_, "or") => {
                 let all: Vec<Value> = b["of"].as_array()?.iter().filter_map(|b| self.both(a, b)).collect();

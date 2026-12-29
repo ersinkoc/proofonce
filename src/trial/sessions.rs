@@ -28,6 +28,11 @@ struct Touches {
     own: Vec<String>,
     /// Parts of the object, or of the class.
     parts: HashSet<String>,
+    /// Those that get another value.
+    sets: HashSet<String>,
+    /// How they are read: the names after each other, as in `this.options.level`, and the
+    /// method that is called on that.
+    reads: Vec<(Vec<String>, Option<String>)>,
     /// Other names, as those of variables of the file.
     names: HashSet<String>,
     /// All of the object is used, or in a way that does not say what: anything may happen to it.
@@ -51,16 +56,43 @@ impl Touches {
             _ => false,
         }
     }
+
+    /// The names in `this.a.b.c`.
+    fn path(&self, e: &Expression) -> Option<Vec<String>> {
+        match e.get_inner_expression() {
+            Expression::StaticMemberExpression(m) => self.path_of(&m.object, m.property.name.to_string()),
+            Expression::PrivateFieldExpression(m) => self.path_of(&m.object, format!("#{}", m.field.name)),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => self.path_of(&m.object, m.property.name.to_string()),
+                ChainElement::PrivateFieldExpression(m) => self.path_of(&m.object, format!("#{}", m.field.name)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn path_of(&self, object: &Expression, last: String) -> Option<Vec<String>> {
+        let mut path = if self.is_own(object) { vec![] } else { self.path(object)? };
+        path.push(last);
+        Some(path)
+    }
+
+    /// Something that begins with a part of the object is read, or a method of it is called.
+    fn read(&mut self, path: Vec<String>, method: Option<String>) {
+        self.kept |= self.deep > 0;
+        // From there it may come to all of the class.
+        self.all |= path[0] == "constructor";
+        self.parts.insert(path[0].clone());
+        self.others.extend(path[1..].iter().chain(&method).cloned());
+        self.reads.push((path, method));
+    }
 }
 
 impl<'a> Visit<'a> for Touches {
     fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
-        self.kept |= self.deep > 0 && self.is_own(&m.object);
-        match self.is_own(&m.object) {
-            // From there it may come to all of the class.
-            true if m.property.name == "constructor" => self.all = true,
-            true => _ = self.parts.insert(m.property.name.to_string()),
-            false => {
+        match self.path_of(&m.object, m.property.name.to_string()) {
+            Some(path) => self.read(path, None),
+            None => {
                 self.others.insert(m.property.name.to_string());
                 walk::walk_static_member_expression(self, m);
             }
@@ -68,11 +100,42 @@ impl<'a> Visit<'a> for Touches {
     }
 
     fn visit_private_field_expression(&mut self, m: &PrivateFieldExpression<'a>) {
-        self.kept |= self.deep > 0;
-        self.parts.insert(format!("#{}", m.field.name));
-        if !self.is_own(&m.object) {
-            walk::walk_private_field_expression(self, m);
+        match self.path_of(&m.object, format!("#{}", m.field.name)) {
+            Some(path) => self.read(path, None),
+            None => {
+                // It belongs to another object of the class.
+                self.kept |= self.deep > 0;
+                self.parts.insert(format!("#{}", m.field.name));
+                self.sets.insert(format!("#{}", m.field.name));
+                walk::walk_private_field_expression(self, m);
+            }
         }
+    }
+
+    fn visit_simple_assignment_target(&mut self, t: &SimpleAssignmentTarget<'a>) {
+        let path = match t {
+            SimpleAssignmentTarget::StaticMemberExpression(m) => self.path_of(&m.object, m.property.name.to_string()),
+            SimpleAssignmentTarget::PrivateFieldExpression(m) => self.path_of(&m.object, format!("#{}", m.field.name)),
+            SimpleAssignmentTarget::ComputedMemberExpression(m) => self.path(&m.object),
+            // `this.count!++`, `(this.mode as string) = "a"`
+            _ => t.get_expression().and_then(|e| match e.get_inner_expression() {
+                Expression::ComputedMemberExpression(m) => self.path(&m.object),
+                e => self.path(e),
+            }),
+        };
+        self.sets.extend(path.into_iter().map(|p| p[0].clone()));
+        walk::walk_simple_assignment_target(self, t);
+    }
+
+    fn visit_unary_expression(&mut self, u: &UnaryExpression<'a>) {
+        if u.operator == UnaryOperator::Delete {
+            let path = match u.argument.get_inner_expression() {
+                Expression::ComputedMemberExpression(m) => self.path(&m.object),
+                e => self.path(e),
+            };
+            self.sets.extend(path.into_iter().map(|p| p[0].clone()));
+        }
+        walk::walk_unary_expression(self, u);
     }
 
     fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
@@ -83,7 +146,9 @@ impl<'a> Visit<'a> for Touches {
             && o.properties.iter().all(|p| p.key.static_name().is_some())
         {
             self.kept |= self.deep > 0;
-            self.parts.extend(o.properties.iter().filter_map(|p| p.key.static_name()).map(|n| n.to_string()));
+            for p in &o.properties {
+                self.read(p.key.static_name().into_iter().map(|n| n.to_string()).collect(), None);
+            }
             o.properties.iter().for_each(|p| self.visit_binding_pattern(&p.value));
             return;
         }
@@ -124,7 +189,18 @@ impl<'a> Visit<'a> for Touches {
             Expression::PrivateFieldExpression(m) => _ = self.called.insert(format!("#{}", m.field.name)),
             _ => {}
         }
-        walk::walk_call_expression(self, c);
+        // `this.items.has(key)` asks a part of the object for something.
+        let method = match c.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(m) => self.path(&m.object).map(|p| (p, m.property.name.to_string())),
+            _ => None,
+        };
+        match method {
+            Some((path, method)) => {
+                self.read(path, Some(method));
+                self.visit_arguments(&c.arguments);
+            }
+            None => walk::walk_call_expression(self, c),
+        }
     }
 
     fn visit_import_expression(&mut self, e: &ImportExpression<'a>) {
@@ -137,6 +213,106 @@ impl<'a> Visit<'a> for Touches {
     }
 
     fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+}
+
+/// What a class hands out in a field, as in `this.api = { add: this.add.bind(this) }`.
+#[derive(Default)]
+struct Offers<'b, 'a> {
+    all: Vec<Offer<'b, 'a>>,
+    /// The part of the class that is looked at.
+    from: String,
+}
+
+struct Offer<'b, 'a> {
+    /// The field, and the names there.
+    path: Vec<String>,
+    from: String,
+    what: Offered<'b, 'a>,
+    /// Whether it uses nothing but what it is given.
+    plain: bool,
+}
+
+/// Something in the type of an object.
+#[derive(Clone, Copy)]
+enum Way<'a> {
+    Method(&'a FormalParameters<'a>),
+    Field(&'a TSType<'a>),
+}
+
+type Ways<'a> = Vec<(usize, &'a FormalParameters<'a>, bool)>;
+
+const UNCLEAR: &str = "the type of the field does not say how";
+
+enum Offered<'b, 'a> {
+    Method(String),
+    Written(&'b FormalParameters<'a>, HashSet<String>),
+}
+
+impl<'b, 'a> Offers<'b, 'a> {
+    fn object(&mut self, path: &[String], e: &'b Expression<'a>) {
+        let of_this = |e: &Expression| match e.get_inner_expression() {
+            Expression::StaticMemberExpression(m) if matches!(m.object, Expression::ThisExpression(_)) => Some(m.property.name.to_string()),
+            _ => None,
+        };
+        let o = match e.get_inner_expression() {
+            Expression::ObjectExpression(o) => o,
+            // `Object.freeze({ ... })`
+            Expression::CallExpression(c) => match (&c.callee, c.arguments.first().and_then(|a| a.as_expression())) {
+                (Expression::StaticMemberExpression(m), Some(e)) if m.property.name == "freeze" && m.object.is_specific_id("Object") => return self.object(path, e),
+                _ => return,
+            },
+            _ => return,
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+            let Some(name) = p.key.static_name() else { continue };
+            let path = [path, &[name.to_string()]].concat();
+            let (mut uses, mut touches) = (Uses::default(), Touches::default());
+            let what = match p.value.get_inner_expression() {
+                Expression::CallExpression(c) => match &c.callee {
+                    Expression::StaticMemberExpression(m) if m.property.name == "bind" && c.arguments.len() == 1 => of_this(&m.object).map(Offered::Method),
+                    _ => None,
+                },
+                Expression::ArrowFunctionExpression(f) => {
+                    uses.visit_arrow_function_expression(f);
+                    touches.visit_arrow_function_expression(f);
+                    Some(Offered::Written(&f.params, uses.0))
+                }
+                _ => None,
+            };
+            match what {
+                Some(what) => {
+                    // Its own parameters are among the names.
+                    let given: HashSet<String> = match &what {
+                        Offered::Written(p, _) => p.items.iter().flat_map(|p| p.pattern.get_binding_identifiers()).map(|id| id.name.to_string()).collect(),
+                        Offered::Method(_) => HashSet::new(),
+                    };
+                    let plain = !touches.all && !touches.far && touches.parts.is_empty() && touches.names.is_subset(&given);
+                    self.all.push(Offer { path, from: self.from.clone(), what, plain });
+                }
+                None if path.len() < 5 => self.object(&path, &p.value),
+                None => {}
+            }
+        }
+    }
+
+    fn statement(&mut self, s: &'b Statement<'a>) {
+        match s {
+            Statement::ExpressionStatement(s) => {
+                if let Expression::AssignmentExpression(a) = &s.expression
+                    && a.operator == AssignmentOperator::Assign
+                    && let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                    && matches!(m.object, Expression::ThisExpression(_))
+                {
+                    self.object(&[m.property.name.to_string()], &a.right);
+                }
+            }
+            Statement::BlockStatement(b) => b.body.iter().for_each(|s| self.statement(s)),
+            Statement::IfStatement(i) => [Some(&i.consequent), i.alternate.as_ref()].into_iter().flatten().for_each(|s| self.statement(s)),
+            Statement::TryStatement(t) => t.block.body.iter().for_each(|s| self.statement(s)),
+            _ => {}
+        }
+    }
 }
 
 /// Parts of `this` that are used.
@@ -209,6 +385,30 @@ pub(super) fn marks(c: &Class, target: &str) -> Vec<(Span, String)> {
         }
     }
     out
+}
+
+/// Whether nothing can be done to something of this type if it is read like that: with these
+/// names after each other, and then this method.
+fn only_read(v: &Value, path: &[String], method: Option<&str>) -> bool {
+    let plain = |v: &Value| matches!(v["k"].as_str(), Some("string" | "number" | "boolean" | "bigint" | "undefined" | "null" | "is"));
+    if v["k"] == "or" {
+        return v["of"].as_array().is_some_and(|all| all.iter().all(|v| plain(v) && v["k"] != "string" || only_read(v, path, method)));
+    }
+    match path {
+        [] => match (v["k"].as_str(), method) {
+            _ if plain(v) => true,
+            (Some("list" | "tuple" | "map" | "set"), Some("has" | "includes" | "indexOf" | "lastIndexOf" | "join")) => true,
+            (Some("list" | "map"), Some("get" | "at")) => plain(&v["of"]) || plain(&v["value"]),
+            _ => false,
+        },
+        [name] if method.is_none() && matches!((v["k"].as_str(), name.as_str()), (Some("list" | "tuple" | "string"), "length") | (Some("map" | "set"), "size")) => true,
+        [name, rest @ ..] => fields(v).and_then(|all| all.iter().find(|f| f[0] == name.as_str())).is_some_and(|f| only_read(&f[1], rest, method)),
+    }
+}
+
+/// Whether what has changed is there from the beginning.
+fn changed_kind(target: &str, all: &[Member]) -> bool {
+    all.iter().any(|m| m.name == target && matches!(m.how, "new" | "read"))
 }
 
 impl<'a> View<'a> {
@@ -381,6 +581,118 @@ impl<'a> View<'a> {
         out
     }
 
+    /// What the type of a field says about the parameters of a function in it, as `add` in
+    /// `api: Api`: each way to call it, and where that is written. The last one is `true` if
+    /// it stands in the class itself. Nothing if the field has no type, an error if it is not
+    /// understood.
+    fn declared(&self, at: usize, class: &'a Class<'a>, path: &[String]) -> Option<Result<Ways<'a>, Why>> {
+        let kind = class.body.body.iter().find_map(|e| match e {
+            ClassElement::PropertyDefinition(p) if part(e).is_some_and(|p| p.0 == path[0]) => p.type_annotation.as_ref(),
+            _ => None,
+        })?;
+        // That is as good as none.
+        if matches!(kind.type_annotation, TSType::TSAnyKeyword(_)) {
+            return None;
+        }
+        let mut next = (at, &kind.type_annotation, true);
+        for (n, name) in path[1..].iter().enumerate() {
+            let mut found = vec![];
+            if self.ways(next, name, 0, &mut found).is_none() {
+                return Some(Err(UNCLEAR.into()));
+            }
+            if n + 2 == path.len() {
+                let all: Option<Vec<_>> = found.into_iter().map(|(at, w, here)| match w {
+                    Way::Method(p) => Some((at, p, here)),
+                    Way::Field(TSType::TSFunctionType(f)) if f.type_parameters.is_none() => Some((at, &*f.params, here)),
+                    Way::Field(_) => None,
+                }).collect();
+                return Some(all.filter(|all| !all.is_empty()).ok_or(UNCLEAR.into()));
+            }
+            match found[..] {
+                [(at, Way::Field(t), here)] => next = (at, t, here),
+                _ => return Some(Err(UNCLEAR.into())),
+            }
+        }
+        Some(Err(UNCLEAR.into()))
+    }
+
+    /// Everything with this name in an object of that type. Nothing if that is not known.
+    fn ways(&self, (at, kind, here): (usize, &'a TSType<'a>, bool), name: &str, deep: u32, out: &mut Vec<(usize, Way<'a>, bool)>) -> Option<()> {
+        if deep > 10 {
+            return None;
+        }
+        let all: &[TSSignature] = match kind {
+            TSType::TSTypeLiteral(l) => &l.members,
+            TSType::TSParenthesizedType(p) => return self.ways((at, &p.type_annotation, here), name, deep + 1, out),
+            // `Api | null`
+            TSType::TSUnionType(u) => {
+                let mut some = u.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_)));
+                let one = some.next()?;
+                return if some.next().is_none() { self.ways((at, one, here), name, deep + 1, out) } else { None };
+            }
+            TSType::TSTypeReference(r) => {
+                let TSTypeName::IdentifierReference(id) = &r.type_name else { return None };
+                let own = self.named(at, &id.name).is_some();
+                if let Some(args) = &r.type_arguments {
+                    return match (&args.params[..], id.name.as_str()) {
+                        ([one], "Readonly" | "Partial" | "Required") if !own => self.ways((at, one, here), name, deep + 1, out),
+                        _ => None,
+                    };
+                }
+                return self.ways_of(at, &id.name, name, deep + 1, out);
+            }
+            _ => return None,
+        };
+        self.signatures(at, all, name, here, out)
+    }
+
+    fn ways_of(&self, at: usize, called: &str, name: &str, deep: u32, out: &mut Vec<(usize, Way<'a>, bool)>) -> Option<()> {
+        let (at, called) = if self.named(at, called).is_some() { (at, called.to_string()) } else { self.import(at, called).ok()? };
+        let pieces = self.named(at, &called)?;
+        for p in pieces {
+            match p {
+                Piece::Other(Declaration::TSTypeAliasDeclaration(t)) if t.type_parameters.is_none() => self.ways((at, &t.type_annotation, false), name, deep + 1, out)?,
+                Piece::Other(Declaration::TSInterfaceDeclaration(i)) if i.type_parameters.is_none() && deep < 10 => {
+                    let before = out.len();
+                    self.signatures(at, &i.body.body, name, false, out)?;
+                    // What is written here goes before what is above.
+                    if out.len() == before {
+                        for up in &i.extends {
+                            let Expression::Identifier(id) = &up.expression else { return None };
+                            if up.type_arguments.is_some() {
+                                return None;
+                            }
+                            self.ways_of(at, &id.name, name, deep + 1, out)?;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn signatures(&self, at: usize, all: &'a [TSSignature<'a>], name: &str, here: bool, out: &mut Vec<(usize, Way<'a>, bool)>) -> Option<()> {
+        let before = out.len();
+        for m in all {
+            match m {
+                TSSignature::TSMethodSignature(m) if m.key.static_name().is_some_and(|k| k == name) => {
+                    if m.type_parameters.is_some() {
+                        return None;
+                    }
+                    out.push((at, Way::Method(&m.params), here));
+                }
+                TSSignature::TSPropertySignature(p) if p.key.static_name().is_some_and(|k| k == name) => out.push((at, Way::Field(&p.type_annotation.as_ref()?.type_annotation), here)),
+                _ => {}
+            }
+        }
+        // `[name: string]: (n: number) => number`
+        if out.len() == before {
+            out.extend(all.iter().filter_map(|m| if let TSSignature::TSIndexSignature(i) = m { Some((at, Way::Field(&i.type_annotation.type_annotation), here)) } else { None }));
+        }
+        Some(())
+    }
+
     /// Whether a class extends one of the language.
     fn of_language(&self, at: usize, name: &str) -> bool {
         let mut top = (at, name.to_string());
@@ -441,19 +753,63 @@ impl<'a> View<'a> {
             }
         };
         let (leads, odd) = (reach(&|n| n == target), reach(&|n| n != target && others.contains(n)));
-        // Whether one of these may see what the other one does, or change what it sees. It is no
-        // only if that is plain. Methods that anybody can call are asked on their own.
-        let basic = self.of_language(at, name);
+        let mut offers = Offers::default();
         let mut classes = vec![(at, name.to_string())];
         while classes.len() < 20
             && let Some(up) = self.parent(&classes[classes.len() - 1])
         {
             classes.push(up);
         }
+        for e in classes.iter().filter_map(|(at, name)| self.class(*at, name)).flat_map(|c| &c.body.body) {
+            offers.from = part(e).map(|p| p.0).unwrap_or_default();
+            match e {
+                ClassElement::PropertyDefinition(p) if !p.r#static => {
+                    if let (Some(name), Some(e)) = (p.key.static_name(), &p.value) {
+                        offers.object(&[name.to_string()], e);
+                    }
+                }
+                ClassElement::MethodDefinition(m) if !m.r#static => m.value.body.iter().flat_map(|b| &b.statements).for_each(|s| offers.statement(s)),
+                _ => {}
+            }
+        }
+        // Only what anybody can read.
+        offers.all.retain(|o| all.iter().any(|m| m.name == o.path[0] && m.open && m.how == "read"));
+        // Whether one of these may see what the other one does, or change what it sees. It is no
+        // only if that is plain. Methods that anybody can call are asked on their own.
+        let basic = self.of_language(at, name);
         let mut needed = BTreeMap::new();
         self.need((at, name), at, name, &mut needed)?;
         let far: HashSet<Name> = needed.into_iter().flat_map(|(i, n)| n.far.into_keys().map(move |n| (i, n))).collect();
-        let touched = |from: &[&Member]| {
+        // What the types say about the fields, for those that are only read.
+        let field_types: RefCell<HashMap<String, Value>> = RefCell::default();
+        let type_of = |m: &Member<'a, 'a>| -> Value {
+            if let Some(v) = field_types.borrow().get(&m.name) {
+                return v.clone();
+            }
+            let (at, class) = m.from;
+            let of = |t: &Option<oxc_allocator::Box<'a, TSTypeAnnotation<'a>>>, init: Option<&Expression>| match (t, init.map(|e| e.get_inner_expression())) {
+                (Some(t), _) => {
+                    kinds.steps.set(0);
+                    kinds.of(at, &t.type_annotation, &Env::new(), 0).ok()
+                }
+                (None, Some(Expression::NumericLiteral(_))) => Some(json!({ "k": "number" })),
+                (None, Some(Expression::StringLiteral(_) | Expression::TemplateLiteral(_))) => Some(json!({ "k": "string" })),
+                (None, Some(Expression::BooleanLiteral(_))) => Some(json!({ "k": "boolean" })),
+                _ => None,
+            };
+            let found = class.body.body.iter().find_map(|e| match e {
+                ClassElement::PropertyDefinition(p) if part(e).is_some_and(|p| p.0 == m.name) => Some(of(&p.type_annotation, p.value.as_ref())),
+                ClassElement::MethodDefinition(f) if f.kind == MethodDefinitionKind::Constructor => {
+                    let p = f.value.params.items.iter().find(|p| (p.accessibility.is_some() || p.readonly) && p.pattern.get_binding_identifier().is_some_and(|id| id.name == m.name.as_str()))?;
+                    Some(of(&p.type_annotation, p.initializer.as_deref()))
+                }
+                _ => None,
+            });
+            let v = found.flatten().unwrap_or(Value::Null);
+            field_types.borrow_mut().insert(m.name.clone(), v.clone());
+            v
+        };
+        let touched = |from: &[&Member<'a, 'a>]| {
             let (mut out, mut next, mut seen) = (Touches::default(), from.iter().map(|m| m.name.clone()).collect::<Vec<_>>(), HashSet::new());
             let (mut names, mut others): (Vec<Name>, HashSet<String>) = (vec![], HashSet::new());
             // Methods that only the class may call are followed on other objects as well.
@@ -465,7 +821,8 @@ impl<'a> View<'a> {
                 let mut found = false;
                 for m in all.iter().filter(|m| m.name == n) {
                     found = true;
-                    if m.how != "call" {
+                    // What a getter or a method does is seen there.
+                    if m.how == "read" {
                         out.parts.insert(n.clone());
                     }
                     // What a field holds may do anything if it is called.
@@ -473,13 +830,23 @@ impl<'a> View<'a> {
                     out.all |= m.touches.all || m.touches.called.iter().any(|c| all.iter().any(|o| o.name == *c && matches!(o.how, "read" | "get")));
                     names.extend(m.touches.names.iter().map(|n| (m.from.0, n.clone())));
                     next.extend(m.touches.parts.iter().cloned());
+                    out.sets.extend(m.touches.sets.iter().cloned());
+                    // Whatever is more than a number or a text may be changed by whoever gets it.
+                    for (path, method) in &m.touches.reads {
+                        let only_read = all.iter().find(|o| o.name == path[0]).is_some_and(|o| o.how != "read" || only_read(&type_of(o), &path[1..], method.as_deref()));
+                        if !only_read {
+                            out.sets.insert(path[0].clone());
+                        }
+                    }
                     out.far |= m.touches.far;
                     others.extend(m.touches.others.iter().cloned());
                     next.extend(hidden(&m.touches.others));
                 }
                 // Something that a `Map` or a list has itself, or that nobody has declared.
                 if !found {
-                    out.parts.insert(if basic { "*".into() } else { n });
+                    let n = if basic { "*".into() } else { n };
+                    out.sets.insert(n.clone());
+                    out.parts.insert(n);
                 }
             }
             match self.variables(names, &classes, &far) {
@@ -492,16 +859,24 @@ impl<'a> View<'a> {
                 None => (out.all, out.far) = (true, true),
             }
             // Something of another object, which may be one of this class.
-            out.parts.extend(others.into_iter().filter(|o| all.iter().any(|m| m.name == *o && m.how != "call")));
+            let others: Vec<String> = others.into_iter().filter(|o| all.iter().any(|m| m.name == *o && m.how != "call")).collect();
+            out.sets.extend(others.iter().cloned());
+            out.parts.extend(others);
             out
         };
         // Making an object also gives the fields their values.
         let making: Vec<&Member> = all.iter().filter(|m| m.how == "new" || m.how == "read" && !m.own).collect();
-        let made_of = touched(&making);
-        let near = |a: &Member, b: &Touches| {
-            let a = touched(&[a]);
+        let mut made_of = touched(&making);
+        // If it cannot be made with some arguments, nobody knows what the fields would be then.
+        made_of.sets.extend(making.iter().filter(|m| m.how == "read").map(|m| m.name.clone()));
+        let near = |a: &Member<'a, 'a>, b: &Touches| {
+            let mut a = touched(&[a]);
+            // The value that a field begins with, or what a constructor puts there.
+            if changed_kind(target, &all) {
+                a.sets.extend(a.parts.clone());
+            }
             let shared = |x: &Touches, y: &Touches| !x.names.is_disjoint(&made_of.names) && !y.parts.is_empty();
-            b.all || (made_of.kept || made_of.all) && !b.parts.is_empty() || a.all && !(b.parts.is_empty() && b.names.is_empty()) || !a.parts.is_disjoint(&b.parts) || !a.names.is_disjoint(&b.names) || shared(&a, b) || shared(b, &a)
+            b.all || (made_of.kept || made_of.all) && !b.parts.is_empty() || a.all && !(b.parts.is_empty() && b.names.is_empty()) || !a.sets.is_disjoint(&b.parts) || !b.sets.is_disjoint(&a.parts) || !a.names.is_disjoint(&b.names) || shared(&a, b) || shared(b, &a)
         };
         let changed = found.or_else(|| all.iter().find(|m| m.name == target));
         let (made, object) = match maker {
@@ -513,9 +888,59 @@ impl<'a> View<'a> {
             },
             _ => (vec![], object),
         };
+        // Those that others wait for, as `init` for a method that throws before that.
+        let used: HashSet<String> = match changed {
+            Some(c) => touched(&[c]).parts.into_iter().chain(offers.all.iter().map(|o| o.path[0].clone())).collect(),
+            None => HashSet::new(),
+        };
         let mut members = vec![];
+        for (i, o) in offers.all.iter().enumerate() {
+            let changed_there = o.from == target || others.contains(&o.from);
+            let class_env = || kinds.generic(at, class.type_parameters.as_deref(), &Env::new(), 0);
+            let (params, uses, touches) = match &o.what {
+                // Methods that anybody can call are only looked at there if that may be new.
+                Offered::Method(to) => match all.iter().find(|m| m.name == *to && m.how == "call" && !m.own) {
+                    Some(m) if !m.open || changed_there => (listed(m), HashSet::from([to.clone()]), Some(touched(&[m]))),
+                    _ => continue,
+                },
+                Offered::Written(params, uses) => {
+                    kinds.steps.set(0);
+                    let typed = params.items.iter().all(|p| p.type_annotation.is_some() || p.initializer.is_some());
+                    (if typed { kinds.list(at, params, &class_env(), &|_, _| None) } else { Err(UNCLEAR.into()) }, uses.clone(), None)
+                }
+            };
+            // Whoever calls it there goes by the type of the field.
+            let ways: Vec<Result<Vec<Value>, Why>> = match all.iter().find(|m| m.name == o.path[0]).and_then(|m| self.declared(m.from.0, m.from.1, &o.path)) {
+                Some(Ok(ways)) => ways.into_iter().map(|(at, p, here)| {
+                    kinds.steps.set(0);
+                    kinds.list(at, p, &if here { class_env() } else { Env::new() }, &|_, _| None)
+                }).collect(),
+                Some(Err(why)) => vec![Err(why)],
+                // Two methods may put something else there.
+                None if offers.all.iter().filter(|x| x.path == o.path).count() > 1 => vec![Err("it is not always the same function".into())],
+                None => vec![params],
+            };
+            let reaches = |set: &HashSet<&str>| uses.iter().any(|u| set.contains(u.as_str()));
+            let to_it = uses.contains(target) || reaches(&leads);
+            let plain = matches!(&o.what, Offered::Written(_, uses) if uses.is_empty()) && o.plain;
+            let before = offers.all[..i].iter().filter(|x| x.path == o.path).count();
+            for (n, params) in ways.into_iter().enumerate() {
+                let name = match (before, n) {
+                    (0, 0) => o.path.join("."),
+                    _ => format!("{} ({}.{})", o.path.join("."), before + 1, n + 1),
+                };
+                let mut v = json!({ "name": name, "path": o.path, "own": false, "how": "call", "open": true, "target": false, "leads": to_it, "opens": false,
+                    "odd": others.contains(&o.from) || uses.iter().any(|u| u != target && others.contains(u)) || reaches(&odd),
+                    "far": !plain && touches.as_ref().is_none_or(|t| t.far), "near": !plain && (to_it || touches.as_ref().is_none_or(|t| changed.is_none_or(|c| near(c, t)))) });
+                match params {
+                    Ok(p) => v["params"] = p.into(),
+                    Err(why) => v["why"] = why.into(),
+                }
+                members.push(v);
+            }
+        }
         for m in all.iter().filter(|m| (m.open || m.name == target) && m.how != "new") {
-            let mut v = json!({ "name": m.name, "own": m.own, "how": m.how, "open": m.open, "target": m.name == target, "leads": leads.contains(m.name.as_str()), "far": touched(&[m]).far, "near": m.name != target && (leads.contains(m.name.as_str()) && changed.is_none_or(|c| !c.open || c.how == "read") || changed.is_none_or(|c| near(c, &touched(&[m])))), "odd": m.name != target && (others.contains(&m.name) || odd.contains(m.name.as_str())) });
+            let mut v = json!({ "name": m.name, "own": m.own, "how": m.how, "open": m.open, "target": m.name == target, "leads": leads.contains(m.name.as_str()), "opens": m.name != target && m.how == "call" && !m.own && !touched(&[m]).sets.is_disjoint(&used), "far": touched(&[m]).far, "near": m.name != target && (leads.contains(m.name.as_str()) && changed.is_none_or(|c| !c.open || c.how == "read") || changed.is_none_or(|c| near(c, &touched(&[m])))), "odd": m.name != target && (others.contains(&m.name) || odd.contains(m.name.as_str())) });
             if m.params.is_some() {
                 match listed(m) {
                     Ok(p) => v["params"] = p.into(),
@@ -555,18 +980,30 @@ impl Session {
             }
         }
         let class = json!([at, class]);
+        // Those that may matter, but cannot be called in the same way in both versions.
+        let mut gone = vec![];
         let mut members = vec![];
         for a in &self.members {
-            let Some(b) = now.members.iter().find(|b| ["name", "own", "how"].iter().all(|k| a[*k] == b[*k])) else { continue };
+            // Whoever reads a field does not see that it is a getter now.
+            let seen = |m: &Value| m["how"] == "read" || m["how"] == "get";
+            let Some(b) = now.members.iter().find(|b| ["name", "own"].iter().all(|k| a[*k] == b[*k]) && (a["how"] == b["how"] || seen(a) && seen(b) && a["target"] != true)) else { continue };
             let mut m = b.clone();
-            for k in ["odd", "leads", "near", "far"] {
+            if a["how"] != b["how"] {
+                m["how"] = "read".into();
+            }
+            for k in ["odd", "leads", "near", "far", "opens"] {
                 m[k] = (a[k] == true || b[k] == true).into();
             }
             m["open"] = (a["open"] == true && b["open"] == true).into();
             if let Some(why) = [a, b].iter().find_map(|m| m["why"].as_str()) {
                 match m["target"] == true && m["open"] == true {
                     true => return Err(why.into()),
-                    false => continue,
+                    false => {
+                        if m["near"] == true && m["open"] == true {
+                            gone.push(json!(format!("it may depend on `{}`, which is not tried: {why}", m["name"].as_str().unwrap_or_default())));
+                        }
+                        continue;
+                    }
                 }
             }
             if let (Some(was), Some(is)) = (a["params"].as_array(), b["params"].as_array()) {
@@ -576,7 +1013,12 @@ impl Session {
                         m["params"] = all.into();
                     }
                     Err(why) if m["target"] == true && m["open"] == true => return Err(why),
-                    Err(_) => continue,
+                    Err(_) => {
+                        if m["near"] == true && m["open"] == true {
+                            gone.push(json!(format!("it may depend on `{}`, whose parameters have other types now", m["name"].as_str().unwrap_or_default())));
+                        }
+                        continue;
+                    }
                 }
             }
             members.push(m);
@@ -592,6 +1034,6 @@ impl Session {
             return Err("nobody outside of the class can make an object of it".into());
         }
         members.retain(|m| m["open"] == true);
-        Ok(json!({ "id": class, "object": object, "own": self.own, "basic": self.basic || now.basic, "inner": inner, "iterates": self.iterates && now.iterates, "members": members, "asked": asked, "always": always, "alone": alone, "maker": { "name": "constructor", "near": self.maker.0 || now.maker.0, "far": self.maker.1 || now.maker.1 } }))
+        Ok(json!({ "id": class, "object": object, "own": self.own, "basic": self.basic || now.basic, "inner": inner, "iterates": self.iterates && now.iterates, "members": members, "gone": gone, "asked": asked, "always": always, "alone": alone, "maker": { "name": "constructor", "near": self.maker.0 || now.maker.0, "far": self.maker.1 || now.maker.1 } }))
     }
 }

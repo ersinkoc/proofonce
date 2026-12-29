@@ -448,6 +448,7 @@ async function compare(job) {
     if (unsure) throw new Refused(unsure);
     for (const [why, times] of short) if (why !== LARGE && (why !== MANY || runs < FEW) || why === LARGE && times > runs) throw new Refused(why);
     if (near) throw new Refused(near);
+    if (job.session?.gone.length) throw new Refused(job.session.gone[0]);
     if (job.session && runs < FEW && first) throw new Refused(first);
     if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
     if (job.session && runs < FEW) throw new Refused(runs ? "it was hardly ever reached" : "no call that was tried came to it");

@@ -271,6 +271,7 @@ async function blamed(job, all, until) {
     if (x[0] !== "returns") return out.open++;
     if (same(x, now)) return out.others.add(i);
     if (unknown(job, x, now)) return out.open++;
+    if (!job.session.fits) return out.open++;
     const k = first_step(x, now);
     // Only what was done before says that it is from here. Its text may not fit any more.
     if (k >= 0 && x[1].split(STEP)[k] === before[1].split(STEP)[k]) out.own.set(i, k);
@@ -302,6 +303,26 @@ async function blamed(job, all, until) {
   }
   return out;
 }
+// Of these, where this part alone in the class as it was makes the same difference, at the same
+// step. Then it does not matter which of the others it stands among.
+async function follows(job, all, steps, until) {
+  let placed;
+  try { placed = start(job, job.placed); } catch { return []; }
+  const out = [];
+  for (const d of all) {
+    if (Date.now() > until) break;
+    const [i, before, now] = d, k = steps.get(i);
+    try {
+      const [x] = placed.runs(i, 1, PATIENCE);
+      if (job.fails) await abandoned([placed]);
+      if (x[0] === "returns" && first_step(before, x) === k && x[1].split(STEP)[k] === now[1].split(STEP)[k]) out.push(d);
+    } catch (e) {
+      if (!late(e)) throw e;
+      placed = start(job, job.placed);
+    }
+  }
+  return out;
+}
 async function compare(job) {
   // 2 if something may also catch what is thrown at once. Comments and texts say nothing.
   const code = [job.before, job.now].join("\n").replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[^]*?\*\//g, " ");
@@ -313,7 +334,7 @@ async function compare(job) {
   const begin = Date.now(), results = new Set(), differ = [];
   // Functions from outside whose answers are part of the result.
   const useful = new Set();
-  let runs = 0, threw = 0, short = new Map(), hidden = false, unsure, visible = false;
+  let runs = 0, early = 0, threw = 0, short = new Map(), hidden = false, unsure, visible = false;
   // Runs that differ after something else was asked that has changed as well.
   const others_too = [];
   // Other parts of the class that could not be run, and the first that matters here.
@@ -383,7 +404,7 @@ async function compare(job) {
       }
       const both = same(a[i], c[i]), k = job.session && !both ? first_step(a[i], c[i]) : -1, hit = job.session ? Math.min(...[a[i][9], c[i][9]].filter(n => n >= 0)) : -1;
       // Until then it was something else that is not the same.
-      if (k >= 0 && k < hit) continue;
+      if (k >= 0 && k < hit) { early++; continue; }
       runs++;
       if (a[i][0] === "throws" || a[i][0] === "rejects" || a[i][10]) threw++;
       if (results.size < 2 && !(job.fails && (from + i) % 5 === 4)) results.add(JSON.stringify(job.session ? a[i][1].split(STEP).slice(a[i][9]) : [...a[i].slice(0, 4), a[i][7]]));
@@ -433,18 +454,22 @@ async function compare(job) {
     if (!differ.length && others_too.length) {
       const b = await blamed(job, others_too, until);
       // Each of them can stand among the others only if both know the same parts.
-      if (job.session.alone) differ.push(...others_too.filter(d => b.own.get(d[0]) >= 0).map(d => [...d, b.own.get(d[0])]));
+      const own = others_too.filter(d => b.own.get(d[0]) >= 0);
+      differ.push(...(job.session.alone ? own : job.placed ? await follows(job, own.slice(0, 50), b.own, until) : []).map(d => [...d, b.own.get(d[0])]));
       if (!differ.length && (b.own.size || b.open)) unsure ??= OTHERS;
       cleared.push(...others_too.filter(d => b.others.has(d[0])));
     }
     shared = cleared.length > 0;
     if (job.explain && shared && !differ.length && !unsure) {
       const known = job.explained ? await blamed({ ...job, mixed: job.explained }, cleared, until) : undefined;
-      if (known?.others.size !== cleared.length) unsure = TOGETHER;
+      // Nothing that is only there now may do it by itself.
+      const nothing = known?.others.size === cleared.length ? await blamed({ ...job, mixed: job.bare }, cleared.map(([i, a]) => [i, a, a]), until) : undefined;
+      if (nothing?.others.size !== cleared.length) unsure = TOGETHER;
     }
   } else if (job.session) differ.push(...others_too.filter(d => d[2]));
   if (!differ.length) {
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
+    if (job.session && !job.only && runs < FEW && early >= FEW) unsure ??= OTHERS;
     if (unsure) throw new Refused(unsure);
     for (const [why, times] of short) if (why !== LARGE && (why !== MANY || runs < FEW) || why === LARGE && times > runs) throw new Refused(why);
     if (near) throw new Refused(near);

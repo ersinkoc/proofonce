@@ -152,26 +152,6 @@ export function may(role: Role, action: Action, locked: boolean): boolean {
   },
 ];
 
-/** What `proofonce diff` prints after somebody took out the line with `filter`. */
-export const change = {
-  code: `export function initials(name: string): string {
-  return name
-    .split(" ")
-    .map(word => word[0].toUpperCase())
-    .join("");
-}
-
-export function badge(user: User): string {
-  return user.admin ? "★" : initials(user.name);
-}`,
-  output: `✗ initials: not the same
-    name = ""
-    ->  before: "", now: uses a value that is missing
-✗ badge: not the same
-    user = { name: "", admin: false }
-    ->  before: "", now: uses a value that is missing`,
-};
-
 /** What `proofonce split` finds in a component. */
 export const inside = {
   code: `const left = Math.max(

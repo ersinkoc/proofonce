@@ -98,7 +98,8 @@ export function Hero() {
             <span aria-hidden className="inline-block h-5 w-3.5 bg-proof" />
             proofonce
           </a>
-          <a href="#examples" className="link hidden sm:inline">Examples</a>
+          <a href="#examples" className="link hidden sm:inline">Proofs</a>
+          <a href="#diff" className="link hidden sm:inline">Changes</a>
           <a href="/docs/" className="link">Docs</a>
           <a href="#start" className="link hidden sm:inline">Install</a>
           <a href="https://github.com/ersinkoc/proofonce" className="link">GitHub</a>

@@ -3,7 +3,9 @@ import { Command } from "@/components/command";
 import { Examples } from "@/components/examples";
 import { Hero } from "@/components/hero";
 import { Limits } from "@/components/limits";
-import { inside, change } from "@/lib/examples";
+import { changes } from "@/lib/changes";
+import { examples, inside } from "@/lib/examples";
+import { version } from "@/lib/version";
 
 const words = [
   ["requires", "What has to be true when the function is called. Verified callers prove it. For everyone else it is checked when the code runs."],
@@ -18,19 +20,10 @@ const steps = [
   { title: "Prove them", command: "npx proofonce src/pricing.ts", text: "In CI, add --strict and it also refuses contracts that say too little." },
 ];
 
-const without = [
-  {
-    title: "What did I just change?",
-    command: "npx proofonce diff",
-    text: "Compares every function that changed since the last commit, and those that use it. What cannot be proved is run 1000 times in both versions, also React components without hooks. Here a filter that looked useless was taken out. Good for checking what an AI refactored.",
-    ...change,
-  },
-  {
-    title: "Which rules hide in there?",
-    command: "npx proofonce split src/timer.tsx",
-    text: "Finds rules in large functions and components, and shows the small function that each of them could be. It changes nothing.",
-    ...inside,
-  },
+const measured = [
+  ["68%", "of the changed functions got an answer: 679 of 999, in 235 commits of 15 projects."],
+  ["1 in 3", "changed methods of classes got one. They hold more state, and many of them talk to the outside."],
+  ["0", "false alarms in 318 answers about methods of 6 projects, after an edit that changes nothing."],
 ];
 
 const tests = [
@@ -49,24 +42,47 @@ export default function Page() {
             The files stay ordinary TypeScript. Your editor, <code>tsc</code> and Node need no plugin. This is what the
             command prints.
           </p>
-          <Examples />
+          <Examples label="Examples of proofs" examples={examples} />
         </section>
 
-        <section id="without-contracts" className="scroll-mt-10 pt-28 lg:pt-36">
-          <h2 className="max-w-[44rem] text-title">Two commands that need no contract</h2>
-          <p className="mt-4 max-w-[38rem]">
-            You can try these on the code you have today. Neither of them changes a file.
+        <section id="diff" className="scroll-mt-10 pt-28 lg:pt-36">
+          <h2 className="max-w-[44rem] text-title">What did I just change?</h2>
+          <p className="mt-4 max-w-[42rem]">
+            This works on the code you have today, without any contract and without changing a file. It takes everything
+            that is not the same as in the last commit and tries to prove that it still does the same. What cannot be proved is
+            run 1000 times in both versions: functions, methods of classes and React components without hooks. Run it
+            after an AI has refactored something, and before you commit.
           </p>
-          <div className="mt-10 grid gap-x-12 gap-y-16 lg:grid-cols-2">
-            {without.map((w) => (
-              <div key={w.title} className="min-w-0">
-                <h3 className="text-2xl">{w.title}</h3>
-                <p className="mt-1.5 mb-5 max-w-[34rem]">{w.text}</p>
-                <Command text={w.command} />
-                <Code text={w.code} className="mt-3 rounded-t-lg bg-air/60 p-6" />
-                <div className="rounded-b-lg bg-ink p-6 text-air"><Output text={w.output} /></div>
+          <div className="mt-8 max-w-[42rem]"><Command text="npx --package @proofonce/cli proofonce diff" /></div>
+          <Examples label="Examples of changes" examples={changes} changed />
+          <h3 className="mt-16 text-2xl">How often does it help?</h3>
+          <dl className="mt-5 grid gap-x-12 gap-y-8 sm:grid-cols-3">
+            {measured.map(([number, text]) => (
+              <div key={number}>
+                <dt className="text-title text-proof">{number}</dt>
+                <dd className="mt-1.5 max-w-[22rem]">{text}</dd>
               </div>
             ))}
+          </dl>
+          <p className="mt-8 max-w-[42rem]">
+            For the others it says why it has no answer. Trial runs find most differences and prove nothing, and it
+            never calls them a proof. Inputs come from the types, the code and your tests.{" "}
+            <a className="link" href="/docs/what-did-i-change/">All that diff compares</a>
+          </p>
+        </section>
+
+        <section id="split" className="grid scroll-mt-10 gap-12 pt-28 lg:grid-cols-[1fr_1.35fr] lg:gap-20 lg:pt-36">
+          <div>
+            <h2 className="text-title">Which rules hide in there?</h2>
+            <p className="mt-4 max-w-[26rem]">
+              <code>proofonce split</code> finds rules in large functions and components, and shows the small function
+              that each of them could be. Those can be proved. It changes nothing.
+            </p>
+          </div>
+          <div className="min-w-0">
+            <Command text="npx proofonce split src/timer.tsx" />
+            <Code text={inside.code} className="mt-3 rounded-t-lg bg-air/60 p-6" />
+            <div className="rounded-b-lg bg-ink p-6 text-air"><Output text={inside.output} /></div>
           </div>
         </section>
 
@@ -157,6 +173,7 @@ export default function Page() {
             Quod erat demonstrandum. <span aria-hidden className="ml-1 inline-block h-[0.72em] w-[0.5em] bg-paper" />
           </p>
           <ul className="flex flex-wrap gap-x-8 gap-y-2 text-xl">
+            <li><a className="link" href="https://github.com/ersinkoc/proofonce/commits/main">Version {version}</a></li>
             <li><a className="link" href="https://github.com/ersinkoc/proofonce">GitHub</a></li>
             <li><a className="link" href="/docs/">Documentation</a></li>
             <li><a className="link" href="https://www.npmjs.com/package/@proofonce/cli">npm</a></li>

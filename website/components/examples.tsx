@@ -1,13 +1,16 @@
 "use client";
 
 import { Tabs } from "radix-ui";
-import { examples } from "@/lib/examples";
-import { Code, Output } from "./code";
+import { Changed, Code, Output } from "./code";
 
-export function Examples() {
+interface Example { id: string; name: string; about: string; code: string; output: string }
+
+/** `changed` if the code is what was changed, with a sign before each line. */
+export function Examples({ label, examples, changed = false }: { label: string; examples: Example[]; changed?: boolean }) {
+  const Text = changed ? Changed : Code;
   return (
     <Tabs.Root defaultValue={examples[0].id} className="mt-10">
-      <Tabs.List aria-label="Examples" className="flex gap-x-7 gap-y-2 overflow-x-auto pb-1 sm:flex-wrap">
+      <Tabs.List aria-label={label} className="flex gap-x-7 gap-y-2 overflow-x-auto pb-1 sm:flex-wrap">
         {examples.map((e) => (
           <Tabs.Trigger
             key={e.id}
@@ -21,7 +24,7 @@ export function Examples() {
       {examples.map((e) => (
         <Tabs.Content key={e.id} value={e.id} className="mt-6">
           <div className="grid lg:grid-cols-[1.12fr_1fr]">
-            <Code text={e.code} className="rounded-t-lg bg-air/60 p-6 lg:rounded-l-lg lg:rounded-tr-none lg:p-8" />
+            <Text text={e.code} className="rounded-t-lg bg-air/60 p-6 lg:rounded-l-lg lg:rounded-tr-none lg:p-8" />
             <div className="min-w-0 rounded-b-lg bg-ink p-6 text-air lg:rounded-r-lg lg:rounded-bl-none lg:p-8">
               <Output text={e.output} />
             </div>

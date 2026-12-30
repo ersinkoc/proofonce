@@ -355,6 +355,9 @@ pub(super) struct Session {
     /// What that part uses of its object, and all that objects have but what has changed.
     uses: HashSet<String>,
     steady: HashSet<String>,
+    /// Its fields, and those that this part uses, also through other methods.
+    fields: HashSet<String>,
+    touched: HashSet<String>,
     /// Whether that part has to do with how an object is made.
     /// And whether that may come to something that cannot be run.
     maker: (bool, bool),
@@ -438,6 +441,80 @@ impl<'a> View<'a> {
         let mut files = self.files.clone();
         files[at] = File { text: Some(text), parsed: Rc::default(), examples: Rc::default(), ..files[at].clone() };
         Some(View { files, stems: self.stems.clone(), alloc: self.alloc, shared: self.shared.clone(), set: self.set.clone() })
+    }
+
+    /// All files as they are, and with everything that only `now` has: functions, constants and
+    /// imports of the files, and parts of their classes. What both have stays as it is here.
+    /// With `methods` only private methods of classes are added, which nobody else can see: an old
+    /// field that is there but that nobody uses any more would look like an effect.
+    pub(super) fn grown(&self, now: &View<'a>, methods: bool) -> View<'a> {
+        let files: Vec<File> = self.files.iter().zip(&now.files).enumerate().map(|(i, (was, is))| match (was.text, is.text) {
+            (None, Some(_)) => is.clone(),
+            (Some(a), Some(b)) if a != b => match self.grown_file(now, i, methods) {
+                Some(text) => File { text: Some(self.alloc.alloc_str(&text)), parsed: Rc::default(), examples: Rc::default(), ..was.clone() },
+                None => was.clone(),
+            },
+            _ => was.clone(),
+        }).collect();
+        let stems = Stems::new(files.iter().enumerate().filter(|f| f.1.text.is_some()).map(|(i, f)| (i, f.path.as_path())));
+        View { files, stems: Rc::new(stems), alloc: self.alloc, shared: Rc::default(), set: Rc::default() }
+    }
+
+    fn grown_file(&self, now: &View, at: usize, methods: bool) -> Option<String> {
+        let (was, is) = (self.at(at)?, now.at(at)?);
+        let (from, text) = (now.files[at].text?, self.files[at].text?);
+        let has = |name: &str| was.pieces.named.iter().any(|n| n.0 == name) || was.pieces.outline.imports.contains_key(name);
+        let cut = |s: Span| &from[s.start as usize..s.end as usize];
+        let mut more: BTreeMap<u32, String> = BTreeMap::new();
+        for (name, pieces) in &is.pieces.named {
+            if name == "default" {
+                continue;
+            }
+            for p in pieces {
+                let own = cut(p.span());
+                // The same for a variable that keeps something.
+                if methods && matches!(p, Piece::Variable(v) if !p.function() && (is.assigned.contains(name) || !v.init.as_ref().is_some_and(|e| e.is_literal()))) {
+                    continue;
+                }
+                let written = match p {
+                    Piece::Variable(_) | Piece::Component(..) => format!("export {} {own};", if is.assigned.contains(name) { "let" } else { "const" }),
+                    Piece::Function(_) | Piece::Class(_) | Piece::Other(_) => format!("export {own}"),
+                    Piece::Loose(_) => own.to_string(),
+                    Piece::Value(_) => continue,
+                };
+                more.insert(p.span().start, written);
+            }
+        }
+        // One statement may make several names, and what one of the old ones is stays.
+        for p in is.pieces.named.iter().filter(|n| has(&n.0)).flat_map(|n| &n.1) {
+            more.remove(&p.span().start);
+        }
+        let mut out = String::new();
+        // What a class has only now. Not how an object is made: that would be a change.
+        let mut done = 0;
+        let mut classes: Vec<(&Class, &Class)> = was.pieces.named.iter().filter_map(|(name, _)| Some((self.class(at, name)?, now.class(at, name)?))).collect();
+        classes.sort_by_key(|c| c.0.span.start);
+        for (a, b) in classes {
+            let parts: HashSet<_> = a.body.body.iter().filter_map(part).collect();
+            let hidden = |e: &ClassElement| matches!(e.accessibility(), Some(TSAccessibility::Private)) || part(e).is_some_and(|p| p.0.starts_with('#'));
+            let new: String = b.body.body.iter().filter(|e| part(e).is_some_and(|p| p.0 != "constructor" && !parts.contains(&p)) && (b.super_class.is_none() && !methods || hidden(e)) && (!methods || matches!(e, ClassElement::MethodDefinition(_)))).map(|e| format!("\n{}", cut(e.span()))).collect();
+            let end = a.body.span.end as usize - 1;
+            if end >= done {
+                out += &text[done..end];
+                out += &new;
+                done = end;
+            }
+        }
+        out += &text[done..];
+        for (name, (source, taken)) in is.pieces.outline.imports.iter().filter(|n| !has(n.0)) {
+            let source = Value::from(source.as_str());
+            out += &match taken {
+                Taken::Name(own) => format!("\nimport {{ {own} as {name} }} from {source};"),
+                Taken::All => format!("\nimport * as {name} from {source};"),
+            };
+        }
+        more.values().for_each(|m| out += &format!("\n{m}"));
+        Some(out)
     }
 
     /// Variables of files that are used, also through functions, and that are more than a number
@@ -954,7 +1031,17 @@ impl<'a> View<'a> {
         hows.sort();
         let uses = all.iter().filter(|m| m.name == target).flat_map(|m| m.uses.iter().cloned()).collect();
         let steady = all.iter().map(|m| m.name.clone()).filter(|n| !others.contains(n)).collect();
-        Ok(Session { made, types: kinds.types()?, members, target: hows, object, basic: self.of_language(at, name), inner: self.private_fields(at, name), iterates: self.iterates(at, name), own, uses, steady, maker: (changed.is_none_or(|c| near(c, &made_of)), made_of.far) })
+        let fields: HashSet<String> = all.iter().filter(|m| m.how == "read").map(|m| m.name.clone()).collect();
+        let (mut touched, mut next) = (HashSet::new(), vec![target.to_string()]);
+        while let Some(n) = next.pop() {
+            for used in all.iter().filter(|m| m.name == n).flat_map(|m| &m.uses) {
+                if touched.insert(used.clone()) {
+                    next.push(used.clone());
+                }
+            }
+        }
+        touched.insert(target.into());
+        Ok(Session { made, types: kinds.types()?, members, target: hows, object, basic: self.of_language(at, name), inner: self.private_fields(at, name), iterates: self.iterates(at, name), own, uses, steady, fields, touched, maker: (changed.is_none_or(|c| near(c, &made_of)), made_of.far) })
     }
 }
 
@@ -1028,12 +1115,15 @@ impl Session {
         let inner = [&self.inner[..], &now.inner].concat();
         // Whether each version of it could stand among the others of the other version.
         let alone = self.uses.union(&now.uses).all(|n| self.steady.contains(n) && now.steady.contains(n));
+        // What it did before may be done to a field that is gone, which nobody reads now: that
+        // may look like an effect. A new field does no harm, as the old text knows nothing of it.
+        let fits = self.touched.iter().all(|n| !self.fields.contains(n) || now.fields.contains(n));
         let always = matches!(self.target[..], ["new" | "read"]);
         let object = self.object && now.object;
         if !object && !members.iter().any(|m| m["own"] == true && m["open"] == true) {
             return Err("nobody outside of the class can make an object of it".into());
         }
         members.retain(|m| m["open"] == true);
-        Ok(json!({ "id": class, "object": object, "own": self.own, "basic": self.basic || now.basic, "inner": inner, "iterates": self.iterates && now.iterates, "members": members, "gone": gone, "asked": asked, "always": always, "alone": alone, "maker": { "name": "constructor", "near": self.maker.0 || now.maker.0, "far": self.maker.1 || now.maker.1 } }))
+        Ok(json!({ "id": class, "object": object, "own": self.own, "basic": self.basic || now.basic, "inner": inner, "iterates": self.iterates && now.iterates, "members": members, "gone": gone, "asked": asked, "always": always, "alone": alone, "fits": fits, "maker": { "name": "constructor", "near": self.maker.0 || now.maker.0, "far": self.maker.1 || now.maker.1 } }))
     }
 }

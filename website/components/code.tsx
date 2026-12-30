@@ -10,6 +10,20 @@ export function Code({ text, className = "" }: { text: string; className?: strin
   );
 }
 
+/** Changed code. A line that is gone starts with `-`, and a new one with `+`. */
+export function Changed({ text, className = "" }: { text: string; className?: string }) {
+  const looks: Record<string, string> = { "-": "text-fail", "+": "font-bold text-proof" };
+  return (
+    <pre className={`overflow-x-auto leading-[1.75] ${className}`} tabIndex={0}>
+      <code>
+        {text.split("\n").map((line, i) => (
+          <span key={i} className={looks[line[0]] ?? "text-quiet"}>{line + "\n"}</span>
+        ))}
+      </code>
+    </pre>
+  );
+}
+
 export function coloured(text: string) {
   const out: React.ReactNode[] = [];
   let end = 0;

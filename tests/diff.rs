@@ -1592,10 +1592,10 @@ fn what_a_review_of_methods_found() {
     let half = "const norm = { f: (s: string) => s };\nexport class C { private a: string[] = []; add(s: string) { this.a.push(norm.f(this.key(s))); } private key(s: string) { return `${s}`; } all() { return this.a.join(); } len() { return this.a.length; } }\n";
     let all = tried("found-half", half, &half.replace("=> s }", "=> s.trim() }").replace("return `${s}`;", "return s.trim();").replace("this.a.length;", "this.a.length + 1;"));
     assert!(all[0].starts_with("C.key not_compared something is different, but only together") && all[1].starts_with("C.len different "), "{all:#?}");
-    // Its old text cannot run any more, but the constructor makes the difference.
+    // What its old text needs is gone, and the constructor makes the difference.
     let gone = "function clean(s: string) { return s.trim(); }\nexport class S { private t = ''; constructor(public n: number) {} tag(s: string) { this.t = clean(s); } get show() { return this.t; } }\n";
     let all = tried("found-gone", gone, &gone.replace("function clean(s: string) { return s.trim(); }\n", "").replace("clean(s)", "s.trim()").replace("(public n: number) {}", "(public n: number) { this.n = n + 1; }"));
-    assert!(all.iter().any(|a| a.starts_with("S.constructor different ")) && all.iter().any(|a| a.starts_with("S.tag not_compared it differs only after calls of others")), "{all:#?}");
+    assert!(all.iter().any(|a| a.starts_with("S.constructor different ")) && all.iter().any(|a| a.starts_with("S.tag no_difference_seen")), "{all:#?}");
     let all = tried("found-gone2", gone, &gone.replace("function clean(s: string) { return s.trim(); }\n", "").replace("clean(s)", "s.trim() + '!'"));
     assert!(all.iter().any(|a| a.starts_with("S.tag different ")), "{all:#?}");
     // Also a space in a regular expression.
@@ -1838,6 +1838,83 @@ fn reading_is_no_change() {
     ];
     let texts: Vec<(&str, String, &str, &str, &str)> = cases.iter().map(|(name, old, want)| (*name, old.clone(), "label(n: number) {", "label(n: number) { void 0;", *want)).collect();
     all_tried("reading", &texts.iter().map(|c| (c.0, c.1.as_str(), c.2, c.3, c.4)).collect::<Vec<_>>());
+}
+
+/// Methods that changed together, and that need something that the other version does not have.
+#[test]
+fn of_several_methods_it_is_said_which_one_it_is() {
+    let cal = "export class Cal {\n  static week(n: number) { return Math.floor(n / 7); }\n  static quarter(n: number) { return Math.floor(n / 3) + 1; }\n  static info(n: number) { return { w: this.week(n), q: this.quarter(n) }; }\n}\n";
+    let cal_now = |helpers: &str| format!("export class Cal {{\n  static week(n: number) {{ return weekOf(n); }}\n  static quarter(n: number) {{ return quarterOf(n); }}\n  static info(n: number) {{ return infoOf(n); }}\n}}\nfunction infoOf(n: number) {{ return {{ w: weekOf(n), q: quarterOf(n) }}; }}\n{helpers}");
+    let (week, quarter) = ("function weekOf(n: number) { return Math.floor(n / 7) + 1; }\n", "function quarterOf(n: number) { return Math.floor(n / 3) + 1; }\n");
+    let slug = "export class Slug {\n  constructor(private s: string) {}\n  private a(s: string) { return s; }\n  private b(s: string) { return `${s}`; }\n  text() { return this.b(this.a(this.s)); }\n  len() { return this.s.length; }\n}\n";
+    let slug_now = "const low = (s: string) => s.toLowerCase();\nconst more = (n: number) => n + 1;\nexport class Slug {\n  constructor(private s: string) {}\n  private a(s: string) { return low(s); }\n  private b(s: string) { return low(s); }\n  text() { return this.b(this.a(this.s)); }\n  len() { return more(this.s.length); }\n}\n";
+    let half = "const norm = { f: (s: string) => s };\nexport class C {\n  private a: string[] = [];\n  add(s: string) { this.a.push(norm.f(this.key(s))); }\n  private key(s: string) { return `${s}`; }\n  all() { return this.a.join(); }\n  len() { return this.a.length; }\n}\n";
+    let half_now = half.replace("=> s }", "=> s.trim() }").replace("return `${s}`;", "return s.trim();").replace("this.a.length;", "more(this.a.length);") + "const more = (n: number) => n + 1;\n";
+    let retry = "export class Retry {\n  private max = 3;\n  private again(n: number) { return n < this.max; }\n  api() { return { again: (n: number) => this.again(n) }; }\n  left(n: number) { return this.again(n) ? this.max - n : 0; }\n  limit() { return this.max; }\n}\n";
+    let retry_now = retry.replace("return n < this.max;", "return this.#fits(n);").replace("return this.max;", "return this.#top();").replace("  api()", "  #fits(n: number) { return this.max > n; }\n  #top() { return this.max + this.more; }\n  private more = 1;\n  api()");
+    let keep = "export class Keep {\n  private rows: string[] = [];\n  add(s: string) { this.rows.push(s); }\n  size() { return this.rows.length - 1; }\n}\n";
+    let keep_now = keep.replace("rows", "lines").replace("length - 1", "length");
+    let plugins = "type P = { name: string; stop?: () => void };\nexport class Plugins {\n  private all = new Map<string, P>();\n  add(p: P) { this.all.set(p.name, p); }\n  private stop(p: P) { p.stop?.(); }\n  clear() { for (const p of this.all.values()) this.stop(p); this.all.clear(); }\n  names() { return [...this.all.keys()]; }\n}\n";
+    let plugins_now = plugins.replace("this.stop(p); this.all.clear();", "this.stop(p); this.all = new Map();").replace("{ p.stop?.(); }", "{ quiet(() => p.stop?.()); }").replace("[...this.all.keys()]", "sorted([...this.all.keys()])") + "function quiet(f: () => void) { try { f(); } catch {} }\nconst sorted = (all: string[]) => all.reverse();\n";
+    let all: Vec<(&str, &str, String, &[&str])> = vec![
+        ("helpers", cal, cal_now(&format!("{week}{quarter}")), &["Cal.week different ", "Cal.quarter no_difference_seen", "Cal.info different "]),
+        ("wrong-too", cal, cal_now(&format!("{week}{}", quarter.replace("+ 1", "+ 2"))), &["Cal.week different ", "Cal.quarter different ", "Cal.info different "]),
+        // Each of them would be enough, also if they need what is new.
+        ("slug", slug, slug_now.into(), &["Slug.a not_compared something is different, but only together", "Slug.b not_compared something is different, but only together", "Slug.len different "]),
+        // The other half is something that both versions have.
+        ("half", half, half_now, &["C.key not_compared something is different, but only together", "C.len different "]),
+        ("private", retry, retry_now, &["Retry.again no_difference_seen", "Retry.limit different "]),
+        // The old text fills a list that nobody reads any more.
+        ("renamed", keep, keep_now, &["Keep.add not_compared it differs only after calls of others", "Keep.size different "]),
+        ("inside", plugins, plugins_now, &["Plugins.stop different ", "Plugins.clear different ", "Plugins.names different "]),
+    ];
+    std::thread::scope(|t| {
+        for (name, old, new, want) in &all {
+            t.spawn(move || {
+                let all = tried(&format!("several-{name}"), old, new);
+                let of_class: Vec<_> = all.iter().filter(|a| a.split(' ').next().is_some_and(|n| n.contains('.'))).collect();
+                assert!(of_class.len() == want.len() && of_class.iter().zip(*want).all(|(a, w)| a.starts_with(w)), "{name}: {all:#?}");
+            });
+        }
+    });
+    // What is new comes from another file, and it is said whose difference it is.
+    let dir = repository("several-files", &[("a.ts", cal), ("b.ts", "export const one = 1;\n")]);
+    let now = cal_now("").replace("export class", "import { weekOf } from './b';\nimport { quarterOf } from './c';\nexport class");
+    write(&dir, &[("a.ts", &now), ("b.ts", &format!("export const one = 1;\nexport {week}")), ("c.ts", &format!("export {quarter}"))]);
+    let (code, out) = run(&dir, &[]);
+    assert!(code == 1 && out.contains("✗ Cal.week: not the same") && out.contains("~ Cal.quarter: no difference in") && out.contains("but that is explained by `week`, `info`"), "{out}");
+    let all = json(&dir, &[]);
+    let quarter = all["files"][0]["functions"].as_array().and_then(|f| f.iter().find(|f| f["name"] == "Cal.quarter")).cloned().unwrap_or_default();
+    assert!(quarter["status"] == "no_difference_seen" && quarter["explained_by"] == serde_json::json!(["week", "info"]), "{all:#}");
+}
+
+/// What an independent look at mixed classes found to be blamed on the wrong ones.
+#[test]
+fn what_a_review_of_mixed_classes_found() {
+    let limit = "export class Lim {\n  private hits = 0;\n  private open = false;\n  hit() { this.hits++; if (this.hits > 2) this.open = true; }\n  blocked() { return this.open; }\n}\n";
+    let state = "let on = false;\nexport class Lamp {\n  start() { on = true; }\n  lit() { return on; }\n}\n";
+    let tag = "export class Tag {\n  private s = 'a';\n  both() { return `<${this}>`; }\n  set(s: string) { this.s = s; }\n  static kind() { return 'tag'; }\n}\n";
+    let made = "let made = 0;\nexport class Obj {\n  private n = 0;\n  static count() { return made; }\n  add(k: number) { this.n += k; return this.n; }\n  twice(k: number) { return k * 2; }\n}\n";
+    let door = "export class Conn {\n  private up = false;\n  private n = 0;\n  open() { this.up = true; return 'ok'; }\n  send(s: string) { if (!this.up) throw new Error('closed'); this.count(s); }\n  private count(s: string) { this.n += s.length; }\n  get sent() { return this.n; }\n}\n";
+    let others = "not_compared it differs only after calls of others";
+    let all: Vec<(&str, &str, String, Vec<String>)> = vec![
+        // Another name for a field, and the one that reads it means the opposite now.
+        ("flipped", limit, limit.replace("open", "closed").replace("return this.closed", "return !this.closed"), vec![format!("Lim.hit {others}"), "Lim.blocked different ".into()]),
+        ("module", state, "let active = false;\nexport class Lamp {\n  start() { active = true; }\n  lit() { return !active; }\n}\n".into(), vec![format!("Lamp.start {others}"), "Lamp.lit different ".into()]),
+        // The reason is something new, and not the one that is different as well.
+        ("new-text", tag, tag.replace("this.s = s;", "this.s = `${s}`;").replace("'tag'", "'TAG'").replace("  static kind", "  toString() { return this.s; }\n  static kind"), vec!["Tag.set not_compared something is different, but only together".into(), "Tag.kind different ".into()]),
+        ("new-field", made, made.replace("private n = 0;", "private n = 0;\n  private id = ++made;").replace("this.n += k;", "this.n = this.n + k;").replace("k * 2", "k * 3"), vec!["Obj.add not_compared something is different, but only together".into(), "Obj.twice different ".into()]),
+        // Calls do come to it.
+        ("before-it", door, door.replace("s.length;", "s.length + 1;").replace("'ok'", "'OK'"), vec!["Conn.open different ".into(), format!("Conn.count {others}")]),
+    ];
+    std::thread::scope(|t| {
+        for (name, old, new, want) in &all {
+            t.spawn(move || {
+                let all = tried(&format!("mixed-{name}"), old, new);
+                assert!(all.len() == want.len() && all.iter().zip(want).all(|(a, w)| a.starts_with(w)), "{name}: {all:#?}");
+            });
+        }
+    });
 }
 
 /// Methods that are handed out in a field, or that wait for another one.

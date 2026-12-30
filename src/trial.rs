@@ -32,8 +32,9 @@ pub enum Trial {
     /// `draws` are the components of the project that it uses, which were not run, and
     /// the classes of which it gives objects.
     /// `shared` if there was one, but none that comes from this part of a class alone.
+    /// `from` are the parts of the class that explain that one.
     /// `left` are other parts of the class that could not be run.
-    Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn>, outside: Vec<String>, shared: bool, left: Vec<String> },
+    Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn>, outside: Vec<String>, shared: bool, from: Vec<String>, left: Vec<String> },
     Not(String),
 }
 
@@ -2155,11 +2156,13 @@ pub fn run(p: &Project, names: &[Name]) -> Vec<Trial> {
     let (first, second) = (Allocator::default(), Allocator::default());
     let (old, new) = (View::new(p, true, &first), View::new(p, false, &second));
     let node = usable();
+    // Each version with what only the other one has, for parts that stand among others.
+    let (grown, placed, kept) = (OnceCell::new(), OnceCell::new(), OnceCell::new());
     let all = |wanted: &[&Name], explain: &dyn Fn(&Name) -> Vec<String>| {
         let jobs: Vec<Result<Job, Why>> = wanted.iter().map(|n| {
             let others: Vec<&str> = names.iter().filter(|w| w.0 == n.0 && w.1 != n.1).map(|w| w.1.as_str()).collect();
             let explain = explain(n);
-            job(&old, &new, n.0, &n.1, &others, &explain.iter().map(String::as_str).collect::<Vec<_>>())
+            job(&old, &new, [&|| grown.get_or_init(|| old.grown(&new, false)), &|| placed.get_or_init(|| old.grown(&new, true)), &|| kept.get_or_init(|| new.grown(&old, true))], n.0, &n.1, &others, &explain.iter().map(String::as_str).collect::<Vec<_>>())
         }).collect();
         run_all(&jobs, &node)
     };
@@ -2177,7 +2180,10 @@ pub fn run(p: &Project, names: &[Name]) -> Vec<Trial> {
     let shared: Vec<usize> = (0..names.len()).filter(|i| matches!(out[*i], Trial::Alike { shared: true, .. })).collect();
     let (again, nobody): (Vec<usize>, Vec<usize>) = shared.into_iter().partition(|i| !of(&names[*i]).is_empty());
     for (i, t) in again.iter().zip(all(&again.iter().map(|i| &names[*i]).collect::<Vec<_>>(), &of)) {
-        out[*i] = t;
+        out[*i] = match t {
+            Trial::Alike { runs, threw, constant, draws, outside, shared: true, left, .. } => Trial::Alike { runs, threw, constant, draws, outside, shared: true, from: of(&names[*i]), left },
+            t => t,
+        };
     }
     for i in nobody {
         out[i] = Trial::Not("something is different, but only together with others that have changed as well".into());
@@ -2198,7 +2204,7 @@ fn run_all(jobs: &[Result<Job, Why>], node: &Result<(), Why>) -> Vec<Trial> {
                         (Err(why), _) | (_, Err(why)) => Trial::Not(harmless(why)),
                         (Ok(job), Ok(())) => match compare(&job.text) {
                             Trial::Alike { .. } if job.hidden.is_some() => Trial::Not(harmless(job.hidden.as_deref().unwrap_or_default())),
-                            Trial::Alike { runs, threw, constant, draws: met, shared, left, .. } => Trial::Alike { runs, threw, constant, draws: [&job.parts[..], &met].concat(), outside: job.outside.clone(), shared, left },
+                            Trial::Alike { runs, threw, constant, draws: met, shared, left, .. } => Trial::Alike { runs, threw, constant, draws: [&job.parts[..], &met].concat(), outside: job.outside.clone(), shared, from: vec![], left },
                             Trial::Different { input, before, now, differ, runs, .. } => Trial::Different { input, before, now, differ, runs, outside: job.outside.clone() },
                             t => t,
                         },
@@ -2483,8 +2489,10 @@ struct Job {
 }
 
 /// `others` are the names in this file that have changed as well. `explain` are other
-/// parts of the class, which may be the reason for everything that is seen.
-fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], explain: &[&str]) -> Result<Job, Why> {
+/// parts of the class, which may be the reason for everything that is seen. `grown` is `old`
+/// with all that only `new` has, `near` with its functions only, and `kept` is `new` with those
+/// that only `old` has.
+fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn() -> &'v View<'a>; 3], at: usize, name: &str, others: &[&str], explain: &[&str]) -> Result<Job, Why> {
     let (name, member) = name.split_once('.').map_or((name, None), |(class, member)| (class, Some(member)));
     let before = old.cut(at, name, member, &Tags::new()).map_err(|why| format!("before: {why}"))?;
     let now = new.cut(at, name, member, &before.tags).map_err(|why| format!("now: {why}"))?;
@@ -2581,14 +2589,19 @@ fn job(old: &View, new: &View, at: usize, name: &str, others: &[&str], explain: 
     // A test that is gone or was changed says something about what it did before.
     let examples = examples::some([new.examples(at, name, member), old.examples(at, name, member)].concat());
     let parts = now.tags.into_iter().filter_map(|t| t.own).collect();
-    // The class as it is now, but with this part as it was: so it is known whose difference it is.
     let with = |to: &View, from: &View, parts: &[&str]| Some(to.with_parts(from, at, name, parts)?.cut(at, name, member, &before.tags).ok()?.code);
-    let mixed = member.and_then(|m| with(new, old, &[m]));
     // Whether nothing else has changed that this needs.
     let only = member.is_none_or(|m| with(old, new, &[m]).is_some_and(|code| same_code(&code, &now.code)));
-    // The class as it was, but with those parts as they are now that make a difference.
-    let explained = if explain.is_empty() { None } else { with(old, new, explain) };
-    let job = json!({ "timers": timers, "mixed": mixed, "only": only, "explain": !explain.is_empty(), "explained": explained, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    // The class as it is now, but with this part as it was: so it is known whose difference it is.
+    let mixed = member.filter(|_| !only).and_then(|m| with(kept(), old, &[m]));
+    // The class as it was, but with those parts as they are now that make a difference, and
+    // with what they may need that was not there before.
+    let explained = if explain.is_empty() { None } else { with(grown(), new, explain) };
+    // What is new may make the difference without any of them.
+    let bare = if explain.is_empty() { None } else { with(grown(), new, &[]) };
+    // The class as it was, but with this part as it is now, if the one above does not settle it.
+    let placed = member.filter(|_| !only && session["alone"] == false).and_then(|m| with(near(), new, &[m]));
+    let job = json!({ "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     Ok(Job { text: job, parts, hidden, outside: before.outside.union(&now.outside).cloned().collect() })
@@ -2652,7 +2665,7 @@ fn compare(job: &str) -> Trial {
     }
     let (number, text) = (|k: &str| v[k].as_u64().unwrap_or(0), |k: &str| harmless(v[k].as_str().unwrap_or_default()));
     match number("differ") {
-        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: v["met"].as_array().into_iter().flatten().filter_map(|m| Some(((m[0].as_u64()? as usize, m[1].as_str()?.to_string()), false))).collect(), outside: vec![], shared: v["shared"] == true, left: v["left"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(harmless).collect() },
+        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: v["met"].as_array().into_iter().flatten().filter_map(|m| Some(((m[0].as_u64()? as usize, m[1].as_str()?.to_string()), false))).collect(), outside: vec![], shared: v["shared"] == true, from: vec![], left: v["left"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(harmless).collect() },
         differ => Trial::Different { input: text("input"), before: text("before"), now: text("now"), differ, runs: number("runs"), outside: vec![] },
     }
 }

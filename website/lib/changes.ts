@@ -1,0 +1,92 @@
+/** What `proofonce diff` prints about real code, with long lines broken. A line that is gone starts with `-`, a new one with `+`. */
+export const changes = [
+  {
+    id: "cache",
+    name: "A session that lives too long",
+    about: "Both versions of the class get the same calls, with a clock of their own, so what happens after an hour is tried without waiting for an hour. Here a session that should be over from the start is open.",
+    code: `  isOpen(id: string) {
+    const until = this.until.get(id);
+-   return until !== undefined && Date.now() < until;
++   return until !== undefined && Date.now() <= until;
+  }`,
+    output: `✗ Sessions.isOpen: not the same
+    o = new Sessions(0);
+    o.open("b"); o.isOpen("b")
+    ->  before: false, now: true
+    seen in 16 of 1000 trial runs`,
+  },
+  {
+    id: "cart",
+    name: "A simplified method",
+    about: "Somebody removed two lines that looked like a special case. It takes two calls with the same name, and then a third one, to see what they were for.",
+    code: `  add(name: string, price: number) {
+-   const old = this.items.find(i => i.name === name);
+-   if (old) old.count++;
+-   else this.items.push({ name, price, count: 1 });
++   this.items.push({ name, price, count: 1 });
+  }`,
+    output: `✗ Cart.add: not the same
+    o = new Cart();
+    o.add("b ", 1); o.add("b ", 8); o.total()
+    ->  before: 2, now: 9
+    seen in 53 of 1000 trial runs`,
+  },
+  {
+    id: "calendar",
+    name: "Which one was it?",
+    about: "Two methods were moved into helpers in one commit. The class does something else now, and proofonce says which of the two is the reason.",
+    code: `  static week(day: number) {
+-   return Math.floor(day / 7);
++   return weekOf(day);
+  }
+  static quarter(month: number) {
+-   return Math.floor(month / 3) + 1;
++   return quarterOf(month);
+  }`,
+    output: `✗ Calendar.week: not the same
+    Calendar.week(2)  ->  before: 0, now: 1
+    seen in 500 of 1000 trial runs
+~ Calendar.quarter: no difference in 870 trial
+    runs, which is no proof
+    the class does something else now, but that
+    is explained by \`week\``,
+  },
+  {
+    id: "await",
+    name: "A missing await",
+    about: "Functions that are given, and calls to the outside, fail now and then. That shows who no longer takes care of an error. Nothing is really sent: the calls are only written down.",
+    code: `  try {
+-   await send(user);
++   send(user);
+    log("saved");
+  } catch {
+    log("not saved");
+  }`,
+    output: `✗ save: not the same
+    user = { name: "x-y" }, send = a function,
+    log = a function
+    ->  before: a promise that is rejected
+          after send({ name: "x-y" }) failed
+        now: a promise of undefined
+          after send({ name: "x-y" }) failed
+    seen in 96 of 1000 trial runs`,
+  },
+  {
+    id: "badge",
+    name: "A React component",
+    about: "Components without hooks are compared by the tags, props, classes and texts that they give back.",
+    code: `export function Badge({ count, max = 99 }: Props) {
+- if (count === 0) return null;
+  return (
+    <span className="badge">
+      {count > max ? \`\${max}+\` : count}
+    </span>
+  );
+}`,
+    output: `✗ Badge: not the same
+    argument 1 = { count: 0 }
+    ->  before: nothing,
+        now: <span className="badge">0</span>
+    seen in 106 of 1000 trial runs`,
+  },
+];

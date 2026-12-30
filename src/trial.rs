@@ -746,7 +746,7 @@ impl<'a> View<'a> {
     }
 
     /// What the parameters are.
-    fn parameters(&self, at: usize, name: &str, nested: (usize, u32)) -> Result<(Vec<Value>, Value), Why> {
+    fn parameters(&self, at: usize, name: &str, nested: (usize, u32)) -> Result<Signature, Why> {
         fn peeled<'x, 'a>(e: &'x Expression<'a>) -> &'x Expression<'a> {
             match e {
                 Expression::ParenthesizedExpression(e) => peeled(&e.expression),
@@ -758,24 +758,24 @@ impl<'a> View<'a> {
         let pieces = self.named(at, name).ok_or("it was not found")?;
         let wrapped = self.wrapped(at, name);
         // Of several signatures the one with a body.
-        let (parameters, types, whole) = pieces
+        let (parameters, types, whole, gives, body, short) = pieces
             .iter()
             .find_map(|p| match p {
                 Piece::Component(v, w) => match w.function {
-                    Expression::ArrowFunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref())),
-                    Expression::FunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref())),
+                    Expression::ArrowFunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref(), &f.return_type, &f.body.statements, f.expression)),
+                    Expression::FunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref(), &f.return_type, &f.body.as_ref()?.statements, false)),
                     _ => None,
                 },
-                Piece::Function(f) if f.body.is_some() => Some((&f.params, &f.type_parameters, None)),
+                Piece::Function(f) if f.body.is_some() => Some((&f.params, &f.type_parameters, None, &f.return_type, &f.body.as_ref()?.statements, false)),
                 Piece::Variable(v) => match peeled(v.init.as_ref()?) {
-                    Expression::ArrowFunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref())),
-                    Expression::FunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref())),
+                    Expression::ArrowFunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref(), &f.return_type, &f.body.statements, f.expression)),
+                    Expression::FunctionExpression(f) => Some((&f.params, &f.type_parameters, v.type_annotation.as_ref(), &f.return_type, &f.body.as_ref()?.statements, false)),
                     _ => None,
                 },
                 _ => None,
             })
             .ok_or("it is not a plain function")?;
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0) };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false) };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
         // What is known about a component, where its parameters say nothing.
         let known = |n: usize, p: &FormalParameter<'a>| -> Option<Result<Value, Why>> {
@@ -792,7 +792,55 @@ impl<'a> View<'a> {
             }
         };
         let out = kinds.list(at, parameters, &env, &known)?;
-        Ok((out, kinds.types()?))
+        // The functions that it gives, by its type or by what is written there.
+        let mut given = vec![];
+        kinds.signed.set(true);
+        let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
+        if let Some(v) = gives.as_ref().and_then(|t| kinds.of(at, &t.type_annotation, &env, 0).ok()) {
+            Kinds::callable(&v, &[], &mut given);
+        }
+        kinds.signed.set(false);
+        // A type such as `Record<string, unknown>` says less than what is written there.
+        let mut all = Returned { found: vec![] };
+        match body.first() {
+            Some(Statement::ExpressionStatement(e)) if short => all.found.push(&e.expression),
+            _ => all.statements(body),
+        }
+        let mut more = vec![];
+        for e in all.found {
+            kinds.written(at, e, body, &env, &[], &mut more);
+        }
+        more.retain(|m| given.iter().all(|g: &Given| g.0 != m.0));
+        given.extend(more);
+        given.retain(|g| !g.1.contains(&Value::Null));
+        Ok((out, kinds.types()?, given))
+    }
+}
+
+/// What a function gives with its own `return`s, not with those of the functions in it.
+struct Returned<'x, 'a> {
+    found: Vec<&'x Expression<'a>>,
+}
+
+impl<'x, 'a> Returned<'x, 'a> {
+    fn statements(&mut self, all: &'x [Statement<'a>]) {
+        all.iter().for_each(|s| self.statement(s));
+    }
+
+    fn statement(&mut self, s: &'x Statement<'a>) {
+        match s {
+            Statement::ReturnStatement(r) => self.found.extend(r.argument.as_ref()),
+            Statement::BlockStatement(b) => self.statements(&b.body),
+            Statement::IfStatement(i) => {
+                self.statement(&i.consequent);
+                i.alternate.iter().for_each(|s| self.statement(s));
+            }
+            Statement::TryStatement(t) => {
+                self.statements(&t.block.body);
+                t.handler.iter().for_each(|h| self.statements(&h.body.body));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1554,7 +1602,27 @@ struct Kinds<'v, 'a> {
     steps: Cell<u32>,
     /// Parts that were written again for a type parameter.
     copied: Cell<usize>,
+    /// Whether functions say what they take. Only those that somebody else will call do.
+    signed: Cell<bool>,
 }
+
+/// A function that is part of what another one gives, as `["api", "reset"]`, and what it takes.
+type Given = (Vec<String>, Vec<Value>);
+
+/// Adds one. If there is another one with this name that takes something else, neither is called.
+fn add_given(out: &mut Vec<Given>, path: &[String], params: Vec<Value>) {
+    let what = |all: &[Value]| all.iter().map(|p| json!([p["type"], p["optional"] == true, p["rest"] == true])).collect::<Vec<_>>();
+    match out.iter_mut().find(|o| o.0 == path) {
+        Some(o) => if what(&o.1) != what(&params) {
+            o.1 = vec![Value::Null];
+        },
+        None => out.push((path.to_vec(), params)),
+    }
+}
+
+/// What a function takes, the types in there that are looked up later, and the functions that
+/// it gives.
+type Signature = (Vec<Value>, Value, Vec<Given>);
 
 /// The types that are given to another one, as `P` in `FC<P>`.
 fn given<'t, 'a>(t: &'t TSType<'a>) -> Vec<&'t TSType<'a>> {
@@ -1616,6 +1684,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         Ok(out)
     }
 
+    /// Type parameters matter only where it is said what a function takes.
+    fn own(&self, at: usize, types: Option<&TSTypeParameterDeclaration<'a>>, env: &Env, deep: u32) -> Env {
+        if self.signed.get() { self.generic(at, types, env, deep) } else { env.clone() }
+    }
+
     fn generic(&self, at: usize, types: Option<&TSTypeParameterDeclaration<'a>>, env: &Env, deep: u32) -> Env {
         let mut env = env.clone();
         for p in types.iter().flat_map(|t| &t.params) {
@@ -1625,9 +1698,92 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         env
     }
 
-    fn result(&self, at: usize, t: Option<&TSTypeAnnotation<'a>>, env: &Env, deep: u32) -> Value {
+    fn result(&self, at: usize, parameters: &FormalParameters<'a>, t: Option<&TSTypeAnnotation<'a>>, env: &Env, deep: u32) -> Value {
+        // What it is given, and what it gives, are not called by the one that calls it.
+        let signed = self.signed.replace(false);
         let of = t.map_or_else(any, |t| self.of(at, &t.type_annotation, env, deep + 1).unwrap_or_else(|_| any()));
-        json!({ "k": "function", "of": of })
+        let mut out = json!({ "k": "function", "of": of });
+        if signed && let Ok(all) = self.list(at, parameters, env, &|_, _| None) {
+            out["params"] = all.into();
+        }
+        self.signed.set(signed);
+        out
+    }
+
+    /// The functions in a value of this kind that can be called.
+    fn callable(v: &Value, path: &[String], out: &mut Vec<Given>) {
+        match v["k"].as_str() {
+            Some("function") => {
+                if let Some(all) = v["params"].as_array() {
+                    add_given(out, path, all.clone());
+                }
+                Self::callable(&v["more"], path, out);
+            }
+            Some("or") => v["of"].as_array().into_iter().flatten().for_each(|v| Self::callable(v, path, out)),
+            _ if path.len() < 3 => for f in fields(v).into_iter().flatten().filter(|f| f[0] != MORE) {
+                Self::callable(&f[1], &[path, &[f[0].as_str().unwrap_or_default().to_string()]].concat(), out);
+            },
+            _ => {}
+        }
+    }
+
+    /// The same for what is written there, if all parameters have types. `body` is where names
+    /// are looked up.
+    fn written<'x>(&self, at: usize, e: &'x Expression<'a>, body: &'x [Statement<'a>], env: &Env, path: &[String], out: &mut Vec<Given>) {
+        let add = |params: &FormalParameters<'a>, types: Option<&TSTypeParameterDeclaration<'a>>, out: &mut Vec<Given>| {
+            let told = params.items.iter().all(|p| p.type_annotation.is_some() || p.initializer.is_some()) && params.rest.as_ref().is_none_or(|r| r.type_annotation.is_some());
+            match self.list(at, params, &self.generic(at, types, env, 0), &|_, _| None) {
+                Ok(all) if told => add_given(out, path, all),
+                _ => add_given(out, path, vec![Value::Null]),
+            }
+        };
+        match e.get_inner_expression() {
+            Expression::ArrowFunctionExpression(f) => add(&f.params, f.type_parameters.as_deref(), out),
+            Expression::FunctionExpression(f) => add(&f.params, f.type_parameters.as_deref(), out),
+            Expression::Identifier(id) => for s in body {
+                match s {
+                    Statement::FunctionDeclaration(f) if f.id.as_ref().is_some_and(|n| n.name == id.name) => add(&f.params, f.type_parameters.as_deref(), out),
+                    Statement::VariableDeclaration(v) => for d in &v.declarations {
+                        let own = d.id.get_binding_identifier().is_some_and(|n| n.name == id.name);
+                        if let Some(t) = d.type_annotation.as_ref().filter(|_| own) {
+                            let was = self.signed.replace(true);
+                            if let Ok(v) = self.of(at, &t.type_annotation, env, 0) {
+                                Self::callable(&v, path, out);
+                            }
+                            self.signed.set(was);
+                        }
+                        if own
+                            && let Some(init) = d.init.as_ref().filter(|i| !matches!(i.get_inner_expression(), Expression::Identifier(_)))
+                        {
+                            // Its type goes before what is written there.
+                            let mut more = vec![];
+                            self.written(at, init, body, env, path, &mut more);
+                            more.retain(|m| out.iter().all(|o| o.0 != m.0));
+                            out.extend(more);
+                        }
+                    },
+                    // `run.cancel = () => ...`
+                    Statement::ExpressionStatement(e) if path.len() < 3 => if let Expression::AssignmentExpression(a) = &e.expression
+                        && let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                        && matches!(m.object.get_inner_expression(), Expression::Identifier(o) if o.name == id.name)
+                    {
+                        let mut more = vec![];
+                        self.written(at, &a.right, body, env, &[path, &[m.property.name.to_string()]].concat(), &mut more);
+                        more.retain(|m| out.iter().all(|o| o.0 != m.0));
+                        out.extend(more);
+                    },
+                    _ => {}
+                }
+            },
+            Expression::ObjectExpression(o) if path.len() < 3 => for p in &o.properties {
+                if let ObjectPropertyKind::ObjectProperty(p) = p
+                    && let Some(name) = p.key.static_name().filter(|_| p.kind == PropertyKind::Init)
+                {
+                    self.written(at, &p.value, body, env, &[path, &[name.to_string()]].concat(), out);
+                }
+            },
+            _ => {}
+        }
     }
 
     fn of(&self, at: usize, t: &TSType<'a>, env: &Env, deep: u32) -> Result<Value, Why> {
@@ -1704,7 +1860,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 }
             }
             TSType::TSTypeLiteral(l) => self.members(at, &l.members, env, deep),
-            TSType::TSFunctionType(f) => Ok(self.result(at, Some(&f.return_type), &self.generic(at, f.type_parameters.as_deref(), env, deep), deep)),
+            TSType::TSFunctionType(f) => Ok(self.result(at, &f.params, Some(&f.return_type), &self.generic(at, f.type_parameters.as_deref(), env, deep), deep)),
             TSType::TSTypeOperatorType(o) => {
                 let v = of(&o.type_annotation)?;
                 let v = if o.operator == TSTypeOperatorOperator::Keyof { self.whole(v, deep)? } else { v };
@@ -1888,7 +2044,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
     }
 
     fn members(&self, at: usize, all: &[TSSignature<'a>], env: &Env, deep: u32) -> Result<Value, Why> {
-        let (mut out, mut record) = (vec![], None);
+        let (mut out, mut record, mut call) = (vec![], None, None::<Value>);
         let named = |key: &PropertyKey| key.static_name().map(|n| n.to_string()).ok_or("the type of a parameter is not supported".to_string());
         for m in all {
             match m {
@@ -1900,11 +2056,28 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                     };
                     out.push(json!([named(&p.key)?, kind, p.optional]));
                 }
-                TSSignature::TSMethodSignature(p) => out.push(json!([named(&p.key)?, self.result(at, p.return_type.as_deref(), env, deep), p.optional])),
+                TSSignature::TSMethodSignature(p) => out.push(json!([named(&p.key)?, self.result(at, &p.params, p.return_type.as_deref(), &self.own(at, p.type_parameters.as_deref(), env, deep), deep), p.optional])),
                 TSSignature::TSIndexSignature(i) => record = Some(self.of(at, &i.type_annotation.type_annotation, env, deep + 1)?),
-                TSSignature::TSCallSignatureDeclaration(c) => return Ok(self.result(at, c.return_type.as_deref(), env, deep)),
+                // Such as `interface Debounced { (x: number): void; cancel(): void }`.
+                TSSignature::TSCallSignatureDeclaration(c) if self.signed.get() => {
+                    let own = self.result(at, &c.params, c.return_type.as_deref(), &self.own(at, c.type_parameters.as_deref(), env, deep), deep);
+                    call = Some(if call.is_some() { json!({ "k": "function", "of": any(), "params": [null] }) } else { own });
+                }
+                TSSignature::TSCallSignatureDeclaration(c) => return Ok(self.result(at, &c.params, c.return_type.as_deref(), &self.own(at, c.type_parameters.as_deref(), env, deep), deep)),
                 TSSignature::TSConstructSignatureDeclaration(_) => return Err("the type of a parameter is not supported".into()),
             }
+        }
+        if self.signed.get() {
+            // Of several signatures it is not known which one is meant.
+            for i in 0..out.len() {
+                if out.iter().filter(|f: &&Value| f[0] == out[i][0]).count() > 1 && out[i][1]["k"] == "function" {
+                    out[i][1]["params"] = json!([null]);
+                }
+            }
+        }
+        if let Some(mut call) = call {
+            call["more"] = with_fields(out);
+            return Ok(call);
         }
         match record {
             Some(of) if out.is_empty() => Ok(json!({ "k": "record", "of": of })),
@@ -2095,6 +2268,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             "PropertyKey" => kind("string"),
             "Uint8Array" => kind("bytes"),
             "Promise" => Ok(json!({ "k": "promise", "of": of(0)? })),
+            "Parameters" => match of(0)?["params"].as_array() {
+                Some(all) if all.last().is_some_and(|p| p["rest"] == true) && all.len() == 1 => Ok(all[0]["type"].clone()),
+                Some(all) if all.iter().all(|p| p["rest"] != true) => Ok(json!({ "k": "tuple", "of": all.iter().map(|p| with_nothing(&p["type"], &p["optional"])).collect::<Vec<_>>() })),
+                _ => Err(format!("a parameter has the type `{name}`")),
+            },
             "Partial" => Ok(all(of(0)?, true)),
             "Required" => Ok(all(of(0)?, false)),
             "NonNullable" => Ok(match of(0)? {
@@ -2527,14 +2705,15 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
         NESTED.iter().map(|n| both(*n)).find(fits).unwrap_or_else(|| both(NESTED[NESTED.len() - 1]))
     }
     let (mut was, types_before, mut parameters, types, sessions);
+    let (mut gives_before, mut gives_now) = (vec![], vec![]);
     if let Some(member) = member {
         let others = others.iter().filter_map(|n| n.strip_prefix(name)?.strip_prefix('.')).filter(|n| *n != member).map(String::from).collect();
         let (a, b) = fitting(|n| Ok((old.session(at, name, member, &others, n)?, new.session(at, name, member, &others, n)?)), |s| s.size())?;
         (was, types_before, parameters, types) = (a.made.clone(), a.types.clone(), b.made.clone(), b.types.clone());
         sessions = Some((a, b));
     } else {
-        let size = |all: &(Vec<Value>, Value)| all.0.iter().chain([&all.1]).map(|v| parts(v, PARTS)).sum::<usize>();
-        ((was, types_before), (parameters, types)) = fitting(|n| Ok((old.parameters(at, name, n)?, new.parameters(at, name, n)?)), size)?;
+        let size = |all: &Signature| all.0.iter().chain([&all.1]).map(|v| parts(v, PARTS)).sum::<usize>();
+        ((was, types_before, gives_before), (parameters, types, gives_now)) = fitting(|n| Ok((old.parameters(at, name, n)?, new.parameters(at, name, n)?)), size)?;
         sessions = None;
     }
     // A component always gets an object, also if it takes nothing.
@@ -2552,8 +2731,13 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     if timers != false && member.is_some() {
         session["time"] = timers.clone();
     }
+    // Those that have other types now are not called, so nothing is known about them.
+    let gives: Vec<(Vec<String>, Vec<Value>)> = gives_before.into_iter().filter_map(|(path, was)| {
+        let now = gives_now.iter().find(|n| n.0 == path)?.1.clone();
+        Some((path, agreed(was, now, &found).ok()?))
+    }).collect();
     let types_now = Value::Object(found.out.into_inner());
-    let given: Vec<&Value> = session["members"].as_array().into_iter().flatten().flat_map(|m| m["params"].as_array()).flatten().collect();
+    let given: Vec<&Value> = session["members"].as_array().into_iter().flatten().flat_map(|m| m["params"].as_array()).flatten().chain(gives.iter().flat_map(|g| &g.1)).collect();
     // It could be compared with one that the class itself has, as `Level.HIGH`.
     let mut kinds: Vec<&Value> = parameters.iter().chain(given).map(|p| &p["type"]).chain(types_now.as_object().into_iter().flat_map(|t| t.values())).collect();
     while let Some(v) = kinds.pop() {
@@ -2603,7 +2787,8 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     let bare = if explain.is_empty() { None } else { with(grown(), new, &[]) };
     // The class as it was, but with this part as it is now, if the one above does not settle it.
     let placed = member.filter(|_| !only && session["alone"] == false).and_then(|m| with(near(), new, &[m]));
-    let job = json!({ "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let gives: Vec<Value> = gives.iter().filter(|_| page == 0).map(|(path, params)| json!({ "path": path, "params": params })).collect();
+    let job = json!({ "gives": gives, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let mut hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     // Nobody can see one with `#`.
@@ -2646,9 +2831,24 @@ fn usable() -> Result<(), Why> {
     }
 }
 
+/// The script of the other process, without its comments: Windows allows no more than 32,767
+/// letters in one command.
+fn outside() -> String {
+    include_str!("trial/outside.js").lines().map(str::trim_start).filter(|l| !l.starts_with("//")).flat_map(|l| [l, "\n"]).collect()
+}
+
+#[test]
+fn the_script_fits_into_a_command_of_windows() {
+    let script = outside();
+    // Each of these gets another letter before it.
+    let more = script.chars().filter(|c| matches!(c, '"' | '\\')).count();
+    assert!(script.encode_utf16().count() + more < 31_000);
+}
+
 fn compare(job: &str) -> Trial {
     let not = |why: &str| Trial::Not(why.into());
-    let Ok(mut child) = node().args(["-e", include_str!("trial/outside.js")]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else { return not("node did not start") };
+    let script = outside();
+    let Ok(mut child) = node().args(["-e", &script]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else { return not("node did not start") };
     let (mut to, mut from) = (child.stdin.take().expect("a pipe"), child.stdout.take().expect("a pipe"));
     let text = std::thread::scope(|s| {
         s.spawn(move || to.write_all(job.as_bytes()));

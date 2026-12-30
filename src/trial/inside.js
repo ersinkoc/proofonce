@@ -9,7 +9,7 @@
   Error.captureStackTrace = () => {};
   const RealDate = Date, NOW = 1767225600000;
   // How many milliseconds have passed, and what goes off later.
-  let clock = 0, timers = [], order = 0, gone = 0, said_at = 0, took = "", over = false, ending;
+  let clock = 0, timers = [], order = 0, gone = 0, said_at = 0, took = "", over = false, ending, since = 0;
   const time = () => NOW + clock;
   globalThis.Date = function Date(...a) { return new.target ? Reflect.construct(RealDate, a.length ? a : [time()], new.target) : new RealDate(time()).toString(); };
   Object.setPrototypeOf(Date, RealDate);
@@ -150,6 +150,8 @@
     beyond.set(t.handle, "a timer");
     return t.handle;
   };
+  // Time that passes between two calls: all that is to go off until then comes first.
+  const passes = (f, ms) => { known_timers.get(later(f, ms, [], false)).last = true; };
   const timer = (every, soon) => (f, ...rest) => {
     if (typeof f !== "function") throw new TypeError("The \"callback\" argument must be of type function.");
     const ms = soon ? 0 : +rest.shift();
@@ -165,10 +167,10 @@
   // Lets the next one go off. `true` if there may be more.
   Object.defineProperty(world, "__tick", { value: () => {
     if (job.session ? !recent || recent.done_with : ending === null) return false;
-    const next = timers.reduce((a, b) => !a || b.at < a.at || b.at === a.at && b.n < a.n ? b : a, undefined);
+    const next = timers.reduce((a, b) => !a || b.at < a.at || b.at === a.at && (!b.last === !a.last ? b.n < a.n : a.last) ? b : a, undefined);
     // Some time after the end is looked at as well.
     const until = [1000, 100000, 1e7, 3e9, 30, 1000, 100000, 3e9][run % 8];
-    if (!next || ending && next.at > until || ++gone > (ending ? 200 : 1000)) {
+    if (!next || ending && next.at - since > until || ++gone > (ending ? 200 : 1000)) {
       if (gone > (ending ? 200 : 1000)) over = true;
       if (over && job.session) recent.over = true;
       else if (over) { out[begun[0]] = ["cut", MANY, "", [], 0, ""]; waiting = []; ending = null; return false; }
@@ -591,6 +593,13 @@
     if (typeof v === "bigint") return v + "n";
     if (typeof v === "function" && components.has(v)) return mark(components.get(v));
     if (typeof v === "function" && names.has(v)) return plainly ? "a function" : mark(names.get(v));
+    if (typeof v === "function" && called.has(v)) {
+      // In what one of them gives it counts which one it is.
+      const name = called.get(v);
+      if (stepping) { if (name === null) functions++; return mark(name ?? ""); }
+      const more = seen.includes(v) ? [] : Object.keys(v).sort().filter(k => v[k] !== undefined);
+      return mark("") + (more.length ? ` & { ${more.map(k => `${key(k)}: ${show(v[k], [...seen, v])}`).join(", ")} }` : "");
+    }
     if (typeof v === "function" || typeof v === "symbol") { functions++; return typeof v === "symbol" ? "a symbol" : mark(""); }
     if (v === null || typeof v !== "object") return String(v);
     if (beyond.has(v)) return marked ? beyond.get(v) : unmarked(beyond.get(v));
@@ -655,7 +664,7 @@
   };
   let job, forwards, planned, recalled = null, around = null, inner = 0, asked = null, twice = null;
   const owned = new WeakMap(), sessions = __sessions({
-    random, pick, passes: ms => new Promise(done => { later(done, ms, [], false); }),
+    random, pick, passes: ms => new Promise(done => { passes(done, ms); }),
     durations: () => [1, 10, 1000, ...numbers, ...counted].filter(n => n >= 1 && n <= 1e10), show: (v, seen) => show(v, seen), given_for: list => given_for(list), owned,
     state: {
       // What looked at something, and what could not be made, since it was asked the last time.
@@ -715,7 +724,9 @@
   // The same for all runs.
   globalThis.__job = j => { job = j; types = j.types; forwards = j.forwards; };
   const take = i => {
-    clock = gone = said_at = 0; took = ""; timers = []; over = false; ending = undefined;
+    // The run before may have been cut off anywhere.
+    stepping = false; quiet = 0; recalled = null; around = asked = null;
+    clock = gone = said_at = since = 0; took = ""; timers = []; over = false; ending = undefined;
     seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; asks = new Map(); run = i; dice = dice0 = i * 7919 + 13; failing = job.fails && i % 5 === 4; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
     texts = job.literals.filter(x => typeof x === "string");
@@ -734,10 +745,10 @@
   let out, waiting, recent, begun = [0, 0];
   // What looked at something it must not look at, of those that waited.
   const settle = () => {
-    if (looked || ended) for (const i of waiting) out[i] = [looked ? "looks" : "cut", ended ?? "", "", [], 0, ""];
+    if (looked || ended) for (const i of waiting) out[i] = Object.assign([looked ? "looks" : "cut", ended ?? "", "", [], 0, ""], out[i]?.[17] && { 16: out[i][16], 17: out[i][17] });
     // Something that went on after the last calls, which nobody has waited for.
     if (reasons.has(ended) || (looked || ended) && begun[1] - begun[0] === 1) for (let i = begun[0]; i < begun[1]; i++) {
-      if (!job.session) out[i] = [looked ? "looks" : "cut", ended ?? "", "", [], 0, ""];
+      if (!job.session) out[i] = Object.assign([looked ? "looks" : "cut", ended ?? "", "", [], 0, ""], out[i]?.[17] && { 16: out[i][16], 17: out[i][17] });
       else if (out[i] && !reasons.has(ended)) out[i] = recent.asked.some(m => m.target) || recent.hit >= 0 ? ["cut", ended ?? LOOKED, "", [], 0, ""] : ["void", "", "", [], 0, ""];
       else if (out[i]) out[i] = sessions.itself(recent) ? ["cut", ended, "", [], 0, ""] : blamed(ended, sessions.late_ones(recent), true);
     }
@@ -771,6 +782,121 @@
     else r.then(end);
   };
   const reason_now = () => ended;
+  // What it gives may be a function, or an object with some. Those of `job.gives` are called as
+  // well, with the same arguments in both versions.
+  let called = new Map(), stepping = false;
+  // For each of them how often it came to an end, and whether anything was to be seen then.
+  const tries = Object.create(null);
+  let uses = [];
+  globalThis.__tries = () => JSON.stringify(tries);
+  const reach = (v, path) => {
+    let on, x = v;
+    for (const k of path) {
+      if (x === null || typeof x !== "object" && typeof x !== "function" || elements.has(x) || beyond.has(x) || components.has(x) || Array.isArray(x)) return [];
+      let o = x, d;
+      while (o !== null && !BASIC.has(o) && o !== Function.prototype && !(d = Object.getOwnPropertyDescriptor(o, k))) o = Object.getPrototypeOf(o);
+      [on, x] = [x, d?.value];
+    }
+    return [on, x];
+  };
+  const handed_out = v => job.gives.map(({ path, params }) => ({ name: path.join("."), params, to: reach(v, path) })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
+  const use = (at, all, v, a, heard) => {
+    // What was there before any of them was called is compared first.
+    const base = [...out[at]];
+    base[3] = [...heard];
+    const kept = out[at], used = { names: new Set(), heard, before: heard.length }, store = Object.create(null), objects = Object.create(null), steps = [];
+    uses.push(used);
+    kept[16] = all.map(g => g.name).join();
+    kept[17] = base;
+    const root = job.parameters.some(p => p.name === "result") ? "what_it_gave" : "result";
+    const seen = f => { const had = [marked, functions]; marked = true; functions = 0; const text = f(), count = functions; [marked, functions] = had; return [text, count]; };
+    const [first_v] = seen(() => show(v)), [first_a] = seen(() => show(a));
+    let left = 1 + below(6), open = 0, bad, done_with = false;
+    // Whether one of them came to something that cannot be read. That is forgotten when it waits.
+    const stop_here = () => { if (looked || ended !== undefined) { bad ??= looked ? ["looks", "", "", [], 0, ""] : ["cut", ended, "", [], 0, ""]; left = 0; } };
+    const never_done = ["waits", "", "", [], 0, ""];
+    never_done[16] = kept[16]; never_done[17] = base;
+    // The end comes only after these calls.
+    ending = undefined;
+    const finish = () => {
+      const [then_v] = seen(() => show(v)), [then_a] = seen(() => show(a));
+      if (then_v !== first_v) steps.push(`\uFDDCwhat it gave is ${then_v} then`);
+      if (then_a !== first_a) steps.push(`\uFDDCthe arguments are ${then_a} then`);
+      if (job.timers) {
+        since = clock;
+        ending = () => { const [x] = seen(() => show(v)), [y] = seen(() => show(a)); if (x !== then_v) note(heard, `what it gave is ${x} then`); if (y !== then_a) note(heard, `the arguments are ${y} then`); };
+      }
+      const text = steps.map(s => "\uFDDB" + s).join(""), plain = unmarked(text);
+      if (kept[6] !== undefined || plain !== text) kept[6] = (kept[6] ?? unmarked(kept[1])) + plain;
+      kept[1] += text;
+      kept[8] = Math.max(kept[8], largest);
+      stop_here();
+      if (bad) { bad[16] = kept[16]; bad[17] = base; }
+      out[at] = bad ?? kept;
+    };
+    // Goes on until something waits.
+    const go = () => {
+      for (stop_here(); left-- > 0; stop_here()) {
+        if (job.timers && steps.length && random() < .4) {
+          const ms = pick([1, 10, 1000, ...numbers.filter(n => n >= 1 && n <= 1e6)]);
+          steps.push(`wait(${ms})\uFDDC`);
+          passes(next, ms);
+          return true;
+        }
+        const { name, params, to: [on, f] } = pick(all), had = calls, t = tries[name] ??= [0, 0], waits = random() < .7;
+        used.names.add(name);
+        // What was given is given again now and then, as for a cache. Of objects it is said.
+        const pooled = pool;
+        recalled = store; pool = Object.create(null);
+        const args = given_for(params), again = new Set();
+        recalled = null; pool = pooled;
+        args.forEach((x, n) => {
+          const k = `${name} ${n}`, same = random() < .3;
+          if (x === null || typeof x !== "object" || beyond.has(x) || elements.has(x)) return;
+          if (same && objects[k]) { args[n] = objects[k]; again.add(n); } else objects[k] = x;
+        });
+        const written = () => seen(() => args.map(x => show(x)).join(", "))[0], before = written(), begun_at = clock, place = steps.length;
+        const call = `${root}${name && "."}${name}(${args.map((x, n) => (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")})`;
+        steps.push("");
+        const tell = (how, x, ok, promise) => {
+          stepping = true;
+          const [text, count] = ok ? seen(() => show(x)) : ["", 0];
+          stepping = false;
+          kept[4] += count;
+          const then = written(), changed = then === before ? "" : `, and the arguments are ${then || "none"} afterwards`;
+          if (ok) { t[0]++; if (x !== undefined && x !== v || changed) t[1]++; }
+          steps[place] = `${promise && waits ? "await " : ""}${call}\uFDDC${how}${x === v && ok ? "itself" : text}${promise && clock > begun_at ? ` after ${clock - begun_at} ms` : ""}${changed}`;
+        };
+        let x;
+        calls = heard;
+        try { x = f.apply(on, args); } catch (e) {
+          // Nothing is known from here on.
+          if (e instanceof ReferenceError) { tell("\uFDDD"); left = 0; continue; }
+          tell(e instanceof RangeError && /call stack/.test(e.message) ? "calls itself without an end" : "throws");
+          continue;
+        } finally { calls = had; }
+        if (rejected.has(x)) { rejected.get(x).catch(() => {}); tell("a promise that is rejected"); continue; }
+        if (x !== null && typeof x === "object" && !elements.has(x) && !beyond.has(x) && x instanceof Promise) {
+          open++;
+          // All that is done at once is over before the next call. Its order says nothing.
+          const go_on = () => { if (job.timers) passes(next, 0); else next(); };
+          const done = () => { open--; if (waits) go_on(); else if (done_with && !open) finish(); };
+          x.then(x => { tell("a promise of ", x, true, true); done(); }, e => { if (e instanceof ReferenceError) left = 0; tell(e instanceof ReferenceError ? "\uFDDD" : "a promise that is rejected", undefined, false, true); done(); });
+          if (!waits) go_on();
+          return true;
+        }
+        tell("", x, true);
+      }
+      done_with = true;
+      return false;
+    };
+    const next = () => { if (!go() && !open) finish(); };
+    // Until then it waits.
+    out[at] = never_done;
+    next();
+    stop_here();
+    if (out[at] === never_done && !waiting.includes(at)) waiting.push(at);
+  };
   // The runs of one batch, which begins with `first`, may come in parts.
   globalThis.__run = (start, to, first = start) => {
     const from = first;
@@ -825,7 +951,14 @@
         const until = [looked, ended];
         waiting.push(i - from);
         r.then(v => end("resolves", v, until), e => end(e instanceof ReferenceError ? "lost" : "rejects", undefined, until));
-      } else end("returns", r, [looked, ended]);
+      } else {
+        const all = job.gives.length && !looked && !ended && !elements.has(r) && !beyond.has(r) ? handed_out(r) : [];
+        called = new Map();
+        // One with two names is not told apart by its name.
+        for (const g of all) called.set(g.to[1], called.has(g.to[1]) ? null : `result${g.name && "."}${g.name}`);
+        end("returns", r, [looked, ended]);
+        if (all.length && out[i - from][0] === "returns") use(i - from, all, r, a, heard);
+      }
     }
     // From here on it is not known which of them it was, unless there is only one.
     if (!asking.size) {
@@ -835,6 +968,8 @@
   };
   globalThis.__out = () => {
     settle();
+    // What they call may be called much later.
+    for (const { names, heard, before } of uses.splice(0)) if (heard.length > before) for (const name of names) tries[name][1]++;
     for (const end of [...asking.values()]) end();
     out.length = Math.max(out.length, begun[1]);
     return JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));

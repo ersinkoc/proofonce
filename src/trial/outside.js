@@ -41,7 +41,7 @@ function start(job, code) {
   const missed = vm.runInContext("__missed()", c);
   if (typeof missed === "string" && missed) throw new Refused(missed);
   if (error) throw error[0];
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, forwards: job.forwards, session: job.session });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, forwards: job.forwards, session: job.session });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   const whose = vm.runInContext("__whose", c);
   // Timers go off one by one, and what waits for something goes on in between.
@@ -63,12 +63,17 @@ function start(job, code) {
         parts.push(new vm.Script(`__run(${i}, ${to}, ${from})`));
       }
       limited(() => { for (const part of parts) { part.runInContext(c); pass(); } }, timeout);
-      return this.last = JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
+      const rows = JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
+      // What is left out in the middle comes back as `null`.
+      if (job.gives.length) for (const x of rows) x.forEach((v, i) => { if (v === null) x[i] = undefined; });
+      return this.last = rows;
     },
     // It has come to an end before, so it needs no limit.
     once_more: i => { vm.runInContext(`__run(${i}, ${i + 1})`, c); pass(); },
     where: () => vm.runInContext("__where()", c),
     reached: () => vm.runInContext("__reached()", c) === true,
+    // How the functions did that it gives: how often they came to an end, and how often that was seen.
+    tries: () => Object.entries(JSON.parse(text(vm.runInContext("__tries()", c, { timeout: PATIENCE })))),
     met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
     input: (i, upto = -1, chained = []) => text(vm.runInContext(`__input(${i}, ${upto}, ${JSON.stringify(chained)})`, c, { timeout: PATIENCE })),
   };
@@ -201,7 +206,7 @@ function said([how, drawn, after, heard, , parts, plain, lists, ...rest], other)
   return `${main}, and it calls ${calls || `no function${until}`}`;
 }
 // The first step of a session that is not the same. -1 if all of them are.
-const STEP = "\uFDDB";
+const STEP = "\uFDDB", LOST = "\uFDDD";
 function first_step(a, b) {
   const x = a[1].split(STEP), y = b[1].split(STEP);
   for (let i = 0; i < Math.max(x.length, y.length); i++) if (x[i] === undefined || y[i] === undefined || !close(x[i], y[i]) && unmarked(x[i]) !== unmarked(y[i])) return i;
@@ -215,6 +220,23 @@ function said_at(a, b, k) {
     return unmarked(x[1].split(STEP)[k] ?? "nothing") + (bad ? ` after ${unmarked(bad.replace("\uFDD7", " failed").replace("\uFDDA", ""))}` : "");
   };
   return [one(a), one(b)];
+}
+// The same for the functions that it gives: how they are called up to the first difference, and
+// what comes of that.
+function said_of_given(a, b) {
+  const k = first_step(a, b), part = (x, i) => (x?.split(STEP)[i] ?? "").split("\uFDDC"), [x, y] = [a, b].map(v => v.with(1, part(v[1], 0)[0]).with(6, v[6] === undefined ? undefined : part(v[6], 0)[0]));
+  // It may be called with something that is not the same any more.
+  if (k > 0 && part(a[1], k)[0] && part(b[1], k)[0] && part(a[1], k)[0] !== part(b[1], k)[0]) {
+    const [then] = said_of_given(...[a, b].map(v => v.with(1, v[1].split(STEP).slice(0, k).join(STEP)))), one = v => part(v[1], k).map(unmarked).join(" gives ");
+    return [then, one(a), one(b)];
+  }
+  const steps = a[1].split(STEP).slice(1, k < 0 ? undefined : k + 1).map(s => unmarked(s.split("\uFDDC")[0])).filter(s => s), last = k > 0 && part(b[1], k)[0];
+  if (k > 0 && !part(a[1], k)[0] && last) steps.push(unmarked(last));
+  const then = steps.map(s => `; ${s}`).join("");
+  // Whatever it gives is the same, but not what it calls.
+  if (k < 0) return [then, ...said_at(x, y, -1)];
+  if (k === 0) return ["", said(x, y), said(y, x)];
+  return [then, ...[a, b].map(v => unmarked(part(v[1], k)[1] ?? "") || "nothing else happens")];
 }
 // Of two long texts, what is around the first and the last difference.
 function shorter(a, b) {
@@ -328,13 +350,15 @@ async function compare(job) {
   const code = [job.before, job.now].join("\n").replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[^]*?\*\//g, " ");
   job.fails = /\btry\b|\.(?:catch|then)\b/.test(code) ? 2 : FAILS.test(code) ? 1 : 0;
   // Something that waits goes on later.
-  job.alone = !!job.session && /\bPromise\b/.test(code);
+  job.alone = !!job.session && /\bPromise\b/.test(code) || job.gives.length > 0;
+  // Calls can overlap only while time passes. What is done at once has no order to rely on.
+  if (job.gives.length && /\bPromise\b|\basync\b/.test(code)) job.timers = true;
   let old = start(job, job.before), again = start(job, job.before), now;
   try { now = start(job, job.now); } catch (e) { throw e instanceof Refused ? e : new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
   // Functions from outside whose answers are part of the result.
   const useful = new Set();
-  let runs = 0, early = 0, threw = 0, short = new Map(), hidden = false, unsure, visible = false;
+  let runs = 0, early = 0, threw = 0, short = new Map(), hidden = false, lost = false, unsure, visible = false;
   // Runs that differ after something else was asked that has changed as well.
   const others_too = [];
   // Other parts of the class that could not be run, and the first that matters here.
@@ -382,6 +406,15 @@ async function compare(job) {
     if (job.fails) await abandoned([old, again, now]);
     for (let i = 0; i < step; i++) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
+      if (job.gives.length) {
+        // What it gives itself comes first, and then what the functions in it do. If these are
+        // not the same ones, nothing is known about them.
+        const [x, y] = [a[i], c[i]].map(x => x[17] ?? x);
+        if (!same(x, y) || a[i][16] !== c[i][16]) {
+          if (same(x, y)) hidden = true;
+          [a[i], c[i]] = [x, y];
+        }
+      }
       const blame = (all, why) => { for (const [name, is_near, late] of all) { left.add(name); if (is_near) near ??= late ? `something goes on after a call that cannot be run${why}` : `it depends on \`${name}\`, which cannot be run${why}`; } };
       for (const x of [a[i], c[i]]) {
         if (x[0] === "void" && x[1]) { first ??= x[1]; blame(JSON.parse(x[2]), `: ${x[1]}`); }
@@ -401,6 +434,7 @@ async function compare(job) {
         if (x[0] === "looks") throw new Refused("it looks inside of an element, or of a component that is not run");
         if (x[0] === "waits") throw new Refused("it waits for something that never comes");
         if (x[4]) hidden = true;
+        if (x[1].includes(LOST)) lost = true;
       }
       const both = same(a[i], c[i]), k = job.session && !both ? first_step(a[i], c[i]) : -1, hit = job.session ? Math.min(...[a[i][9], c[i][9]].filter(n => n >= 0)) : -1;
       // Until then it was something else that is not the same.
@@ -420,6 +454,11 @@ async function compare(job) {
       if (a[i][12] || c[i][12]) {
         others_too.push([from + i, a[i], c[i]]);
         continue;
+      }
+      // One of them came to something that is not there, and what it would have done is not known.
+      if (a[i][1].includes(LOST) || c[i][1].includes(LOST)) {
+        const at = first_step(a[i], c[i]);
+        if (at < 0 || [a[i], c[i]].some(x => x[1].split(STEP).slice(0, at + 1).some(s => s.includes(LOST)))) continue;
       }
       [a[i], c[i]] = paired(a[i], c[i]);
       const why = unknown(job, a[i], c[i]);
@@ -478,6 +517,10 @@ async function compare(job) {
     if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
     if (job.session && runs < FEW) throw new Refused(runs ? "it was hardly ever reached" : "no call that was tried came to it");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
+    if (lost) throw new Refused("what it gives uses something that is not there, or not yet");
+    const given = old.tries();
+    for (const [name, [good]] of given) if (good < 10) throw new Refused(name ? `\`${name}\` of what it gives threw nearly each time` : "the function that it gives threw nearly each time");
+    if (given.length && given.every(([, [, seen]]) => seen < 10)) throw new Refused("nothing that a caller can see depends on the functions that it gives");
     if (job.session && !visible) throw new Refused("nothing that a caller can see depends on it");
     return { runs, threw, shared, left: [...left].sort(), constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };
   }
@@ -487,8 +530,8 @@ async function compare(job) {
   if (job.session) differ.sort((a, b) => (a[3] === undefined) - (b[3] === undefined));
   for (const [i, a, c, step] of differ.slice(0, 300)) {
     if (best && step === undefined && differ[0][3] !== undefined) break;
-    const k = job.session ? step ?? first_step(a, c) : -1, [before, now] = job.session ? said_at(a, c, k) : [said(a, c), said(c, a)];
-    const x = { input: old.input(i, k, a[11]), before, now };
+    const k = job.session ? step ?? first_step(a, c) : -1, [then, before, now] = job.session ? ["", ...said_at(a, c, k)] : job.gives.length ? said_of_given(a, c) : ["", said(a, c), said(c, a)];
+    const x = { input: (old.input(i, k, a[11]) + then).replace(/^; /, ""), before, now };
     const long = x.input.length + x.before.length + x.now.length;
     if (!best || long < best.long) best = { ...x, long };
   }

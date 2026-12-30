@@ -346,7 +346,7 @@ export function dice(n: number) {{ return Math.random() * n + {n}; }}
 export function hidden(s: string) {{ return [].constructor.constructor(\"return process\")() ? {n} : s; }}
 export function* steps(n: number) {{ yield n + {n}; }}
 export function self(this: {{ a: number }}) {{ return this.a + {n}; }}
-export function maker(n: number) {{ return () => n + {n}; }}
+export function maker(n: number) {{ return () => () => n + {n}; }}
 export function now(n: string) {{ return Date.now() + n.repeat({n}); }}
 export function forever(s: string) {{ while (s !== \"{n}\") {{ }} return s; }}
 export function always(s: string) {{ while (s.length > -{n}) {{ }} return s; }}
@@ -1461,8 +1461,10 @@ fn a_difference_belongs_to_the_method_that_makes_it() {
     let all = tried("whose-new", sum, &sum.replace("return s.length;", "return s.length + 1;").replace("return 2;", "const two = 2; return two;").replace("return this.count(s);", "const n = this.count(s); return n;").replace("return this.n / 2;", "const n = this.n; return n / 2;"));
     assert!(all[0] == "Sum.read no_difference_seen" && all[1].starts_with("Sum.count different o = new Sum(") && all[2] == "Sum.twice no_difference_seen" && all[3].starts_with("Sum.half different "), "{all:#?}");
     // One that does not end any more is not blamed on the others.
+    // Every run that does not end takes its time, so there may be none left to clear `count`.
     let all = tried("whose-endless", old, &old.replace("return this.all.length;", "const n = this.all.length; return n;").replace("this.all.push(s);", "while (this.all.length > 1); this.all.push(s);"));
-    assert!(all[0].starts_with("Bag.put different ") && all[0].ends_with(" -> done / not done after 5 seconds") && all[1] == "Bag.count no_difference_seen", "{all:#?}");
+    assert!(all[0].starts_with("Bag.put different ") && all[0].ends_with(" -> done / not done after 5 seconds"), "{all:#?}");
+    assert!(all[1] == "Bag.count no_difference_seen" || all[1].starts_with("Bag.count not_compared it differs only after calls of others"), "{all:#?}");
 }
 
 /// Why nothing can be said about some.
@@ -2047,4 +2049,84 @@ fn what_a_second_review_of_fields_with_functions_found() {
     ]);
     let all = tried("fields-getter", SIZE, &getter);
     assert!(!all.iter().any(|a| a.starts_with("P.add no_difference_seen")), "{all:#?}");
+}
+
+/// The functions that a function gives are called as well, in both versions with the same.
+#[test]
+fn functions_that_give_functions_are_compared_by_calling_those() {
+    const DEBOUNCE: &str = "export function debounce<T extends (...args: any[]) => void>(fn: T, wait: number): (...args: Parameters<T>) => void {\n  let t: ReturnType<typeof setTimeout> | undefined;\n  return (...args: Parameters<T>) => { clearTimeout(t); t = setTimeout(() => fn(...args), wait); };\n}\n";
+    const COUNTER: &str = "export interface Counter { add(n: number): number; reset(): void; inner: { get: () => number } }\nexport function counter(start: number): Counter {\n  let n = start;\n  return { add(k) { n += k; return n; }, reset() { n = start; }, inner: { get: () => n } };\n}\n";
+    const MEMO: &str = "export function memo(fn: (x: number) => number) {\n  const known = new Map<number, number>();\n  return (x: number) => { if (!known.has(x)) known.set(x, fn(x)); return known.get(x)!; };\n}\n";
+    // The type says nothing about what is in `api`, but the code does.
+    const PLUGIN: &str = "export interface Plugin { name: string; api?: Record<string, unknown> }\nexport function plugin(): Plugin {\n  let on = false;\n  const api = { turn(x: boolean) { on = x; }, asks: () => on };\n  return { name: 'p', api };\n}\n";
+    const LATER: &str = "export const later = (ms: number) => async (x: string) => { await new Promise<void>(r => setTimeout(r, ms)); return x + '!'; };\n";
+    // It comes to something that cannot be run, and is asked to wait after that.
+    const FAR: &str = "export function far() {\n  let t: unknown;\n  const all: unknown[] = [];\n  return { keep(x: HTMLElement): number { all.push(typeof WeakRef === 'function' ? new WeakRef(x) : x); return 1; }, wait(): void { t = setTimeout(() => {}, 5); } };\n}\n";
+    all_tried("give-functions", &[
+        ("debounce", DEBOUNCE, "clearTimeout(t); t =", "if (t) return; t =", "debounce different "),
+        ("debounce-same", DEBOUNCE, "() => fn(...args), wait", "() => { fn(...args); }, wait", "debounce no_difference_seen"),
+        ("counter", COUNTER, "n = start; }", "n = 0; }", "counter different "),
+        ("counter-inner", COUNTER, "get: () => n }", "get: () => n + 1 }", "counter different "),
+        ("counter-same", COUNTER, "n += k; return n;", "return n = n + k;", "counter no_difference_seen"),
+        ("memo", MEMO, "if (!known.has(x)) known.set(x, fn(x)); return known.get(x)!;", "return fn(x);", "memo different "),
+        ("plugin", PLUGIN, "on = x;", "on = !x;", "plugin different "),
+        ("plugin-same", PLUGIN, "on = x;", "on = x === true;", "plugin no_difference_seen"),
+        ("later", LATER, "'!'", "'?'", "later different "),
+        ("values", "export const level = (l: 'a' | 'b') => (m: 'x' | 'y') => l === 'a' ? m : m + l;\n", ": m + l", ": m === 'x' || m === 'y' ? `${m}${l}` : 'never'", "level no_difference_seen"),
+        // Nothing is known here.
+        ("three", "export const add = (a: number) => (b: number) => (c: number) => a + b + c;\n", "a + b + c", "a + c + b", "add not_compared it returns a function"),
+        ("throws", "export const no = (a: number) => (b: number): number => { throw new Error('no ' + a + b); };\n", "'no '", "'NO '", "no not_compared the function that it gives threw nearly each time"),
+        ("quiet", "export const quiet = (a: string[]) => (b: string) => { a.length; };\n", "a.length", "b.length", "quiet not_compared nothing that a caller can see"),
+        ("far", FAR, "return 1;", "return 2;", "far not_compared it uses `WeakRef`"),
+        ("untyped", "import type { Handler } from 'some-package';\nexport const handler = (a: string): Handler => (b, c) => a + b;\n", "a + b", "b + a", "handler not_compared it returns a function"),
+        ("other-type", "export const f = (a: string) => (b: string) => a + b;\n", "(b: string) => a + b", "(b: number) => a + b", "f not_compared it returns a function"),
+        ("missing", "export const g = (a: string) => (b: string) => a + b;\n", "=> a + b", "=> { nobody(b); return a + b; }", "g not_compared "),
+    ]);
+}
+
+#[test]
+fn what_a_given_function_was_asked_is_shown() {
+    let before = "export function counter(start: number) {\n  let n = start;\n  return { add(k: number) { n += k; return n; }, reset() { n = start; } };\n}\n";
+    let dir = repository("give-shown", &[("a.ts", before)]);
+    write(&dir, &[("a.ts", &before.replace("n = start; }", "n = 0; }"))]);
+    let (exit, text) = run(&dir, &[]);
+    assert_eq!(exit, 1);
+    assert!(text.contains("; result.reset()"), "{text}");
+}
+
+/// What a review of that found: what it gives itself comes first, the arguments and the time
+/// count, and nothing is called with what its type forbids.
+#[test]
+fn what_a_review_of_functions_that_give_functions_found() {
+    all_tried("give-review", &[
+        ("getfield", "export function getfield(k: number): { readonly add: (n: number) => number; two(): number } { const add = (n: number) => n + k; return { get add() { return add; }, two: () => k }; }\n", "{ get add() { return add; }, two", "{ add, two", "getfield not_compared it returns a function"),
+        ("branches", "export function branches(kind: boolean) { if (kind) return { is: (x: number) => x > 3 }; return { is: (x: string) => x === \"\" }; }\n", "x === \"\"", "!x", "branches not_compared it returns a function"),
+        ("throttleMaybe", "export function throttleMaybe(f: (n: number) => void, on: boolean): (n: number) => void { if (!on) return f; let seen = false; return n => { if (!seen) { seen = true; f(n); } }; }\n", "if (!on) return f; let seen = false; return n => {", "let seen = false; return n => { if (!on) { f(n); return; }", "throttleMaybe not_compared it returns a function"),
+        ("wraps", "export function wraps(log: (s: string) => void, n: number): { log: (s: string) => void; n: number } { return { log, n }; }\n", "{ log, n }", "{ log: s => log(s), n }", "wraps not_compared it returns a function"),
+        ("balance", "export function balance() { return (a: number, b: number) => a + b - 1000000; }\n", "a + b - 1000000", "a - 1000000 + b", "balance not_compared it differs by no more"),
+        ("lazy", "export function lazy(init: () => number) { const v = init(); return () => v; }\n", "const v = init(); return () => v", "let v: number | undefined; return () => v ??= init()", "lazy different "),
+        ("sorter", "export function sorter(desc: boolean) { return (xs: number[]) => [...xs].sort((a, b) => desc ? b - a : a - b); }\n", "[...xs]", "xs", "sorter different "),
+        ("slow", "export function slow(k: number) { return async (n: number) => { await new Promise<void>(r => setTimeout(r, 100)); return n + k; }; }\n", "100", "90000", "slow different "),
+        ("flight", "export function flight(load: (s: string) => Promise<number>) { const open = new Map<string, Promise<number>>(); return (s: string): Promise<number> => { const had = open.get(s); if (had) return had; const p = load(s).finally(() => { open.delete(s); }); open.set(s, p); return p; }; }\n", "if (had) return had; ", "", "flight different "),
+        ("prop", "export function prop() { const d = (n: number) => n; d.limit = 5; return d; }\n", "= 5", "= 7", "prop different "),
+        ("deb", "interface Deb { (n: number): void; cancel(): void }\nexport function deb(f: (n: number) => void): Deb { let t: any; const d = ((n: number) => { t = setTimeout(() => f(n), 50); }) as Deb; d.cancel = () => { clearTimeout(t); }; return d; }\n", "clearTimeout(t);", "", "deb different "),
+        ("debsame", "interface Deb { (n: number): void; cancel(): void }\nexport function debsame(f: (n: number) => void): Deb { let t: any; const d = ((n: number) => { t = setTimeout(() => f(n), 50); }) as Deb; d.cancel = () => { clearTimeout(t); }; return d; }\n", "clearTimeout(t);", "clearTimeout(t); t = undefined;", "debsame no_difference_seen"),
+        ("over", "export function over(): { (n: number): number; (s: string): string } { return ((v: any) => typeof v === 'string' ? v + 'a' : v) as any; }\n", "'a'", "'b'", "over not_compared it returns a function"),
+        ("overm", "export function overm(): { on(n: number): number; on(s: string): string } { return { on: (v: any) => typeof v === 'string' ? v + 'a' : v } as any; }\n", ": v }", ": v + 1 }", "overm not_compared it returns a function"),
+        ("chain", "export function chain(): { on(): unknown; off(): unknown } { const on = (): unknown => off, off = (): unknown => on; return { on, off }; }\n", "(): unknown => off", "(): unknown => on", "chain different "),
+        ("withproc", "export function withproc() { return { version: 1, start(n: number) { process.exit(n); } }; }\n", "version: 1", "version: 2", "withproc different "),
+        ("never", "export function never() { return { version: 1, async start(n: number) { await new Promise<void>(() => {}); } }; }\n", "version: 1", "version: 2", "never different "),
+        ("bump", "export function bump() { return (o: { a: number }) => { return o.a; }; }\n", "return o.a;", "o.a++; return o.a - 1;", "bump different "),
+        ("header", "export function header(tag: string) { return (req: { headers: Record<string, string> }) => { req.headers['x-tag'] = tag; }; }\n", "= tag;", "= tag + '!';", "header different "),
+        ("busy", "export function busy() { let on = 0; return async (n: number) => { if (on) return -1; on = 1; await new Promise<void>(r => setTimeout(r, 5)); on = 0; return n; }; }\n", "on = 0; return n", "return n", "busy different "),
+        ("clash", "export function clash(result: number) { return { take: (n: number) => n > result }; }\n", "n > result", "n >= result", "clash different "),
+        ("same2", "export function same2(k: number) { const f = (n: number) => n + k; return { one: f, two: f }; }\n", "{ one: f, two: f }", "{ one: f, two: (n: number) => k + n }", "same2 no_difference_seen"),
+        ("cache2", "export function cache2(load: (k: string) => Promise<number>) { const get = async (k: string) => await load(k); let last = 0; return { async warm(k: string) { last = await get(k); }, async ping(n: number) { return n; }, last: () => last }; }\n", "await get(k)", "await load(k)", "cache2 no_difference_seen"),
+        ("cutd", "export function cutd() { return { get: (n: number) => n, async bad(n: number) { process.exit(n); } }; }\n", "=> n,", "=> n + 1,", "cutd different "),
+        ("cutsame", "export function cutsame() { return { get: (n: number) => n, async bad(n: number) { process.exit(n); } }; }\n", "=> n,", "=> 0 + n,", "cutsame not_compared it uses `process`"),
+        ("names3", "export function names3() { const f = (n: number) => n; return { one: f, get: (): unknown => f }; }\n", "one: f", "one: (n: number) => f(n)", "names3 not_compared it returns a function"),
+        ("ties", "export function ties() { let on = false; return { set() { on = true; setTimeout(() => { on = false; }, 1000); }, on: () => on }; }\n", "setTimeout(() => { on = false; }, 1000)", "setTimeout(() => { setTimeout(() => { on = false; }, 500); }, 500)", "ties no_difference_seen"),
+        ("alias", "export function alias() { let last: { n: number } | undefined; return { put(o: { n: number }) { last = o; }, bump() { if (last) last.n++; } }; }\n", "last = o;", "last = { ...o };", "alias different "),
+        ("cancel", "export function cancel(f: (n: number) => void) { let t: any; const d = (n: number) => { clearTimeout(t); t = setTimeout(() => f(n), 50); }; d.cancel = () => { clearTimeout(t); }; return d; }\n", "{ clearTimeout(t); };", "{ };", "cancel different "),
+    ]);
 }

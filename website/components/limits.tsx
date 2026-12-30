@@ -13,11 +13,11 @@ const limits = [
   },
   {
     title: "What diff compares",
-    text: "Functions, also those that use what has changed. Methods of classes, run on objects with a few other calls before and after; only what a caller can see counts, so another name for a private field is no difference. A static method and a method of the objects with one name are told apart. Timers and Date.now(), with a clock of their own. React components without hooks, also with clsx, cva, tailwind-merge, forwardRef and memo. Functions that a class hands out in a field, such as plugin.api.add. Texts and numbers in your tests are tried as inputs, so a parser gets real examples.",
+    text: "Functions, also those that use what has changed. Methods of classes, run on objects with a few other calls before and after; only what a caller can see counts, so another name for a private field is no difference. A static method and a method of the objects with one name are told apart. Timers and Date.now(), with a clock of their own. React components without hooks, also with clsx, cva, tailwind-merge, forwardRef and memo. Functions that a class hands out in a field, such as plugin.api.add, and those that a function gives, as debounce or a plugin does. Texts and numbers in your tests are tried as inputs, so a parser gets real examples.",
   },
   {
     title: "What diff cannot tell",
-    text: "Calls to fetch, a database or a package are never made: what they are asked is compared, as long as the function does not look at the answer. Hooks, generators and functions that give back a function are not compared. Where a run comes to something that cannot be run, such as process or import(), it ends there; a difference in other runs is still told, but never that there is none. If several methods changed together, it says which of them explains the difference, or that it does not know. Every function without an answer is listed with the reason.",
+    text: "Calls to fetch, a database or a package are never made: what they are asked is compared, as long as the function does not look at the answer. Hooks and generators are not compared, and neither are functions that come out of a method, a promise or another call, as in add(1)(2)(3). Where a run comes to something that cannot be run, such as process or import(), it ends there; a difference in other runs is still told, but never that there is none. If several methods changed together, it says which of them explains the difference, or that it does not know. Every function without an answer is listed with the reason.",
   },
   {
     title: "What “proved” means",

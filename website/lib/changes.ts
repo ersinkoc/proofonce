@@ -72,6 +72,24 @@ export const changes = [
     seen in 96 of 1000 trial runs`,
   },
   {
+    id: "limiter",
+    name: "A function that gives functions",
+    about: "What it gives is called as well. The shorter version looks the same, but a request that was refused is counted now, so the next one that would fit is refused, too.",
+    code: `export function limiter(max: number) {
+  let used = 0;
+  return {
+    take(n: number) {
+-     if (used + n > max) return false;
+      used += n;
+-     return true;
++     return used <= max;
+    },`,
+    output: `✗ limiter: not the same
+    max = 1; result.take(2); result.take(0)
+    ->  before: true, now: false
+    seen in 59 of 1000 trial runs`,
+  },
+  {
     id: "badge",
     name: "A React component",
     about: "Components without hooks are compared by the tags, props, classes and texts that they give back.",

@@ -227,7 +227,11 @@ fn a_file_that_takes_the_place_of_another_counts() {
 fn tried(name: &str, old: &str, new: &str) -> Vec<String> {
     let dir = repository(name, &[("a.ts", old)]);
     write(&dir, &[("a.ts", new)]);
-    let all = json(&dir, &[]);
+    told(&json(&dir, &[]))
+}
+
+/// What is said about each function of the first file.
+fn told(all: &Value) -> Vec<String> {
     let of = |f: &Value| {
         let text = |v: &Value| v["code"].as_str().unwrap_or_default().to_string();
         let more = match f["status"].as_str().unwrap() {
@@ -1871,17 +1875,18 @@ fn parts_with_one_name_are_told_apart() {
         ("same-field", &fixed, fixed.replace("get x() { return 3; }", "x = 3;"), 0, &["P.x not_compared reading it gave the same, but it is a field in only one of the versions"]),
         ("hidden-field", &hidden, hidden.replace("get #x() { return 3; }", "#x = 3;"), 0, &["P.#x no_difference_seen"]),
     ];
+    // Not all at once: a slow machine would give up on other tests.
     std::thread::scope(|t| {
-        for (name, old, new, code, want) in &all {
-            t.spawn(move || {
-                let name = format!("one-name-{name}");
-                let all = tried(&name, old, new);
-                assert!(all.len() == want.len() && all.iter().zip(*want).all(|(a, w)| a.starts_with(w)), "{name}: {all:#?}");
-                let dir = repository(&format!("{name}-code"), &[("a.ts", old)]);
+        for part in 0..3 {
+            let mine = all.iter().skip(part).step_by(3);
+            t.spawn(move || mine.for_each(|(name, old, new, code, want)| {
+                let dir = repository(&format!("one-name-{name}"), &[("a.ts", old)]);
                 write(&dir, &[("a.ts", new)]);
-                let (got, out) = run(&dir, &[]);
-                assert_eq!(got, *code, "{name}: {out}");
-            });
+                let all = json(&dir, &[]);
+                let found = told(&all);
+                assert!(found.len() == want.len() && found.iter().zip(*want).all(|(a, w)| a.starts_with(w)), "{name}: {found:#?}");
+                assert_eq!(all["exit_code"], *code, "{name}");
+            }));
         }
     });
 }

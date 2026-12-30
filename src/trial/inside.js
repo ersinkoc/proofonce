@@ -747,7 +747,7 @@
   };
   // One object and what it is asked. Those that wait at the end are in `asking`.
   let asking = new Map();
-  const blamed = (why, all, late) => ["void", why, JSON.stringify(all.map(m => [m.name || "[Symbol.iterator]", m.near, late])), [], 0, ""];
+  const blamed = (why, all, late) => ["void", why, JSON.stringify(all.map(m => [m.label || m.name || "[Symbol.iterator]", m.near, late])), [], 0, ""];
   const session = (at, i, a, before, heard) => {
     const S = recent = { odd: 0 }, [made, steps] = planned, high = largest;
     inner = 0;
@@ -756,7 +756,7 @@
       asking.delete(at);
       around = asked = null;
       const text = S.steps.join("\uFDDB"), plain = unmarked(text), after = show(a);
-      out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.done, steps.odd, inner, S.unread.map(m => [m.name || "[Symbol.iterator]", m.near])];
+      out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.done, steps.odd, inner, S.unread.map(m => [m.label || m.name || "[Symbol.iterator]", m.near])];
       if (S.how === "cut") out[at] = ["cut", S.why, "", [], 0, ""];
       // Which of the others could not be run, and whether it has to do with the one that has changed.
       if (S.how === "void") out[at] = S.far ? blamed(S.why, S.far, S.late) : ["void", "", "", [], 0, ""];

@@ -13,7 +13,7 @@ const limits = [
   },
   {
     title: "What diff compares",
-    text: "Functions, also those that use what has changed. Methods of classes, run on objects with a few other calls before and after; only what a caller can see counts, so another name for a private field is no difference. Timers and Date.now(), with a clock of their own. React components without hooks, also with clsx, cva, tailwind-merge, forwardRef and memo. Functions that a class hands out in a field, such as plugin.api.add. Texts and numbers in your tests are tried as inputs, so a parser gets real examples.",
+    text: "Functions, also those that use what has changed. Methods of classes, run on objects with a few other calls before and after; only what a caller can see counts, so another name for a private field is no difference. A static method and a method of the objects with one name are told apart. Timers and Date.now(), with a clock of their own. React components without hooks, also with clsx, cva, tailwind-merge, forwardRef and memo. Functions that a class hands out in a field, such as plugin.api.add. Texts and numbers in your tests are tried as inputs, so a parser gets real examples.",
   },
   {
     title: "What diff cannot tell",

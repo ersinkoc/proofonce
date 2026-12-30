@@ -201,6 +201,8 @@ impl<'a> View<'a> {
     fn examples(&self, at: usize, name: &str, member: Option<&str>) -> Vec<Value> {
         let about = |names: &[&str]| {
             let tests = self.files.iter().filter(|f| f.test).filter_map(|f| Some((f, f.text.filter(|t| names.iter().any(|n| t.contains(n)))?)));
+            // Tests call both by one name.
+            let member = member.map(|m| m.strip_prefix("static ").unwrap_or(m));
             examples::about(names, member, tests.flat_map(|(f, text)| f.examples.get_or_init(|| examples::of(&f.path, text))))
         };
         let own = about(&[name]);
@@ -2603,7 +2605,11 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     let placed = member.filter(|_| !only && session["alone"] == false).and_then(|m| with(near(), new, &[m]));
     let job = json!({ "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
-    let hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
+    let mut hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
+    // Nobody can see one with `#`.
+    if member.is_some_and(|m| !m.starts_with('#')) && sessions.as_ref().is_some_and(|(a, b)| a.another_way(b)) {
+        hidden = Some("reading it gave the same, but it is a field in only one of the versions: `Object.keys` and copies show that".into());
+    }
     Ok(Job { text: job, parts, hidden, outside: before.outside.union(&now.outside).cloned().collect() })
 }
 

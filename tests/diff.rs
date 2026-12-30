@@ -1501,6 +1501,13 @@ fn parts_of_a_class_are_named() {
     assert_eq!(at("parts3", &old.replace("a() {", "m = 2; a() {")).1, "[A] [] []");
     assert_eq!(at("parts4", &old.replace("b() { return this.base(); }", "b() { return this.base(); } base() { return 5; }")).1, "[B] [B.base] []");
     assert_eq!(at("parts5", &old.replace("extends Base", "extends A")).1, "[B] [] []");
+    // A method of the class itself belongs to the objects now, which whoever calls it has to know.
+    let mul = "export class P { v = 1; static mul(n: number) { return n * 2; } }\nexport function f(n: number) { return P.mul(n); }\n";
+    let dir = repository("parts-moved", &[("a.ts", mul)]);
+    write(&dir, &[("a.ts", &mul.replace("static mul", "mul"))]);
+    let all = json(&dir, &[]);
+    let f = &all["files"][0];
+    assert!(f["new"][0] == "P.mul" && f["removed"][0] == "P.static mul" && statuses(&all) == ["a.ts f: different"], "{all:#}");
     // A name that would say something to a terminal is not printed.
     let odd = |n: u32| format!("export class A {{ '\\u001b[31mx\\n'() {{ return {n}; }} 'a-b'() {{ return {n}; }} }}\n");
     let dir = repository("parts-odd", &[("a.ts", &odd(1))]);
@@ -1838,6 +1845,45 @@ fn reading_is_no_change() {
     ];
     let texts: Vec<(&str, String, &str, &str, &str)> = cases.iter().map(|(name, old, want)| (*name, old.clone(), "label(n: number) {", "label(n: number) { void 0;", *want)).collect();
     all_tried("reading", &texts.iter().map(|c| (c.0, c.1.as_str(), c.2, c.3, c.4)).collect::<Vec<_>>());
+}
+
+/// Something of the class itself and something of its objects with one name, and a getter that
+/// is a field now.
+#[test]
+fn parts_with_one_name_are_told_apart() {
+    let rate = "export class P {\n  private v = 1;\n  static mul(n: number) { return n * 2; }\n  mul(n: number) { return n * this.v; }\n  bump() { this.v += 1; }\n}\n";
+    let uses = rate.replace("return n * this.v", "return P.mul(n) + this.v");
+    let get = "export class P {\n  private v = 1;\n  get x() { return this.v; }\n  bump() { this.v += 1; }\n  more() { return this.v + 1; }\n}\n";
+    let fixed = get.replace("get x() { return this.v; }", "get x() { return 3; }");
+    let hidden = fixed.replace("get x()", "get #x()").replace("this.v + 1", "this.v + this.#x");
+    let all: Vec<(&str, &str, String, i32, &[&str])> = vec![
+        ("static", rate, rate.replace("n * 2", "n * 3"), 1, &["P.static mul different P.mul("]),
+        ("object", rate, rate.replace("n * this.v", "n * this.v + 1"), 1, &["P.mul different o = new P(); o.mul("]),
+        // Only one of them does something else.
+        ("one", rate, rate.replace("n * 2", "n * 3").replace("n * this.v", "this.v * n"), 1, &["P.static mul different P.mul(", "P.mul no_difference_seen"]),
+        ("other", rate, rate.replace("n * 2", "2 * n").replace("n * this.v", "n * this.v + 1"), 1, &["P.static mul no_difference_seen", "P.mul different o = new P(); o.mul("]),
+        ("none", rate, rate.replace("n * 2", "2 * n").replace("n * this.v", "this.v * n"), 0, &["P.static mul no_difference_seen", "P.mul no_difference_seen"]),
+        ("used", &uses, uses.replace("n * 2", "2 * n").replace("+ this.v", "- this.v"), 1, &["P.static mul no_difference_seen", "P.mul different o = new P(); o.mul("]),
+        // One of them is gone.
+        ("gone", rate, rate.replace("  static mul(n: number) { return n * 2; }\n", "").replace("n * this.v", "n * this.v + 1"), 1, &["P.mul different o = new P(); o.mul("]),
+        ("field", get, get.replace("get x() { return this.v; }", "x = 1;").replace("this.v + 1", "1 + this.v"), 1, &["P.x different o = new P(); ", "P.more no_difference_seen"]),
+        // Nobody would see it by reading, but a copy of the object has it now.
+        ("same-field", &fixed, fixed.replace("get x() { return 3; }", "x = 3;"), 0, &["P.x not_compared reading it gave the same, but it is a field in only one of the versions"]),
+        ("hidden-field", &hidden, hidden.replace("get #x() { return 3; }", "#x = 3;"), 0, &["P.#x no_difference_seen"]),
+    ];
+    std::thread::scope(|t| {
+        for (name, old, new, code, want) in &all {
+            t.spawn(move || {
+                let name = format!("one-name-{name}");
+                let all = tried(&name, old, new);
+                assert!(all.len() == want.len() && all.iter().zip(*want).all(|(a, w)| a.starts_with(w)), "{name}: {all:#?}");
+                let dir = repository(&format!("{name}-code"), &[("a.ts", old)]);
+                write(&dir, &[("a.ts", new)]);
+                let (got, out) = run(&dir, &[]);
+                assert_eq!(got, *code, "{name}: {out}");
+            });
+        }
+    });
 }
 
 /// Methods that changed together, and that need something that the other version does not have.

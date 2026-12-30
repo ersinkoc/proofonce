@@ -560,7 +560,8 @@ fn class<'a, 'b>(all: &[Piece<'a, 'b>]) -> Option<&'b Class<'a>> {
 }
 
 /// What a part of a class is called, if that is written there, and if it belongs to the
-/// class itself. `None` for what has no name, as a `static` block.
+/// class itself. `None` for what has no name, as a `static` block, and for a name that looks
+/// like one of `label`.
 pub(crate) fn part(e: &ClassElement) -> Option<(String, bool)> {
     let (key, own) = match e {
         ClassElement::MethodDefinition(m) => (&m.key, m.r#static),
@@ -570,8 +571,30 @@ pub(crate) fn part(e: &ClassElement) -> Option<(String, bool)> {
     match key {
         PropertyKey::PrivateIdentifier(id) => Some((format!("#{}", id.name), own)),
         // The name is printed, so it must not say anything to a terminal.
-        key => key.static_name().map(|n| (n.to_string(), own)).filter(|n| crate::trial::harmless(&n.0) == n.0),
+        key => key.static_name().map(|n| (n.to_string(), own)).filter(|n| crate::trial::harmless(&n.0) == n.0 && !n.0.starts_with(STATIC)),
     }
+}
+
+/// Stands before the name of a part of the class itself if objects have one of that name too.
+const STATIC: &str = "static ";
+
+pub(crate) fn label(name: &str, own: bool, twice: bool) -> String {
+    format!("{}{name}", if own && twice { STATIC } else { "" })
+}
+
+/// Which part of this class is called so: its name, and whether it belongs to the class itself.
+pub(crate) fn meant(c: &Class, label: &str) -> (String, bool) {
+    if let Some(name) = label.strip_prefix(STATIC) {
+        return (name.into(), true);
+    }
+    let has = |own| c.body.body.iter().filter_map(part).any(|p| p.0 == label && p.1 == own);
+    (label.into(), !has(false) && has(true))
+}
+
+/// Everything in this class that is called so, as a getter and its setter.
+pub(crate) fn those<'a, 'b>(c: &'b Class<'a>, label: &str) -> Vec<&'b ClassElement<'a>> {
+    let key = meant(c, label);
+    c.body.body.iter().filter(|e| part(e).is_some_and(|p| p == key)).collect()
 }
 
 /// The function that is written as the value of a field.
@@ -612,10 +635,9 @@ impl Changed {
         // These do something without being called, and others may be there already.
         let quiet = |k: &(String, bool)| was.super_class.is_none() && now.super_class.is_none() && !["constructor", "toString", "toJSON", "valueOf", "toLocaleString"].contains(&k.0.as_str());
         for (key, now) in &b {
-            let full = format!("{name}.{}", key.0);
+            let full = format!("{name}.{}", label(&key.0, key.1, twice(key)));
             match a.iter().find(|p| p.0 == *key).map(|p| &p.1) {
                 Some(was) if was.len() == now.len() && was.iter().zip(now).all(|(a, b)| same(a, b)) => {}
-                _ if twice(key) => all = false,
                 Some(was) if function(was) == function(now) => {
                     // `f = () => ...` belongs to each object, and can be taken out of it.
                     all &= was.iter().zip(now).all(|(a, b)| matches!(a, ClassElement::PropertyDefinition(_)) == matches!(b, ClassElement::PropertyDefinition(_)));
@@ -625,14 +647,19 @@ impl Changed {
                     all &= quiet(key);
                     self.added.push(full);
                 }
+                // As a getter that is a field now. That also changes how an object is made.
+                Some(was) if function(was) != function(now) => {
+                    all = false;
+                    self.functions.push(full);
+                }
                 _ => all = false,
             }
         }
         for (key, was) in a.iter().filter(|p| !b.iter().any(|q| q.0 == p.0)) {
-            match function(was) && !twice(key) {
+            match function(was) {
                 true => {
                     all &= quiet(key);
-                    self.gone.push(format!("{name}.{}", key.0));
+                    self.gone.push(format!("{name}.{}", label(&key.0, key.1, twice(key))));
                 }
                 false => all = false,
             }

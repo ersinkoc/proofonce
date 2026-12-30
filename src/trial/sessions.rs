@@ -2,7 +2,7 @@
 //! do it, and among the calls is the one that has changed.
 
 use super::*;
-use crate::changed::{field_function, part};
+use crate::changed::{field_function, label, meant, part, those};
 
 /// A function of a class, or a field that can be read.
 struct Member<'a, 'b> {
@@ -369,7 +369,7 @@ pub(super) fn marks(c: &Class, target: &str) -> Vec<(Span, String)> {
         vec![(Span::new(b.span.start + 1, b.span.start + 1), " __hit();".into())]
     }
     let mut out = vec![];
-    for e in c.body.body.iter().filter(|e| part(e).is_some_and(|p| p.0 == target)) {
+    for e in those(c, target) {
         match e {
             ClassElement::MethodDefinition(m) => out.extend(m.value.body.iter().flat_map(|b| body(b))),
             ClassElement::PropertyDefinition(p) => match field_function(p) {
@@ -410,8 +410,8 @@ fn only_read(v: &Value, path: &[String], method: Option<&str>) -> bool {
 }
 
 /// Whether what has changed is there from the beginning.
-fn changed_kind(target: &str, all: &[Member]) -> bool {
-    all.iter().any(|m| m.name == target && matches!(m.how, "new" | "read"))
+fn changed_kind(all: &[Member], target: &dyn Fn(&Member) -> bool) -> bool {
+    all.iter().any(|m| target(m) && matches!(m.how, "new" | "read"))
 }
 
 impl<'a> View<'a> {
@@ -419,7 +419,7 @@ impl<'a> View<'a> {
     pub(super) fn with_parts(&self, old: &View, at: usize, class: &str, parts: &[&str]) -> Option<View<'a>> {
         let (was, now) = (old.class(at, class)?, self.class(at, class)?);
         let (from, text) = (old.files[at].text?, self.files[at].text?);
-        let spans = |c: &Class, name: &str| c.body.body.iter().filter(|e| part(e).is_some_and(|p| p.0 == name)).map(|e| e.span()).collect::<Vec<_>>();
+        let spans = |c: &Class, name: &str| those(c, name).iter().map(|e| e.span()).collect::<Vec<_>>();
         let mut edits: Vec<(Span, String)> = vec![];
         for name in parts {
             let written: String = spans(was, name).iter().map(|s| format!("{}\n", &from[s.start as usize..s.end as usize])).collect();
@@ -664,7 +664,7 @@ impl<'a> View<'a> {
     /// understood.
     fn declared(&self, at: usize, class: &'a Class<'a>, path: &[String]) -> Option<Result<Ways<'a>, Why>> {
         let kind = class.body.body.iter().find_map(|e| match e {
-            ClassElement::PropertyDefinition(p) if part(e).is_some_and(|p| p.0 == path[0]) => p.type_annotation.as_ref(),
+            ClassElement::PropertyDefinition(p) if part(e).is_some_and(|p| p.0 == path[0] && !p.1) => p.type_annotation.as_ref(),
             _ => None,
         })?;
         // That is as good as none.
@@ -797,7 +797,15 @@ impl<'a> View<'a> {
     pub(super) fn session(&self, at: usize, name: &str, target: &str, others: &HashSet<String>, nested: (usize, u32)) -> Result<Session, Why> {
         let class = self.class(at, name).ok_or("it was not found")?;
         let all = self.all_members(at, name);
-        let found = all.iter().find(|m| m.name == target && std::ptr::eq(m.from.1, class));
+        // Something of the class itself and of its objects may have one name. What uses that
+        // name may use both.
+        let goal = meant(class, target);
+        let is_target = |m: &Member| m.name == goal.0 && m.own == goal.1;
+        let target = goal.0.as_str();
+        let exact: HashSet<(String, bool)> = others.iter().map(|o| meant(class, o)).collect();
+        let is_other = |name: &str, own: bool| exact.contains(&(name.to_string(), own));
+        let others: HashSet<String> = exact.iter().map(|o| o.0.clone()).collect();
+        let found = all.iter().find(|m| is_target(m) && std::ptr::eq(m.from.1, class));
         let own = found.is_some_and(|m| m.own);
         let maker = all.iter().find(|m| m.how == "new");
         let object = !class.r#abstract && maker.is_none_or(|m| !m.hidden);
@@ -829,7 +837,7 @@ impl<'a> View<'a> {
                 found.extend(more);
             }
         };
-        let (leads, odd) = (reach(&|n| n == target), reach(&|n| n != target && others.contains(n)));
+        let (leads, odd) = (reach(&|n| n == target), reach(&|n| others.contains(n)));
         let mut offers = Offers::default();
         let mut classes = vec![(at, name.to_string())];
         while classes.len() < 20
@@ -858,9 +866,9 @@ impl<'a> View<'a> {
         self.need((at, name), at, name, &mut needed)?;
         let far: HashSet<Name> = needed.into_iter().flat_map(|(i, n)| n.far.into_keys().map(move |n| (i, n))).collect();
         // What the types say about the fields, for those that are only read.
-        let field_types: RefCell<HashMap<String, Value>> = RefCell::default();
+        let field_types: RefCell<HashMap<(String, bool), Value>> = RefCell::default();
         let type_of = |m: &Member<'a, 'a>| -> Value {
-            if let Some(v) = field_types.borrow().get(&m.name) {
+            if let Some(v) = field_types.borrow().get(&(m.name.clone(), m.own)) {
                 return v.clone();
             }
             let (at, class) = m.from;
@@ -875,15 +883,15 @@ impl<'a> View<'a> {
                 _ => None,
             };
             let found = class.body.body.iter().find_map(|e| match e {
-                ClassElement::PropertyDefinition(p) if part(e).is_some_and(|p| p.0 == m.name) => Some(of(&p.type_annotation, p.value.as_ref())),
-                ClassElement::MethodDefinition(f) if f.kind == MethodDefinitionKind::Constructor => {
+                ClassElement::PropertyDefinition(p) if part(e).is_some_and(|p| p.0 == m.name && p.1 == m.own) => Some(of(&p.type_annotation, p.value.as_ref())),
+                ClassElement::MethodDefinition(f) if !m.own && f.kind == MethodDefinitionKind::Constructor => {
                     let p = f.value.params.items.iter().find(|p| (p.accessibility.is_some() || p.readonly) && p.pattern.get_binding_identifier().is_some_and(|id| id.name == m.name.as_str()))?;
                     Some(of(&p.type_annotation, p.initializer.as_deref()))
                 }
                 _ => None,
             });
             let v = found.flatten().unwrap_or(Value::Null);
-            field_types.borrow_mut().insert(m.name.clone(), v.clone());
+            field_types.borrow_mut().insert((m.name.clone(), m.own), v.clone());
             v
         };
         let touched = |from: &[&Member<'a, 'a>]| {
@@ -949,13 +957,13 @@ impl<'a> View<'a> {
         let near = |a: &Member<'a, 'a>, b: &Touches| {
             let mut a = touched(&[a]);
             // The value that a field begins with, or what a constructor puts there.
-            if changed_kind(target, &all) {
+            if changed_kind(&all, &is_target) {
                 a.sets.extend(a.parts.clone());
             }
             let shared = |x: &Touches, y: &Touches| !x.names.is_disjoint(&made_of.names) && !y.parts.is_empty();
             b.all || (made_of.kept || made_of.all) && !b.parts.is_empty() || a.all && !(b.parts.is_empty() && b.names.is_empty()) || !a.sets.is_disjoint(&b.parts) || !b.sets.is_disjoint(&a.parts) || !a.names.is_disjoint(&b.names) || shared(&a, b) || shared(b, &a)
         };
-        let changed = found.or_else(|| all.iter().find(|m| m.name == target));
+        let changed = found.or_else(|| all.iter().find(|m| is_target(m)));
         let (made, object) = match maker {
             Some(m) if object => match listed(m) {
                 Ok(made) => (made, true),
@@ -972,7 +980,7 @@ impl<'a> View<'a> {
         };
         let mut members = vec![];
         for (i, o) in offers.all.iter().enumerate() {
-            let changed_there = o.from == target || others.contains(&o.from);
+            let changed_there = o.from == target && !goal.1 || is_other(&o.from, false);
             let class_env = || kinds.generic(at, class.type_parameters.as_deref(), &Env::new(), 0);
             let (params, uses, touches) = match &o.what {
                 // Methods that anybody can call are only looked at there if that may be new.
@@ -1007,7 +1015,7 @@ impl<'a> View<'a> {
                     _ => format!("{} ({}.{})", o.path.join("."), before + 1, n + 1),
                 };
                 let mut v = json!({ "name": name, "path": o.path, "own": false, "how": "call", "open": true, "target": false, "leads": to_it, "opens": false,
-                    "odd": others.contains(&o.from) || uses.iter().any(|u| u != target && others.contains(u)) || reaches(&odd),
+                    "odd": is_other(&o.from, false) || uses.iter().any(|u| others.contains(u)) || reaches(&odd),
                     "far": !plain && touches.as_ref().is_none_or(|t| t.far), "near": !plain && (to_it || touches.as_ref().is_none_or(|t| changed.is_none_or(|c| near(c, t)))) });
                 match params {
                     Ok(p) => v["params"] = p.into(),
@@ -1016,8 +1024,8 @@ impl<'a> View<'a> {
                 members.push(v);
             }
         }
-        for m in all.iter().filter(|m| (m.open || m.name == target) && m.how != "new") {
-            let mut v = json!({ "name": m.name, "own": m.own, "how": m.how, "open": m.open, "target": m.name == target, "leads": leads.contains(m.name.as_str()), "opens": m.name != target && m.how == "call" && !m.own && !touched(&[m]).sets.is_disjoint(&used), "far": touched(&[m]).far, "near": m.name != target && (leads.contains(m.name.as_str()) && changed.is_none_or(|c| !c.open || c.how == "read") || changed.is_none_or(|c| near(c, &touched(&[m])))), "odd": m.name != target && (others.contains(&m.name) || odd.contains(m.name.as_str())) });
+        for m in all.iter().filter(|m| (m.open || is_target(m)) && m.how != "new") {
+            let mut v = json!({ "name": m.name, "own": m.own, "how": m.how, "open": m.open, "target": is_target(m), "label": label(&m.name, m.own, all.iter().any(|o| o.name == m.name && o.own != m.own)), "leads": leads.contains(m.name.as_str()), "opens": !is_target(m) && m.how == "call" && !m.own && !touched(&[m]).sets.is_disjoint(&used), "far": touched(&[m]).far, "near": !is_target(m) && (leads.contains(m.name.as_str()) && changed.is_none_or(|c| !c.open || c.how == "read") || changed.is_none_or(|c| near(c, &touched(&[m])))), "odd": !is_target(m) && (is_other(&m.name, m.own) || odd.contains(m.name.as_str())) });
             if m.params.is_some() {
                 match listed(m) {
                     Ok(p) => v["params"] = p.into(),
@@ -1027,9 +1035,9 @@ impl<'a> View<'a> {
             }
             members.push(v);
         }
-        let mut hows: Vec<_> = all.iter().filter(|m| m.name == target && std::ptr::eq(m.from.1, class)).map(|m| m.how).collect();
+        let mut hows: Vec<_> = all.iter().filter(|m| is_target(m) && std::ptr::eq(m.from.1, class)).map(|m| m.how).collect();
         hows.sort();
-        let uses = all.iter().filter(|m| m.name == target).flat_map(|m| m.uses.iter().cloned()).collect();
+        let uses = all.iter().filter(|m| is_target(m)).flat_map(|m| m.uses.iter().cloned()).collect();
         let steady = all.iter().map(|m| m.name.clone()).filter(|n| !others.contains(n)).collect();
         let fields: HashSet<String> = all.iter().filter(|m| m.how == "read").map(|m| m.name.clone()).collect();
         let (mut touched, mut next) = (HashSet::new(), vec![target.to_string()]);
@@ -1051,9 +1059,14 @@ impl Session {
         self.made.iter().chain([&self.types]).map(|v| parts(v, PARTS)).sum::<usize>() + self.members.iter().map(|m| parts(m, PARTS)).sum::<usize>() / 4
     }
 
+    /// Whether a getter has become a field, or a field a getter. Both are read in the same way.
+    pub fn another_way(&self, now: &Session) -> bool {
+        matches!((&self.target[..], &now.target[..]), (["get"], ["read"]) | (["read"], ["get"]))
+    }
+
     /// What both versions can be asked for.
     pub fn both(&self, now: &Session, at: usize, class: &str, found: &Types) -> Result<Value, Why> {
-        if self.target != now.target || self.own != now.own {
+        if self.target != now.target && !self.another_way(now) || self.own != now.own {
             return Err("it is another part of the class now".into());
         }
         // Another object of the same class can be made.
@@ -1070,10 +1083,11 @@ impl Session {
         // Those that may matter, but cannot be called in the same way in both versions.
         let mut gone = vec![];
         let mut members = vec![];
+        let said = |m: &Value| m["label"].as_str().or(m["name"].as_str()).unwrap_or_default().to_string();
         for a in &self.members {
             // Whoever reads a field does not see that it is a getter now.
             let seen = |m: &Value| m["how"] == "read" || m["how"] == "get";
-            let Some(b) = now.members.iter().find(|b| ["name", "own"].iter().all(|k| a[*k] == b[*k]) && (a["how"] == b["how"] || seen(a) && seen(b) && a["target"] != true)) else { continue };
+            let Some(b) = now.members.iter().find(|b| ["name", "own"].iter().all(|k| a[*k] == b[*k]) && (a["how"] == b["how"] || seen(a) && seen(b))) else { continue };
             let mut m = b.clone();
             if a["how"] != b["how"] {
                 m["how"] = "read".into();
@@ -1087,7 +1101,7 @@ impl Session {
                     true => return Err(why.into()),
                     false => {
                         if m["near"] == true && m["open"] == true {
-                            gone.push(json!(format!("it may depend on `{}`, which is not tried: {why}", m["name"].as_str().unwrap_or_default())));
+                            gone.push(json!(format!("it may depend on `{}`, which is not tried: {why}", said(&m))));
                         }
                         continue;
                     }
@@ -1102,7 +1116,7 @@ impl Session {
                     Err(why) if m["target"] == true && m["open"] == true => return Err(why),
                     Err(_) => {
                         if m["near"] == true && m["open"] == true {
-                            gone.push(json!(format!("it may depend on `{}`, whose parameters have other types now", m["name"].as_str().unwrap_or_default())));
+                            gone.push(json!(format!("it may depend on `{}`, whose parameters have other types now", said(&m))));
                         }
                         continue;
                     }
@@ -1118,7 +1132,7 @@ impl Session {
         // What it did before may be done to a field that is gone, which nobody reads now: that
         // may look like an effect. A new field does no harm, as the old text knows nothing of it.
         let fits = self.touched.iter().all(|n| !self.fields.contains(n) || now.fields.contains(n));
-        let always = matches!(self.target[..], ["new" | "read"]);
+        let always = matches!(self.target[..], ["new" | "read"]) || self.another_way(now);
         let object = self.object && now.object;
         if !object && !members.iter().any(|m| m["own"] == true && m["open"] == true) {
             return Err("nobody outside of the class can make an object of it".into());

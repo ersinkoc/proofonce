@@ -1820,7 +1820,8 @@ fn time_passes() {
         ("order", "async function log(n: number, cb: (n: number) => void) { await Promise.resolve(); await Promise.resolve(); cb(n); }\nconst sleep = (ms: number) => new Promise(r => setTimeout(r, ms));\nexport async function f(n: number, cb: (n: number) => void) { await sleep(10); log(n, cb).catch(() => {}); return n; }\n", "await sleep(10); log(n, cb).catch(() => {}); return n;", "return sleep(10).then(() => { log(n, cb).catch(() => {}); return n; }).then(x => x);", "f no_difference_seen"),
         ("whose", "export class A { private n = 0; private t: any; constructor() { this.t = setInterval(() => this.tick(), 100); } read() { return this.n; } private tick() { this.n++; } }\n", "return this.n; } private tick() { this.n++;", "const v = this.n; return v; } private tick() { this.n += 2;", "A.read no_difference_seen"),
         ("size", "export function f(size: number) { return size > 5 * 1024 * 1024; }\n", "5 *", "6 *", "f different "),
-        ("often", "export function f(cb: () => void) { return setInterval(() => cb(), 1); }\n", "() => cb()", "() => { cb(); }", "f no_difference_seen"),
+        // It has to come to an end in enough runs, also on a slow computer.
+        ("often", "export function f(cb: () => void) { return setInterval(() => cb(), 5); }\n", "() => cb()", "() => { cb(); }", "f no_difference_seen"),
         ("number", "export function f(n: number) { return +setTimeout(() => {}, n) + n; }\n", "+ n;", "- n;", "f not_compared it looks at the number of a timer"),
     ]);
 }

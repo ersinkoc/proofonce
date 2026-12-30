@@ -116,8 +116,8 @@ export default function Page() {
             <h2 className="text-title">For code that an AI wrote</h2>
             <p className="mt-4">
               Read the contract instead of every line, and let the proof check the rest. <code>npx proofonce agents</code>{" "}
-              teaches coding tools how to use it, and tells them to ask before they weaken a contract just to get a
-              proof.
+              teaches coding tools to write new functions that can be proved, and to ask before they weaken a contract just
+              to get a proof.
             </p>
           </div>
         </section>

@@ -1,6 +1,6 @@
 ---
 name: proofonce
-description: Prove TypeScript functions against contracts with the proofonce command instead of writing unit tests. Use when a file imports from "proofonce" or "./proofonce.ts", when code contains requires, throws, ensures, draft, invariant or decreases calls, when the user asks to prove, verify or add contracts to a function, and before saying that a function with a contract works.
+description: Prove TypeScript functions against contracts with the proofonce command instead of writing unit tests. Use when writing a new TypeScript function that computes or decides something in a project that has proofonce (in package.json or as proofonce.ts), when a file imports from "proofonce" or "./proofonce.ts", when code contains requires, throws, ensures, draft, invariant or decreases calls, when the user asks to prove, verify or add contracts to a function, and before saying that a function with a contract works.
 ---
 <!-- proofonce:start -->
 
@@ -77,13 +77,15 @@ For everything that changed since the last commit there is `proofonce diff --jso
 - `requires_can_be_met` is `null`: the solver could not tell whether any input is allowed. Simplify the conditions.
 - `only_holds_once_proved`: the proof relies on functions that are not proved yet.
 
-With `--strict`, `too_weak` lists which of these hints made the check fail, and a file with no other failure has the status `too_weak`. Making it pass is not your decision: propose a stronger `ensures` that says what the user wants, or ask about the draft. Never write an `ensures` only to satisfy `--strict`.
+With `--strict`, `too_weak` lists which of these hints made the check fail, and a file with no other failure has the status `too_weak`. In a contract that was there before, making it pass is not your decision: propose a stronger `ensures` that says what the user wants, or ask about the draft. In a function that you wrote yourself for this task, say in `ensures` what the task asks for. Never write an `ensures` only to satisfy `--strict`.
 
 Objects appear in `arguments` as objects, and lists as arrays; a value that cannot be written out, such as a very long list, is `{ "only_described": "a list with 5000 items" }`, and a `Map` or `Set` is `{ "code": "new Map([[\"a\", 1]])" }`. Fields that the function never reads are left out, so add them when you call it yourself. A parameter without a name, as in `{ a }: T`, is called `argument 1` after its position.
 
 Functions in `not_checked`, next to `functions`, have no contract. Nothing is known about them, even when the exit code is 0. Never count them as proved, and say so if one of them used to have a contract.
 
 ## Writing contracts
+
+A new function that computes or decides something gets a contract in the same change. The function with the contract gets the time, random numbers, settings and loaded data as parameters and gives back a result; a thin function without a contract does the loading and saving around it. One rule is one function: do not cut further than that. If a rule cannot be proved, keep the simple code, write a test, and say so. Put rules into `.ts` files: a file with JSX cannot be checked. If the project has a `proofonce.ts`, import from there, and ask before you install the package.
 
 ```ts
 import { type int, requires, ensures, invariant, decreases, idiv } from "proofonce";
@@ -107,9 +109,9 @@ export function sumTo(n: int): int {
 - `invariant` and `decreases` come first in the loop body and take `() => ...`. An invariant holds before the first iteration, after each one, and when the loop ends.
 - A `for` loop that counts by one needs no `decreases` and no range for its counter. `for (const item of list)` takes no `decreases`, and usually needs no `invariant`: run the check first. Every other loop needs `decreases`: a number that shrinks and never drops below zero.
 - An exported function can be called with `0.5`, because `int` is only an alias of `number`. `requires(isInt(x))` guards against that; suggest it for functions that unverified code calls.
-- Say what the result means, not how it is computed. `ensures(r => r * size >= items)` is a promise; repeating the body is not.
-- In a function you write yourself, use `ensures` for what the user asked for, and `draft` for what you only noticed about your code.
-- Take limits from the user or from the code. If a new function needs a limit that nobody gave you, choose a generous one, mark it with a comment, and tell the user, because `requires` throws beyond it.
+- Say what the result means, not how it is computed. `ensures(r => r * size >= items)` is a promise; repeating the body is not. Bounds alone, such as `r >= 0`, are too little if `return 0` keeps them. For a rounded value write how far it may be off: `ensures(r => 100 * r - 50 <= x && x < 100 * r + 50)`.
+- In a function you write yourself, use `ensures` for what the user asked for. Tell the user what else you noticed about it instead of leaving a `draft`, which fails with `--strict`.
+- Take limits from the user or from the code. If a new function needs a limit that nobody gave you, choose one far above any real value, mark it with a comment, and tell the user, because `requires` throws beyond it: a cart that may have only 100 lines is a bug.
 
 ## What can be verified
 

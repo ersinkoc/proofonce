@@ -66,7 +66,7 @@ Without the `proofonce` package, `proofonce init src` writes the same functions 
 | `proofonce same <old.ts> <new.ts>` | [Whether two versions do the same](#is-it-still-the-same), without contracts. |
 | `proofonce split <file.ts>...` | [Show rules in large functions](#rules-inside-of-large-functions) that could be proved on their own. |
 | `proofonce add <file.ts>...` | [Write contracts](#letting-proofonce-write-them) for functions that have none. |
-| `proofonce agents [directory]` | Write [instructions for AI coding tools](#using-it-with-ai-coding-tools). |
+| `proofonce agents [directory]` | Write [instructions for AI coding tools](#using-it-with-ai-coding-tools): how to write functions that can be proved, and what not to do. |
 | `proofonce init [directory]` | Write the runtime file `proofonce.ts`, for projects without the package. |
 
 | Option | Effect |
@@ -331,9 +331,11 @@ The exit code is 1 if a function or a method does something else, 2 if git could
 npx proofonce agents    # in the root of your project
 ```
 
-This writes a [skill](agents/SKILL.md) for Claude Code to `.claude/skills/proofonce/` and adds a [section](agents/AGENTS.md) to `AGENTS.md`, which many other tools read. Run it again after an update; it only touches what it wrote itself.
+This writes a [skill](agents/SKILL.md) for Claude Code to `.claude/skills/proofonce/` and adds a [section](agents/AGENTS.md) to `AGENTS.md`, which many other tools read. Claude Code reads it only since version 2.1.277, and not if there is a `CLAUDE.md` or `CLAUDE.local.md` in the project or in a folder above it. So a `CLAUDE.md` in the project gets the same section, unless it imports the other file with `@AGENTS.md`. Run it again after an update; it only touches what it wrote itself.
 
-The instructions exist mostly for one reason: the shortest way to a passing proof is to weaken the contract. They tell the tool not to do that, not to confirm a `draft` on its own, and to ask when the contract looks wrong. They are instructions, not a guarantee, so review changes to `requires` and `ensures` yourself.
+The section also says how to write new functions so that they can be proved: the rule apart from the clock, the store and the screen, a contract in the same change that says what the result is, limits far above real values, and no cutting into pieces beyond that.
+
+The most important part is about proofs that fail: the shortest way to a passing proof is to weaken the contract. The instructions tell the tool not to do that, not to confirm a `draft` on its own, and to ask when the contract looks wrong. They are instructions, not a guarantee, so review changes to `requires` and `ensures` yourself.
 
 `--json` prints the same results as one JSON document, with the arguments of every counterexample, proved fixes, missing invariants, and what was found out about loops.
 

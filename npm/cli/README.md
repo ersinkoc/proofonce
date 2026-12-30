@@ -11,7 +11,7 @@ npx proofonce split src/order.ts     # rules in large functions that could be pr
 npx proofonce diff                   # which functions and methods do something else than in the last commit? needs no contracts, reads JSX and classes
 npx proofonce same old.ts new.ts     # do both versions do the same? needs no contracts
 npx proofonce src/pricing.ts         # verify
-npx proofonce agents                 # instructions for AI coding tools
+npx proofonce agents                 # tell AI coding tools how to write functions that can be proved (AGENTS.md, CLAUDE.md)
 ```
 
 For example, this is proved for every cart that `requires` allows, without a test:

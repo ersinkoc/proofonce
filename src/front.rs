@@ -84,6 +84,8 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
     let alloc = Allocator::default();
     let ret = Parser::new(&alloc, src, SourceType::ts()).parse();
     if ret.panicked || !ret.errors.is_empty() {
+        let jsx = files.main().extension().is_some_and(|e| e == "tsx" || e == "jsx");
+        let hint = if jsx { "; functions with contracts belong in a `.ts` file, because files with JSX are not supported" } else { "" };
         return Err(ret
             .errors
             .iter()
@@ -92,7 +94,7 @@ fn parse_with(src: &str, files: &Files, texts: &[Rc<str>]) -> Result<Program, Ve
                 let start = at.map_or(0, |l| l.offset() as u32);
                 Diag {
                     span: Span::new(start, start + at.map_or(0, |l| l.len() as u32)),
-                    msg: format!("syntax error: {e}"),
+                    msg: format!("syntax error: {e}{hint}"),
                 }
             })
             .collect());

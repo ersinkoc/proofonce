@@ -266,6 +266,90 @@ fn agents_installs_and_updates_without_touching_the_rest() {
     assert_eq!(read(&skill), "my own skill");
 }
 
+/// Claude Code reads `AGENTS.md` only if there is no `CLAUDE.md`.
+#[test]
+fn agents_writes_to_a_claude_md_that_is_there() {
+    let dir = folder("agents-claude");
+    let claude = dir.join("CLAUDE.md");
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 0);
+    assert!(!claude.exists(), "it is not made");
+    let section = read(&dir.join("AGENTS.md"));
+
+    std::fs::write(&claude, "# Mine\n").unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 0);
+    assert_eq!(read(&claude), format!("# Mine\n\n{section}"));
+    assert_eq!(run(&dir, &["agents"]).0, 0);
+    assert_eq!(read(&claude), format!("# Mine\n\n{section}"), "only once");
+
+    // With an import it is read already.
+    for text in ["@AGENTS.md\n", "# Mine\n\nSee @./AGENTS.md.\n"] {
+        std::fs::write(&claude, text).unwrap();
+        assert_eq!(run(&dir, &["agents"]).0, 0);
+        assert_eq!(read(&claude), text);
+    }
+
+    // Damaged markers are left for the user.
+    std::fs::write(&claude, "<!-- proofonce:start -->\nhalf").unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 2);
+    assert_eq!(read(&claude), "<!-- proofonce:start -->\nhalf");
+
+    // The other place for it, alone and together with the first.
+    let inner = dir.join(".claude/CLAUDE.md");
+    std::fs::remove_file(&claude).unwrap();
+    for (text, new) in [("# In\n", format!("# In\n\n{section}")), ("@../AGENTS.md\n", "@../AGENTS.md\n".into()), ("@AGENTS.md\n", format!("@AGENTS.md\n\n{section}"))] {
+        std::fs::write(&inner, text).unwrap();
+        assert_eq!(run(&dir, &["agents"]).0, 0);
+        assert_eq!(read(&inner), new);
+    }
+    std::fs::write(&claude, "# Mine\n").unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 0);
+    assert_eq!(read(&claude), "# Mine\n", "the other one has it");
+    std::fs::write(&inner, "# In\n").unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 0);
+    assert_eq!(read(&claude), format!("# Mine\n\n{section}"));
+    assert_eq!(read(&inner), "# In\n", "once is enough");
+}
+
+/// Whatever is in there and was not written by proofonce stays.
+#[test]
+fn agents_keeps_what_others_wrote() {
+    let dir = folder("agents-keep");
+    let (notes, claude) = (dir.join("AGENTS.md"), dir.join("CLAUDE.md"));
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 0);
+    let section = read(&notes);
+    let (start, end) = ("<!-- proofonce:start -->", "<!-- proofonce:end -->");
+
+    // Not clear what belongs to whom.
+    for text in [format!("{start}\nold\n\nkeep me\n\n{section}"), format!("{section}\n{section}"), format!("{end}\n{start}\n")] {
+        std::fs::write(&claude, &text).unwrap();
+        assert_eq!(run(&dir, &["agents"]).0, 2);
+        assert_eq!(read(&claude), text);
+    }
+    // A text about the markers, and an import that is only an example.
+    for text in [format!("What is between `{start}` and `{end}` is generated.\n"), "```\n@AGENTS.md\n```\n".to_string()] {
+        std::fs::write(&claude, &text).unwrap();
+        assert_eq!(run(&dir, &["agents"]).0, 0);
+        assert_eq!(read(&claude), format!("{text}\n{section}"));
+    }
+    // The other line endings.
+    std::fs::write(&claude, "# Mine\r\n").unwrap();
+    for _ in 0..2 {
+        assert_eq!(run(&dir, &["agents"]).0, 0);
+        assert_eq!(read(&claude), format!("# Mine\r\n\r\n{}", section.replace('\n', "\r\n")));
+    }
+    // A link that git has written as text, in both directions.
+    std::fs::write(&claude, "AGENTS.md").unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 0);
+    assert_eq!(read(&claude), "AGENTS.md");
+    std::fs::write(&notes, "CLAUDE.md").unwrap();
+    std::fs::write(&claude, "# Mine\n").unwrap();
+    assert_eq!(run(&dir, &["agents"]).0, 0);
+    assert_eq!(read(&notes), "CLAUDE.md");
+    assert_eq!(read(&claude), format!("# Mine\n\n{section}"));
+}
+
 /// The instructions name fields and values; all of them must exist.
 #[test]
 fn instructions_match_the_output() {
@@ -284,12 +368,14 @@ fn instructions_match_the_output() {
 }
 
 #[test]
-fn the_example_in_the_skill_is_proved() {
-    let skill = include_str!("../agents/SKILL.md");
-    let example = skill.split("```ts\n").nth(1).unwrap().split("```").next().unwrap();
-    let dir = folder("skill-example");
-    std::fs::write(dir.join("a.ts"), example.replace("\"proofonce\"", "\"./proofonce.ts\"")).unwrap();
-    assert_eq!(run(&dir, &["--no-cache", "a.ts"]).0, 0);
+fn the_examples_in_the_instructions_are_proved() {
+    let dir = folder("instruction-examples");
+    let example = |text: &str| text.split("```ts\n").nth(1).unwrap().split("```").next().unwrap().replace("\"proofonce\"", "\"./proofonce.ts\"");
+    std::fs::write(dir.join("skill.ts"), example(include_str!("../agents/SKILL.md"))).unwrap();
+    assert_eq!(run(&dir, &["--no-cache", "skill.ts"]).0, 0);
+    // It is the model for new functions, so its contract has to say enough.
+    std::fs::write(dir.join("notes.ts"), example(include_str!("../agents/AGENTS.md"))).unwrap();
+    assert_eq!(run(&dir, &["--no-cache", "--strict", "notes.ts"]).0, 0);
 }
 
 /// `proofonce agents --help` once made a folder with that name.
@@ -303,6 +389,18 @@ fn options_are_not_taken_for_folders() {
             assert!(!dir.join(option).exists(), "{command} {option}");
         }
     }
+}
+
+#[test]
+fn a_contract_next_to_jsx_is_explained() {
+    let dir = folder("jsx-hint");
+    let rule = "import { ensures } from \"./proofonce.ts\";\nexport function yes(): boolean { ensures(r => r); return true; }\n";
+    std::fs::write(dir.join("a.tsx"), format!("{rule}export const A = () => <b>x</b>;\n")).unwrap();
+    let (exit, text) = run(&dir, &["a.tsx"]);
+    assert_eq!(exit, 2);
+    assert!(text.contains("belong in a `.ts` file"), "{text}");
+    std::fs::write(dir.join("b.tsx"), rule).unwrap();
+    assert_eq!(run(&dir, &["b.tsx"]).0, 0);
 }
 
 /// A description is not taken for the text itself.

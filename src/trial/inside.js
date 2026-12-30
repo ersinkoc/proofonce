@@ -52,9 +52,25 @@
     if (name) (pool[group] ??= []).push(p);
     return p;
   };
+  // What a browser keeps, with something in it that is the same for both versions. Whoever puts
+  // something there gets it back. What counts is what is in there when something else is asked,
+  // when time passes and at the end, not how it came there.
+  let changes = new Map(), changed_in, lists_all = false, own_json = [], own_words = [], not_listed = 0;
+  const settled = [];
+  const flush = () => {
+    if (!changes.size) return;
+    const all = [...changes.values()].sort(), into = changed_in;
+    changes = new Map();
+    settled.forEach(f => f());
+    for (const c of all) note(into, c);
+  };
+  Object.defineProperty(globalThis, "__lists", { value: () => lists_all });
+  // In how many runs somebody asked for one that is not among those that are listed.
+  Object.defineProperty(globalThis, "__not_listed", { value: () => not_listed });
   // Calls are written down up to some number, and then counted. Gives where it stands.
   const MOST = 300;
   const note = (into, call) => {
+    if (changes.size && into === changed_in) flush();
     // When it is asked counts as well, if time has passed.
     if (into === calls && clock !== said_at) { said_at = clock; note(into, `after ${clock} ms`); }
     if (into.length < MOST) return into.push(call) - 1;
@@ -90,7 +106,7 @@
     const way = path => new Proxy(function () {}, {
       ...closed,
       // `window.fetch` is `fetch`, and `dates.format` is `format` of that package.
-      get: (_, k) => typeof k !== "string" ? stop() : path === "" && (name === "*" || from === "" && name === "window") ? outside([from, k]) : way(`${path}.${k}`),
+      get: (_, k) => typeof k !== "string" ? stop() : path === "" && from === "" && name === "window" && Object.hasOwn(kept_there, k) ? kept_there[k] : path === "" && (name === "*" || from === "" && name === "window") ? outside([from, k]) : way(`${path}.${k}`),
       apply(_, self, args) {
         const had = marked;
         marked = true;
@@ -159,8 +175,18 @@
   };
   for (const [name, value] of Object.entries({
     setTimeout: timer(false), setInterval: timer(true), setImmediate: timer(false, true), clearTimeout: clear, clearInterval: clear, clearImmediate: clear,
+    // The next picture, sixty times in a second. It is known by its number.
+    requestAnimationFrame: f => {
+      if (typeof f !== "function") throw new TypeError("parameter 1 is not of type 'Function'");
+      const h = later(() => f(clock + 5000.5), 16 - clock % 16, [], false), n = ++frame;
+      frames.set(n, h);
+      return n;
+    },
+    cancelAnimationFrame: n => { if (frames.has(n)) clear(frames.get(n)); },
     queueMicrotask: f => { Promise.resolve().then(() => go_off({ f, args: [] })); },
   })) Object.defineProperty(world, name, { value, configurable: true });
+  let frame = 0;
+  const frames = new Map();
   const go_off = t => {
     try { t.f.apply(t.handle, t.args); } catch (e) { if (ended === undefined && !looked) note(calls, "an error that nobody catches"); }
   };
@@ -179,6 +205,7 @@
       ending = null;
       return false;
     }
+    if (next.at > clock) flush();
     clock = Math.max(clock, next.at);
     timers = timers.filter(t => t !== next);
     go_off(next);
@@ -266,6 +293,96 @@
   Object.defineProperty(globalThis, "__jsx", { value: jsx });
   Object.defineProperty(globalThis, "__component", { value: component });
   Object.defineProperty(globalThis, "__holder", { value: holder });
+  const storage = name => {
+    const id = `\uFDD4${JSON.stringify(["", name, 1])}\uFDD5`;
+    let all = new Map(), begun_with = new Map(), cleared = false, api = {}, names, mine, missed = false;
+    // Names that are in there as far as somebody can know who asks for all of them.
+    const some = () => {
+      if (mine) return mine;
+      // Also those that are made of what was given, as `user/${id}/name`.
+      const parts = texts.slice(0, 60), starts = ["", ...parts.filter(t => /[:._/-]$/.test(t)).slice(0, 6)], ends = ["", ...parts.filter(t => /^[:._/-]/.test(t)).slice(0, 4)];
+      return mine = new Set([...always(), ...own_words.flatMap(w => starts.flatMap(s => ends.map(e => s + w + e)))]);
+    };
+    const always = () => names ??= new Set(["a", ...[...texts].sort((a, b) => /[:._/-]$/.test(b) - /[:._/-]$/.test(a)).slice(0, 60).flatMap(t => [t, `${t}a`, `${t}b1`])]);
+    const value = k => {
+      if (!job || cleared || job.lists && !some().has(k)) return null;
+      const had = [seed, label, labels, origin, largest, recalled];
+      [seed, label, labels, origin, recalled] = [hash(`${name} ${k}`, run + 7), "", Object.create(null), undefined, null];
+      const r = random(), v = r < .35 ? null : r < .5 || r < .65 && !own_json.length ? JSON.stringify(make({ k: "any" }, 0)) ?? null : r < .65 ? pick([() => pick(own_json), () => `[${pick(own_json)}]`, () => `[${pick(own_json)},${pick(own_json)}]`])() : text();
+      [seed, label, labels, origin, largest, recalled] = had;
+      return v;
+    };
+    const first = (k, reads) => {
+      if (all.has(k)) return;
+      const v = value(k);
+      if (reads && job?.lists && !cleared && !missed && !some().has(k)) { missed = true; not_listed++; }
+      all.set(k, v);
+      begun_with.set(k, v);
+      // What was found there belongs to what was given.
+      if (reads && calls) (calls.reads ??= new Map()).set(`${name} ${k}`, [name, k, v]);
+    };
+    const change = (k, v) => {
+      first(k);
+      all.set(k, v);
+      if (!calls) return;
+      changed_in = calls;
+      if (begun_with.get(k) === v) changes.delete(`${name} ${k}`);
+      else changes.set(`${name} ${k}`, v === null ? `${id}.removeItem(${JSON.stringify(k)})` : `${id}.setItem(${JSON.stringify(k)}, ${JSON.stringify(v)})`);
+    };
+    const names_in = () => {
+      lists_all = true;
+      if (job) some().forEach(k => first(k, true));
+      return [...all.keys()].filter(k => all.get(k) !== null).sort();
+    };
+    const renew = () => { api = {
+      getItem(k) { k = String(k); first(k, true); return all.get(k); },
+      setItem(k, v) {
+        [k, v] = [String(k), String(v)];
+        const call = `${id}.setItem(${JSON.stringify(k)}, ${JSON.stringify(v)})`, times = (asks?.get(call) ?? 0) + 1, h = hash(call, dice0 + times);
+        asks?.set(call, times);
+        first(k);
+        // It may be full, which is thrown at once. What comes of that is compared, and not that.
+        if (failing && job.fails > 1 && h % 4 === 0 && all.get(k) !== v) { const [e, how] = failure(h); (calls.full ??= []).push(call + how); throw e; }
+        change(k, v);
+      },
+      removeItem(k) { change(String(k), null); },
+      clear() {
+        if (job?.lists) some().forEach(k => first(k));
+        for (const k of [...all.keys()]) change(k, null);
+        if (!job?.lists && !cleared && calls) { for (const k of all.keys()) changes.delete(`${name} ${k}`); changes.set(name, `${id}.clear()`); begun_with = new Map(all); changed_in = calls; cleared = true; }
+      },
+      key: n => names_in()[n] ?? null,
+      get length() { return names_in().length; },
+    }; };
+    settled.push(() => { begun_with = new Map(all); });
+    renew();
+    const whole = () => never(`it uses \`${name}\` in another way`);
+    const at = k => typeof k === "string" && names_in().includes(k) ? { value: all.get(k), writable: true, enumerable: true, configurable: true } : undefined;
+    const p = new Proxy({}, { get: (_, k) => typeof k !== "string" || k === "then" ? undefined : k in api ? api[k] : at(k)?.value, has: (_, k) => k in api || at(k) !== undefined, ownKeys: names_in, getOwnPropertyDescriptor: (_, k) => at(k), set: (_, k, v) => { api.setItem(k, v); return true; }, deleteProperty: (_, k) => { api.removeItem(k); return true; }, defineProperty: whole, getPrototypeOf: () => api });
+    beyond.set(p, name);
+    return [p, () => { all = new Map(); begun_with = new Map(); cleared = missed = false; mine = undefined; renew(); }];
+  };
+  const [for_long, empty_local] = storage("localStorage"), [for_now, empty_session] = storage("sessionStorage");
+  // Each has numbers of its own, so that it does not matter which one is asked first.
+  const sequence = salt => {
+    let s = 0;
+    return { again() { s = hash(salt, run + 11); }, next() { s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return (t ^ t >>> 14) >>> 0; } };
+  };
+  const for_ids = sequence("ids"), for_bytes = sequence("bytes");
+  const hex = n => Array.from({ length: n }, () => (for_ids.next() % 16).toString(16)).join("");
+  let own_parts;
+  const with_rest = name => new Proxy({}, { ...closed, get: (_, k) => typeof k !== "string" || k === "then" ? undefined : Object.hasOwn(own_parts[name], k) ? own_parts[name][k] : outside(["", name])[k] });
+  const kept_there = { localStorage: for_long, sessionStorage: for_now, performance: with_rest("performance"), crypto: with_rest("crypto") };
+  const renew_browser = () => {
+    empty_local(); empty_session(); for_ids.again(); for_bytes.again();
+    own_parts = {
+      performance: { now: () => clock + 5000.5 },
+      crypto: {
+        randomUUID: () => `${hex(8)}-${hex(4)}-4${hex(3)}-${"89ab"[for_ids.next() % 4]}${hex(3)}-${hex(12)}`,
+        getRandomValues(a) { const big = typeof a[0] === "bigint"; for (let i = 0; i < a.length; i++) a[i] = big ? BigInt(for_bytes.next()) << 32n | BigInt(for_bytes.next()) : for_bytes.next(); return a; },
+      },
+    };
+  };
   // Classes of the project. What their objects do is known by the class and by the fields.
   const made = new WeakMap(), met = new Set();
   const BASIC = new Set([Object, Array, Map, Set, RealDate, RegExp, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError].map(C => C.prototype));
@@ -320,7 +437,8 @@
     const more = (compoundVariants ?? []).flatMap(({ class: a, className: b, ...when }) => Object.entries(when).every(([k, v]) => Array.isArray(v) ? v.includes(asked[k]) : asked[k] === v) ? [a, b] : []);
     return clsx(base, own, more, given);
   };
-  Object.defineProperty(globalThis, "__classes", { value: Object.freeze({ clsx, lite, join, merge, cva, react: Object.freeze({ forwardRef: f => f, memo: f => f }) }) });
+  Object.defineProperty(globalThis, "__classes", { value: Object.freeze({ clsx, lite, join, merge, cva, react: Object.freeze({ forwardRef: f => f, memo: f => f }), browser: Object.freeze(kept_there) }) });
+  renew_browser();
   // The classes of one element: all of them, those that count for sure, which of them take
   // out another one, whether their order may matter besides that, and whether `twMerge` had a look at them.
   const classes = (text, page) => {
@@ -725,7 +843,8 @@
   globalThis.__job = j => { job = j; types = j.types; forwards = j.forwards; };
   const take = i => {
     // The run before may have been cut off anywhere.
-    stepping = false; quiet = 0; recalled = null; around = asked = null;
+    flush();
+    frame = 0; frames.clear(); stepping = false; quiet = 0; recalled = null; around = asked = null;
     clock = gone = said_at = since = 0; took = ""; timers = []; over = false; ending = undefined;
     seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; asks = new Map(); run = i; dice = dice0 = i * 7919 + 13; failing = job.fails && i % 5 === 4; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
     numbers = job.literals.filter(x => typeof x === "number");
@@ -733,13 +852,23 @@
     told = job.examples.filter(x => typeof x === "string");
     counted = job.examples.filter(x => typeof x === "number");
     fields = job.fields;
-    if (!job.session) return given_for(job.parameters);
+    own_json = []; own_words = [];
+    renew_browser();
+    const json_of = a => {
+      if (!job.storages) return a;
+      // Whoever looks into one that cannot be read is found out, but this is nobody.
+      const had = [looked, ended, late, came];
+      quiet++;
+      try { for (const x of a) { let t; try { t = JSON.stringify(x); } catch {} if (typeof t === "string" && t.length < 300) own_json.push(t); for (const s of [x, ...x !== null && typeof x === "object" && Object.getPrototypeOf(x) === Object.prototype ? Object.values(x) : []]) if ((typeof s === "string" || typeof s === "number") && String(s).length < 40 && own_words.length < 6) own_words.push(String(s)); } } catch {} finally { quiet--; [looked, ended, late, came] = had; }
+      return a;
+    };
+    if (!job.session) return json_of(given_for(job.parameters));
     // What was put in is asked for again.
     recalled = Object.create(null);
     const made = job.session.object ? given_for(job.parameters) : [];
     planned = [made, sessions.plan(job.session, i, job.parameters)];
     recalled = null;
-    return [...made, ...planned[1].steps.flatMap(step => step.args)];
+    return json_of([...made, ...planned[1].steps.flatMap(step => step.args)]);
   };
   const LOOKED = "it looks inside of an element, or of a component that is not run";
   let out, waiting, recent, begun = [0, 0];
@@ -802,6 +931,7 @@
   const handed_out = v => job.gives.map(({ path, params }) => ({ name: path.join("."), params, to: reach(v, path) })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
   const use = (at, all, v, a, heard) => {
     // What was there before any of them was called is compared first.
+    flush();
     const base = [...out[at]];
     base[3] = [...heard];
     const kept = out[at], used = { names: new Set(), heard, before: heard.length }, store = Object.create(null), objects = Object.create(null), steps = [];
@@ -968,10 +1098,16 @@
   };
   globalThis.__out = () => {
     settle();
+    flush();
     // What they call may be called much later.
     for (const { names, heard, before } of uses.splice(0)) if (heard.length > before) for (const name of names) tries[name][1]++;
     for (const end of [...asking.values()]) end();
     out.length = Math.max(out.length, begun[1]);
+    for (const x of out) if (x?.[3]?.full) { x[19] = x[3].full[0]; if (x[17]) x[17][19] = x[19]; }
+    for (const x of out) if (x?.[3]?.reads) {
+      x[18] = [...x[3].reads.values()].map(([name, k, v]) => [name, v === null ? "" : `${key(k)}: ${JSON.stringify(v)}`]);
+      if (x[17]) x[17][18] = x[18];
+    }
     return JSON.stringify(Array.from(out, x => x || ["waits", "", "", [], 0, ""]));
   };
   globalThis.__met = () => JSON.stringify([...met]);

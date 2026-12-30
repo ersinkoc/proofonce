@@ -52,12 +52,14 @@ const KNOWN: [&str; 54] = [
 ];
 /// Names of the browser and of Node that are asked for something. They are never called:
 /// what they are asked is written down.
-const PLATFORM: [&str; 16] = [
-    "fetch", "requestAnimationFrame", "cancelAnimationFrame", "requestIdleCallback", "cancelIdleCallback", "localStorage",
-    "sessionStorage", "document", "window", "history", "location", "navigator", "alert", "crypto", "performance", "indexedDB",
+const PLATFORM: [&str; 10] = [
+    "fetch", "requestIdleCallback", "cancelIdleCallback",
+    "document", "window", "history", "location", "navigator", "alert", "indexedDB",
 ];
+/// Something stands for these that does what they do, as far as it is known.
+const BROWSER: [&str; 4] = ["localStorage", "sessionStorage", "performance", "crypto"];
 /// These are run with a clock of their own.
-const TIMERS: [&str; 7] = ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask"];
+const TIMERS: [&str; 9] = ["requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask"];
 /// How much of a type is looked at.
 const STEPS: u32 = 4000;
 /// How many parts the description of a type may have.
@@ -502,6 +504,8 @@ impl<'a> View<'a> {
                     } else if PLATFORM.contains(&used.as_str()) && only_asked(&used).is_some() {
                         let alone = only_asked(&used) == Some(true);
                         all.entry(at).or_default().outside.insert(used.clone(), (String::new(), used.clone(), alone));
+                    } else if let Some(model) = BROWSER.iter().position(|b| *b == used) {
+                        all.entry(at).or_default().models.insert(used.clone(), ["browser.localStorage", "browser.sessionStorage", "browser.performance", "browser.crypto"][model]);
                     } else if TIMERS.contains(&used.as_str()) {
                         all.entry(at).or_default().timers = true;
                     } else if !KNOWN.contains(&used.as_str()) {
@@ -2677,7 +2681,7 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     let before = old.cut(at, name, member, &Tags::new()).map_err(|why| format!("before: {why}"))?;
     let now = new.cut(at, name, member, &before.tags).map_err(|why| format!("now: {why}"))?;
     // An object may also look at the time. Then some of the runs let it pass.
-    let looks = |c: &Cut| ["Date.now", "new Date()", "new Date;"].iter().any(|t| c.code.contains(t));
+    let looks = |c: &Cut| ["Date.now", "new Date()", "new Date;", "performance.now"].iter().any(|t| c.code.contains(t));
     let looks_now = looks(&before) || looks(&now);
     let timers = match before.timers || now.timers {
         true => json!(true),

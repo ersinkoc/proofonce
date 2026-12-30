@@ -41,7 +41,7 @@ function start(job, code) {
   const missed = vm.runInContext("__missed()", c);
   if (typeof missed === "string" && missed) throw new Refused(missed);
   if (error) throw error[0];
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, forwards: job.forwards, session: job.session });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, storages: job.storages, lists: job.lists, forwards: job.forwards, session: job.session });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   const whose = vm.runInContext("__whose", c);
   // Timers go off one by one, and what waits for something goes on in between.
@@ -72,6 +72,9 @@ function start(job, code) {
     once_more: i => { vm.runInContext(`__run(${i}, ${i + 1})`, c); pass(); },
     where: () => vm.runInContext("__where()", c),
     reached: () => vm.runInContext("__reached()", c) === true,
+    // Whether somebody asked for all that is in a storage.
+    lists: () => vm.runInContext("__lists()", c) === true,
+    not_listed: () => +vm.runInContext("__not_listed()", c),
     // How the functions did that it gives: how often they came to an end, and how often that was seen.
     tries: () => Object.entries(JSON.parse(text(vm.runInContext("__tries()", c, { timeout: PATIENCE })))),
     met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
@@ -197,7 +200,7 @@ function unknown(job, a, b) {
 function said([how, drawn, after, heard, , parts, plain, lists, ...rest], other) {
   const time = / after \d+ ms$/.exec(parts ?? "")?.[0] ?? "";
   const until = rest[7] ? ` in ${rest[7]} ms` : "";
-  const bad = heard.find(c => c.includes("\uFDD7") && c[0] !== "\uFDD8"), told = c => unmarked(c.replace(/^\uFDD8$/, "nobody takes care of an error").replace(/^\uFDD8([^]*)/, "nobody takes care of the failure of $1").replace(/\uFDD7[^]*/, ""));
+  const bad = heard.find(c => c.includes("\uFDD7") && c[0] !== "\uFDD8") ?? rest[11], told = c => unmarked(c.replace(/^\uFDD8$/, "nobody takes care of an error").replace(/^\uFDD8([^]*)/, "nobody takes care of the failure of $1").replace(/\uFDD7[^]*/, ""));
   const failed = bad ? ` after ${unmarked(bad.replace("\uFDD7", " failed").replace("\uFDDA", ""))}` : "";
   const result = plain ?? drawn, calls = heard.map(told).join("; ");
   const main = (how === "throws" ? "throws" : how === "rejects" ? "a promise that is rejected" : how === "endless" ? "calls itself without an end" : how === "resolves" ? `a promise of ${result}` : result) + (time && !(other[5] ?? "").endsWith(time) ? time : "") + failed;
@@ -216,7 +219,7 @@ function first_step(a, b) {
 function said_at(a, b, k) {
   if (k < 0) return [said(a.with(1, "the same").with(6, undefined), b.with(1, "the same")), said(b.with(1, "the same").with(6, undefined), a.with(1, "the same"))];
   const one = x => {
-    const bad = x[3].find(c => c.includes("\uFDD7") && c[0] !== "\uFDD8");
+    const bad = x[3].find(c => c.includes("\uFDD7") && c[0] !== "\uFDD8") ?? x[19];
     return unmarked(x[1].split(STEP)[k] ?? "nothing") + (bad ? ` after ${unmarked(bad.replace("\uFDD7", " failed").replace("\uFDDA", ""))}` : "");
   };
   return [one(a), one(b)];
@@ -351,6 +354,7 @@ async function compare(job) {
   job.fails = /\btry\b|\.(?:catch|then)\b/.test(code) ? 2 : FAILS.test(code) ? 1 : 0;
   // Something that waits goes on later.
   job.alone = !!job.session && /\bPromise\b/.test(code) || job.gives.length > 0;
+  job.storages = /\b(?:local|session)Storage\b/.test(code);
   // Calls can overlap only while time passes. What is done at once has no order to rely on.
   if (job.gives.length && /\bPromise\b|\basync\b/.test(code)) job.timers = true;
   let old = start(job, job.before), again = start(job, job.before), now;
@@ -403,6 +407,8 @@ async function compare(job) {
       }
       throw new Refused("it takes too long");
     }
+    // Then only names that are listed may be in there, also for the version that asks for one.
+    if (job.storages && !job.lists && (old.lists() || now.lists())) return compare(Object.assign(job, { lists: true }));
     if (job.fails) await abandoned([old, again, now]);
     for (let i = 0; i < step; i++) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
@@ -517,6 +523,7 @@ async function compare(job) {
     if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
     if (job.session && runs < FEW) throw new Refused(runs ? "it was hardly ever reached" : "no call that was tried came to it");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
+    if (job.lists && old.not_listed() > runs / 2) throw new Refused("it asks a storage for names that are hardly ever tried, because all names in it are listed somewhere");
     if (lost) throw new Refused("what it gives uses something that is not there, or not yet");
     const given = old.tries();
     for (const [name, [good]] of given) if (good < 10) throw new Refused(name ? `\`${name}\` of what it gives threw nearly each time` : "the function that it gives threw nearly each time");
@@ -531,8 +538,13 @@ async function compare(job) {
   for (const [i, a, c, step] of differ.slice(0, 300)) {
     if (best && step === undefined && differ[0][3] !== undefined) break;
     const k = job.session ? step ?? first_step(a, c) : -1, [then, before, now] = job.session ? ["", ...said_at(a, c, k)] : job.gives.length ? said_of_given(a, c) : ["", said(a, c), said(c, a)];
-    const x = { input: (old.input(i, k, a[11]) + then).replace(/^; /, ""), before, now };
-    const long = x.input.length + x.before.length + x.now.length;
+    // What any of them found in a storage.
+    const all = new Map();
+    for (const [name, text] of [...a[18] ?? [], ...c[18] ?? []].sort((x, y) => x.join() < y.join() ? -1 : 1)) all.set(name, (all.get(name) ?? new Set()).add(text));
+    const found = [...all].map(([name, some]) => { const has = [...some].filter(t => t).join(", "); return `${name} = {${has && ` ${has} `}}`; }).join(", "), given = (old.input(i, k, a[11]) + then).replace(/^; /, "");
+    const x = { input: found ? given ? `${found}; ${given}` : found : given, before, now };
+    // That one of them puts there what is there already says little.
+    const long = x.input.length + x.before.length + x.now.length + (job.storages && /it calls no function/.test(before + now) ? 200 : 0);
     if (!best || long < best.long) best = { ...x, long };
   }
   const { input } = best, [before, after] = shorter(best.before, best.now);

@@ -50,6 +50,12 @@ const KNOWN: [&str; 54] = [
     "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakSet", "arguments", "console", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "isFinite", "isNaN", "parseFloat", "parseInt", "undefined",
     "AggregateError", "BigInt64Array", "BigUint64Array", "Iterator",
 ];
+/// Hooks of React, and what stands for them.
+const HOOKS: [(&str, &str); 12] = [
+    ("createContext", "react.createContext"), ("useContext", "react.useContext"), ("useImperativeHandle", "react.useImperativeHandle"),
+    ("useState", "react.useState"), ("useReducer", "react.useReducer"), ("useRef", "react.useRef"), ("useMemo", "react.useMemo"), ("useCallback", "react.useCallback"),
+    ("useId", "react.useId"), ("useEffect", "react.useEffect"), ("useLayoutEffect", "react.useLayoutEffect"), ("useDebugValue", "react.useDebugValue"),
+];
 /// Names of the browser and of Node that are asked for something. They are never called:
 /// what they are asked is written down.
 const PLATFORM: [&str; 10] = [
@@ -148,6 +154,8 @@ struct Cut {
     outside: BTreeSet<String>,
     /// Whether timers go off in it.
     timers: bool,
+    /// The contexts of React that it makes, by the name of their variable.
+    contexts: BTreeSet<Name>,
 }
 
 /// A component in some code.
@@ -266,6 +274,17 @@ impl<'a> View<'a> {
     /// Whether all of React has this name, as in `import * as React` and `import React`.
     fn all_react(&self, by: usize, name: &str) -> bool {
         self.outline(by).and_then(|o| o.imports.get(name)).is_some_and(|(from, taken)| from == "react" && (*taken == Taken::All || *taken == Taken::Name("default".into())))
+    }
+
+    /// The call in `const Theme = createContext<T>(…)`.
+    fn context<'x>(&self, at: usize, v: &'x VariableDeclarator<'a>) -> Option<&'x CallExpression<'a>> {
+        let Expression::CallExpression(c) = v.init.as_ref()?.get_inner_expression() else { return None };
+        let own = match &c.callee {
+            Expression::Identifier(id) => self.react(at, &id.name) == Some("createContext"),
+            Expression::StaticMemberExpression(m) => m.property.name == "createContext" && matches!(&m.object, Expression::Identifier(id) if self.all_react(at, &id.name)),
+            _ => false,
+        };
+        own.then_some(c)
     }
 
     /// Whether an import that leads nowhere may still lead to a file of the project, as it
@@ -453,6 +472,14 @@ impl<'a> View<'a> {
                         }
                         self.need(top, at, &used, all)?;
                     } else if parsed.pieces.outline.imports.contains_key(&used) {
+                        if let Some(hook) = self.react(at, &used).and_then(|n| HOOKS.iter().find(|h| h.0 == n)) {
+                            all.entry(at).or_default().models.insert(used.clone(), hook.1);
+                            return Ok(());
+                        }
+                        if self.all_react(at, &used) && look.members.get(&used).is_some_and(|m| look.seen.get(&used) == Some(&m.1) && m.0.iter().all(|n| ["forwardRef", "memo"].contains(&n.as_str()) || HOOKS.iter().any(|h| h.0 == n))) {
+                            all.entry(at).or_default().models.insert(used.clone(), "react");
+                            return Ok(());
+                        }
                         // `forwardRef` and `memo` around a component only pass it on.
                         let members = look.members.get(&used);
                         let around = |name: &str| ["forwardRef", "memo"].contains(&name);
@@ -645,7 +672,8 @@ impl<'a> View<'a> {
         }
         let changed = self.changed(&all);
         let outside = all.values().flat_map(|n| n.outside.values().map(called)).collect();
-        let mut write = |i: usize, piece: &Piece, code: &mut String| -> Result<(), Why> {
+        let mut contexts = BTreeSet::new();
+        let mut write = |i: usize, piece: &Piece<'_, 'a>, code: &mut String| -> Result<(), Why> {
             let (text, names) = (self.files[i].text.expect("it was parsed"), others(i));
             literals.piece(piece);
             let mut look = Look::default();
@@ -661,7 +689,16 @@ impl<'a> View<'a> {
             let written = jsx::rewritten(text, piece.span(), &|r| piece.visit(r), (&names, &piece.used().at), &|name, rest| self.tag(i, name, rest, &look.bound, old, &tags), marks)?;
             match piece {
                 // The first value counts for what is changed while the program runs.
-                Piece::Variable(_) | Piece::Component(..) => *code += &format!("let {written};\n"),
+                Piece::Variable(_) | Piece::Component(..) => {
+                    *code += &format!("let {written};\n");
+                    if let Piece::Variable(v) = piece
+                        && let Some(id) = v.id.get_binding_identifier()
+                        && self.context(i, v).is_some()
+                    {
+                        *code += &format!("__context({}, {});\n", global(i, &id.name), Value::from(format!("{i} {}", id.name)));
+                        contexts.insert((i, id.name.to_string()));
+                    }
+                }
                 Piece::Class(c) => {
                     *code += &format!("{written};\n");
                     if let Some(id) = &c.id {
@@ -711,7 +748,7 @@ impl<'a> View<'a> {
             true => format!("return {};\n", global(at, name)),
             false => format!("return __m{at}.{name};\n"),
         };
-        Ok(Cut { code, literals: literals.values, large: literals.large, fields: literals.fields, tags: tags.into_inner(), classes, outside, timers })
+        Ok(Cut { code, literals: literals.values, large: literals.large, fields: literals.fields, tags: tags.into_inner(), classes, outside, timers, contexts })
     }
 
     /// The component in `forwardRef(...)` or `memo(...)`, if this is one.
@@ -750,7 +787,7 @@ impl<'a> View<'a> {
     }
 
     /// What the parameters are.
-    fn parameters(&self, at: usize, name: &str, nested: (usize, u32)) -> Result<Signature, Why> {
+    fn parameters(&self, at: usize, name: &str, contexts: &BTreeSet<Name>, nested: (usize, u32)) -> Result<Signature, Why> {
         fn peeled<'x, 'a>(e: &'x Expression<'a>) -> &'x Expression<'a> {
             match e {
                 Expression::ParenthesizedExpression(e) => peeled(&e.expression),
@@ -779,7 +816,7 @@ impl<'a> View<'a> {
                 _ => None,
             })
             .ok_or("it is not a plain function")?;
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false) };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default() };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
         // What is known about a component, where its parameters say nothing.
         let known = |n: usize, p: &FormalParameter<'a>| -> Option<Result<Value, Why>> {
@@ -817,7 +854,16 @@ impl<'a> View<'a> {
         more.retain(|m| given.iter().all(|g: &Given| g.0 != m.0));
         given.extend(more);
         given.retain(|g| !g.1.contains(&Value::Null));
-        Ok((out, kinds.types()?, given))
+        // What is around it, where that has a type. Of the others it gets what they begin with.
+        let around = contexts.iter().filter_map(|(i, name)| {
+            let call = self.named(*i, name)?.iter().find_map(|p| if let Piece::Variable(v) = p { self.context(*i, v) } else { None })?;
+            let kind = match call.type_arguments.as_ref().and_then(|t| t.params.first()) {
+                Some(t) => kinds.of(*i, t, &Env::new(), 0).ok(),
+                None => call.arguments.first().and_then(|a| kinds.begins(*i, a.as_expression()?)),
+            };
+            Some((format!("{i} {name}"), kind.unwrap_or(Value::Null)))
+        }).collect();
+        Ok((out, kinds.types()?, given, around))
     }
 }
 
@@ -1608,6 +1654,8 @@ struct Kinds<'v, 'a> {
     copied: Cell<usize>,
     /// Whether functions say what they take. Only those that somebody else will call do.
     signed: Cell<bool>,
+    /// How often `written` was called, and how deep it is. `const f = useCallback(f, [])` has no end.
+    looks: Cell<(u32, u32)>,
 }
 
 /// A function that is part of what another one gives, as `["api", "reset"]`, and what it takes.
@@ -1626,7 +1674,7 @@ fn add_given(out: &mut Vec<Given>, path: &[String], params: Vec<Value>) {
 
 /// What a function takes, the types in there that are looked up later, and the functions that
 /// it gives.
-type Signature = (Vec<Value>, Value, Vec<Given>);
+type Signature = (Vec<Value>, Value, Vec<Given>, Vec<(String, Value)>);
 
 /// The types that are given to another one, as `P` in `FC<P>`.
 fn given<'t, 'a>(t: &'t TSType<'a>) -> Vec<&'t TSType<'a>> {
@@ -1714,6 +1762,73 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         out
     }
 
+    /// The kind of something by what it is at the beginning, as in `useState(0)`.
+    fn begins(&self, at: usize, e: &Expression<'a>) -> Option<Value> {
+        // Of a large table nobody needs to know everything.
+        self.steps.set(self.steps.get() + 1);
+        if self.steps.get() > STEPS {
+            return None;
+        }
+        let kind = |k: &str| Some(json!({ "k": k }));
+        match e {
+            Expression::ParenthesizedExpression(e) => self.begins(at, &e.expression),
+            Expression::TSAsExpression(x) => match x.type_annotation.is_const_type_reference() {
+                true => self.begins(at, &x.expression),
+                false => self.of(at, &x.type_annotation, &Env::new(), 0).ok(),
+            },
+            Expression::NumericLiteral(_) => kind("number"),
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => kind("string"),
+            Expression::BooleanLiteral(_) => kind("boolean"),
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => Some(json!({ "k": "function", "of": any() })),
+            Expression::ArrayExpression(a) => {
+                let all: Vec<Value> = a.elements.iter().map(|e| self.begins(at, e.as_expression()?)).collect::<Option<_>>()?;
+                all.first().filter(|k| all.iter().all(|o| o == *k)).map(|k| json!({ "k": "list", "of": k }))
+            }
+            Expression::ObjectExpression(o) => Some(with_fields(o.properties.iter().map(|p| match p {
+                ObjectPropertyKind::ObjectProperty(p) => Some(json!([p.key.static_name()?, self.begins(at, &p.value).unwrap_or_else(any), false])),
+                _ => None,
+            }).collect::<Option<Vec<_>>>()?)),
+            _ => None,
+        }
+    }
+
+    /// What `setN` takes in `const [n, setN] = useState(0)`, and the same for `useReducer`.
+    fn setter(&self, at: usize, d: &VariableDeclarator<'a>, name: &str, env: &Env) -> Option<Vec<Value>> {
+        let BindingPattern::ArrayPattern(p) = &d.id else { return None };
+        if p.elements.get(1)?.as_ref()?.get_binding_identifier()?.name != name {
+            return None;
+        }
+        let Expression::CallExpression(c) = d.init.as_ref()?.get_inner_expression() else { return None };
+        let first = c.arguments.first().and_then(|a| a.as_expression());
+        let kind = match (self.hook(at, c)?, &c.type_arguments) {
+            ("useState", Some(t)) => self.of(at, t.params.first()?, env, 0).ok()?,
+            ("useState", None) => self.begins(at, first?)?,
+            ("useReducer", _) => {
+                let Expression::Identifier(id) = first? else { return None };
+                let action = self.view.named(at, &id.name)?.iter().find_map(|p| match p {
+                    Piece::Function(f) => f.params.items.get(1),
+                    Piece::Variable(v) => match v.init.as_ref()?.get_inner_expression() {
+                        Expression::ArrowFunctionExpression(f) => f.params.items.get(1),
+                        _ => None,
+                    },
+                    _ => None,
+                })?;
+                self.of(at, &action.type_annotation.as_ref()?.type_annotation, &Env::new(), 0).ok()?
+            }
+            _ => return None,
+        };
+        Some(vec![json!({ "name": "value", "type": kind, "optional": false })])
+    }
+
+    /// Which hook of React is called.
+    fn hook<'x>(&'x self, at: usize, c: &'x CallExpression<'a>) -> Option<&'x str> {
+        match &c.callee {
+            Expression::Identifier(id) => self.view.react(at, &id.name),
+            Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(id) if self.view.all_react(at, &id.name)) => Some(m.property.name.as_str()),
+            _ => None,
+        }
+    }
+
     /// The functions in a value of this kind that can be called.
     fn callable(v: &Value, path: &[String], out: &mut Vec<Given>) {
         match v["k"].as_str() {
@@ -1724,6 +1839,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 Self::callable(&v["more"], path, out);
             }
             Some("or") => v["of"].as_array().into_iter().flatten().for_each(|v| Self::callable(v, path, out)),
+            Some("tuple") if path.len() < 3 => v["of"].as_array().into_iter().flatten().enumerate().for_each(|(n, v)| Self::callable(v, &[path, &[n.to_string()]].concat(), out)),
             _ if path.len() < 3 => for f in fields(v).into_iter().flatten().filter(|f| f[0] != MORE) {
                 Self::callable(&f[1], &[path, &[f[0].as_str().unwrap_or_default().to_string()]].concat(), out);
             },
@@ -1734,6 +1850,16 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
     /// The same for what is written there, if all parameters have types. `body` is where names
     /// are looked up.
     fn written<'x>(&self, at: usize, e: &'x Expression<'a>, body: &'x [Statement<'a>], env: &Env, path: &[String], out: &mut Vec<Given>) {
+        let (all, deep) = self.looks.get();
+        if all > 2000 || deep > 20 {
+            return;
+        }
+        self.looks.set((all + 1, deep + 1));
+        self.written_there(at, e, body, env, path, out);
+        self.looks.set((self.looks.get().0, deep));
+    }
+
+    fn written_there<'x>(&self, at: usize, e: &'x Expression<'a>, body: &'x [Statement<'a>], env: &Env, path: &[String], out: &mut Vec<Given>) {
         let add = |params: &FormalParameters<'a>, types: Option<&TSTypeParameterDeclaration<'a>>, out: &mut Vec<Given>| {
             let told = params.items.iter().all(|p| p.type_annotation.is_some() || p.initializer.is_some()) && params.rest.as_ref().is_none_or(|r| r.type_annotation.is_some());
             match self.list(at, params, &self.generic(at, types, env, 0), &|_, _| None) {
@@ -1748,6 +1874,9 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 match s {
                     Statement::FunctionDeclaration(f) if f.id.as_ref().is_some_and(|n| n.name == id.name) => add(&f.params, f.type_parameters.as_deref(), out),
                     Statement::VariableDeclaration(v) => for d in &v.declarations {
+                        if let Some(params) = self.setter(at, d, &id.name, env) {
+                            add_given(out, path, params);
+                        }
                         let own = d.id.get_binding_identifier().is_some_and(|n| n.name == id.name);
                         if let Some(t) = d.type_annotation.as_ref().filter(|_| own) {
                             let was = self.signed.replace(true);
@@ -1777,6 +1906,26 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                         out.extend(more);
                     },
                     _ => {}
+                }
+            },
+            // `useCallback(f, [])` is `f`.
+            Expression::CallExpression(c) => if let Some(f) = c.arguments.first().and_then(|a| a.as_expression()) {
+                match (self.hook(at, c), f.get_inner_expression()) {
+                    (Some("useCallback"), f) => self.written(at, f, body, env, path, out),
+                    (Some("useMemo"), Expression::ArrowFunctionExpression(f)) => {
+                        let mut all = Returned { found: vec![] };
+                        match f.body.statements.first() {
+                            Some(Statement::ExpressionStatement(e)) if f.expression => all.found.push(&e.expression),
+                            _ => all.statements(&f.body.statements),
+                        }
+                        all.found.into_iter().for_each(|e| self.written(at, e, body, env, path, out));
+                    }
+                    _ => {}
+                }
+            },
+            Expression::ArrayExpression(a) if path.len() < 3 => for (n, e) in a.elements.iter().enumerate() {
+                if let Some(e) = e.as_expression() {
+                    self.written(at, e, body, env, &[path, &[n.to_string()]].concat(), out);
                 }
             },
             Expression::ObjectExpression(o) if path.len() < 3 => for p in &o.properties {
@@ -2710,6 +2859,7 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     }
     let (mut was, types_before, mut parameters, types, sessions);
     let (mut gives_before, mut gives_now) = (vec![], vec![]);
+    let (mut around_before, mut around_now) = (vec![], vec![]);
     if let Some(member) = member {
         let others = others.iter().filter_map(|n| n.strip_prefix(name)?.strip_prefix('.')).filter(|n| *n != member).map(String::from).collect();
         let (a, b) = fitting(|n| Ok((old.session(at, name, member, &others, n)?, new.session(at, name, member, &others, n)?)), |s| s.size())?;
@@ -2717,7 +2867,7 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
         sessions = Some((a, b));
     } else {
         let size = |all: &Signature| all.0.iter().chain([&all.1]).map(|v| parts(v, PARTS)).sum::<usize>();
-        ((was, types_before, gives_before), (parameters, types, gives_now)) = fitting(|n| Ok((old.parameters(at, name, n)?, new.parameters(at, name, n)?)), size)?;
+        ((was, types_before, gives_before, around_before), (parameters, types, gives_now, around_now)) = fitting(|n| Ok((old.parameters(at, name, &before.contexts, n)?, new.parameters(at, name, &now.contexts, n)?)), size)?;
         sessions = None;
     }
     // A component always gets an object, also if it takes nothing.
@@ -2740,8 +2890,13 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
         let now = gives_now.iter().find(|n| n.0 == path)?.1.clone();
         Some((path, agreed(was, now, &found).ok()?))
     }).collect();
+    // The same for what is around a component.
+    let contexts: Vec<Value> = around_before.into_iter().filter_map(|(name, was)| {
+        let is = &around_now.iter().find(|n| n.0 == name)?.1;
+        Some(json!({ "name": name, "type": found.both(&was, is).filter(|_| !was.is_null() && !is.is_null()) }))
+    }).collect();
     let types_now = Value::Object(found.out.into_inner());
-    let given: Vec<&Value> = session["members"].as_array().into_iter().flatten().flat_map(|m| m["params"].as_array()).flatten().chain(gives.iter().flat_map(|g| &g.1)).collect();
+    let given: Vec<&Value> = session["members"].as_array().into_iter().flatten().flat_map(|m| m["params"].as_array()).flatten().chain(gives.iter().flat_map(|g| &g.1)).chain(&contexts).collect();
     // It could be compared with one that the class itself has, as `Level.HIGH`.
     let mut kinds: Vec<&Value> = parameters.iter().chain(given).map(|p| &p["type"]).chain(types_now.as_object().into_iter().flat_map(|t| t.values())).collect();
     while let Some(v) = kinds.pop() {
@@ -2791,8 +2946,16 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     let bare = if explain.is_empty() { None } else { with(grown(), new, &[]) };
     // The class as it was, but with this part as it is now, if the one above does not settle it.
     let placed = member.filter(|_| !only && session["alone"] == false).and_then(|m| with(near(), new, &[m]));
+    // One that is drawn is used as on a page, and a hook as in a component.
+    let hooks = [&before.code, &now.code].iter().any(|c| HOOKS.iter().any(|h| h.0 != "createContext" && c.contains(&format!("__classes.{}", h.1))) || c.contains("__classes.react;"));
+    let play = match (page, hooks) {
+        (2, _) => json!("page"),
+        (_, true) if name.starts_with("use") => json!("hook"),
+        (_, true) => return Err("it uses hooks, but is no component and no hook".into()),
+        _ => Value::Null,
+    };
     let gives: Vec<Value> = gives.iter().filter(|_| page == 0).map(|(path, params)| json!({ "path": path, "params": params })).collect();
-    let job = json!({ "gives": gives, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let job = json!({ "gives": gives, "play": play, "contexts": contexts, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let mut hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     // Nobody can see one with `#`.
@@ -2835,27 +2998,21 @@ fn usable() -> Result<(), Why> {
     }
 }
 
-/// The script of the other process, without its comments: Windows allows no more than 32,767
-/// letters in one command.
-fn outside() -> String {
-    include_str!("trial/outside.js").lines().map(str::trim_start).filter(|l| !l.starts_with("//")).flat_map(|l| [l, "\n"]).collect()
-}
-
-#[test]
-fn the_script_fits_into_a_command_of_windows() {
-    let script = outside();
-    // Each of these gets another letter before it.
-    let more = script.chars().filter(|c| matches!(c, '"' | '\\')).count();
-    assert!(script.encode_utf16().count() + more < 31_000);
-}
+/// Reads the script and what it works on, and starts it. The script itself does not fit into a
+/// command: Windows allows no more than 32,767 letters. Otherwise a letter that is more than one
+/// byte long may be cut in two, so it is read as text.
+const BEGIN: &str = r#"let t = ""; process.stdin.setEncoding("utf8").on("data", d => t += d).on("end", () => { const n = t.indexOf("\n") + 1, to = n + Number(t.slice(0, n)); globalThis.__given = t.slice(to); const script = t.slice(n, to); t = undefined; new (require("node:vm").Script)(script).runInThisContext(); });"#;
 
 fn compare(job: &str) -> Trial {
     let not = |why: &str| Trial::Not(why.into());
-    let script = outside();
-    let Ok(mut child) = node().args(["-e", &script]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else { return not("node did not start") };
+    let script = include_str!("trial/outside.js");
+    let Ok(mut child) = node().args(["-e", BEGIN]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else { return not("node did not start") };
     let (mut to, mut from) = (child.stdin.take().expect("a pipe"), child.stdout.take().expect("a pipe"));
     let text = std::thread::scope(|s| {
-        s.spawn(move || to.write_all(job.as_bytes()));
+        s.spawn(move || {
+            to.write_all(format!("{}\n{script}", script.encode_utf16().count()).as_bytes())?;
+            to.write_all(job.as_bytes())
+        });
         let reader = s.spawn(move || {
             let mut text = String::new();
             from.read_to_string(&mut text).map(|_| text)

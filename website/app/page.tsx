@@ -50,7 +50,7 @@ export default function Page() {
           <p className="mt-4 max-w-[42rem]">
             This works on the code you have today, without any contract and without changing a file. It takes everything
             that is not the same as in the last commit and tries to prove that it still does the same. What cannot be proved is
-            run 1000 times in both versions: functions, methods of classes and React components without hooks. Run it
+            run 1000 times in both versions: functions, methods of classes, React components and hooks. Run it
             after an AI has refactored something, and before you commit.
           </p>
           <div className="mt-8 max-w-[42rem]"><Command text="npx --package @proofonce/cli proofonce diff" /></div>

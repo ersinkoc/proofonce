@@ -92,7 +92,7 @@ export const changes = [
   {
     id: "badge",
     name: "A React component",
-    about: "Components without hooks are compared by the tags, props, classes and texts that they give back.",
+    about: "Components are compared by the tags, props, classes and texts that they give back.",
     code: `export function Badge({ count, max = 99 }: Props) {
 - if (count === 0) return null;
   return (
@@ -106,5 +106,23 @@ export const changes = [
     ->  before: nothing,
         now: <span className="badge">0</span>
     seen in 106 of 1000 trial runs`,
+  },
+  {
+    id: "hook",
+    name: "A hook that forgets to clean up",
+    about: "Hooks and components are used after the first drawing: clicked, given something else, left alone for a while and taken away. Here an old timer still goes off and puts an old text back.",
+    code: `export function useDebounced(text: string, ms: number) {
+  const [last, setLast] = useState(text);
+  useEffect(() => {
+    const timer = setTimeout(() => setLast(text), ms);
+-   return () => clearTimeout(timer);
+  }, [text, ms]);
+  return last;
+}`,
+    output: `✗ useDebounced: not the same
+    text = "0#0af", ms = 991;
+    again with "#ff0000-3", 841; wait(1000)
+    ->  before: "#ff0000-3", now: nothing changes
+    seen in 19 of 1000 trial runs`,
   },
 ];

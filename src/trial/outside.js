@@ -1,6 +1,6 @@
 // One comparison in a process of its own, which has no permission for anything.
 "use strict";
-const vm = require("node:vm"), { stripTypeScriptTypes } = require("node:module"), { types } = require("node:util"), { stdin, stdout } = process;
+const vm = require("node:vm"), { stripTypeScriptTypes } = require("node:module"), { types } = require("node:util"), { stdout } = process;
 // `node:vm` is no wall. Whoever gets over it should find nothing of use.
 for (const name of ["binding", "_linkedBinding", "getBuiltinModule", "dlopen", "mainModule", "kill", "env"]) {
   try { Object.defineProperty(process, name, { value: undefined, configurable: false, writable: false }); } catch { delete process[name]; }
@@ -14,9 +14,9 @@ for (const C of [Object, Function, Array, String, Number, Boolean, RegExp, Date,
 }
 const LARGE = "the type of a parameter is too large", MANY = "it sets too many timers";
 const RUNS = 1000, AT_ONCE = 50, FEW = 100, BRIEF = 100, PATIENCE = 1500, SURE = 5000, TOTAL = 4000;
-let input = "";
-// Otherwise a letter that is more than one byte long may be cut in two.
-stdin.setEncoding("utf8").on("data", d => input += d).on("end", async () => {
+const input = globalThis.__given;
+delete globalThis.__given;
+setImmediate(async () => {
   let out;
   try { out = await compare(JSON.parse(input)); } catch (e) { out = { refused: e instanceof Refused ? e.message : late(e) ? "it takes too long" : "it does not run on its own" }; }
   stdout.write(JSON.stringify(out));
@@ -27,6 +27,12 @@ const late = e => types.isNativeError(e) && Object.getOwnPropertyDescriptor(e, "
 const text = v => { if (typeof v !== "string") throw new Refused("it does not run on its own"); return v; };
 // One limit for many parts, because each limit costs more than a run.
 const begin_all = new vm.Script("__parts()");
+// What `useId` gives says nothing but where the same one stands.
+function ids_in_order(x) {
+  const all = new Map(), one = t => t.replace(/:r\d+r:[\w-]*/g, id => { if (!all.has(id)) all.set(id, `:r${all.size + 1}:`); return all.get(id); });
+  if (x[1].includes("r:") || x[3].some(c => c.includes("r:"))) { x[1] = one(x[1]); x[3] = x[3].map(one); if (x[6] !== undefined) x[6] = one(x[6]); }
+  for (const i of [17, 21]) if (x[i]) ids_in_order(x[i]);
+}
 function limited(f, timeout) {
   globalThis.__parts = f;
   try { begin_all.runInThisContext({ timeout }); } finally { delete globalThis.__parts; }
@@ -41,7 +47,7 @@ function start(job, code) {
   const missed = vm.runInContext("__missed()", c);
   if (typeof missed === "string" && missed) throw new Refused(missed);
   if (error) throw error[0];
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, storages: job.storages, lists: job.lists, forwards: job.forwards, session: job.session });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, play: job.play, contexts: job.contexts, storages: job.storages, lists: job.lists, forwards: job.forwards, session: job.session });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   const whose = vm.runInContext("__whose", c);
   // Timers go off one by one, and what waits for something goes on in between.
@@ -65,7 +71,9 @@ function start(job, code) {
       limited(() => { for (const part of parts) { part.runInContext(c); pass(); } }, timeout);
       const rows = JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
       // What is left out in the middle comes back as `null`.
-      if (job.gives.length) for (const x of rows) x.forEach((v, i) => { if (v === null) x[i] = undefined; });
+      const back = x => x.forEach((v, i) => { if (v === null) x[i] = undefined; else if (i === 17 || i === 21) back(v); });
+      if (job.gives.length || job.play) rows.forEach(back);
+      if (job.play) rows.forEach(ids_in_order);
       return this.last = rows;
     },
     // It has come to an end before, so it needs no limit.
@@ -227,6 +235,8 @@ function said_at(a, b, k) {
 // The same for the functions that it gives: how they are called up to the first difference, and
 // what comes of that.
 function said_of_given(a, b) {
+  // Only names of classes are not the same.
+  if (first_step(a, b) < 0 && classes(a[7], b[7]) && (a[6] ?? a[1]) !== (b[6] ?? b[1])) [a, b] = [a, b].map(v => v.with(1, v[6] ?? v[1]));
   const k = first_step(a, b), part = (x, i) => (x?.split(STEP)[i] ?? "").split("\uFDDC"), [x, y] = [a, b].map(v => v.with(1, part(v[1], 0)[0]).with(6, v[6] === undefined ? undefined : part(v[6], 0)[0]));
   // It may be called with something that is not the same any more.
   if (k > 0 && part(a[1], k)[0] && part(b[1], k)[0] && part(a[1], k)[0] !== part(b[1], k)[0]) {
@@ -353,10 +363,10 @@ async function compare(job) {
   const code = [job.before, job.now].join("\n").replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[^]*?\*\//g, " ");
   job.fails = /\btry\b|\.(?:catch|then)\b/.test(code) ? 2 : FAILS.test(code) ? 1 : 0;
   // Something that waits goes on later.
-  job.alone = !!job.session && /\bPromise\b/.test(code) || job.gives.length > 0;
+  job.alone = !!job.session && /\bPromise\b/.test(code) || job.gives.length > 0 || !!job.play;
   job.storages = /\b(?:local|session)Storage\b/.test(code);
   // Calls can overlap only while time passes. What is done at once has no order to rely on.
-  if (job.gives.length && /\bPromise\b|\basync\b/.test(code)) job.timers = true;
+  if ((job.gives.length || job.play) && /\bPromise\b|\basync\b|\.then\b/.test(code)) job.timers = true;
   let old = start(job, job.before), again = start(job, job.before), now;
   try { now = start(job, job.now); } catch (e) { throw e instanceof Refused ? e : new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
@@ -412,13 +422,22 @@ async function compare(job) {
     if (job.fails) await abandoned([old, again, now]);
     for (let i = 0; i < step; i++) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
-      if (job.gives.length) {
+      if (job.gives.length || job.play) {
         // What it gives itself comes first, and then what the functions in it do. If these are
         // not the same ones, nothing is known about them.
-        const [x, y] = [a[i], c[i]].map(x => x[17] ?? x);
-        if (!same(x, y) || a[i][16] !== c[i][16]) {
-          if (same(x, y)) hidden = true;
-          [a[i], c[i]] = [x, y];
+        // If the effects of one cannot be run, it is what was drawn before that.
+        const ended = [a[i], c[i]].some(x => ["cut", "looks", "lost"].includes(x[0])), early = ended && [a[i], c[i]].some(x => x[21] && JSON.stringify(x[17]) === JSON.stringify(x[21])), [x, y] = [a[i], c[i]].map(x => early && x[21] ? x[21] : x[17] ?? x);
+        if (!same(x, y) || !ended && a[i][16] !== c[i][16]) {
+          // Up to where something else can be called they had the same calls.
+          const p = a[i][16]?.split("\n") ?? [], q = c[i][16]?.split("\n") ?? [], d = p.findIndex((t, n) => t !== q[n]), upto = v => {
+            const m = v[22][d], cut = t => t?.split(STEP).slice(0, m[0] + 1).join(STEP);
+            return v.with(1, cut(v[1])).with(6, cut(v[6])).with(3, v[3].slice(0, m[1])).with(7, v[7].slice(0, m[2])).with(4, m[3]);
+          };
+          if (same(x, y) && !ended && d >= 0 && a[i][22]?.[d] && c[i][22]?.[d] && !same(upto(a[i]), upto(c[i]))) [a[i], c[i]] = [upto(a[i]), upto(c[i])];
+          else {
+            if (same(x, y)) hidden = true;
+            [a[i], c[i]] = [x, y];
+          }
         }
       }
       const blame = (all, why) => { for (const [name, is_near, late] of all) { left.add(name); if (is_near) near ??= late ? `something goes on after a call that cannot be run${why}` : `it depends on \`${name}\`, which cannot be run${why}`; } };
@@ -454,6 +473,7 @@ async function compare(job) {
       }
       visible ||= job.session && (a[i][10] || a[i][2] !== "" || a[i][3].length > 0 || a[i][1].split(STEP).slice(a[i][9]).some(t => !["", "undefined", "itself", "made", "a promise of undefined"].includes(t)));
       if (both) {
+        if (a[i][23] !== c[i][23]) unsure ??= "a function that it gives to a component gives something else, and whether that counts is not known";
         if ((a[i][13] ?? 0) !== (c[i][13] ?? 0)) unsure ??= "it gives an object that is not the same in what is private";
         continue;
       }
@@ -518,6 +538,7 @@ async function compare(job) {
     if (unsure) throw new Refused(unsure);
     for (const [why, times] of short) if (why !== LARGE && (why !== MANY || runs < FEW) || why === LARGE && times > runs) throw new Refused(why);
     if (near) throw new Refused(near);
+    for (const { name, type } of job.contexts ?? []) if (!type) throw new Refused(`nothing says what \`${name.split(" ")[1]}\` may have in it`);
     if (job.session?.gone.length) throw new Refused(job.session.gone[0]);
     if (job.session && runs < FEW && first) throw new Refused(first);
     if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
@@ -526,8 +547,8 @@ async function compare(job) {
     if (job.lists && old.not_listed() > runs / 2) throw new Refused("it asks a storage for names that are hardly ever tried, because all names in it are listed somewhere");
     if (lost) throw new Refused("what it gives uses something that is not there, or not yet");
     const given = old.tries();
-    for (const [name, [good]] of given) if (good < 10) throw new Refused(name ? `\`${name}\` of what it gives threw nearly each time` : "the function that it gives threw nearly each time");
-    if (given.length && given.every(([, [, seen]]) => seen < 10)) throw new Refused("nothing that a caller can see depends on the functions that it gives");
+    for (const [name, [good]] of given) if (good < 10) throw new Refused(name ? `\`${name.split("\n")[0]}\`${job.play === "page" ? "" : " of what it gives"} threw nearly each time, or was hardly ever there` : "the function that it gives threw nearly each time");
+    if (given.length && job.play !== "page" && given.every(([, [, seen]]) => seen < 10)) throw new Refused("nothing that a caller can see depends on the functions that it gives");
     if (job.session && !visible) throw new Refused("nothing that a caller can see depends on it");
     return { runs, threw, shared, left: [...left].sort(), constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };
   }
@@ -537,7 +558,7 @@ async function compare(job) {
   if (job.session) differ.sort((a, b) => (a[3] === undefined) - (b[3] === undefined));
   for (const [i, a, c, step] of differ.slice(0, 300)) {
     if (best && step === undefined && differ[0][3] !== undefined) break;
-    const k = job.session ? step ?? first_step(a, c) : -1, [then, before, now] = job.session ? ["", ...said_at(a, c, k)] : job.gives.length ? said_of_given(a, c) : ["", said(a, c), said(c, a)];
+    const k = job.session ? step ?? first_step(a, c) : -1, [then, before, now] = job.session ? ["", ...said_at(a, c, k)] : job.gives.length || job.play ? said_of_given(a, c) : ["", said(a, c), said(c, a)];
     // What any of them found in a storage.
     const all = new Map();
     for (const [name, text] of [...a[18] ?? [], ...c[18] ?? []].sort((x, y) => x.join() < y.join() ? -1 : 1)) all.set(name, (all.get(name) ?? new Set()).add(text));

@@ -1457,7 +1457,7 @@
           // All that is done at once is over before the next call. Its order says nothing.
           const go_on = () => { if (job.timers) passes(next, 0); else next(); };
           const done = () => { open--; if (waits) go_on(); else if (done_with && !open) finish(); };
-          x.then(x => { tell("a promise of ", x, true, true); done(); }, e => { if (e instanceof ReferenceError) left = 0; tell(e instanceof ReferenceError ? "\uFDDD" : "a promise that is rejected", undefined, false, true); done(); });
+          x.then(x => { tell("a promise of ", back === "done" ? undefined : x, true, true); done(); }, e => { if (e instanceof ReferenceError) left = 0; tell(e instanceof ReferenceError ? "\uFDDD" : "a promise that is rejected", undefined, false, true); done(); });
           if (!waits) go_on();
           return true;
         }
@@ -1734,7 +1734,7 @@
         const promised = x !== null && typeof x === "object" && !elements.has(x) && !beyond.has(x) && x instanceof Promise;
         // What an event handler gives counts for nothing, but a component may ask for it.
         if (perhaps_asked) kept[23] = `${kept[23] ?? ""};${!x || promised ? "" : typeof x === "function" ? "a function" : show(x)}`;
-        const later = v => { if (v !== undefined && back !== "nothing") { const had = [marked, functions]; marked = true; functions = 0; note(heard, `${name.split("\n")[0]} gave ${show(v)} in the end`); kept[4] += functions; [marked, functions] = had; } };
+        const later = v => { if (v !== undefined && back !== "nothing" && back !== "done") { const had = [marked, functions]; marked = true; functions = 0; note(heard, `${name.split("\n")[0]} gave ${show(v)} in the end`); kept[4] += functions; [marked, functions] = had; } };
         if (!asked_back || on_a_page && beyond.has(x)) {}
         else if (rejected.has(x)) rejected.get(x).catch(() => {});
         else if (promised) x.then(later, () => { note(heard, "an error that nobody catches"); });
@@ -1747,7 +1747,7 @@
           how = text();
           kept[7].push(...lists);
           [marked, bare, lists, kinds, functions] = had; answering = false;
-        } else if (!how && x !== undefined && back !== "nothing") {
+        } else if (!how && x !== undefined && back !== "nothing" && back !== "done") {
           const had = [marked, functions]; marked = answering = true; functions = 0; how = `gives ${show(x)}`; kept[4] += functions; [marked, functions] = had;
           // What is drawn there is compared as the rest is.
           if (on_a_page && how.includes("<")) { const had = [marked, bare, lists, kinds, functions]; plain = how; marked = bare = true; lists = []; how = `gives ${show(x)}`; kept[7].push(...lists); [marked, bare, lists, kinds, functions] = had; }

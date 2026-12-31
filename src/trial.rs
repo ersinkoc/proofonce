@@ -1883,12 +1883,14 @@ fn add_given(out: &mut Vec<Given>, path: &[String], params: Vec<Value>) {
 /// The same with what it gives, as far as that matters to whoever calls it.
 type Hand = (Vec<String>, Vec<Value>, &'static str);
 
-/// Whether somebody looks at what a function gives, by its type: `void` says that nobody does.
+/// Whether somebody looks at what a function gives, by its type: `void` says that nobody does,
+/// and `Promise<void>` that somebody may wait for it.
 fn asked_for(kind: &Value) -> &'static str {
     match kind["k"].as_str() {
         Some("undefined") => "nothing",
         Some("promise") => match asked_for(&kind["of"]) {
-            of @ ("nothing" | "unsure") => of,
+            "nothing" | "done" => "done",
+            "unsure" => "unsure",
             "drawn" => "unsure",
             _ => "some",
         },
@@ -1897,6 +1899,7 @@ fn asked_for(kind: &Value) -> &'static str {
             let all: Vec<_> = kind["of"].as_array().into_iter().flatten().map(|k| (asked_for(k), &k["k"])).collect();
             match all.iter().all(|a| a.0 == "nothing") {
                 true => "nothing",
+                false if all.iter().all(|a| ["nothing", "done"].contains(&a.0)) => "done",
                 false if all.iter().any(|a| a.0 == "unknown") => "unknown",
                 false if all.iter().any(|a| a.0 == "unsure") => "unsure",
                 false if all.iter().any(|a| a.0 == "drawn") && all.iter().all(|a| a.0 == "drawn" || ["undefined", "null", "string", "number", "boolean", "is"].iter().any(|k| a.1 == k)) => "drawn",

@@ -3,6 +3,7 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Condvar, Mutex};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"]).args(args).current_dir(dir).output().unwrap();
@@ -29,7 +30,31 @@ fn repository(name: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
+/// How many programs run now. Trial runs have a limited time, so each of them needs a processor
+/// for itself: many tests start several at once.
+static BUSY: Mutex<usize> = Mutex::new(0);
+static FREE: Condvar = Condvar::new();
+
+/// The right to run one program, given back when it goes away, also if a test fails.
+struct Turn;
+
+impl Turn {
+    fn wait() -> Turn {
+        let most = std::thread::available_parallelism().map_or(1, |n| n.get());
+        *FREE.wait_while(BUSY.lock().unwrap(), |busy| *busy >= most).unwrap() += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *BUSY.lock().unwrap() -= 1;
+        FREE.notify_one();
+    }
+}
+
 fn run(dir: &Path, args: &[&str]) -> (i32, String) {
+    let _turn = Turn::wait();
     let out = Command::new(env!("CARGO_BIN_EXE_proofonce")).arg("diff").args(args).arg("--no-cache").current_dir(dir).output().unwrap();
     (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
 }

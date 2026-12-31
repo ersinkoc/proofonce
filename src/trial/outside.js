@@ -27,6 +27,23 @@ const late = e => types.isNativeError(e) && Object.getOwnPropertyDescriptor(e, "
 const text = v => { if (typeof v !== "string") throw new Refused("it does not run on its own"); return v; };
 // One limit for many parts, because each limit costs more than a run.
 const begin_all = new vm.Script("__parts()");
+// Which parts of an address are lists, always or in some runs, as in `useParams<{ slug: string[] }>()`.
+function lists_in(code, source) {
+  const out = {}, list = /\[\]|\bArray\s*</, kind = t => list.test(t) ? /(^|\|)\s*string\s*(\||$)/.test(t) ? "some" : "all" : "none";
+  const members = t => { for (const [, name, type] of t.matchAll(/([\w$]+)["']?\??\s*:\s*([^;,}\n]+)/g)) out[name] ??= kind(type); };
+  for (const [, inside, name] of code.matchAll(/\buseParams\s*(?:<\s*|\(\s*\)!?\s*(?:as\s+unknown\s+)?as\s+)(?:\{([^}]*)\}|([\w$]+))/g)) {
+    if (inside !== undefined) members(inside);
+    else members(new RegExp(`\\b(?:type\\s+${name.replaceAll("$", "\\$")}\\s*=|interface\\s+${name.replaceAll("$", "\\$")}\\b)\\s*\\{([^}]*)\\}`).exec(source)?.[1] ?? "");
+  }
+  // Nothing says it there, but the code does.
+  for (const name of new Set(code.match(/[A-Za-z_$][\w$]*/g))) {
+    if (name in out) continue;
+    const own = name.replaceAll("$", "\\$"), cast = new RegExp(`\\b${own}\\b\\)?\\s+as\\s+([^;,)\\n]+)`).exec(code)?.[1];
+    if (cast) out[name] = kind(cast.replace(/\|\s*undefined/, ""));
+    else if (new RegExp(`(?:Array\\.isArray\\(|\\btypeof\\s+\\(?)[\\w$.?]*\\b${own}\\b`).test(code)) out[name] = "some";
+  }
+  return Object.fromEntries(Object.entries(out).filter(([, k]) => k !== "none"));
+}
 // What `useId` gives says nothing but where the same one stands.
 function ids_in_order(x) {
   const all = new Map(), one = t => t.replace(/:r\d+r:[\w-]*/g, id => { if (!all.has(id)) all.set(id, `:r${all.size + 1}:`); return all.get(id); });
@@ -47,7 +64,7 @@ function start(job, code) {
   const missed = vm.runInContext("__missed()", c);
   if (typeof missed === "string" && missed) throw new Refused(missed);
   if (error) throw error[0];
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, play: job.play, contexts: job.contexts, storages: job.storages, lists: job.lists, forwards: job.forwards, session: job.session });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, play: job.play, router: job.router, styled: job.styled, arrays: job.arrays, patterns: job.patterns, decodes: job.decodes, counts: job.counts, parses: job.parses, contexts: job.contexts, storages: job.storages, queries: job.queries, lists: job.lists, forwards: job.forwards, session: job.session });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   const whose = vm.runInContext("__whose", c);
   // Timers go off one by one, and what waits for something goes on in between.
@@ -364,6 +381,11 @@ async function compare(job) {
   job.fails = /\btry\b|\.(?:catch|then)\b/.test(code) ? 2 : FAILS.test(code) ? 1 : 0;
   // Something that waits goes on later.
   job.alone = !!job.session && /\bPromise\b/.test(code) || job.gives.length > 0 || !!job.play;
+  if (job.router) job.arrays = lists_in(code, job.source);
+  job.decodes = /\bdecodeURI/.test(code);
+  job.counts = /\b(?:Number|parseInt|parseFloat)\(|[=(,?:&|]\s*\+[a-z_$]/i.test(code);
+  job.parses = /\bJSON\.parse\b/.test(code);
+  job.queries = /\bURLSearchParams\b/.test(code);
   job.storages = /\b(?:local|session)Storage\b/.test(code);
   // Calls can overlap only while time passes. What is done at once has no order to rely on.
   if ((job.gives.length || job.play) && /\bPromise\b|\basync\b|\.then\b/.test(code)) job.timers = true;

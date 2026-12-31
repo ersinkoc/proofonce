@@ -63,7 +63,22 @@ const PLATFORM: [&str; 10] = [
     "document", "window", "history", "location", "navigator", "alert", "indexedDB",
 ];
 /// Something stands for these that does what they do, as far as it is known.
-const BROWSER: [&str; 4] = ["localStorage", "sessionStorage", "performance", "crypto"];
+const BROWSER: [(&str, &str); 5] = [
+    ("localStorage", "browser.localStorage"), ("sessionStorage", "browser.sessionStorage"), ("performance", "browser.performance"), ("crypto", "browser.crypto"),
+    ("URLSearchParams", "browser.URLSearchParams"),
+];
+/// What says where a page is and goes somewhere else, by package. It is written again in
+/// `inside.js`, with an address of its own for each run.
+const ROUTERS: [(&[&str], &[(&str, &str)]); 2] = [
+    (&["react-router-dom", "react-router"], &[
+        ("useLocation", "router.useLocation"), ("useNavigate", "router.useNavigate"), ("useParams", "router.useParams"), ("useSearchParams", "router.useSearchParams"),
+        ("createSearchParams", "browser.createSearchParams"),
+    ]),
+    (&["next/navigation"], &[("usePathname", "router.usePathname"), ("useRouter", "router.useRouter"), ("useParams", "router.useEncodedParams"), ("useSearchParams", "router.useReadonlySearchParams")]),
+];
+/// Files that are no code, and give the address where they are.
+const ASSETS: [&str; 16] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico", "bmp", "mp4", "webm", "mp3", "wav", "ogg", "woff2", "pdf"];
+const STYLES: [&str; 4] = [".module.css", ".module.scss", ".module.sass", ".module.less"];
 /// These are run with a clock of their own.
 const TIMERS: [&str; 9] = ["requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate", "queueMicrotask"];
 /// How much of a type is looked at.
@@ -122,6 +137,10 @@ struct Needed {
     again: bool,
     /// Components from packages that are not drawn here but handed on, as in `{ icon: Zap }`.
     values: BTreeMap<String, BTreeSet<String>>,
+    /// Values of packages that are only handed to components, as in `style={dark}`.
+    things: BTreeSet<String>,
+    /// Files that are no code: where they are, and which classes are read from them by name.
+    files: BTreeMap<String, (String, BTreeSet<String>)>,
     /// Names that nothing can stand for, and why. A run that comes to one of them ends there.
     far: BTreeMap<String, Why>,
     /// Whether it sets timers.
@@ -156,6 +175,12 @@ struct Cut {
     timers: bool,
     /// The contexts of React that it makes, by the name of their variable.
     contexts: BTreeSet<Name>,
+    /// The CSS modules that it takes classes from, and which of them it reads by name.
+    styles: BTreeMap<String, BTreeSet<String>>,
+    /// Where its pictures are, with `?` before those that some configuration has to find.
+    pictures: BTreeSet<String>,
+    /// Its regular expressions.
+    patterns: BTreeSet<String>,
 }
 
 /// A component in some code.
@@ -261,6 +286,42 @@ impl<'a> View<'a> {
             Taken::All => "*",
         };
         (self.stems.find(&self.files[by].path, from).is_none() && !self.perhaps_ours(from)).then(|| (from.clone(), own.to_string()))
+    }
+
+    /// What stands for something of a package.
+    fn model(&self, by: usize, name: &str) -> Option<&'static str> {
+        let (from, own) = self.package(by, name)?;
+        let routers = ROUTERS.iter().filter(|r| r.0.contains(&from)).flat_map(|r| r.1).find(|m| m.0 == own).map(|m| m.1);
+        routers.or_else(|| MODELS.iter().find(|m| (m.0, m.1) == (from, own)).map(|m| m.2))
+    }
+
+    /// The file that a name stands for if that is no code, as in `import logo from "./logo.svg"`,
+    /// and whether it is a CSS module.
+    fn file(&self, by: usize, name: &str) -> Option<(String, bool)> {
+        let (from, taken) = self.outline(by)?.imports.get(name)?;
+        let styles = STYLES.iter().any(|end| from.ends_with(end));
+        if !(styles || from.rsplit_once('.').is_some_and(|(_, end)| ASSETS.contains(&end))) || !(*taken == Taken::Name("default".into()) || styles && *taken == Taken::All) {
+            return None;
+        }
+        let mut path: Vec<String> = vec![];
+        if from.starts_with('.') {
+            let folder = self.files[by].path.parent()?.to_string_lossy().replace('\\', "/");
+            for part in folder.split('/').chain(from.split('/')) {
+                match part {
+                    "." | "" => {}
+                    ".." => _ = path.pop(),
+                    part => path.push(part.into()),
+                }
+            }
+        }
+        if path.is_empty() {
+            return Some((from.clone(), styles));
+        }
+        // What all files have in common says nothing.
+        let mut folders = self.files.iter().filter_map(|f| f.path.parent()).map(|f| f.to_string_lossy().replace('\\', "/").split('/').filter(|p| !p.is_empty() && *p != ".").map(String::from).collect::<Vec<_>>());
+        let mut common = folders.next().unwrap_or_default();
+        folders.for_each(|f| common.truncate(common.iter().zip(&f).take_while(|(a, b)| a == b).count()));
+        Some((path[if path.starts_with(&common) { common.len() } else { 0 }..].join("/"), styles))
     }
 
     /// Whether a name is one of React, and which.
@@ -449,7 +510,7 @@ impl<'a> View<'a> {
                 .map(String::as_str)
                 .filter(|&n| !self.named(at, n).is_some_and(|p| !p.iter().all(|p| p.erased())))
                 .filter(|&n| match parsed.pieces.outline.imports.contains_key(n) {
-                    true => self.from_outside(at, n).is_some_and(|f| f.0 != "react" && !MODELS.iter().any(|m| m.0 == f.0)),
+                    true => self.from_outside(at, n).is_some_and(|f| f.0 != "react" && !MODELS.iter().any(|m| m.0 == f.0) && self.model(at, n).is_none()),
                     false => PLATFORM.contains(&n),
                 })
                 .collect();
@@ -497,6 +558,7 @@ impl<'a> View<'a> {
                         if let Some((from, own)) = self.from_outside(at, &used)
                             && from != "react"
                             && !MODELS.iter().any(|m| m.0 == from)
+                            && self.model(at, &used).is_none()
                             && let Some(alone) = only_asked(&used)
                         {
                             all.entry(at).or_default().outside.insert(used.clone(), (from, own, alone));
@@ -507,8 +569,8 @@ impl<'a> View<'a> {
                             return Err(format!("it uses `{member}` from `react`"));
                         }
                         if let Some(package) = self.package(at, &used) {
-                            if let Some(model) = MODELS.iter().find(|m| (m.0, m.1) == package) {
-                                all.entry(at).or_default().models.insert(used.clone(), model.2);
+                            if let Some(model) = self.model(at, &used) {
+                                all.entry(at).or_default().models.insert(used.clone(), model);
                                 return Ok(());
                             }
                             let parts = look.parts.get(&used);
@@ -517,6 +579,18 @@ impl<'a> View<'a> {
                                 all.entry(at).or_default().values.entry(used.clone()).or_default().extend(parts.into_iter().flat_map(|p| &p.0).cloned());
                                 return Ok(());
                             }
+                            if package.0 != "react" && look.handed.get(&used).is_some_and(|n| look.seen.get(&used) == Some(n)) {
+                                all.entry(at).or_default().things.insert(used.clone());
+                                return Ok(());
+                            }
+                        }
+                        if let Some((file, styles)) = self.file(at, &used)
+                            && (styles || !look.acted.contains(&used))
+                            && !look.tags.contains(&used)
+                        {
+                            let read = members.into_iter().flat_map(|m| &m.0).filter(|_| styles).cloned();
+                            all.entry(at).or_default().files.entry(used.clone()).or_insert((file, BTreeSet::new())).1.extend(read);
+                            return Ok(());
                         }
                         let target = self.import(at, &used)?;
                         if self.at(target.0).is_some_and(|p| p.assigned.contains(&target.1)) {
@@ -531,8 +605,8 @@ impl<'a> View<'a> {
                     } else if PLATFORM.contains(&used.as_str()) && only_asked(&used).is_some() {
                         let alone = only_asked(&used) == Some(true);
                         all.entry(at).or_default().outside.insert(used.clone(), (String::new(), used.clone(), alone));
-                    } else if let Some(model) = BROWSER.iter().position(|b| *b == used) {
-                        all.entry(at).or_default().models.insert(used.clone(), ["browser.localStorage", "browser.sessionStorage", "browser.performance", "browser.crypto"][model]);
+                    } else if let Some(model) = BROWSER.iter().find(|b| b.0 == used) {
+                        all.entry(at).or_default().models.insert(used.clone(), model.1);
                     } else if TIMERS.contains(&used.as_str()) {
                         all.entry(at).or_default().timers = true;
                     } else if !KNOWN.contains(&used.as_str()) {
@@ -609,6 +683,8 @@ impl<'a> View<'a> {
             n.models.retain(|name, _| !far.contains_key(name));
             n.outside.retain(|name, _| !far.contains_key(name));
             n.values.retain(|name, _| !far.contains_key(name));
+            n.things.retain(|name| !far.contains_key(name));
+            n.files.retain(|name, _| !far.contains_key(name));
             n.far = far;
         }
         // They may look at what it passes on.
@@ -648,6 +724,17 @@ impl<'a> View<'a> {
                 };
                 out.push((local.clone(), stand));
             }
+            for local in &all[&i].things {
+                out.push((local.clone(), component(local, &[])?.replacen("__component", "__thing", 1)));
+            }
+            for (local, (file, _)) in &all[&i].files {
+                let styles = STYLES.iter().find_map(|end| file.strip_suffix(end));
+                let stand = match styles {
+                    Some(path) => format!("__styles({})", Value::from(path.rsplit('/').next().unwrap_or(path))),
+                    None => format!("__thing({})", Value::from(file.as_str())),
+                };
+                out.push((local.clone(), stand));
+            }
             Ok(out)
         };
         let (mut code, mut literals) = (String::new(), Literals::default());
@@ -655,7 +742,7 @@ impl<'a> View<'a> {
         for (name, why) in all.values().flat_map(|n| &n.far) {
             far.entry(name).or_insert(why);
         }
-        if circle && all.values().any(|n| far.keys().any(|f| n.names.contains(*f) || n.links.contains_key(*f) || n.outside.contains_key(*f) || n.models.contains_key(*f) || n.values.contains_key(*f))) {
+        if circle && all.values().any(|n| far.keys().any(|f| n.names.contains(*f) || n.links.contains_key(*f) || n.outside.contains_key(*f) || n.models.contains_key(*f) || n.values.contains_key(*f) || n.things.contains(*f) || n.files.contains_key(*f))) {
             return Err("it uses files that import each other".into());
         }
         if !far.is_empty() {
@@ -670,6 +757,15 @@ impl<'a> View<'a> {
             }
             together.iter().for_each(|(local, stand)| code += &format!("const {local} = {stand};\n"));
         }
+        let (mut styles, mut pictures) = (BTreeMap::new(), BTreeSet::new());
+        for (i, local, file, read) in all.iter().flat_map(|(i, n)| n.files.iter().map(move |(local, (file, read))| (*i, local, file, read))) {
+            let near = self.outline(i).and_then(|o| o.imports.get(local)).is_some_and(|(from, _)| from.starts_with('.'));
+            match STYLES.iter().any(|end| file.ends_with(end)) {
+                true => styles.entry(file.clone()).or_insert_with(BTreeSet::new).extend(read.iter().cloned()),
+                false => _ = pictures.insert(if near { file.clone() } else { format!("?{file}") }),
+            }
+        }
+        let unknown = !pictures.is_empty() || all.values().any(|n| !n.things.is_empty());
         let changed = self.changed(&all);
         let outside = all.values().flat_map(|n| n.outside.values().map(called)).collect();
         let mut contexts = BTreeSet::new();
@@ -742,13 +838,17 @@ impl<'a> View<'a> {
                 code += &format!("return {{ {} }};\n}})();\n", needed.names.iter().cloned().collect::<Vec<_>>().join(", "));
             }
         }
+        // A picture is a text or an object, depending on what builds the page.
+        if unknown && code.split("typeof").skip(1).any(|t| !t.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$')) {
+            return Err("it asks for the type of something, and that may be a picture or a value of a package".into());
+        }
         let class = |n: &Name| self.named(n.0, &n.1).is_some_and(|p| p.iter().any(|p| matches!(p, Piece::Class(_))));
         let classes = all.iter().flat_map(|(i, n)| n.names.iter().map(|n| (*i, n.clone()))).filter(class).collect();
         code += &match circle {
             true => format!("return {};\n", global(at, name)),
             false => format!("return __m{at}.{name};\n"),
         };
-        Ok(Cut { code, literals: literals.values, large: literals.large, fields: literals.fields, tags: tags.into_inner(), classes, outside, timers, contexts })
+        Ok(Cut { code, literals: literals.values, large: literals.large, fields: literals.fields, tags: tags.into_inner(), classes, outside, timers, contexts, styles, pictures, patterns: literals.patterns })
     }
 
     /// The component in `forwardRef(...)` or `memo(...)`, if this is one.
@@ -1273,6 +1373,8 @@ struct Look {
     acted: HashSet<String>,
     /// How often they are used.
     seen: HashMap<String, usize>,
+    /// How often they are only given to a component, as in `<Code style={dark} />`.
+    handed: HashMap<String, usize>,
     /// What is read from them, as in `Slot.Root`, and how often.
     parts: BTreeMap<String, (BTreeSet<String>, usize)>,
     /// The same for everything that is read, as in `React.memo`.
@@ -1365,6 +1467,29 @@ impl<'a> Visit<'a> for Look {
         }
     }
 
+    fn visit_variable_declarator(&mut self, v: &VariableDeclarator<'a>) {
+        // `const { box } = styles` reads one, too, but it is not counted as such.
+        if let (BindingPattern::ObjectPattern(o), Some(Expression::Identifier(id))) = (&v.id, &v.init) {
+            let names = o.properties.iter().filter_map(|p| p.key.static_name()).map(|n| n.to_string());
+            self.members.entry(id.name.to_string()).or_default().0.extend(names);
+        }
+        walk::walk_variable_declarator(self, v);
+    }
+
+    fn visit_jsx_opening_element(&mut self, e: &JSXOpeningElement<'a>) {
+        if matches!(e.name, JSXElementName::IdentifierReference(_) | JSXElementName::MemberExpression(_)) {
+            for a in &e.attributes {
+                if let JSXAttributeItem::Attribute(a) = a
+                    && let Some(JSXAttributeValue::ExpressionContainer(c)) = &a.value
+                    && let Some(Expression::Identifier(id)) = c.expression.as_expression().map(|e| e.get_inner_expression())
+                {
+                    *self.handed.entry(id.name.to_string()).or_default() += 1;
+                }
+            }
+        }
+        walk::walk_jsx_opening_element(self, e);
+    }
+
     fn visit_jsx_element_name(&mut self, n: &JSXElementName<'a>) {
         match n {
             JSXElementName::IdentifierReference(id) => {
@@ -1400,6 +1525,13 @@ impl<'a> Visit<'a> for Look {
         if let (MemberExpression::StaticMemberExpression(p), Expression::Identifier(id)) = (m, m.object()) {
             let member = self.members.entry(id.name.to_string()).or_default();
             member.0.insert(p.property.name.to_string());
+            member.1 += 1;
+        }
+        if let (MemberExpression::ComputedMemberExpression(p), Expression::Identifier(id)) = (m, m.object())
+            && let Expression::StringLiteral(name) = &p.expression
+        {
+            let member = self.members.entry(id.name.to_string()).or_default();
+            member.0.insert(name.value.to_string());
             member.1 += 1;
         }
         match (m, m.object().get_inner_expression()) {
@@ -1480,6 +1612,8 @@ impl<'a> Visit<'a> for Look {
 /// Numbers and short texts in the code: around them something happens.
 #[derive(Default)]
 struct Literals {
+    /// What regular expressions look for.
+    patterns: BTreeSet<String>,
     values: Vec<Value>,
     /// Fields that are read, for objects without a type.
     fields: Vec<String>,
@@ -1513,6 +1647,10 @@ impl Literals {
 }
 
 impl<'a> Visit<'a> for Literals {
+    fn visit_reg_exp_literal(&mut self, r: &RegExpLiteral<'a>) {
+        self.patterns.insert(r.regex.pattern.text.to_string());
+    }
+
     fn visit_string_literal(&mut self, s: &StringLiteral<'a>) {
         if s.value.len() < 40 {
             self.add(s.value.as_str().into());
@@ -2842,6 +2980,26 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     if let Some(odd) = now.tags.iter().find(|n| before.tags.iter().any(|b| b.called == n.called) && from(&now.tags, &n.called) != from(&before.tags, &n.called)) {
         return Err(format!("`{}` comes from somewhere else now", harmless(&odd.called)));
     }
+    // Its classes may be others there.
+    let gone = |a: &Cut, b: &Cut| a.styles.keys().any(|f| !b.styles.contains_key(f));
+    if gone(&before, &now) && gone(&now, &before) {
+        return Err("it takes its classes from another file now".into());
+    }
+    let mut classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    for (file, read) in before.styles.iter().chain(&now.styles) {
+        let path = STYLES.iter().find_map(|end| file.strip_suffix(end)).unwrap_or(file);
+        let called = path.rsplit('/').next().unwrap_or(path).to_string();
+        if files.insert(called.clone(), file.clone()).is_some_and(|f| f != *file) {
+            return Err("it takes its classes from two files with the same name".into());
+        }
+        classes.entry(called).or_default().extend(read.iter().cloned());
+    }
+    // `@/logo.svg` may be the same as `../logo.svg`, which only some configuration says.
+    let last = |f: &String| f.rsplit(['/', '?']).next().unwrap_or(f).to_string();
+    if before.pictures.difference(&now.pictures).any(|a| now.pictures.difference(&before.pictures).any(|b| last(a) == last(b) && [a, b].iter().any(|f| f.starts_with('?')))) {
+        return Err("it takes a picture from another place now, which may be the same".into());
+    }
     let forwards = |v: &View| v.wrapped(at, name).is_some_and(|w| w.forwards);
     if forwards(old) != forwards(new) {
         return Err("it is given its `ref` in another way now".into());
@@ -2947,15 +3105,23 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     // The class as it was, but with this part as it is now, if the one above does not settle it.
     let placed = member.filter(|_| !only && session["alone"] == false).and_then(|m| with(near(), new, &[m]));
     // One that is drawn is used as on a page, and a hook as in a component.
-    let hooks = [&before.code, &now.code].iter().any(|c| HOOKS.iter().any(|h| h.0 != "createContext" && c.contains(&format!("__classes.{}", h.1))) || c.contains("__classes.react;"));
+    let hooks = [&before.code, &now.code].iter().any(|c| HOOKS.iter().any(|h| h.0 != "createContext" && c.contains(&format!("__classes.{}", h.1))) || c.contains("__classes.react;") || c.contains("__classes.router."));
+    // Whether it goes to other pages, and whether it also asks where it is.
+    let router = match [&before.code, &now.code].map(|c| ["Location", "Pathname", "Params", "EncodedParams", "SearchParams", "ReadonlySearchParams"].iter().any(|n| c.contains(&format!("__classes.router.use{n};")))) {
+        [false, false] if before.code.contains("__classes.router.") || now.code.contains("__classes.router.") => "goes".into(),
+        [false, false] => Value::Null,
+        _ => "reads".into(),
+    };
     let play = match (page, hooks) {
         (2, _) => json!("page"),
         (_, true) if name.starts_with("use") => json!("hook"),
         (_, true) => return Err("it uses hooks, but is no component and no hook".into()),
         _ => Value::Null,
     };
+    // Types outside of it say what is in an address.
+    let source = [new, old].iter().filter(|_| !router.is_null()).filter_map(|v| v.files[at].text).collect::<Vec<_>>().join("\n");
     let gives: Vec<Value> = gives.iter().filter(|_| page == 0).map(|(path, params)| json!({ "path": path, "params": params })).collect();
-    let job = json!({ "gives": gives, "play": play, "contexts": contexts, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let job = json!({ "gives": gives, "play": play, "router": router, "source": source, "patterns": before.patterns.union(&now.patterns).take(40).collect::<Vec<_>>(), "styled": classes, "contexts": contexts, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let mut hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     // Nobody can see one with `#`.

@@ -37,6 +37,20 @@
   const known = new Map();
   // `Slot`, of which only `Slot.Root` and the like are used.
   const holder = parts => new Proxy(Object.freeze({}), { ...closed, get: (_, k) => Object.hasOwn(parts, k) ? parts[k] : stop() });
+  // A value of a package that is only handed on, or the address of a picture. Whoever looks at
+  // it is found out.
+  const things = new Map();
+  Object.defineProperty(globalThis, "__thing", { value: name => {
+    if (!things.has(name)) { const p = new Proxy({}, guard(`it looks at \`${name}\``)); beyond.set(p, name); things.set(name, p); }
+    return things.get(name);
+  } });
+  // The classes of a CSS module are called after the file. One that is only looked up, as in
+  // `styles[size]`, may not be there.
+  Object.defineProperty(globalThis, "__styles", { value: file => {
+    const other = () => never(`it looks at all classes of \`${file}.module\``), p = new Proxy({}, { ...Object.fromEntries(Object.keys(closed).map(k => [k, other])), get: (_, k) => typeof k !== "string" || k === "then" ? undefined : job?.styled?.[file]?.includes(k) || hash(`${file} ${k}`, run + 17) % 5 ? `${file}_${k}` : undefined });
+    beyond.set(p, `${file}.module`);
+    return p;
+  } });
   // For an object that cannot be made, or would be too large. It can be handed on and told
   // from others, but a run that looks at it is of no use.
   const beyond = new WeakMap(), guards = Object.create(null);
@@ -383,6 +397,153 @@
       },
     };
   };
+  // What stands behind the `?` of an address, as a browser has it.
+  const word_of = t => String(t).toWellFormed(), queries = new WeakSet(), said_as = t => encodeURIComponent(word_of(t)).replace(/%20/g, "+").replace(/[!'()~]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const read_as = t => t.replace(/\+/g, " ").toWellFormed().replace(/(?:%[0-9a-f]{2})+/gi, all => {
+    const bytes = all.slice(1).split("%").map(x => parseInt(x, 16));
+    let out = "";
+    for (let i = 0; i < bytes.length;) {
+      const b = bytes[i++], more = b < 0x80 ? 0 : b >= 0xC2 && b < 0xE0 ? 1 : b >= 0xE0 && b < 0xF0 ? 2 : b >= 0xF0 && b < 0xF5 ? 3 : -1;
+      let code = more <= 0 ? b : b & 0x3F >> more, n = 0;
+      for (let from = b === 0xE0 ? 0xA0 : b === 0xF0 ? 0x90 : 0x80, to = b === 0xED ? 0x9F : b === 0xF4 ? 0x8F : 0xBF; n < more && bytes[i] >= from && bytes[i] <= to; [from, to] = [0x80, 0xBF]) { code = code << 6 | bytes[i++] & 0x3F; n++; }
+      out += more < 0 || n < more ? "\uFFFD" : String.fromCodePoint(code);
+    }
+    return out;
+  });
+  const Query = class URLSearchParams {
+    #all = []; #fixed = false;
+    constructor(init = "") {
+      queries.add(this);
+      if (init !== null && (typeof init === "object" || typeof init === "function")) {
+        if (typeof init[Symbol.iterator] === "function") for (const pair of init) {
+          const both = [...pair];
+          if (both.length !== 2) throw new TypeError("Each query pair must be an iterable [name, value] tuple");
+          this.#all.push(both.map(word_of));
+        }
+        else for (const k of Object.keys(init)) this.set(k, init[k]);
+      } else for (const part of String(init).replace(/^\?/, "").split("&")) if (part) { const at = part.indexOf("="); this.#all.push([at < 0 ? part : part.slice(0, at), at < 0 ? "" : part.slice(at + 1)].map(read_as)); }
+    }
+    static fixed(q) { q.#fixed = true; return q; }
+    #change() { if (this.#fixed) throw new Error("Method unavailable on `ReadonlyURLSearchParams`."); }
+    get size() { return this.#all.length; }
+    get(k) { k = word_of(k); return this.#all.find(x => x[0] === k)?.[1] ?? null; }
+    getAll(k) { k = word_of(k); return this.#all.filter(x => x[0] === k).map(x => x[1]); }
+    has(k, v) { k = word_of(k); return this.#all.some(x => x[0] === k && (v === undefined || x[1] === word_of(v))); }
+    append(k, v) { this.#change(); this.#all.push([k, v].map(word_of)); }
+    set(k, v) { this.#change(); [k, v] = [k, v].map(word_of); const at = this.#all.findIndex(x => x[0] === k); if (at < 0) this.#all.push([k, v]); else { this.#all[at] = [k, v]; this.#all = this.#all.filter((x, n) => n <= at || x[0] !== k); } }
+    delete(k, v) { this.#change(); k = word_of(k); this.#all = this.#all.filter(x => x[0] !== k || v !== undefined && x[1] !== word_of(v)); }
+    sort() { this.#change(); this.#all.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); }
+    forEach(f, on) { for (const [k, v] of this) f.call(on, v, k, this); }
+    *entries() { for (let n = 0; n < this.#all.length; n++) yield [...this.#all[n]]; }
+    *keys() { for (const [k] of this) yield k; }
+    *values() { for (const [, v] of this) yield v; }
+    [Symbol.iterator]() { return this.entries(); }
+    toString() { return this.#all.map(([k, v]) => `${said_as(k)}=${said_as(v)}`).join("&"); }
+  };
+  const fixed = Query.fixed;
+  delete Query.fixed;
+  Object.defineProperty(Query.prototype, Symbol.toStringTag, { value: "URLSearchParams", configurable: true });
+  const createSearchParams = (init = "") => new Query(typeof init === "string" || Array.isArray(init) || queries.has(init) ? init : Object.keys(init).flatMap(k => Array.isArray(init[k]) ? init[k].map(v => [k, v]) : [[k, init[k]]]));
+  // What is random here has numbers of its own, so that nothing else depends on it.
+  const apart = (salt, f) => {
+    const had = [seed, label, labels, origin, largest, recalled];
+    [seed, label, labels, origin, recalled] = [hash(salt, run + 23), "", Object.create(null), undefined, null];
+    try { return f(); } finally { [seed, label, labels, origin, largest, recalled] = had; }
+  };
+  const address_part = () => {
+    const simple_words = texts.filter(t => /^[\w.-]{1,30}$/.test(t)), r = random();
+    if (r < .45 && simple_words.length) return pick(simple_words);
+    if (r < .65) return String(random() < .5 ? number() : below(100));
+    return pick(["a", "1", "42", "b-c", "a-b-c", "x y", "A", "100%", "a%20b", "\u00e9", "2024-01-15", "abcde-fghij-klmno-pqrst-uvwxyz", "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "abcdefghijklmnopqrstuvw"]);
+  };
+  // Also those that begin with something, as `utm_`.
+  const query_name = () => { const all = texts.filter(t => /^[\w.-]{1,30}$/.test(t)), t = random() < .8 && all.length ? pick(all) : pick(["a", "b", "1"]); return /[_.-]$/.test(t) ? t + pick(["a", "b"]) : t; };
+  // Where the page is. Each run begins somewhere, and what goes to another page is written down.
+  let here, moves = 0, watched;
+  const whole_address = () => `${here.pathname}${here.search}${here.hash}`;
+  const somewhere = (first = false) => apart(`address ${moves++}`, () => {
+    const one = pick, part = address_part, step = () => encodeURIComponent(part());
+    const named = job.patterns.map(fitting).flatMap(t => t[0] === "/" ? /[\s?#]/.test(t) ? [] : [t, t, `${t}y`, `${t}/${step()}`] : /^[\w-]+\//.test(t) ? [`/${t}`] : []);
+    const paths = [...texts.filter(t => /^\/[^\s?#]*$/.test(t)).map(t => t.replace(/:\w+\??|\*/g, step)), ...named], r = random(), deep = () => Array.from({ length: 1 + below(5) }, () => `/${step()}`).join("");
+    let pathname = r < .3 || !paths.length ? one([() => "/", () => "/", deep, deep, () => one(["/en", "/en/a", "/entry"])])() : r < .8 ? one(paths) : one(paths).replace(/\/$/, "") + deep();
+    if (random() < .06) pathname = pathname.replace(/\/?$/, "/");
+    let k = query_name();
+    const pairs = random() < .35 ? [] : Array.from({ length: 1 + below(random() < .2 ? 6 : 3) }, () => [k = random() < .3 ? k : query_name(), random() < .2 ? text() : job.parses && random() < .4 ? JSON.stringify(make({ k: "any" }, 0)) ?? "" : random() < .1 ? "" : part()]), query = new Query(pairs).toString();
+    const hashes = texts.filter(t => /^#\S+$/.test(t)), state = random() < .7 ? null : make({ k: "any" }, 0) ?? null;
+    return { pathname, search: query && `?${query}`, hash: random() < .75 ? "" : hashes.length && random() < .5 ? one(hashes) : `#${part()}`, state, key: first ? "default" : `k${moves}` };
+  });
+  const moved = to => { here = to; if (watched && !watched.gone) changed_state(watched); };
+  // A page that is asked while it is drawn has not come there yet.
+  const go_to = (what_is_called, to, { replace, state, ...more } = {}, how = "") => {
+    if (root?.drawing) never("it goes to another page while it is drawn");
+    const given = Object.keys(more).sort().filter(k => more[k] !== undefined && (k === "scroll" ? more[k] === false : more[k] !== false) && !(k === "relative" && more[k] === "route"));
+    const options = [replace && "replace: true", state !== undefined && state !== null && `state: ${show(state)}`, ...given.map(k => `${k}: ${show(more[k])}`)].filter(x => x);
+    if (typeof to === "object" && to !== null && !beyond.has(to)) {
+      const { pathname = "", search = "", hash = "" } = to, q = queries.has(search) ? search.toString() : search;
+      to = `${pathname ?? ""}${q && q !== "?" ? q[0] === "?" ? q : `?${q}` : ""}${hash && hash !== "#" ? hash[0] === "#" ? hash : `#${hash}` : ""}`;
+      if (!pathname && !to) to = "?";
+    }
+    // `true` for `scroll` and `route` for `relative` is what happens anyway.
+    // What begins with `?` or `#` stays on the page. Next keeps what stands behind `?` before `#`.
+    let pathname, search, end;
+    if (typeof to === "string") {
+      [, pathname, search = "", end = ""] = /^([^?#]*)(\?[^#]*)?(#[^]*)?$/.exec(to);
+      if (!pathname && to) { pathname = here.pathname; if (!search && what_is_called !== "navigate") search = here.search; }
+      // Neither says anything if it is alone.
+      if (search === "?") search = "";
+      if (end === "#") end = "";
+      pathname = pathname.replace(/^(?:\.\/)+(?=.)/, "") || ".";
+      to = pathname + search + end;
+    }
+    const had = marked;
+    marked = true;
+    const what = typeof to === "string" ? JSON.stringify(to) : show(to);
+    marked = had;
+    note(calls, `${what_is_called}(${what}${options.length ? `, { ${options.join(", ")} }` : ""})`);
+    if (typeof to !== "string") return moved(somewhere());
+    // Where `edit` or `..` lead to depends on the routes.
+    if (pathname[0] !== "/") return moved(somewhere());
+    moved({ pathname, search, hash: end, state: state ?? null, key: `k${++moves}` });
+  };
+  const called_so = (name, f) => { names.set(f, name); return f; };
+  const in_drawing = () => { if (!root?.drawing) slot(); watched = root; };
+  const by_address = next => {
+    const at = here.pathname, values = Object.create(null), own = next ? () => encodeURIComponent(address_part()) : address_part, lists = k => next && Object.hasOwn(job.arrays, k) && (job.arrays[k] === "all" || random() < .4);
+    const value = k => {
+      if (!(k in values)) {
+        values[k] = apart(`param ${k} ${at}`, () => random() < .1 ? undefined : k === "*" ? Array.from({ length: below(4) }, own).join("/") : lists(k) ? Array.from({ length: 1 + below(4) }, own) : own());
+        if (calls) (calls.reads ??= new Map()).set(`params ${at} ${k}`, ["useParams()", k, values[k] ?? null]);
+      }
+      return values[k];
+    };
+    const whole = () => never("it looks at all that `useParams` gives");
+    const p = new Proxy({}, { ...Object.fromEntries(Object.keys(closed).map(k => [k, whole])), get: (_, k) => typeof k !== "string" || k === "then" ? undefined : value(k), has: (_, k) => value(k) !== undefined });
+    beyond.set(p, "useParams()");
+    return p;
+  };
+  const router = {
+    useLocation: () => { in_drawing(); return here; },
+    useNavigate: () => { in_drawing(); return kept_value(() => called_so("navigate", (to, options) => { go_to("navigate", to, options); }), []); },
+    useParams: () => { in_drawing(); return kept_value(() => by_address(false), [here.pathname]); },
+    useEncodedParams: () => { in_drawing(); return kept_value(() => by_address(true), [here.pathname]); },
+    useSearchParams: begins => {
+      in_drawing();
+      const all = slot(() => ({}));
+      const params = kept_value(() => {
+        const q = new Query(here.search);
+        if (begins !== undefined && !all.set) { const more = createSearchParams(begins); for (const k of new Set(more.keys())) if (!q.has(k)) for (const v of more.getAll(k)) q.append(k, v); }
+        return q;
+      }, [here.search]);
+      return [params, kept_value(() => called_so("setSearchParams", (next, options) => { all.set = true; go_to("navigate", `?${createSearchParams(typeof next === "function" ? next(new Query(params)) : next)}`, options); }), [params])];
+    },
+    usePathname: () => { in_drawing(); return here.pathname; },
+    useReadonlySearchParams: () => { in_drawing(); return kept_value(() => fixed(new Query(here.search)), [here.search]); },
+    useRouter: () => {
+      in_drawing();
+      const says = name => called_so(`router.${name}`, (...a) => { if (root?.drawing) never("it goes to another page while it is drawn"); note(calls, `router.${name}(${a.filter(x => x !== undefined).map(x => show(x)).join(", ")})`); }), goes = name => called_so(`router.${name}`, (to, options) => go_to(`router.${name}`, to, options)), leaves = name => { const f = says(name); return called_so(`router.${name}`, () => { f(); moved(somewhere()); }); };
+      return kept_value(() => ({ push: goes("push"), replace: goes("replace"), back: leaves("back"), forward: leaves("forward"), refresh: says("refresh"), prefetch: says("prefetch") }), []);
+    },
+  };
   // What React does with a component or a hook, as far as somebody can see it: it draws, runs the
   // effects, and draws again after a state has changed.
   let root, around_it = [];
@@ -602,7 +763,7 @@
     const more = (compoundVariants ?? []).flatMap(({ class: a, className: b, ...when }) => Object.entries(when).every(([k, v]) => Array.isArray(v) ? v.includes(asked[k]) : asked[k] === v) ? [a, b] : []);
     return clsx(base, own, more, given);
   };
-  Object.defineProperty(globalThis, "__classes", { value: Object.freeze({ clsx, lite, join, merge, cva, react: Object.freeze({ forwardRef: f => f, memo: f => f, ...hooks }), browser: Object.freeze(kept_there) }) });
+  Object.defineProperty(globalThis, "__classes", { value: Object.freeze({ clsx, lite, join, merge, cva, react: Object.freeze({ forwardRef: f => f, memo: f => f, ...hooks }), router: Object.freeze(router), browser: Object.freeze({ ...kept_there, URLSearchParams: Query, createSearchParams }) }) });
   renew_browser();
   // The classes of one element: all of them, those that count for sure, which of them take
   // out another one, whether their order may matter besides that, and whether `twMerge` had a look at them.
@@ -698,7 +859,65 @@
     else parts.splice(from, r < .8 ? some.length : 0, texts.length && random() < .6 ? pick(texts) : pick(WORDS));
     return parts.join(by);
   };
+  // A text that a regular expression may find, or nearly so.
+  const fitting = pattern => {
+    let at = 0, steps = 0;
+    const some = "abcxyz019";
+    const one_of = t => {
+      const no = t[0] === "^", all = [];
+      if (no) t = t.slice(1);
+      for (let i = 0; i < t.length; i++) {
+        const c = t[i] === "\\" ? t[++i] : t[i], own = t[i - 1] === "\\";
+        if (own && "dws".includes(c)) all.push(...{ d: "0123456789", w: "abcz_019", s: " " }[c]);
+        else if (!own && t[i + 1] === "-" && i + 2 < t.length) { for (let n = c.charCodeAt(0), end = Math.min(t.charCodeAt(i + 2), n + 60); n <= end; n++) all.push(String.fromCharCode(n)); i += 2; }
+        else all.push(own ? { n: "\n", t: "\t", r: "\r" }[c] ?? c : c);
+      }
+      const from = no ? [..."abc019-_ .xyz"].filter(c => !all.includes(c)) : all;
+      return () => from.length ? pick(from) : "a";
+    };
+    const whole = () => {
+      const ways = [[]];
+      while (at < pattern.length && pattern[at] !== ")") {
+        const c = pattern[at++];
+        if (c === "|") { ways.push([]); continue; }
+        if (c === "^" || c === "$") continue;
+        let make_one = () => c;
+        if (c === "(") {
+          const kind = /^\?(?:[:=!]|<[=!]|<\w+>)/.exec(pattern.slice(at))?.[0] ?? "";
+          at += kind.length;
+          const inside = whole();
+          at++;
+          make_one = /[=!]$/.test(kind) ? () => "" : inside;
+        } else if (c === "[") {
+          const from = at;
+          while (at < pattern.length && (pattern[at] !== "]" || at === from)) at += pattern[at] === "\\" ? 2 : 1;
+          make_one = one_of(pattern.slice(from, at++));
+        } else if (c === ".") make_one = () => pick(some);
+        else if (c === "\\") {
+          const e = pattern[at++] ?? "";
+          make_one = /[bB1-9]/.test(e) ? () => "" : /[DWS]/.test(e) ? () => pick(e === "D" ? "abc-" : e === "W" ? "-. " : some) : one_of(`\\${e}`);
+        }
+        const q = /^(?:([*+?])|\{(\d+)(,?)(\d*)\})\??/.exec(pattern.slice(at));
+        if (q) {
+          at += q[0].length;
+          const least = q[1] ? q[1] === "+" ? 1 : 0 : Number(q[2]), most = q[1] === "?" ? 1 : q[2] && !q[3] ? least : q[4] ? Number(q[4]) : least + 3, inner = make_one;
+          make_one = () => { let t = ""; for (let n = Math.min(least + below(Math.min(most, least + 3) - least + 1), 60); n > 0 && steps++ < 300; n--) t += inner(); return t; };
+        }
+        ways.at(-1).push(make_one);
+      }
+      return () => pick(ways).map(f => f()).join("");
+    };
+    let t = "";
+    while (at < pattern.length) { t += whole()(); at++; }
+    return t.slice(0, 200);
+  };
+  let parsing = false;
   const text = () => {
+    if (job.decodes && random() < .2) return pick(["a%20b", "%C3%A9", "100%", "a%2Fb", "a+b"]);
+    if (job.patterns.length && !told.length && random() < .12) return fitting(pick(job.patterns)) + (random() < .15 ? pick(WORDS) : "");
+    if (job.counts && !told.length && random() < .12) return String(number());
+    if (job.parses && !job.storages && !parsing && random() < .15) { parsing = true; try { return JSON.stringify(make({ k: "any" }, 0)) ?? "null"; } finally { parsing = false; } }
+    if (job.queries && random() < .15) { let k = query_name(); const name = () => k = random() < .35 ? k : query_name(), part = () => random() < .5 ? address_part() : pick(["a", "b", "1", "x y", ...texts.slice(0, 20)]); return pick(["", "", "?"]) + new Query(Array.from({ length: 1 + below(4) }, () => [name(), part()])); }
     if (told.length && random() < .4) return example();
     const r = random();
     if (r < .5 && texts.length) return r < .3 ? pick(texts) : r < .4 ? pick(texts) + pick(WORDS) : pick(WORDS) + pick(texts);
@@ -891,6 +1110,7 @@
     if (typeof v === "function" || typeof v === "symbol") { functions++; return typeof v === "symbol" ? "a symbol" : mark(""); }
     if (v === null || typeof v !== "object") return String(v);
     if (beyond.has(v)) return marked ? beyond.get(v) : unmarked(beyond.get(v));
+    if (queries.has(v)) return `new URLSearchParams(${JSON.stringify(v.toString())})`;
     if (owned.has(v)) { const { m, args } = owned.get(v), name = job.session.id[1]; return `${m ? `${name}.${m.name}` : `new ${name}`}(${args.map(x => show(x, seen)).join(", ")})`; }
     if (seen.includes(v)) return "itself";
     if (around !== null) {
@@ -1038,6 +1258,8 @@
       // What is around a component, or nothing.
       around_it = [];
       around_it = around_anew();
+      moves = 0; watched = undefined;
+      if (job.router) here = somewhere(true);
       return all;
     }
     // What was put in is asked for again.
@@ -1377,6 +1599,15 @@
           passes(() => { tell(`wait(${ms})`); next(); }, ms);
           return true;
         }
+        const elsewhere = job.router === "reads" && dice > (goes_on ? .95 : .75) && (random() < .5 || !a.length && !around_it.some(c => c[1]));
+        if (elsewhere) {
+          // Somebody follows a link.
+          here = somewhere();
+          const followed = `the address is now ${JSON.stringify(whole_address())}${here.state === null ? "" : ` with ${show(here.state)}`}`;
+          redraw(r);
+          if (then(() => { tell(followed); if (job.timers) next(); })) return true;
+          continue;
+        }
         if (dice > (goes_on ? .95 : .75) && (a.length || around_it.some(c => c[1]))) {
           // The same component with something else, as when a parent draws it again.
           const pooled = pool;
@@ -1551,6 +1782,7 @@
     const parts = a.slice(0, job.parameters.length - (last?.rest ? 1 : 0)).map((v, n) => `${job.parameters[n].name} = ${typeof v === "function" ? "a function" : show(v)}`);
     for (const [name, there, v] of around_it) if (there && v !== undefined) parts.push(`${name.split(" ")[1]} = ${show(v)}`);
     if (last?.rest) parts.push(`${last.name} = ${show(a.slice(job.parameters.length - 1))}`);
+    if (job.router === "reads") parts.push(`the address = ${JSON.stringify(whole_address())}`, ...here.state === null ? [] : [`its state = ${show(here.state)}`]);
     plainly = false;
     return parts.join(", ");
   };

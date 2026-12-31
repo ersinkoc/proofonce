@@ -125,4 +125,27 @@ export const changes = [
     ->  before: "#ff0000-3", now: nothing changes
     seen in 19 of 1000 trial runs`,
   },
+  {
+    id: "page",
+    name: "A menu that stays open",
+    about: "React Router and next/navigation are not loaded, but their hooks work: each run has an address, and now and then somebody follows a link. Here the menu no longer closes when the page changes.",
+    code: `export function Menu() {
+  const { pathname } = useLocation();
+  const [open, setOpen] = useState(false);
+- useEffect(() => { setOpen(false); }, [pathname]);
++ useEffect(() => { setOpen(false); }, []);
+  return (
+    <nav>
+      <button onClick={() => setOpen(!open)}>Menu</button>
+      {open && <Link to="/docs">Docs</Link>}
+    </nav>
+  );
+}`,
+    output: `✗ Menu: not the same
+    the address = "/entry"; onClick of <button> "Menu";
+    the address is now "/"
+    ->  before: <nav><button onClick={a function}>{"Menu"}</button></nav>,
+        now: nothing changes
+    seen in 260 of 1000 trial runs`,
+  },
 ];

@@ -64,7 +64,7 @@ function start(job, code) {
   const missed = vm.runInContext("__missed()", c);
   if (typeof missed === "string" && missed) throw new Refused(missed);
   if (error) throw error[0];
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, play: job.play, router: job.router, styled: job.styled, arrays: job.arrays, patterns: job.patterns, decodes: job.decodes, counts: job.counts, parses: job.parses, contexts: job.contexts, storages: job.storages, queries: job.queries, lists: job.lists, forwards: job.forwards, session: job.session });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, play: job.play, hands: job.hands, router: job.router, styled: job.styled, arrays: job.arrays, patterns: job.patterns, decodes: job.decodes, counts: job.counts, parses: job.parses, contexts: job.contexts, storages: job.storages, queries: job.queries, lists: job.lists, forwards: job.forwards, session: job.session });
   vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
   const whose = vm.runInContext("__whose", c);
   // Timers go off one by one, and what waits for something goes on in between.
@@ -496,7 +496,12 @@ async function compare(job) {
       visible ||= job.session && (a[i][10] || a[i][2] !== "" || a[i][3].length > 0 || a[i][1].split(STEP).slice(a[i][9]).some(t => !["", "undefined", "itself", "made", "a promise of undefined"].includes(t)));
       if (both) {
         if (a[i][23] !== c[i][23]) unsure ??= "a function that it gives to a component gives something else, and whether that counts is not known";
+        if (a[i][25] !== c[i][25]) unsure ??= "something that a component is given is changed in place, and whether anybody sees that is not known";
         if ((a[i][13] ?? 0) !== (c[i][13] ?? 0)) unsure ??= "it gives an object that is not the same in what is private";
+        continue;
+      }
+      if (a[i][24] || c[i][24]) {
+        unsure ??= "it differs only if a component inside gives back another `id` than the one it was given";
         continue;
       }
       if (a[i][12] || c[i][12]) {

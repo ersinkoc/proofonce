@@ -576,6 +576,7 @@
   const draw = r => {
     for (let n = 0; n <= 25; n++) {
       Object.assign(r, { at: 0, effects: [], dirty: false, drawing: true });
+      r.times = (r.times ?? 0) + 1;
       try { r.tree = r.f(...r.args); } finally { r.drawing = false; }
       // Without any hooks React forgets what was there, and says nothing.
       if (r.count > 0 && r.at !== r.count && r.at > 0) throw new Error(`Rendered ${r.at > r.count ? "more" : "fewer"} hooks than during the previous render.`);
@@ -807,7 +808,9 @@
   // One without parameters can be called whatever it is for.
   const NOTHING_ASKED = /^(?:async\s*)?(?:function\s*)?[\w$]*\s*\(\s*\)/, asks_nothing = f => { const t = Function.prototype.toString.call(f); return NOTHING_ASKED.test(t) && !/\[native code\]|\barguments\b/.test(t); };
   let answering = false;
-  const is_handler = (tag, k, f) => job.play === "page" && !answering && typeof f === "function" && !names.has(f) && !components.has(f) && (typeof tag === "string" ? /^on[A-Z]/.test(k) : tag !== null && (asks_nothing(f) || /^(?:number|string|boolean)$/.test(typeof setters.get(f)?.value)));
+  // What a function takes that a component is given, if the type of its props says that.
+  const hand_of = (tag, path) => typeof tag === "string" || tag === null ? undefined : Object.hasOwn(job.hands ?? {}, called_as({ tag })) ? job.hands[called_as({ tag })].find(h => h.path === path) : undefined;
+  const is_handler = (tag, k, f, path = k) => job.play === "page" && !answering && typeof f === "function" && !names.has(f) && !components.has(f) && (typeof tag === "string" ? /^on[A-Z]/.test(k) : tag !== null && k !== "children" && (hand_of(tag, path) !== undefined || asks_nothing(f) || /^(?:number|string|boolean)$/.test(typeof setters.get(f)?.value)));
   const element = (e, inside) => {
     const { tag, props, children } = e;
     let name = tag;
@@ -1220,10 +1223,51 @@
     },
   });
   // Arguments for these parameters.
-  const given_for = list => {
+  // Texts and numbers in what a component was given, by the names of their fields. An `id`
+  // that somebody gives back is one of those that are there.
+  let foreign = false;
+  const words_near = v => {
+    // One that is there twice is looked at twice, as a copy of it would be.
+    const all = [], around = [];
+    const look = (v, name, deep) => {
+      if (all.length > 200) return;
+      if (typeof v === "string" || typeof v === "number") all.push([name, v, deep]);
+      else if (deep < 5 && v !== null && typeof v === "object" && !around.includes(v) && (Array.isArray(v) || simple(v))) {
+        around.push(v);
+        if (Array.isArray(v)) v.slice(0, 50).forEach(x => look(x, name, deep + 1));
+        else for (const k of Object.keys(v).sort()) if (!/^style$|class(?:Name|Names)?$/i.test(k)) look(v[k], k, deep + 1);
+        around.pop();
+      }
+    };
+    look(v, "", 0);
+    return all;
+  };
+  const from_near = (p, near, sure) => {
+    const kinds = p.type.k === "or" ? p.type.of.map(t => t.k) : [p.type.k], fits = near.filter(([, v]) => kinds.includes(typeof v));
+    if (!fits.length) return;
+    if (/^_?id$|^key$|Id$/.test(p.name)) {
+      if (p.optional && random() < .3) return [undefined];
+      const own = fits.filter(([k]) => k === p.name), named = own.length ? own : fits.filter(([k]) => /^_?id$/.test(k)), least = Math.min(...named.map(x => x[2]));
+      // That of a post, and not that of its author.
+      const ids = [...new Set((sure ? named.filter(x => x[2] === least) : named).map(([, v]) => v))];
+      // A row gives back its own one. In some of the runs it is another, and then nobody knows
+      // whether that ever happens. Whoever has something from a context may give any.
+      if (sure && ids.length === 1 && !kinds.includes("null") && !kinds.includes("undefined")) {
+        if (hash("ids", run) % 3 || random() < .4) return [ids[0]];
+        foreign = true;
+        const others = [...new Set(fits.filter(([k, v]) => /^_?id$|Id$/.test(k) && v !== ids[0]).map(([, v]) => v))];
+        return others.length && random() < .7 ? [pick(others)] : undefined;
+      }
+      return ids.length && random() < .65 ? [pick(ids)] : undefined;
+    }
+    return random() < .25 ? [pick(fits)[1]] : undefined;
+  };
+  const given_for = (list, near, sure = false) => {
     const a = [];
     for (const p of list) {
       label = p.name;
+      const known = near && !p.rest && from_near(p, near, sure);
+      if (known) { a.push(known[0]); continue; }
       if (p.rest) { const l = make(p.type, 1); a.push(...Array.isArray(l) ? l : []); break; }
       a.push(p.optional && random() < .3 ? undefined : make(p.type, 0));
     }
@@ -1235,6 +1279,7 @@
     // The run before may have been cut off anywhere.
     flush();
     root = undefined;
+    foreign = false;
     frame = 0; frames.clear(); stepping = false; quiet = 0; recalled = null; around = asked = null;
     clock = gone = said_at = since = 0; took = ""; timers = []; over = false; ending = undefined;
     seed = i * 7919 + 13; largest = 0; marked = false; ended = undefined; some = i % 3; calls = []; functions = 0; looked = false; given = 0; kinds = ""; lists = []; merged = new Set(); merges = []; opened = 0; asks = new Map(); run = i; dice = dice0 = i * 7919 + 13; failing = job.fails && i % 5 === 4; pool = Object.create(null); bare = false; labels = Object.create(null); origin = undefined;
@@ -1327,7 +1372,7 @@
     }
     return [on, x];
   };
-  const handed_out = v => job.gives.map(({ path, params }) => ({ name: path.join("."), params, to: reach(v, path) })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
+  const handed_out = v => job.gives.map(({ path, params, back }) => ({ name: path.join("."), params, back, to: reach(v, path) })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
   const use = (at, all, v, a, heard) => {
     // What was there before any of them was called is compared first.
     flush();
@@ -1372,7 +1417,7 @@
           passes(next, ms);
           return true;
         }
-        const { name, params, to: [on, f] } = pick(all), had = calls, t = tries[name] ??= [0, 0], waits = random() < .7;
+        const { name, params, back, to: [on, f] } = pick(all), had = calls, t = tries[name] ??= [0, 0], waits = random() < .7;
         used.names.add(name);
         // What was given is given again now and then, as for a cache. Of objects it is said.
         const pooled = pool;
@@ -1404,6 +1449,8 @@
           tell(e instanceof RangeError && /call stack/.test(e.message) ? "calls itself without an end" : "throws");
           continue;
         } finally { calls = had; }
+        // Its type says that nobody looks at it.
+        if (back === "nothing" && x !== undefined && !rejected.has(x)) { if (x !== null && typeof x === "object" && !elements.has(x) && !beyond.has(x) && x instanceof Promise) x.catch(() => { note(heard, "an error that nobody catches"); }); x = undefined; }
         if (rejected.has(x)) { rejected.get(x).catch(() => {}); tell("a promise that is rejected"); continue; }
         if (x !== null && typeof x === "object" && !elements.has(x) && !beyond.has(x) && x instanceof Promise) {
           open++;
@@ -1484,6 +1531,8 @@
     return [run_it, said];
   };
   const words_in = v => Array.isArray(v) ? v.map(words_in).join("") : elements.has(v) ? words_in(elements.get(v).children) : typeof v === "string" || typeof v === "number" ? String(v) : "";
+  // Such as `value={{ open, toggle: () => ... }}`.
+  const in_objects = e => typeof e.tag === "string" ? [] : Object.keys(e.props).sort().filter(k => k !== "style" && simple(e.props[k])).flatMap(k => Object.keys(e.props[k]).sort().filter(n => is_handler(e.tag, n, e.props[k][n], `${k}.${n}`)).map(n => [e, `${k}.${n}`, e.props[k][n]]));
   // Uses what was drawn as somebody in front of the page would, or whoever calls the hook.
   const play = (at, a, heard, again) => {
     flush();
@@ -1512,8 +1561,6 @@
     const all_of_page = () => all_there().filter(([e]) => !e.props.disabled && !fenced.has(e));
     // Which one it is, by what is written there. So one that nobody can use is noticed.
     const which = ([e, k, f]) => `${k} of <${called_as(e)}>\n${setters.has(f) ? "" : Function.prototype.toString.call(f)}`;
-    // Such as `value={{ open, toggle: () => ... }}`.
-    const in_objects = e => typeof e.tag === "string" ? [] : Object.keys(e.props).sort().filter(k => k !== "style" && simple(e.props[k])).flatMap(k => Object.keys(e.props[k]).sort().filter(n => is_handler(e.tag, n, e.props[k][n])).map(n => [e, `${k}.${n}`, e.props[k][n]]));
     // What `useImperativeHandle` gives to whoever has the `ref`.
     const handles = () => r.handle === null || typeof r.handle !== "object" ? [] : Object.keys(r.handle).sort().map(k => [`ref.${k}`, r.handle[k]]).filter(([, f]) => typeof f === "function" && !names.has(f) && !beyond.has(f) && asks_nothing(f));
     const callable = () => r.broken || r.lost ? "" : handles().map(([name]) => `${name} `).join("") + (on_a_page ? all_of_page().map(([e, k]) => `${typeof e.tag === "string" ? e.tag : "-"} ${k}`).join() : handed_out(r.tree).map(g => g.name).join());
@@ -1542,7 +1589,8 @@
       [marked, functions, bare, lists, kinds, called] = had;
       return [own, plain, count, found];
     };
-    let last = drawing();
+    let last = drawing(), drawn_times = r.times;
+    const all_given = [];
     const said = [];
     // What a `ref` gives is there from the start.
     if (r.handle !== undefined && !r.lost) { steps.push(`its ref\uFDDC${last[0]}`); said.push(`its ref\uFDDC${last[1]}`); kept[4] += last[2] ?? 0; }
@@ -1557,13 +1605,16 @@
       for (const x of all_there()) tries[which(x)] ??= [0, 0];
     };
     register();
-    const tell = (call, how = "") => {
+    const tell = (call, how = "", plain = how) => {
       register();
-      const now = drawing(), same = now[1] === last[1];
+      // Something may be changed in place, and nobody is told: then a page stays as it is.
+      const still = drawn_times === r.times && !r.broken && !r.lost, now = still && on_a_page ? last : drawing(), same = now[1] === last[1];
+      if (!same && still) [now[0], now[1]] = ["it is not drawn again, but what it gave is ", "it is not drawn again, but what it gave is "].map((t, i) => t + now[i]);
+      drawn_times = r.times;
       if (now[0].includes("\uFDDD")) left = 0;
       if (!same) { kept[4] += now[2] ?? 0; kept[7].push(...now[3] ?? []); }
-      const then = same ? how || "nothing changes" : how ? `${how}, and it gives ` : "";
-      steps.push(`${call}\uFDDC${then}${same ? "" : now[0]}`); said.push(`${unmarked(call)}\uFDDC${unmarked(then)}${same ? "" : now[1]}`);
+      const then = how => same ? how || "nothing changes" : how ? `${how}, and it gives ` : "";
+      steps.push(`${call}\uFDDC${then(how)}${same ? "" : now[0]}`); said.push(`${unmarked(call)}\uFDDC${unmarked(then(plain))}${same ? "" : now[1]}`);
       last = now;
       kept[16] += `\n${callable()}`;
       mark_it();
@@ -1572,6 +1623,8 @@
     const finish = () => {
       if (!ending_now) {
         ending_now = true;
+        // What was changed in place and never drawn again may still be seen by somebody.
+        if (on_a_page && drawn_times === r.times && !r.broken && !r.lost) { const now = drawing(); if (now[1] !== last[1]) kept[25] = now[0]; }
         const before = heard.length;
         try { leave(r); } catch { steps.push("\uFDDCremoving it throws"); said.push("\uFDDCremoving it throws"); }
         flush();
@@ -1585,7 +1638,7 @@
       kept[1] += text;
       kept[8] = Math.max(kept[8], largest);
       stop_here();
-      if (bad) { bad[16] = kept[16]; bad[17] = base; bad[21] = begun_as; }
+      if (bad) { bad[16] = kept[16]; bad[17] = base; bad[21] = begun_as; bad[24] = kept[24]; }
       out[at] = bad ?? kept;
     };
     const next = () => { if (!go()) finish(); };
@@ -1623,7 +1676,7 @@
           if (then(() => { tell(call); if (job.timers) next(); })) return true;
           continue;
         }
-        let name, call, f, on, args, asked_back = !on_a_page, perhaps_asked = false, twice = false;
+        let name, call, f, on, args, asked_back = !on_a_page, perhaps_asked = false, twice = false, back, args_given;
         const held = handles();
         for (const [name] of held) tries[name] ??= [0, 0];
         if (held.length && random() < .4) {
@@ -1632,21 +1685,36 @@
         } else if (on_a_page) {
           const all = all_of_page();
           if (!all.length) continue;
-          const [e, k, g] = choose(all, ([e, k]) => `${k} ${words_in(e.children)}`), [run_it, what] = typeof e.tag === "string" ? event_of(e, k) ?? [] : setters.has(g) ? (v => [() => g(v), ` ${JSON.stringify(v)}`])(typeof setters.get(g).value === "boolean" ? !setters.get(g).value : typeof setters.get(g).value === "number" ? number() : text()) : [g, ""];
+          const [e, k, g] = choose(all, ([e, k]) => `${k} ${words_in(e.children)}`), hand = hand_of(e.tag, k);
+          back = hand?.back;
+          const with_these = () => {
+            recalled = store;
+            args_given = given_for(hand.params, words_near(e.props), !k.startsWith("value."));
+            if (foreign) kept[24] = true;
+            recalled = null;
+            const had = marked; marked = true;
+            const text = args_given.map(x => show(x)).join(", ");
+            marked = had;
+            return [() => g(...args_given), text && ` ${text}`];
+          };
+          const [run_it, what] = typeof e.tag === "string" ? event_of(e, k) ?? [] : hand ? with_these() : setters.has(g) ? (v => [() => g(v), ` ${JSON.stringify(v)}`])(typeof setters.get(g).value === "boolean" ? !setters.get(g).value : typeof setters.get(g).value === "number" ? number() : text()) : [g, ""];
           if (!run_it) continue;
           const label = words_in(e.children).replace(/[\uFDD0\uFDD1]/g, "").trim().slice(0, 24) || e.props.name || e.props.placeholder || e.props.title || e.props["aria-label"] || "", alike = all.filter(([x, y]) => x.tag === e.tag && y === k);
           name = which([e, k, g]);
           call = `${name.split("\n")[0]}${typeof label === "string" && label ? ` ${JSON.stringify(label)}` : alike.length > 1 ? ` ${alike.findIndex(([x]) => x === e) + 1}` : ""}${what && `:${what}`}`;
           [f, args] = [run_it, []];
-          asked_back = typeof e.tag !== "string" && !/(?:^|\.)on[A-Z]/.test(k);
+          asked_back = typeof e.tag !== "string" && (back === "unsure" ? false : back === undefined || back === "unknown" ? !/(?:^|\.)on[A-Z]/.test(k) : true);
           perhaps_asked = typeof e.tag !== "string" && !asked_back;
+          // Whoever has something from a context may call it again before anything is drawn.
+          if (hand && k.startsWith("value.") && (twice = random() < .12)) call += "; the same once more at once";
         } else {
           const all = handed_out(r.tree);
           for (const g of all) tries[g.name] ??= [0, 0];
           if (!all.length) continue;
           const g = choose(all, g => g.name);
+          back = g.back ?? undefined;
           recalled = store;
-          args = given_for(g.params);
+          args = args_given = given_for(g.params, words_near(r.tree));
           recalled = null;
           const had = marked; marked = true;
           name = g.name; call = `result${/^(?!\d)./.test(name) ? "." : ""}${name.replace(/(?:^|\.)(\d+)/g, "[$1]")}(${args.map(x => show(x)).join(", ")})`;
@@ -1656,19 +1724,41 @@
           [on, f] = g.to;
         }
         const t = tries[name], before = heard.length, had = calls;
-        let x, how = "";
+        let x, how = "", plain;
+        const written_args = args => { const had = [marked, functions]; marked = true; const t = args.map(x => show(x)).join(", "); [marked, functions] = had; return t; };
+        // What it was given may also be changed by a later call.
+        if (args_given?.some(x => x !== null && typeof x === "object" && !beyond.has(x) && !elements.has(x))) { all_given.push({ of: name.split("\n")[0], args: args_given, text: written_args(args_given) }); if (all_given.length > 8) all_given.shift(); }
         calls = heard; r.busy++;
         try { x = f.apply(on, args); if (twice) x = f.apply(on, args); } catch (e) { if (e instanceof ReferenceError) r.lost = true; how = "throws"; } finally { r.busy--; calls = had; }
         if (!how) t[0]++;
         const promised = x !== null && typeof x === "object" && !elements.has(x) && !beyond.has(x) && x instanceof Promise;
         // What an event handler gives counts for nothing, but a component may ask for it.
-        if (perhaps_asked) kept[23] = `${kept[23] ?? ""};${!x || typeof x === "object" || typeof x === "function" ? "" : show(x)}`;
+        if (perhaps_asked) kept[23] = `${kept[23] ?? ""};${!x || promised ? "" : typeof x === "function" ? "a function" : show(x)}`;
+        const later = v => { if (v !== undefined && back !== "nothing") { const had = [marked, functions]; marked = true; functions = 0; note(heard, `${name.split("\n")[0]} gave ${show(v)} in the end`); kept[4] += functions; [marked, functions] = had; } };
         if (!asked_back || on_a_page && beyond.has(x)) {}
         else if (rejected.has(x)) rejected.get(x).catch(() => {});
-        else if (promised) x.catch(() => { note(heard, "an error that nobody catches"); });
-        else if (!how && x !== undefined) { const had = [marked, functions]; marked = answering = true; functions = 0; how = `gives ${show(x)}`; kept[4] += functions; [marked, functions] = had; answering = false; }
+        else if (promised) x.then(later, () => { note(heard, "an error that nobody catches"); });
+        else if (!how && back === "drawn") {
+          const had = [marked, bare, lists, kinds, functions], text = () => `gives ${drawn([x]).map(c => piece(c, [])).join("") || "nothing"}`;
+          marked = answering = true; functions = 0;
+          plain = text();
+          kept[4] += functions;
+          bare = true; lists = [];
+          how = text();
+          kept[7].push(...lists);
+          [marked, bare, lists, kinds, functions] = had; answering = false;
+        } else if (!how && x !== undefined && back !== "nothing") {
+          const had = [marked, functions]; marked = answering = true; functions = 0; how = `gives ${show(x)}`; kept[4] += functions; [marked, functions] = had;
+          // What is drawn there is compared as the rest is.
+          if (on_a_page && how.includes("<")) { const had = [marked, bare, lists, kinds, functions]; plain = how; marked = bare = true; lists = []; how = `gives ${show(x)}`; kept[7].push(...lists); [marked, bare, lists, kinds, functions] = had; }
+          answering = false;
+        }
+        for (const g of all_given) {
+          const now = written_args(g.args), whose = g.args === args_given ? "it was given" : `${g.of} was given before`, note_it = t => `${t}${t && ", and "}what ${whose} is ${now} then`;
+          if (now !== g.text) { g.text = now; plain = note_it(plain ?? how); how = note_it(how); }
+        }
         if (r.dirty && !r.gone) redraw(r);
-        if (then(() => { if (tell(call, how) || how || heard.length > before) t[1]++; if (job.timers) next(); })) return true;
+        if (then(() => { if (tell(call, how, plain) || how || heard.length > before) t[1]++; if (job.timers) next(); })) return true;
       }
       return false;
     };
@@ -1706,6 +1796,8 @@
         const before_it = came, time_taken = took;
         // First without the classes, which are compared on their own.
         bare = marked = true;
+        // They are called later on.
+        if (job.play === "page" && how === "returns") called = new Map(everywhere(v).flatMap(in_objects).map(([, , f]) => [f, ""]));
         // `null`, `false` and a fragment around it may count for whoever uses this, but not on a page.
         const some = how === "returns" || how === "resolves", object = v !== null && typeof v === "object" && !Array.isArray(v) && !elements.has(v);
         const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? (job.draws === 1 && v === true ? "true" : drawn([v]).map(c => piece(c, [])).join("") || "nothing") : typeof v === "string" && [...merged].some(m => v.includes(m)) ? (lists.push(classes(v, false)), ".") : show(v), parts = kinds + (v === true ? "t" : "") + [...merges].sort().join("|"), count = functions;

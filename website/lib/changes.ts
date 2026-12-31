@@ -148,4 +148,26 @@ export const changes = [
         now: nothing changes
     seen in 260 of 1000 trial runs`,
   },
+  {
+    id: "context",
+    name: "A cart that forgets",
+    about: "Functions that a context or a component inside gets are called with what their types say. Here the callback keeps the list from the first drawing, so the second thing that is put into the cart replaces the first one.",
+    code: `export function CartProvider({ children }: Props) {
+  const [lines, setLines] = useState<Line[]>([]);
+  const add = useCallback((id: string) => {
+-   setLines(now => [...now, { id, count: 1 }]);
++   setLines([...lines, { id, count: 1 }]);
+  }, []);
+  return <Cart.Provider value={{ lines, add }}>
+    {children}
+  </Cart.Provider>;
+}`,
+    output: `✗ CartProvider: not the same
+    value.add of <Cart.Provider>: "1";
+    value.add of <Cart.Provider>: "1"
+    ->  before: <Cart.Provider value={{ add: a function,
+          lines: [{ count: 1, id: "1" }, { count: 1, id: "1" }] }} />,
+        now: nothing changes
+    seen in 761 of 1000 trial runs`,
+  },
 ];

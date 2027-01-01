@@ -1863,6 +1863,32 @@ fn objects_of_no_type() {
     ]);
 }
 
+/// What goes through a whole tree comes to its end: where it may not get deeper, a list is
+/// empty and a field that may be missing is not there.
+#[test]
+fn trees_come_to_an_end() {
+    const NODE: &str = "export interface Node { name: string; left?: Node; right?: Node; all?: Node[]; any?: Node[] }\nexport class E { private n = 0; size(c: Node): number { if (c.all) return 1 + c.all.reduce((n, x) => n + this.size(x), 0); return this.n; } }\n";
+    const ITEM: &str = "export interface Item { id: number; text: string; replies: Item[] }\nexport function count(all: Item[]): number { let n = 0; for (const c of all) n += 1 + count(c.replies); return n; }\n";
+    const DIR: &str = "export interface Dir { files: string[]; dirs: Map<string, Dir> }\nexport function all(d: Dir): string[] { return [...d.files, ...[...d.dirs].flatMap(([k, x]) => all(x).map(f => `${k}/${f}`))]; }\n";
+    const TREE: &str = "export interface Item { id: string; items: Item[] }\nexport class Tree { private all: Item[] = []; set(all: Item[]) { this.all = all; } ids(): string[] { const out: string[] = []; const go = (x: Item) => { out.push(x.id); x.items.forEach(go); }; this.all.forEach(go); return out; } }\n";
+    const RULE: &str = "export interface Cond { field?: string; all?: Cond[]; any?: Cond[]; not?: Cond }\nexport interface Rule { name: string; when: Cond }\nexport function fields(rules: Rule[]): string[] { const go = (c: Cond): string[] => [...(c.field ? [c.field] : []), ...[...(c.all ?? []), ...(c.any ?? []), ...(c.not ? [c.not] : [])].flatMap(go)]; return rules.flatMap(r => go(r.when)); }\n";
+    const LOOP: &str = "export interface Loop { v: number; next: Loop }\nexport function last(l: Loop): number { let n = 0; while (l) { n = l.v; l = l.next; } return n; }\n";
+    all_tried("trees", &[
+        ("typed", &NODE.replace("c: Node", "c: any"), "c: any", "c: Node", "E.size no_difference_seen"),
+        ("class", NODE, "1 + c.all", "2 + c.all", "E.size different o = new E(); o.size("),
+        ("list", ITEM, "let n = 0; for (const c of all) n += 1 + count(c.replies); return n;", "return all.reduce((n, c) => n + 1 + count(c.replies), 0);", "count no_difference_seen"),
+        ("list-other", ITEM, "1 + count(c.replies)", "Math.max(1, count(c.replies))", "count different all = "),
+        ("map", DIR, "[...d.dirs].flatMap", "Array.from(d.dirs).flatMap", "all no_difference_seen"),
+        ("map-other", DIR, "`${k}/${f}`", "f", "all different d = "),
+        ("held", TREE, "x.items.forEach(go)", "for (const y of x.items) go(y)", "Tree.ids no_difference_seen"),
+        ("held-other", TREE, "out.push(x.id); x.items.forEach(go);", "x.items.forEach(go); out.push(x.id);", "Tree.ids different o = new Tree(); "),
+        ("needed", RULE, "rules.flatMap(r => go(r.when))", "rules.map(r => r.when).flatMap(go)", "fields no_difference_seen"),
+        ("needed-other", RULE, "...(c.not ? [c.not] : [])", "", "fields different rules = "),
+        // There is none without an end.
+        ("endless", LOOP, "let n = 0; while (l) { n = l.v; l = l.next; } return n;", "let n = 0; for (; l; l = l.next) n = l.v; return n;", "last not_compared the type of a parameter is too large"),
+    ]);
+}
+
 /// `o.release(result)` for `result = o.get()`, and `o.toggle(result.id)`: what a call gave is
 /// handed back to the object or to the other functions, and not only something like it.
 #[test]
@@ -1880,6 +1906,7 @@ fn values_are_handed_back() {
     const REST: &str = "export interface Box { id: number }\nexport function createBoxes() { let all: Box[] = []; let n = 0; return { make(): Box { const b = { id: ++n }; all.push(b); return b; }, cut(...some: Box[]): void { all = all.filter(b => !some.includes(b)); }, count: () => all.length }; }\n";
     const RANKS: &str = "export function createRanks() { const m = new WeakMap<object, number>(); let n = 0; return { put(o: object): number { const r = m.get(o) ?? ++n; m.set(o, r); return r; } }; }\n";
     const ROWS: &str = "export interface Row { id: number; rev: number }\nexport function createRows() { const m = new Map<number, Row>(); let n = 0; return { add(): Row { const r = { id: ++n, rev: 1 }; m.set(r.id, r); return r; }, save(id: number): boolean { const r = m.get(id); if (!r) return false; m.set(id, { ...r, rev: r.rev + 1 }); return true; } }; }\n";
+    const ENTRIES: &str = "export class Entry { readonly key: string; private hash = 0; constructor(key: string) { this.key = key; } code(): number { if (!this.hash) for (const c of this.key) this.hash = (this.hash * 31 + c.charCodeAt(0)) | 0; return this.hash; } }\nexport function createIndex() { const nodes: Entry[] = []; return { add(key: string): Entry { const n = new Entry(key); nodes.push(n); return n; }, all(): Entry[] { return [...nodes]; }, find(key: string): number { const code = new Entry(key).code(); return nodes.findIndex(n => n.code() === code && n.key === key); } }; }\n";
     const DESK: &str = "export class Ticket { readonly id: number; private reads = 0; constructor(id: number) { this.id = id; } read(): number { this.reads++; return this.id; } }\nexport function createDesk() { const all = new Map<number, Ticket>(); return { take(): Ticket { const t = new Ticket(all.size + 1); all.set(t.id, t); return t; }, has(id: number): boolean { const t = all.get(id); return t !== undefined && t.read() === id; } }; }\n";
     const DESKS: &str = "export class Ticket { readonly id: number; private reads = 0; constructor(id: number) { this.id = id; } read(): number { this.reads++; return this.id; } }\nexport class Desk { private all = new Map<number, Ticket>(); take(): Ticket { const t = new Ticket(this.all.size + 1); this.all.set(t.id, t); return t; } has(id: number): boolean { const t = this.all.get(id); return t !== undefined && t.read() === id; } }\n";
     const FIELD: &str = "export class Bag { items: number[] = []; put(x: number): void { this.items.push(x); } }\n";
@@ -1901,6 +1928,10 @@ fn values_are_handed_back() {
         // What is private may be filled by a later call, and nobody sees that.
         ("still-private", DESK, "t !== undefined && t.read() === id", "t !== undefined", "createDesk no_difference_seen"),
         ("still-private-class", DESKS, "t !== undefined && t.read() === id", "t !== undefined", "Desk.has no_difference_seen"),
+        // If nothing else is not the same, nobody knows whether it counts. What can be seen is told.
+        ("private-kept", ENTRIES, "n.code() === code && n.key === key", "n.key === key && n.code() === code", "createIndex not_compared it gives an object that is not the same in what is private"),
+        ("private-list", ENTRIES, "return [...nodes];", "return nodes.slice(1);", "createIndex different result"),
+        ("private-plain", "export class Money { private readonly cents: number; constructor(n: number) { this.cents = n; } text(): string { return `${this.cents}`; } }\nexport function money(n: number): Money { return new Money(n * 100); }\n", "n * 100", "n * 10", "money different n = "),
         // A field is read from the object itself, so it is no matter whether the list in it is a new one.
         ("still-field", FIELD, "this.items.push(x);", "this.items = [...this.items, x];", "Bag.put no_difference_seen"),
         // `object` is no number and no text.

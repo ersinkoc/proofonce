@@ -953,6 +953,9 @@
   const LARGE = "the type of a parameter is too large";
   const shapes = new WeakMap();
   const far = (t, deep) => t.k === "cut" && t.why === LARGE && (!t.type || deep > 9 || opened > 40);
+  // A tree that is as deep as it may be ends there: nothing more is in its lists. Whoever goes
+  // through all of it would come to something that cannot be made otherwise.
+  const at_end = (t, deep) => t.type && far(t, deep);
   // Whether something that is too deep has to be in it, as in a sum of sums.
   const needs = (t, deep) => far(t, deep) || t.k === "object" && t.fields.some(([, f, optional]) => !optional && needs(f, deep + 1)) || t.k === "tuple" && t.of.some(x => needs(x, deep + 1)) || t.k === "or" && t.of.every(x => needs(x, deep));
   const again = (kind, make) => {
@@ -1005,10 +1008,11 @@
       // The same kind of value wherever the type parameter is written.
       case "some": return some === 0 ? number() : some === 1 ? text() : { id: number(), name: text() };
       case "cut":
-        if (t.type && !far(t, deep)) { opened++; return make(types[t.type], deep); }
+        // One that can do without others of its kind is made also at the end of a tree.
+        if (t.type && (!far(t, deep) || deep <= 20 && !needs(types[t.type], deep))) { opened++; return make(types[t.type], deep); }
         if (t.flat) ended = t.why;
         return deeper(t.why, t.name, t.group);
-      case "list": return many(deep, far(t.of, deep + 1) ? 1 : opened && deep > 2 ? 3 : 6, () => make(t.of, deep + 1));
+      case "list": return at_end(t.of, deep + 1) ? [] : many(deep, far(t.of, deep + 1) ? 1 : opened && deep > 2 ? 3 : 6, () => make(t.of, deep + 1));
       case "tuple": return t.of.map(x => make(x, deep + 1));
       case "or": { const near = t.of.filter(x => !needs(x, deep) && !(owns > 0 && x.k === "own")); return make(pick(near.length ? near : t.of), deep); }
       case "object": {
@@ -1032,11 +1036,11 @@
         // As a key of a `WeakMap`, which is only there for whoever has the same one.
         if (t.object) return again("object", () => make({ k: "record", of: t.of }, deep));
         const o = {};
-        for (let i = deep > 20 ? 0 : below(4); i > 0; i--) put_in(o, pick(["a", "b", "c", ...texts.slice(0, 8)]), make(t.of, deep + 1));
+        for (let i = deep > 20 || at_end(t.of, deep + 1) ? 0 : below(4); i > 0; i--) put_in(o, pick(["a", "b", "c", ...texts.slice(0, 8)]), make(t.of, deep + 1));
         return o;
       }
-      case "map": return new Map(many(deep, 5, () => [make(t.key, deep + 1), make(t.of, deep + 1)]));
-      case "set": return new Set(many(deep, 5, () => make(t.of, deep + 1)));
+      case "map": return new Map(at_end(t.of, deep + 1) ? [] : many(deep, 5, () => [make(t.key, deep + 1), make(t.of, deep + 1)]));
+      case "set": return new Set(at_end(t.of, deep + 1) ? [] : many(deep, 5, () => make(t.of, deep + 1)));
       case "date": return again("date", () => new Date(NOW + Math.floor((random() - .5) * pick([1e5, 1e8, 1e10, 1e12]))));
       case "regexp": return pick([/a/, /\d+/g, /^x/i]);
       case "error": return new Error(text());
@@ -1168,7 +1172,8 @@
     const more = usual => {
       // Nearly all lists have nothing else, and there are many.
       if (Array.isArray(v) && v.length && Object.keys(v).at(-1) === String(v.length - 1)) return "";
-      const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined && !((job.session || in_view) && own?.inner.includes(k))).sort();
+      const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined && !((job.session || in_view || giving) && own?.inner.includes(k))).sort();
+      if (giving && !in_view && own) for (const k of own.inner) if (Object.hasOwn(v, k) && v[k] !== undefined && !usual.test(k)) hidden_in(k, v[k], inside);
       if (v instanceof Error && Object.hasOwn(v, "cause") && v.cause !== undefined) names.push("cause");
       if (v instanceof AggregateError) names.push("errors");
       return names.length ? ` & { ${[...new Set(names)].map(k => `${key(k)}: ${show(v[k], inside)}`).join(", ")} }` : "";
@@ -1186,7 +1191,7 @@
       try { value = v[k]; } catch { fields.push(`${key(k)}: throws`); continue; }
       if (value === undefined || in_view && own?.inner.includes(k)) continue;
       // What a caller cannot read is compared, but no difference that anybody could name.
-      if (own && job.session && own.inner.includes(k)) { hidden_in(k, value, inside); continue; }
+      if (own && (job.session || giving) && own.inner.includes(k)) { hidden_in(k, value, inside); continue; }
       if (!bare) { fields.push(`${key(k)}: ${written_out(value, inside)}`); continue; }
       fields.push(field(k, value, inside));
     }
@@ -1209,6 +1214,8 @@
   let job, forwards, planned, recalled = null, around = null, inner = 0, asked = null, twice = null;
   // Set while something is looked at once more. What is longer than that is not, as it would take too long.
   let in_view = false;
+  // Set while something is shown that came from a function that a function gives.
+  let giving = false;
   const LONG = 30000;
   const owned = new WeakMap(), sessions = __sessions({
     random, pick, passes: ms => new Promise(done => { passes(done, ms); }),
@@ -1564,7 +1571,16 @@
     kept[16] = all.map(g => g.name).join();
     kept[17] = base;
     const root = job.parameters.some(p => p.name === "result") ? "what_it_gave" : "result";
-    const seen = f => { const had = [marked, functions]; marked = true; functions = 0; const text = f(), count = functions; [marked, functions] = had; return [text, count]; };
+    // What is private in that is counted on its own, as for classes: nobody can see it.
+    let hidden = 0;
+    const seen = f => {
+      const had = [marked, functions, inner];
+      marked = giving = true; functions = inner = 0;
+      const text = f(), count = functions;
+      hidden = hidden + inner >>> 0;
+      [marked, functions, inner] = had; giving = false;
+      return [text, count];
+    };
     const [first_v] = seen(() => show(v)), [first_a] = seen(() => show(a));
     let left = 1 + below(6), open = 0, bad, done_with = false, names_given = 1;
     // What the functions gave that were called, with functions of its own.
@@ -1595,6 +1611,7 @@
       if (kept[6] !== undefined || plain !== text) kept[6] = (kept[6] ?? unmarked(kept[1])) + plain;
       kept[1] += text;
       kept[8] = Math.max(kept[8], largest);
+      kept[13] = (kept[13] ?? 0) + hidden >>> 0;
       stop_here();
       if (bad) { bad[16] = kept[16]; bad[17] = base; }
       out[at] = bad ?? kept;

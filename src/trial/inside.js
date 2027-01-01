@@ -1461,6 +1461,7 @@
     base[3] = [...heard];
     const kept = out[at], used = { names: new Set(), heard, before: heard.length }, store = Object.create(null), objects = Object.create(null), steps = [];
     uses.push(used);
+    for (const g of all) tries[g.name + g.way] ??= [0, 0];
     kept[16] = all.map(g => g.name).join();
     kept[17] = base;
     const root = job.parameters.some(p => p.name === "result") ? "what_it_gave" : "result";
@@ -1523,7 +1524,8 @@
           let called_it = "";
           if (ok && gives && !elements.has(x) && !beyond.has(x) && x !== v) {
             const from = { v: x }, more = handed_out(x, [...path, "()"], { of: from }).filter(g => !called.has(g.to[1]) || called.get(g.to[1]) === "");
-            for (const g of more) called.set(g.to[1], "");
+            // One that is never called is noticed.
+            for (const g of more) { called.set(g.to[1], ""); tries[g.name + g.way] ??= [0, 0]; }
             // One that is not used after that loses its name when it is shown.
             if (more.length) { called_it = from.name = `${root}${++names_given}`; handed.push(...more); left += below(3); }
           }

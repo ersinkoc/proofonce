@@ -1842,6 +1842,7 @@ fn functions_that_given_functions_give() {
         ("tuple", "export function pair(): [() => number, (by: number) => void] { let n = 0; return [() => n, by => { n += by; }]; }\n", "n += by", "n -= by", "pair different result[1]("),
         // The name of what it gave is no difference.
         ("step", TAKE, "a.length < 2", "a.length < 1", "takes different result.take("),
+        ("no-end", "export function trim(keep: number) { const a: string[] = []; return { push(s: string) { a.push(s); while (a.length > keep) a.shift(); return () => a.length; } }; }\n", "a.length > keep", "a.length >= keep", "trim different keep = 0; result.push("),
         ("curry", CURRY, "n < hi", "n <= hi", "between different lo = "),
         ("curry-same", CURRY, "n >= lo && n < hi", "!(n < lo || n >= hi)", "between no_difference_seen"),
     ]);

@@ -444,7 +444,9 @@ async function compare(job) {
       for (let i = 0; i < step; i++) {
         try { fresh.runs(from + i, 1, SURE); } catch (e) {
           if (!late(e)) throw e;
-          return { runs: runs + i + 1, threw, differ: 1, input: old.input(from + i, job.session ? fresh.where() : -1, a[i][11]), before: job.session ? "done" : said(a[i], ["", "", "", []]), now: `not done after ${SURE / 1000} seconds` };
+          // It may be one of the calls after that which has no end.
+          const then = job.gives.length && !job.session && !job.play ? said_of_given(a[i], a[i])[0] : "";
+          return { runs: runs + i + 1, threw, differ: 1, input: (old.input(from + i, job.session ? fresh.where() : -1, a[i][11]) + then).replace(/^; /, ""), before: job.session || then ? "done" : said(a[i], ["", "", "", []]), now: `not done after ${SURE / 1000} seconds` };
         }
       }
       throw new Refused("it takes too long");

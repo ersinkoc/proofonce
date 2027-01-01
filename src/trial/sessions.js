@@ -191,7 +191,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
             S.steps.push((how === "resolves" ? "a promise of " : "") + (step.made ? "made" : text) + took(step));
       last = is_own && !first && v !== o ? v : undefined;
       const by = step.n ?? steps.indexOf(step);
-      if (by >= 0 && !["starts", "forever", "waits"].includes(how) && v !== o && state.can_go_back(v)) { gave.push(state.kept_of(v)); gave_by.push(by); }
+      if (by >= 0 && !["starts", "forever", "waits"].includes(how) && v !== o && state.can_go_back(v)) { gave.push(Object.assign(state.kept_of(v), { long: text.length })); gave_by.push(by); }
       if (first) {
         o = v;
         state.about(C, s, o);
@@ -210,7 +210,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
       // Whoever got something from a call still has it, and may see what was done after that.
       // Who reads a field looks at the object itself, and not at something that was given.
       if (S.hit >= 0 && !steps.some(x => x.open)) gave.forEach(([[, v]], n) => {
-        if (typeof v !== "object" || state.is_own(v, C) || !["call", "given"].includes(steps[gave_by[n]].m.how)) return;
+        if (typeof v !== "object" || gave[n].long >= state.LONG || state.is_own(v, C) || !["call", "given"].includes(steps[gave_by[n]].m.how)) return;
         backs.push([S.steps.length - (object ? 1 : 0), "look", gave_by[n], [], "", false]);
         S.steps.push(state.still(v));
       });

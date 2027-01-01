@@ -1880,6 +1880,8 @@ fn values_are_handed_back() {
     const REST: &str = "export interface Box { id: number }\nexport function createBoxes() { let all: Box[] = []; let n = 0; return { make(): Box { const b = { id: ++n }; all.push(b); return b; }, cut(...some: Box[]): void { all = all.filter(b => !some.includes(b)); }, count: () => all.length }; }\n";
     const RANKS: &str = "export function createRanks() { const m = new WeakMap<object, number>(); let n = 0; return { put(o: object): number { const r = m.get(o) ?? ++n; m.set(o, r); return r; } }; }\n";
     const ROWS: &str = "export interface Row { id: number; rev: number }\nexport function createRows() { const m = new Map<number, Row>(); let n = 0; return { add(): Row { const r = { id: ++n, rev: 1 }; m.set(r.id, r); return r; }, save(id: number): boolean { const r = m.get(id); if (!r) return false; m.set(id, { ...r, rev: r.rev + 1 }); return true; } }; }\n";
+    const DESK: &str = "export class Ticket { readonly id: number; private reads = 0; constructor(id: number) { this.id = id; } read(): number { this.reads++; return this.id; } }\nexport function createDesk() { const all = new Map<number, Ticket>(); return { take(): Ticket { const t = new Ticket(all.size + 1); all.set(t.id, t); return t; }, has(id: number): boolean { const t = all.get(id); return t !== undefined && t.read() === id; } }; }\n";
+    const DESKS: &str = "export class Ticket { readonly id: number; private reads = 0; constructor(id: number) { this.id = id; } read(): number { this.reads++; return this.id; } }\nexport class Desk { private all = new Map<number, Ticket>(); take(): Ticket { const t = new Ticket(this.all.size + 1); this.all.set(t.id, t); return t; } has(id: number): boolean { const t = this.all.get(id); return t !== undefined && t.read() === id; } }\n";
     const FIELD: &str = "export class Bag { items: number[] = []; put(x: number): void { this.items.push(x); } }\n";
     const MARKS: &str = "export class Marks { private all = new Map<object, number>(); mark(o: object, n: number): void { this.all.set(o, n); } of(o: object): number | undefined { return this.all.get(o); } }\n";
     all_tried("handed-back", &[
@@ -1896,6 +1898,9 @@ fn values_are_handed_back() {
         ("still-same", LIST, "this.items.push({ id: ++this.n }, { id: ++this.n });", "this.items.push({ id: ++this.n }); this.items.push({ id: ++this.n });", "List.fill no_difference_seen"),
         ("still-in-place", ROWS, "m.set(id, { ...r, rev: r.rev + 1 });", "r.rev++;", "createRows different result2 = result.add(); result.save(result2.id); result2 -> { id: 1, rev: 1 } / { id: 1, rev: 2 }"),
         ("still-in-place-same", ROWS, "{ ...r, rev: r.rev + 1 }", "{ id: r.id, rev: r.rev + 1 }", "createRows no_difference_seen"),
+        // What is private may be filled by a later call, and nobody sees that.
+        ("still-private", DESK, "t !== undefined && t.read() === id", "t !== undefined", "createDesk no_difference_seen"),
+        ("still-private-class", DESKS, "t !== undefined && t.read() === id", "t !== undefined", "Desk.has no_difference_seen"),
         // A field is read from the object itself, so it is no matter whether the list in it is a new one.
         ("still-field", FIELD, "this.items.push(x);", "this.items = [...this.items, x];", "Bag.put no_difference_seen"),
         // `object` is no number and no text.

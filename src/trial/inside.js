@@ -1168,7 +1168,7 @@
     const more = usual => {
       // Nearly all lists have nothing else, and there are many.
       if (Array.isArray(v) && v.length && Object.keys(v).at(-1) === String(v.length - 1)) return "";
-      const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined && !(job.session && own?.inner.includes(k))).sort();
+      const names = Object.keys(v).filter(k => !usual.test(k) && v[k] !== undefined && !((job.session || in_view) && own?.inner.includes(k))).sort();
       if (v instanceof Error && Object.hasOwn(v, "cause") && v.cause !== undefined) names.push("cause");
       if (v instanceof AggregateError) names.push("errors");
       return names.length ? ` & { ${[...new Set(names)].map(k => `${key(k)}: ${show(v[k], inside)}`).join(", ")} }` : "";
@@ -1184,7 +1184,7 @@
     for (const k of Object.keys(v).sort()) {
       let value;
       try { value = v[k]; } catch { fields.push(`${key(k)}: throws`); continue; }
-      if (value === undefined) continue;
+      if (value === undefined || in_view && own?.inner.includes(k)) continue;
       // What a caller cannot read is compared, but no difference that anybody could name.
       if (own && job.session && own.inner.includes(k)) { hidden_in(k, value, inside); continue; }
       if (!bare) { fields.push(`${key(k)}: ${written_out(value, inside)}`); continue; }
@@ -1207,6 +1207,9 @@
     return `${key(k)}: ${text}`;
   };
   let job, forwards, planned, recalled = null, around = null, inner = 0, asked = null, twice = null;
+  // Set while something is looked at once more. What is longer than that is not, as it would take too long.
+  let in_view = false;
+  const LONG = 30000;
   const owned = new WeakMap(), sessions = __sessions({
     random, pick, passes: ms => new Promise(done => { passes(done, ms); }),
     durations: () => [1, 10, 1000, ...numbers, ...counted].filter(n => n >= 1 && n <= 1e10), show: (v, seen) => show(v, seen), given_for: list => given_for(list), owned,
@@ -1271,7 +1274,7 @@
       // In some of the runs what it gave is handed back to it.
       hands_back: (p, gave, where) => hands_back() && hash(where, run) % 8 < 5 ? handed_back(p, gave, where, overlapping) : undefined,
       kept_of: v => kept_of(v),
-      still: v => still(v),
+      still: v => still(v), LONG,
       can_go_back: v => can_go_back(v),
       is_own: (v, C) => !beyond.has(v) && !elements.has(v) && v instanceof C,
       is_promise: v => v !== null && typeof v === "object" && !elements.has(v) && !beyond.has(v) && v instanceof Promise,
@@ -1369,11 +1372,13 @@
     return all;
   };
   // How something looks by now that was looked at before. Nothing is known if it cannot be read.
+  // What is private may be filled at any time, as a sum that is kept, and nobody sees that.
   const still = v => {
     const had = [marked, functions, looked, ended, late, came];
-    marked = true;
+    marked = in_view = true;
     const text = show(v), unreadable = came !== had[5] || looked !== had[2];
     [marked, functions, looked, ended, late, came] = had;
+    in_view = false;
     return unreadable ? "" : text;
   };
   const still_at = (v, path) => path.reduce((o, k) => o === null || o === undefined ? undefined : o[k], v);
@@ -1578,7 +1583,7 @@
     const finish = () => {
       // Whoever got something still has it. What was done after that may have changed it, as
       // with a list that was handed out and not a copy of it.
-      if (!loose) gave.forEach(([[, x]], n) => { if (typeof x === "object") steps.push(`\uFDDF${gave_names[n]}\uFDDF\uFDDF\uFDDF-\uFDDF\uFDDC${still(x)}`); });
+      if (!loose) gave.forEach(([[, x]], n) => { if (typeof x === "object" && gave[n].long < LONG) steps.push(`\uFDDF${gave_names[n]}\uFDDF\uFDDF\uFDDF-\uFDDF\uFDDC${still(x)}`); });
       const [then_v] = seen(() => show(v)), [then_a] = seen(() => show(a));
       if (then_v !== first_v) steps.push(`\uFDDCwhat it gave is ${then_v} then`);
       if (then_a !== first_a) steps.push(`\uFDDCthe arguments are ${then_a} then`);
@@ -1644,6 +1649,7 @@
           }
           stepping = true;
           const [text, count] = ok ? seen(() => show(x)) : ["", 0];
+          if (gave.length) gave.at(-1).long ??= text.length;
           stepping = false;
           kept[4] += count;
           const then = written(), changed = then === before ? "" : `, and the arguments are ${then || "none"} afterwards`;

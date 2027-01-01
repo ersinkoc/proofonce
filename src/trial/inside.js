@@ -964,6 +964,8 @@
     return v;
   };
   let owns = 0;
+  // `__proto__` is a field like the others then, as `JSON.parse` makes it.
+  const put_in = (o, k, v) => { if (k === "__proto__") Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true }); else o[k] = v; };
   const make = (t, deep) => {
     switch (t.k) {
       case "number": return again("number", number);
@@ -995,9 +997,9 @@
         if (deep > 3) return 0;
         if (r < .85) return many(deep, 4, () => make(t, deep + 1));
         const o = {};
-        for (let i = below(4); i > 0; i--) o[pick(["a", "b", "c", "id", "name", ...texts.slice(0, 6)])] = make(t, deep + 1);
+        for (let i = below(4); i > 0; i--) put_in(o, pick(["a", "b", "c", "id", "name", ...texts.slice(0, 6)]), make(t, deep + 1));
         // Those that the code asks for.
-        if (deep < 3) for (const name of fields) if (random() < .4) o[name] = make(t, deep + 1);
+        if (deep < 3) for (const name of fields) if (random() < .4) put_in(o, name, make(t, deep + 1));
         return o;
       }
       // The same kind of value wherever the type parameter is written.
@@ -1030,7 +1032,7 @@
         // As a key of a `WeakMap`, which is only there for whoever has the same one.
         if (t.object) return again("object", () => make({ k: "record", of: t.of }, deep));
         const o = {};
-        for (let i = deep > 20 ? 0 : below(4); i > 0; i--) o[pick(["a", "b", "c", ...texts.slice(0, 8)])] = make(t.of, deep + 1);
+        for (let i = deep > 20 ? 0 : below(4); i > 0; i--) put_in(o, pick(["a", "b", "c", ...texts.slice(0, 8)]), make(t.of, deep + 1));
         return o;
       }
       case "map": return new Map(many(deep, 5, () => [make(t.key, deep + 1), make(t.of, deep + 1)]));

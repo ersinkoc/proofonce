@@ -1848,6 +1848,21 @@ fn functions_that_given_functions_give() {
     ]);
 }
 
+/// `object` is an object, and one with a field `__proto__` is an object like the others.
+#[test]
+fn objects_of_no_type() {
+    const MERGE: &str = "const UNSAFE = new Set(['__proto__', 'constructor']);\nexport function merge(target: object, ...sources: object[]): object { const result: Record<string, unknown> = { ...target }; for (const s of sources) for (const k of Object.keys(s)) { if (UNSAFE.has(k)) continue; result[k] = (s as Record<string, unknown>)[k]; } return result; }\n";
+    const KEYS: &str = "export interface P { x: number; y: number }\nexport function size(p: P | { r: number }): number { return Object.keys(p).length; }\n";
+    const TYPED: &str = "export function bad(o: object): boolean { return typeof o !== 'object'; }\n";
+    all_tried("object", &[
+        ("merge-same", MERGE, "if (UNSAFE.has(k)) continue; result[k]", "if (!UNSAFE.has(k)) result[k]", "merge no_difference_seen"),
+        ("merge", MERGE, "if (UNSAFE.has(k)) continue; ", "", "merge different "),
+        ("wider", KEYS, "p: P | { r: number }): number { return Object.keys(p).length", "p: object): number { return Object.keys(p).length + 1", "size different "),
+        ("wider-same", KEYS, "p: P | { r: number }", "p: object", "size no_difference_seen"),
+        ("no-number", TYPED, "typeof o !== 'object'", "false", "bad no_difference_seen"),
+    ]);
+}
+
 /// `o.release(result)` for `result = o.get()`, and `o.toggle(result.id)`: what a call gave is
 /// handed back to the object or to the other functions, and not only something like it.
 #[test]

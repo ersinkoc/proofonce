@@ -3164,6 +3164,11 @@ impl Types {
         let kind = |v: &Value| v["k"].as_str().unwrap_or_default().to_string();
         let of = || self.both(&a["of"], &b["of"]);
         match (kind(a).as_str(), kind(b).as_str()) {
+            // `object` says nothing more about one than that it is one.
+            ("object" | "list" | "tuple" | "map" | "set" | "date", "record") if b["object"] == true => Some(self.keep(a, true)),
+            ("record", "object" | "list" | "tuple" | "map" | "set" | "date") if a["object"] == true => Some(self.keep(b, false)),
+            ("or", "record") if b["object"] == true && a["of"].as_array()?.iter().all(|a| self.both(a, b).is_some()) => Some(self.keep(a, true)),
+            ("record", "or") if a["object"] == true && b["of"].as_array()?.iter().all(|b| self.both(a, b).is_some()) => Some(self.keep(b, false)),
             // Nothing was said about it before.
             ("any", _) => Some(self.keep(b, false)),
             ("cut", "cut") if a["type"].is_string() && b["type"].is_string() => self.pair(a, b),

@@ -835,7 +835,7 @@ impl<'a> View<'a> {
         if class.r#abstract && !own {
             return Err("it belongs to an abstract class".into());
         }
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default() };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default(), called: Cell::default() };
         let listed = |m: &Member<'a, 'a>| {
             let (at, class) = m.from;
             kinds.steps.set(0);
@@ -1072,7 +1072,8 @@ impl<'a> View<'a> {
                 kinds.steps.set(0);
                 let env = kinds.generic(at, class.type_parameters.as_deref(), &Env::new(), 0);
                 kinds.tied.set(false);
-                let (given, backs) = kinds.gives(at, m.types, m.gives.of, &m.gives.found, m.gives.body, &env);
+                let (mut given, backs) = kinds.gives(at, m.types, m.gives.of, &m.gives.found, m.gives.body, &env);
+                with_one(&mut given);
                 // `go: () => void = () => ++this.n` gives nothing that anybody looks at.
                 if let Some(t) = m.gives.whole
                     && let Ok(v_type) = kinds.of(at, t, &env, 0)

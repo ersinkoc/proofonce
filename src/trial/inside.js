@@ -1135,7 +1135,7 @@
     if (typeof v === "function" && called.has(v)) {
       // In what one of them gives it counts which one it is.
       const name = called.get(v);
-      if (stepping) { if (name === null) functions++; return mark(name ?? ""); }
+      if (stepping && name !== "") { if (name === null) functions++; return mark(name ?? ""); }
       const more = seen.includes(v) ? [] : Object.keys(v).sort().filter(k => v[k] !== undefined);
       return mark("") + (more.length ? ` & { ${more.map(k => `${key(k)}: ${show(v[k], [...seen, v])}`).join(", ")} }` : "");
     }
@@ -1448,7 +1448,11 @@
     }
     return [on, x];
   };
-  const handed_out = v => job.gives.map(({ path, params, back }) => ({ name: path.join("."), params, back, to: reach(v, path) })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
+  // `off = result.on(f)` gives one as well. Those have a `()` in their path, `from` is what
+  // comes before that.
+  // One with several signatures is there once for each of them, with `#2` at the end.
+  const ways = () => job.ways ??= job.gives.map(g => /^#\d+$/.test(g.path.at(-1)) ? { ...g, path: g.path.slice(0, -1), way: g.path.at(-1) } : g);
+  const handed_out = (v, from = [], more) => ways().filter(({ path }) => from.length ? path.length >= from.length && from.every((k, n) => path[n] === k) : !path.includes("()")).map(({ path, params, back, way = "" }) => ({ name: path.join(".").replaceAll(".()", "()"), way, path, params, back, to: from.length === path.length ? [undefined, v] : reach(v, path.slice(from.length)), ...more })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
   const use = (at, all, v, a, heard) => {
     // What was there before any of them was called is compared first.
     flush();
@@ -1461,7 +1465,9 @@
     const root = job.parameters.some(p => p.name === "result") ? "what_it_gave" : "result";
     const seen = f => { const had = [marked, functions]; marked = true; functions = 0; const text = f(), count = functions; [marked, functions] = had; return [text, count]; };
     const [first_v] = seen(() => show(v)), [first_a] = seen(() => show(a));
-    let left = 1 + below(6), open = 0, bad, done_with = false;
+    let left = 1 + below(6), open = 0, bad, done_with = false, names_given = 1;
+    // What the functions gave that were called, with functions of its own.
+    const handed = [];
     // Whether one of them came to something that cannot be read. That is forgotten when it waits.
     const stop_here = () => { if (looked || ended !== undefined) { bad ??= looked ? ["looks", "", "", [], 0, ""] : ["cut", ended, "", [], 0, ""]; left = 0; } };
     const never_done = ["waits", "", "", [], 0, ""];
@@ -1493,8 +1499,10 @@
           passes(next, ms);
           return true;
         }
-        const { name, params, back, to: [on, f] } = pick(all), had = calls, t = tries[name] ??= [0, 0], waits = random() < .7;
-        used.names.add(name);
+        const which = handed.length && random() < .45 ? pick(handed) : pick(all), { name, way, path, params, back, of, to: [on, f] } = which, had = calls, t = tries[name + way] ??= [0, 0];
+        // Somebody waits for what is called later.
+        const gives = !path.includes("()") && job.gives.some(g => g.path[path.length] === "()" && path.every((k, n) => g.path[n] === k)), waits = random() < .7 || gives;
+        used.names.add(name + way);
         // What was given is given again now and then, as for a cache. Of objects it is said.
         const pooled = pool;
         recalled = store; pool = Object.create(null);
@@ -1506,17 +1514,28 @@
           if (same && objects[k]) { args[n] = objects[k]; again.add(n); } else objects[k] = x;
         });
         const written = () => seen(() => args.map(x => show(x)).join(", "))[0], before = written(), begun_at = clock, place = steps.length;
-        const call = `${root}${name && "."}${name}(${args.map((x, n) => (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")})`;
+        // It gets a name when it is used.
+        if (of && !of.name) { of.name = `${root}${++names_given}`; steps[of.place] = `${of.name} = ${steps[of.place]}`; }
+        const written_as = of ? [of.name, ...path.slice(path.indexOf("()") + 1)].join(".") : `${root}${name && "."}${name}`, before_it = of && seen(() => show(of.v))[0];
+        const call = `${written_as}(${args.map((x, n) => (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")})`;
         steps.push("");
         const tell = (how, x, ok, promise) => {
+          // Nobody has to call each of them, but each of them can be.
+          if (ok && gives && !elements.has(x) && !beyond.has(x) && x !== v) {
+            const from = { v: x, place }, more = handed_out(x, [...path, "()"], { of: from }).filter(g => !called.has(g.to[1]) || called.get(g.to[1]) === "");
+            for (const g of more) called.set(g.to[1], "");
+            if (more.length) { handed.push(...more); left += below(3); }
+          }
           stepping = true;
           const [text, count] = ok ? seen(() => show(x)) : ["", 0];
           stepping = false;
           kept[4] += count;
           const then = written(), changed = then === before ? "" : `, and the arguments are ${then || "none"} afterwards`;
           if (ok) { t[0]++; if (x !== undefined && x !== v || changed) t[1]++; }
-          steps[place] = `${promise && waits ? "await " : ""}${call}\uFDDC${how}${x === v && ok ? "itself" : text}${promise && clock > begun_at ? ` after ${clock - begun_at} ms` : ""}${changed}`;
+          steps[place] = `${promise && waits ? "await " : ""}${call}\uFDDC${how}${x === v && ok ? "itself" : text}${promise && clock > begun_at ? ` after ${clock - begun_at} ms` : ""}${changed}${part_of()}`;
         };
+        // What it is part of may be something else then.
+        const part_of = () => { if (!of) return ""; const now = seen(() => show(of.v))[0]; return now === before_it ? "" : `, and what it is part of is ${now} then`; };
         let x;
         calls = heard;
         try { x = f.apply(on, args); } catch (e) {
@@ -1910,7 +1929,7 @@
         const all = job.gives.length && !looked && !ended && !elements.has(r) && !beyond.has(r) ? handed_out(r) : [];
         called = new Map();
         // One with two names is not told apart by its name.
-        for (const g of all) called.set(g.to[1], called.has(g.to[1]) ? null : `result${g.name && "."}${g.name}`);
+        for (const g of all) if (!g.way) called.set(g.to[1], called.has(g.to[1]) ? null : `result${g.name && "."}${g.name}`);
         end("returns", r, [looked, ended]);
         if (job.play && out[i - from][0] === "returns") play(i - from, a, heard, (how, v) => end(how, v, [looked, ended]));
         else if (all.length && out[i - from][0] === "returns") use(i - from, all, r, a, heard);

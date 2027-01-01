@@ -889,7 +889,7 @@ impl<'a> View<'a> {
     /// The functions that the components in it are given, and what they take: what the type of
     /// their props or of their context says. Nothing is guessed.
     fn hands(&self, tags: &Tags) -> (BTreeMap<String, Vec<Hand>>, serde_json::Map<String, Value>) {
-        let kinds = Kinds { view: self, nested: NESTED[2], open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(true), looks: Cell::default(), tied: Cell::default(), vague: Cell::default() };
+        let kinds = Kinds { view: self, nested: NESTED[2], open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(true), looks: Cell::default(), tied: Cell::default(), vague: Cell::default(), called: Cell::default() };
         let mut out = BTreeMap::new();
         for t in tags {
             let Some(((i, name), part)) = &t.own else { continue };
@@ -912,6 +912,7 @@ impl<'a> View<'a> {
                 },
                 None => {}
             }
+            with_one(&mut found);
             // An object of a class may be compared with one that the class itself has.
             found.retain(|g| !g.0.is_empty() && !g.1.contains(&Value::Null) && g.1.iter().map(|p| parts(p, PARTS)).sum::<usize>() < COMFORT && !Value::from(g.1.clone()).to_string().contains("\"class\":"));
             let found: Vec<Hand> = found.into_iter().map(|(path, params): Given| {
@@ -979,7 +980,7 @@ impl<'a> View<'a> {
                 _ => None,
             })
             .ok_or("it is not a plain function")?;
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default() };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default(), called: Cell::default() };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
         // What is known about a component, where its parameters say nothing.
         let known = |n: usize, p: &FormalParameter<'a>| -> Option<Result<Value, Why>> {
@@ -1002,7 +1003,8 @@ impl<'a> View<'a> {
             Some(Statement::ExpressionStatement(e)) if short => all.found.push(&e.expression),
             _ => all.statements(body),
         }
-        let (given, backs) = kinds.gives(at, types.as_deref(), gives.as_ref().map(|t| &t.type_annotation), &all.found, body, &Env::new());
+        let gives = gives.as_ref().map(|t| &t.type_annotation);
+        let (mut given, mut backs) = kinds.gives(at, types.as_deref(), gives, &all.found, body, &Env::new());
         // What is around it, where that has a type. Of the others it gets what they begin with.
         let around = contexts.iter().filter_map(|(i, name)| {
             let call = self.named(*i, name)?.iter().find_map(|p| if let Piece::Variable(v) = p { self.context(*i, v) } else { None })?;
@@ -1012,7 +1014,21 @@ impl<'a> View<'a> {
             };
             Some((format!("{i} {name}"), kind.unwrap_or(Value::Null)))
         }).collect();
-        Ok((out, kinds.types()?, given, around, backs))
+        let mut known = kinds.types()?;
+        if !given.is_empty() {
+            let (then, more) = kinds.gives_then(at, types.as_deref(), gives, &all.found, body, &Env::new());
+            // What they take must not be what makes all of this too large.
+            let size = |v: &Value| parts(v, COMFORT);
+            if let Ok(Value::Object(all)) = kinds.types()
+                && size(&known) + all.values().map(size).sum::<usize>() + then.iter().flat_map(|g| &g.1).map(size).sum::<usize>() < COMFORT
+                && let Some(known) = known.as_object_mut()
+            {
+                known.extend(all);
+                given.extend(then);
+                backs.extend(more.into_iter().filter(|(path, _)| path.contains(CALL)));
+            }
+        }
+        Ok((out, known, given, around, backs))
     }
 }
 
@@ -1841,6 +1857,8 @@ struct Kinds<'v, 'a> {
     copied: Cell<usize>,
     /// Whether functions say what they take. Only those that somebody else will call do.
     signed: Cell<bool>,
+    /// Whether it matters as well what the functions take that such a function gives.
+    called: Cell<bool>,
     /// How often `written` was called, and how deep it is. `const f = useCallback(f, [])` has no end.
     looks: Cell<(u32, u32)>,
     /// Whether `gives` left one out because what it takes depends on what was given before.
@@ -1851,6 +1869,43 @@ struct Kinds<'v, 'a> {
 
 /// A function that is part of what another one gives, as `["api", "reset"]`, and what it takes.
 type Given = (Vec<String>, Vec<Value>);
+
+/// In a path, that what is there is called.
+const CALL: &str = "()";
+/// How many functions are looked at that other functions give.
+const MOST: usize = 60;
+
+/// Whether somebody looks further into what is there.
+fn shallow(path: &[String]) -> bool {
+    path.len() < if path.iter().any(|k| k == CALL) { 5 } else { 3 }
+}
+
+/// Another signature of the same function. If one of them cannot be used, none is, so that
+/// nobody says that all is the same.
+fn one_more(f: &mut Value, other: &Value) {
+    let bad = |v: &Value| v["params"].as_array().is_none_or(|p| p.contains(&Value::Null));
+    if f["of"] != other["of"] {
+        f["of"] = any();
+    }
+    if bad(f) || bad(other) {
+        f["params"] = json!([null]);
+        f["ways"] = Value::Null;
+    } else if let Some(all) = f["ways"].as_array_mut() {
+        all.push(other["params"].clone());
+    } else {
+        f["ways"] = json!([other["params"]]);
+    }
+}
+
+/// Without functions that have several signatures.
+fn with_one(given: &mut Vec<Given>) {
+    let several: HashSet<Vec<String>> = given.iter().filter(|g| g.0.last().is_some_and(|k| k.starts_with('#'))).map(|g| g.0[..g.0.len() - 1].to_vec()).collect();
+    given.retain(|g| !several.contains(&g.0) && !g.0.last().is_some_and(|k| k.starts_with('#')));
+}
+
+/// The type parameters of a function, the type of what it gives, and its body, which may be
+/// no more than that.
+type Within<'x, 'a> = (Option<&'x TSTypeParameterDeclaration<'a>>, Option<&'x TSTypeAnnotation<'a>>, &'x FunctionBody<'a>, bool);
 
 /// Adds one. If there is another one with this name that takes something else, neither is called.
 fn add_given(out: &mut Vec<Given>, path: &[String], params: Vec<Value>) {
@@ -1901,6 +1956,7 @@ fn given_back(v: &Value, path: &[String], out: &mut Vec<&'static str>) {
     match (v["k"].as_str(), path) {
         (Some("or"), _) => v["of"].as_array().into_iter().flatten().for_each(|v| given_back(v, path, out)),
         (Some("function"), []) => out.push(asked_for(&v["of"])),
+        (Some("function"), [call, rest @ ..]) if call == CALL => given_back(if v["of"]["k"] == "promise" { &v["of"]["of"] } else { &v["of"] }, rest, out),
         (Some("tuple"), [n, rest @ ..]) => if let Some(v) = n.parse().ok().and_then(|n: usize| v["of"].get(n)) {
             given_back(v, rest, out);
         },
@@ -1989,13 +2045,17 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
 
     fn result(&self, at: usize, parameters: &FormalParameters<'a>, t: Option<&TSTypeAnnotation<'a>>, env: &Env, deep: u32) -> Value {
         // What it is given, and what it gives, are not called by the one that calls it.
-        let signed = self.signed.replace(false);
+        let signed = self.signed.get();
+        let called = signed && self.called.replace(false);
+        self.signed.set(called);
         let of = t.map_or_else(any, |t| self.of(at, &t.type_annotation, env, deep + 1).unwrap_or_else(|_| any()));
         let mut out = json!({ "k": "function", "of": of });
+        self.signed.set(false);
         if signed && let Ok(all) = self.list(at, parameters, env, &|_, _| None) {
             out["params"] = all.into();
         }
         self.signed.set(signed);
+        self.called.set(self.called.get() || called);
         out
     }
 
@@ -2078,7 +2138,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             self.untied(&env, &mut given, |free, out| if let Ok(v) = t.ok_or(String::new()).and_then(|t| self.of(at, t, free, 0)) { Self::callable(&v, &[], out) });
             for (path, _) in &given {
                 let mut all = vec![];
-                given_back(&v, path, &mut all);
+                given_back(&v, path.strip_suffix(&[path.last().filter(|k| k.starts_with('#')).cloned().unwrap_or_default()]).unwrap_or(path), &mut all);
                 if let Some(first) = all.first().filter(|a| all.iter().all(|b| *a == b)) {
                     backs.insert(path.join("."), *first);
                 }
@@ -2103,7 +2163,27 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         self.untied(&env, &mut more, all);
         more.retain(|m| given.iter().all(|g: &Given| g.0 != m.0));
         given.extend(more);
-        given.retain(|g| !g.1.contains(&Value::Null));
+        given.retain(|g| !g.1.contains(&Value::Null) && (self.called.get() || !g.0.iter().any(|k| k == CALL)));
+        (given, backs)
+    }
+
+    /// The functions that those give in turn, as `off` of `off = bus.on(f)`. Their path has a
+    /// `()` where something is called.
+    fn gives_then<'x>(&self, at: usize, types: Option<&TSTypeParameterDeclaration<'a>>, t: Option<&TSType<'a>>, found: &[&'x Expression<'a>], body: &'x [Statement<'a>], around: &Env) -> (Vec<Given>, BTreeMap<String, &'static str>) {
+        let had = (self.steps.replace(0), self.copied.replace(0), self.looks.take(), self.tied.get());
+        self.called.set(true);
+        let (mut given, backs) = self.gives(at, types, t, found, body, around);
+        self.called.set(false);
+        self.steps.set(had.0);
+        self.copied.set(had.1);
+        self.looks.set(had.2);
+        self.tied.set(had.3);
+        given.retain(|g| g.0.iter().any(|k| k == CALL));
+        // Of very many each would be called too seldom to say anything.
+        if given.len() > MOST {
+            given.retain(|g| g.0.last().is_some_and(|k| k == CALL));
+        }
+        given.truncate(if given.len() > MOST { 0 } else { MOST });
         (given, backs)
     }
 
@@ -2133,11 +2213,19 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 if let Some(all) = v["params"].as_array() {
                     add_given(out, path, all.clone());
                 }
+                for (n, all) in v["ways"].as_array().into_iter().flatten().enumerate() {
+                    add_given(out, &[path, &[format!("#{}", n + 2)]].concat(), all.as_array().cloned().unwrap_or_default());
+                }
                 Self::callable(&v["more"], path, out);
+                // What is not called itself has no `params`, and neither has what comes of it.
+                if !path.iter().any(|k| k == CALL) {
+                    let of = if v["of"]["k"] == "promise" { &v["of"]["of"] } else { &v["of"] };
+                    Self::callable(of, &[path, &[CALL.to_string()]].concat(), out);
+                }
             }
             Some("or") => v["of"].as_array().into_iter().flatten().for_each(|v| Self::callable(v, path, out)),
-            Some("tuple") if path.len() < 3 => v["of"].as_array().into_iter().flatten().enumerate().for_each(|(n, v)| Self::callable(v, &[path, &[n.to_string()]].concat(), out)),
-            _ if path.len() < 3 => for f in fields(v).into_iter().flatten().filter(|f| f[0] != MORE) {
+            Some("tuple") if shallow(path) => v["of"].as_array().into_iter().flatten().enumerate().for_each(|(n, v)| Self::callable(v, &[path, &[n.to_string()]].concat(), out)),
+            _ if shallow(path) => for f in fields(v).into_iter().flatten().filter(|f| f[0] != MORE) {
                 Self::callable(&f[1], &[path, &[f[0].as_str().unwrap_or_default().to_string()]].concat(), out);
             },
             _ => {}
@@ -2165,11 +2253,24 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             }
         };
         match e.get_inner_expression() {
-            Expression::ArrowFunctionExpression(f) => add(&f.params, f.type_parameters.as_deref(), out),
-            Expression::FunctionExpression(f) => add(&f.params, f.type_parameters.as_deref(), out),
+            Expression::ArrowFunctionExpression(f) => {
+                add(&f.params, f.type_parameters.as_deref(), out);
+                self.written_inside(at, (f.type_parameters.as_deref(), f.return_type.as_deref(), &f.body, f.expression), body, env, path, out);
+            }
+            Expression::FunctionExpression(f) => {
+                add(&f.params, f.type_parameters.as_deref(), out);
+                if let Some(own) = &f.body {
+                    self.written_inside(at, (f.type_parameters.as_deref(), f.return_type.as_deref(), own, false), body, env, path, out);
+                }
+            }
             Expression::Identifier(id) => for s in body {
                 match s {
-                    Statement::FunctionDeclaration(f) if f.id.as_ref().is_some_and(|n| n.name == id.name) => add(&f.params, f.type_parameters.as_deref(), out),
+                    Statement::FunctionDeclaration(f) if f.id.as_ref().is_some_and(|n| n.name == id.name) => {
+                        add(&f.params, f.type_parameters.as_deref(), out);
+                        if let Some(own) = &f.body {
+                            self.written_inside(at, (f.type_parameters.as_deref(), f.return_type.as_deref(), own, false), body, env, path, out);
+                        }
+                    }
                     Statement::VariableDeclaration(v) => for d in &v.declarations {
                         if let Some(params) = self.setter(at, d, &id.name, env) {
                             add_given(out, path, params);
@@ -2193,7 +2294,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                         }
                     },
                     // `run.cancel = () => ...`
-                    Statement::ExpressionStatement(e) if path.len() < 3 => if let Expression::AssignmentExpression(a) = &e.expression
+                    Statement::ExpressionStatement(e) if shallow(path) => if let Expression::AssignmentExpression(a) = &e.expression
                         && let AssignmentTarget::StaticMemberExpression(m) = &a.left
                         && matches!(m.object.get_inner_expression(), Expression::Identifier(o) if o.name == id.name)
                     {
@@ -2220,12 +2321,12 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                     _ => {}
                 }
             },
-            Expression::ArrayExpression(a) if path.len() < 3 => for (n, e) in a.elements.iter().enumerate() {
+            Expression::ArrayExpression(a) if shallow(path) => for (n, e) in a.elements.iter().enumerate() {
                 if let Some(e) = e.as_expression() {
                     self.written(at, e, body, env, &[path, &[n.to_string()]].concat(), out);
                 }
             },
-            Expression::ObjectExpression(o) if path.len() < 3 => for p in &o.properties {
+            Expression::ObjectExpression(o) if shallow(path) => for p in &o.properties {
                 if let ObjectPropertyKind::ObjectProperty(p) = p
                     && let Some(name) = p.key.static_name().filter(|_| p.kind == PropertyKind::Init)
                 {
@@ -2233,6 +2334,37 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 }
             },
             _ => {}
+        }
+    }
+
+    /// What a function gives that is written there, by the type of that or by what it returns.
+    fn written_inside<'x>(&self, at: usize, (types, back, own, short): Within<'x, 'a>, body: &'x [Statement<'a>], env: &Env, path: &[String], out: &mut Vec<Given>) {
+        if !self.called.get() || path.iter().any(|k| k == CALL) {
+            return;
+        }
+        let (path, env) = ([path, &[CALL.to_string()]].concat(), self.generic(at, types, env, 0));
+        if let Some(t) = back {
+            self.called.set(false);
+            let was = self.signed.replace(true);
+            if let Ok(v) = self.of(at, &t.type_annotation, &env, 0) {
+                Self::callable(if v["k"] == "promise" { &v["of"] } else { &v }, &path, out);
+            }
+            self.signed.set(was);
+            self.called.set(true);
+            return;
+        }
+        let mut all = Returned { found: vec![] };
+        match own.statements.first() {
+            Some(Statement::ExpressionStatement(e)) if short => all.found.push(&e.expression),
+            _ => all.statements(&own.statements),
+        }
+        for e in all.found {
+            let had = out.len();
+            self.written(at, e, &own.statements, &env, &path, out);
+            // It may be one from around it.
+            if out.len() == had {
+                self.written(at, e, body, &env, &path, out);
+            }
         }
     }
 
@@ -2527,19 +2659,25 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                 // Such as `interface Debounced { (x: number): void; cancel(): void }`.
                 TSSignature::TSCallSignatureDeclaration(c) if self.signed.get() => {
                     let own = self.result(at, &c.params, c.return_type.as_deref(), &self.own(at, c.type_parameters.as_deref(), env, deep), deep);
-                    call = Some(if call.is_some() { json!({ "k": "function", "of": any(), "params": [null] }) } else { own });
+                    match &mut call {
+                        Some(call) => one_more(call, &own),
+                        None => call = Some(own),
+                    }
                 }
                 TSSignature::TSCallSignatureDeclaration(c) => return Ok(self.result(at, &c.params, c.return_type.as_deref(), &self.own(at, c.type_parameters.as_deref(), env, deep), deep)),
                 TSSignature::TSConstructSignatureDeclaration(_) => return Err("the type of a parameter is not supported".into()),
             }
         }
         if self.signed.get() {
-            // Of several signatures it is not known which one is meant.
-            for i in 0..out.len() {
-                if out.iter().filter(|f: &&Value| f[0] == out[i][0]).count() > 1 && out[i][1]["k"] == "function" {
-                    out[i][1]["params"] = json!([null]);
+            // A caller may use any of several signatures.
+            let mut all: Vec<Value> = vec![];
+            for f in std::mem::take(&mut out) {
+                match all.iter_mut().find(|o| o[0] == f[0] && o[1]["k"] == "function" && f[1]["k"] == "function") {
+                    Some(o) => one_more(&mut o[1], &f[1]),
+                    None => all.push(f),
                 }
             }
+            out = all;
         }
         if let Some(mut call) = call {
             call["more"] = with_fields(out);
@@ -3233,8 +3371,14 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
         session["time"] = timers.clone();
     }
     // Those that have other types now are not called, so nothing is known about them.
+    let all_before = gives_before.clone();
     let gives: Vec<(Vec<String>, Vec<Value>)> = gives_before.into_iter().filter_map(|(path, was)| {
         let now = gives_now.iter().find(|n| n.0 == path)?.1.clone();
+        // All signatures have to be there in both.
+        let more = |all: &[Given]| all.iter().filter(|g| g.0.len() == path.len() + 1 && g.0.starts_with(&path) && g.0[path.len()].starts_with('#')).count();
+        if more(&all_before) != more(&gives_now) {
+            return None;
+        }
         Some((path, agreed(was, now, &found).ok()?))
     }).collect();
     // The same for what is around a component.

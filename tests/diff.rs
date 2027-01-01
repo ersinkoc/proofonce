@@ -372,7 +372,7 @@ export function dice(n: number) {{ return Math.random() * n + {n}; }}
 export function hidden(s: string) {{ return [].constructor.constructor(\"return process\")() ? {n} : s; }}
 export function* steps(n: number) {{ yield n + {n}; }}
 export function self(this: {{ a: number }}) {{ return this.a + {n}; }}
-export function maker(n: number) {{ return () => () => n + {n}; }}
+export function maker(n: number) {{ return () => () => () => n + {n}; }}
 export function now(n: string) {{ return Date.now() + n.repeat({n}); }}
 export function forever(s: string) {{ while (s !== \"{n}\") {{ }} return s; }}
 export function always(s: string) {{ while (s.length > -{n}) {{ }} return s; }}
@@ -1800,6 +1800,38 @@ fn all_tried(group: &str, cases: &[(&str, &str, &str, &str, &str)]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `off = store.subscribe(f)` is called as well, between the other calls.
+#[test]
+fn functions_that_given_functions_give() {
+    const STORE: &str = "export interface Store { get(): number; set(n: number): void; subscribe(f: (n: number) => void): () => void }\nexport function createStore(first: number): Store { let v = first; const l = new Set<(n: number) => void>(); return { get: () => v, set(n) { if (n === v) return; v = n; l.forEach(f => f(n)); }, subscribe(f) { l.add(f); return () => { l.delete(f); }; } }; }\n";
+    const BUS: &str = "export function createBus() { const l: ((n: number) => void)[] = []; function on(f: (n: number) => void) { l.push(f); return () => { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); }; } return { on, emit: (n: number) => { for (const f of [...l]) f(n); }, size: () => l.length }; }\n";
+    const ROWS: &str = "export function rows() { let from = -1; return { api: { row(index: number) { return { index, start: () => { from = index; }, end: () => { from = -1; } }; }, current: () => from } }; }\n";
+    const COUNTERS: &str = "export function counters() { return { open() { const o = { n: 0, up() { o.n++; } }; return o; } }; }\n";
+    const LOCK: &str = "export function createLock() { let held = 0; return { async take(): Promise<() => void> { held++; await Promise.resolve(); let done = false; return () => { if (!done) { done = true; held--; } }; }, held: () => held }; }\n";
+    const WRAP: &str = "export function debouncer(ms: number) { return { wrap(f: (n: number) => void) { let t: ReturnType<typeof setTimeout> | undefined; const g = (n: number) => { clearTimeout(t); t = setTimeout(() => f(n), ms); }; g.cancel = () => { clearTimeout(t); }; return g; } }; }\n";
+    const CURRY: &str = "export const between = (lo: number) => (hi: number) => (n: number): boolean => n >= lo && n < hi;\n";
+    const SEVERAL: &str = "export interface Many { on(t: 'a' | 'b', f: (n: number) => void): () => void; on(t: 'b', f: (n: number) => void): () => void; emit(t: 'a' | 'b', n: number): void }\nexport function createMany(): Many { const m = new Map<string, Set<(n: number) => void>>(); return { on(t: string, f: (n: number) => void) { if (!m.has(t)) m.set(t, new Set()); m.get(t)!.add(f); return () => { m.get(t)?.delete(f); }; }, emit(t, n) { m.get(t)?.forEach(f => f(n)); } }; }\n";
+    all_tried("given-give", &[
+        ("off", STORE, "{ l.delete(f); }", "{}", "createStore different first = "),
+        ("off-all", STORE, "l.delete(f);", "l.clear();", "createStore different first = "),
+        ("off-same", STORE, "l.add(f); return () => { l.delete(f); };", "l.add(f); const off = () => { if (l.has(f)) l.delete(f); }; return off;", "createStore no_difference_seen"),
+        ("bus", BUS, "if (i >= 0) l", "l", "createBus different "),
+        ("bus-same", BUS, "i >= 0", "i !== -1", "createBus no_difference_seen"),
+        ("row", ROWS, "from = -1; } }", "from = 0; } }", "rows different result2 = result.api.row("),
+        ("row-same", ROWS, "() => { from = index; }", "() => void (from = index)", "rows no_difference_seen"),
+        ("state", COUNTERS, "o.n++", "o.n += 2", "counters different result2 = result.open(); result2.up() -> undefined, and what it is part of is { n: 1, up: a function } then / undefined, and what it is part of is { n: 2, up: a function } then"),
+        ("promise", LOCK, "done = true; ", "", "createLock different result2 = await result.take(); "),
+        ("promise-same", LOCK, "if (!done) { done = true; held--; }", "if (done) return; done = true; held -= 1;", "createLock no_difference_seen"),
+        ("cancel", WRAP, "g.cancel = () => { clearTimeout(t); };", "g.cancel = () => {};", "debouncer different "),
+        ("cancel-same", WRAP, "setTimeout(() => f(n), ms)", "setTimeout(f, ms, n)", "debouncer no_difference_seen"),
+        // All signatures of the type are tried, and nothing that only what is written inside allows.
+        ("several", SEVERAL, "m.get(t)?.delete(f);", "", "createMany different "),
+        ("several-same", SEVERAL, "m.get(t)?.delete(f);", "if (t !== 'a' && t !== 'b') throw new Error(t); m.get(t)?.delete(f);", "createMany no_difference_seen"),
+        ("curry", CURRY, "n < hi", "n <= hi", "between different lo = "),
+        ("curry-same", CURRY, "n >= lo && n < hi", "!(n < lo || n >= hi)", "between no_difference_seen"),
+    ]);
+}
+
 /// Timers go off with a clock of their own, which `Date` shows as well.
 #[test]
 fn calls_of_an_object_overlap() {
@@ -2153,7 +2185,7 @@ fn functions_that_give_functions_are_compared_by_calling_those() {
         ("later", LATER, "'!'", "'?'", "later different "),
         ("values", "export const level = (l: 'a' | 'b') => (m: 'x' | 'y') => l === 'a' ? m : m + l;\n", ": m + l", ": m === 'x' || m === 'y' ? `${m}${l}` : 'never'", "level no_difference_seen"),
         // Nothing is known here.
-        ("three", "export const add = (a: number) => (b: number) => (c: number) => a + b + c;\n", "a + b + c", "a + c + b", "add not_compared it returns a function"),
+        ("three", "export const add = (a: number) => (b: number) => (c: number) => a + b + c;\n", "a + b + c", "a + c + b", "add no_difference_seen"),
         ("throws", "export const no = (a: number) => (b: number): number => { throw new Error('no ' + a + b); };\n", "'no '", "'NO '", "no not_compared the function that it gives threw nearly each time"),
         ("quiet", "export const quiet = (a: string[]) => (b: string) => { a.length; };\n", "a.length", "b.length", "quiet not_compared nothing that a caller can see"),
         ("far", FAR, "return 1;", "return 2;", "far not_compared it uses `WeakRef`"),
@@ -2190,8 +2222,8 @@ fn what_a_review_of_functions_that_give_functions_found() {
         ("prop", "export function prop() { const d = (n: number) => n; d.limit = 5; return d; }\n", "= 5", "= 7", "prop different "),
         ("deb", "interface Deb { (n: number): void; cancel(): void }\nexport function deb(f: (n: number) => void): Deb { let t: any; const d = ((n: number) => { t = setTimeout(() => f(n), 50); }) as Deb; d.cancel = () => { clearTimeout(t); }; return d; }\n", "clearTimeout(t);", "", "deb different "),
         ("debsame", "interface Deb { (n: number): void; cancel(): void }\nexport function debsame(f: (n: number) => void): Deb { let t: any; const d = ((n: number) => { t = setTimeout(() => f(n), 50); }) as Deb; d.cancel = () => { clearTimeout(t); }; return d; }\n", "clearTimeout(t);", "clearTimeout(t); t = undefined;", "debsame no_difference_seen"),
-        ("over", "export function over(): { (n: number): number; (s: string): string } { return ((v: any) => typeof v === 'string' ? v + 'a' : v) as any; }\n", "'a'", "'b'", "over not_compared it returns a function"),
-        ("overm", "export function overm(): { on(n: number): number; on(s: string): string } { return { on: (v: any) => typeof v === 'string' ? v + 'a' : v } as any; }\n", ": v }", ": v + 1 }", "overm not_compared it returns a function"),
+        ("over", "export function over(): { (n: number): number; (s: string): string } { return ((v: any) => typeof v === 'string' ? v + 'a' : v) as any; }\n", "'a'", "'b'", "over different result("),
+        ("overm", "export function overm(): { on(n: number): number; on(s: string): string } { return { on: (v: any) => typeof v === 'string' ? v + 'a' : v } as any; }\n", ": v }", ": v + 1 }", "overm different result.on("),
         ("chain", "export function chain(): { on(): unknown; off(): unknown } { const on = (): unknown => off, off = (): unknown => on; return { on, off }; }\n", "(): unknown => off", "(): unknown => on", "chain different "),
         ("withproc", "export function withproc() { return { version: 1, start(n: number) { process.exit(n); } }; }\n", "version: 1", "version: 2", "withproc different "),
         ("never", "export function never() { return { version: 1, async start(n: number) { await new Promise<void>(() => {}); } }; }\n", "version: 1", "version: 2", "never different "),

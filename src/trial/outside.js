@@ -196,6 +196,8 @@ function handed(a, b) {
 }
 // What was given before: its name, the way to it, what it was, and where it is handed back.
 const HANDED = /\uFDDF([^\uFDDF]*)\uFDDF([^\uFDDF]*)\uFDDF([^\uFDDF]*)\uFDDF([^\uFDDF]*)\uFDDF/g;
+// Something that was given before is only looked at once more, after all of the calls.
+const LOOK = /^\uFDDF[^\uFDDF]*\uFDDF\uFDDF\uFDDF-\uFDDF/;
 const unmarked = text => text.replace(/\uFDDE[^\uFDDE]*\uFDDE/g, "").replace(HANDED, (_, name, path) => name + path).replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => { const [from, name] = JSON.parse(id); return name === "default" ? from : name; }).replace(/\uFDD6/g, "#").replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
 // Why it is not known whether these are the same, if it is not.
 function unknown(job, a, b) {
@@ -272,13 +274,13 @@ function said_of_given(a, b, last_of = []) {
   // What is not there any more in one of them, and how it is written then.
   const moved = new Set([...a[28] ?? [], ...b[28] ?? []]);
   // What one of them gave has a name if it is used after that.
-  const all = a[1].split(STEP), names = all.map(s => /\uFDDC\uFDDE([^\uFDDE]*)\uFDDE/.exec(s)?.[1]), until = k < 0 ? all.length : k + 1, used = (name, n) => all.slice(n + 1, until).concat(last_of).some(s => [...s.split("\uFDDC")[0].matchAll(HANDED)].some(m => m[1] === name && !(moved.has(m[4]) && m[3])) || (s = unmarked(s.split("\uFDDC")[0]).replace(/^await /, "")).startsWith(name) && /^[.[(]/.test(s.slice(name.length)));
+  const all = a[1].split(STEP), names = all.map(s => /\uFDDC\uFDDE([^\uFDDE]*)\uFDDE/.exec(s)?.[1]), until = k < 0 ? all.length : k + 1, used = (name, n) => all.slice(n + 1, until).filter((s, m) => !LOOK.test(s) || n + 1 + m === k).concat(last_of).some(s => [...s.split("\uFDDC")[0].matchAll(HANDED)].some(m => m[1] === name && !(moved.has(m[4]) && m[3])) || (s = unmarked(s.split("\uFDDC")[0]).replace(/^await /, "")).startsWith(name) && /^[.[(]/.test(s.slice(name.length)));
   // Those that are used are counted without the others.
   const kept = names.map((name, n) => name && used(name, n) ? name : undefined), short = new Map(kept.filter(x => x).map((name, n) => [name, name.replace(/\d+$/, n + 2)]));
   const called_as = s => { const [, before, name] = /^(await )?(\w+)(?=[.[(])/.exec(s) ?? []; return short.has(name) ? (before ?? "") + short.get(name) + s.slice((before ?? "").length + name.length) : s; };
   // The same goes for one that is handed back.
   const back_as = s => s.replace(HANDED, (_, name, path, was, at) => moved.has(at) && was || (moved.has(at) ? "the earlier " : "") + (short.get(name) ?? name) + path);
-  const steps = all.slice(0, until).map((s, n) => n ? (kept[n] ? `${short.get(kept[n])} = ` : "") + called_as(unmarked(back_as(s.split("\uFDDC")[0]))) : "").filter(s => s), last = k > 0 && part(b[1], k)[0];
+  const steps = all.slice(0, until).map((s, n) => n && (!LOOK.test(s) || n === k) ? (kept[n] ? `${short.get(kept[n])} = ` : "") + called_as(unmarked(back_as(s.split("\uFDDC")[0]))) : "").filter(s => s), last = k > 0 && part(b[1], k)[0];
   if (k > 0 && !part(a[1], k)[0] && last) steps.push(called_as(unmarked(back_as(last))));
   const then = steps.map(s => `; ${s}`).join("");
   // Whatever it gives is the same, but not what it calls.

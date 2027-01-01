@@ -1271,6 +1271,7 @@
       // In some of the runs what it gave is handed back to it.
       hands_back: (p, gave, where) => hands_back() && hash(where, run) % 8 < 5 ? handed_back(p, gave, where, overlapping) : undefined,
       kept_of: v => kept_of(v),
+      still: v => still(v),
       can_go_back: v => can_go_back(v),
       is_own: (v, C) => !beyond.has(v) && !elements.has(v) && v instanceof C,
       is_promise: v => v !== null && typeof v === "object" && !elements.has(v) && !beyond.has(v) && v instanceof Promise,
@@ -1366,6 +1367,14 @@
     };
     look(v, []);
     return all;
+  };
+  // How something looks by now that was looked at before. Nothing is known if it cannot be read.
+  const still = v => {
+    const had = [marked, functions, looked, ended, late, came];
+    marked = true;
+    const text = show(v), unreadable = came !== had[5] || looked !== had[2];
+    [marked, functions, looked, ended, late, came] = had;
+    return unreadable ? "" : text;
   };
   const still_at = (v, path) => path.reduce((o, k) => o === null || o === undefined ? undefined : o[k], v);
   // `loose` if calls overlap. Gives which one it is, the way to it, the value, and how that is
@@ -1567,6 +1576,9 @@
     // The end comes only after these calls.
     ending = undefined;
     const finish = () => {
+      // Whoever got something still has it. What was done after that may have changed it, as
+      // with a list that was handed out and not a copy of it.
+      if (!loose) gave.forEach(([[, x]], n) => { if (typeof x === "object") steps.push(`\uFDDF${gave_names[n]}\uFDDF\uFDDF\uFDDF-\uFDDF\uFDDC${still(x)}`); });
       const [then_v] = seen(() => show(v)), [then_a] = seen(() => show(a));
       if (then_v !== first_v) steps.push(`\uFDDCwhat it gave is ${then_v} then`);
       if (then_a !== first_a) steps.push(`\uFDDCthe arguments are ${then_a} then`);

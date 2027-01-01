@@ -207,6 +207,13 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
         try { v = m.how === "all" ? o : m.how === "each" ? some_of(o) : (m.own ? C : o)[m.name]; } catch (e) { how = "throws"; v = e; }
         if (!note({ m, last: true }, how, v)) return;
       }
+      // Whoever got something from a call still has it, and may see what was done after that.
+      // Who reads a field looks at the object itself, and not at something that was given.
+      if (S.hit >= 0 && !steps.some(x => x.open)) gave.forEach(([[, v]], n) => {
+        if (typeof v !== "object" || state.is_own(v, C) || !["call", "given"].includes(steps[gave_by[n]].m.how)) return;
+        backs.push([S.steps.length - (object ? 1 : 0), "look", gave_by[n], [], "", false]);
+        S.steps.push(state.still(v));
+      });
       S.how = "returns";
     };
     // What came while nobody asked for anything. `false` if nothing more can be said.
@@ -348,7 +355,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
   const written = ({ steps, object, odd }, s, made, upto, done, name, parameters) => {
     const end = upto < 0 ? Infinity : upto, first = object ? 1 : 0, calls = steps.filter((_, n) => first + n <= end && done[n] !== 2);
     // What was handed back is not what was made for it.
-    const backs = (done[steps.length] ?? []).filter(([n]) => first + n <= end), back_at = (n, k) => backs.find(b => b[0] === n && b[1] === k);
+    const backs = (done[steps.length] ?? []).filter(([n]) => first + n <= end), back_at = (n, k) => backs.find(b => b[0] === n && b[1] === k), look = backs.find(b => b[1] === "look" && first + b[0] === end);
     state.name([...object ? made : [], ...calls.flatMap(step => step.args.filter((_, k) => !back_at(steps.indexOf(step), k)))]);
     const args = (all, n = -1, whole) => {
       // One that is handed back stands for all that `...items` would have taken.
@@ -363,7 +370,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     // What is called later needs a name, and no function that was given has the same one.
     const result = [parameters, ...s.members.map(m => m.params)].some(all => all?.some(p => /^result\d*$/.test(p.name))) ? "what_it_gave" : "result";
     const waited_for = x => steps.find((y, n) => y.join === x && done[n] !== 2) ?? x;
-    const wanted = new Map(steps.flatMap((x, n) => first + n > end || done[n] === 2 ? [] : [...x.join ? [x.join] : x.of ? [waited_for(x.of)] : [], ...backs.filter(b => b[0] === n && !(b[5] && b[4])).map(b => waited_for(steps[b[2]]))]).sort((x, y) => steps.indexOf(x) - steps.indexOf(y)).map(x => [x, -1])), named = x => { const n = [...wanted.keys()].indexOf(x); return n > 0 ? `${result}${n + 1}` : result; };
+    const wanted = new Map(steps.flatMap((x, n) => first + n > end || done[n] === 2 ? [] : [...x.join ? [x.join] : x.of ? [waited_for(x.of)] : [], ...backs.filter(b => b[0] === n && !(b[5] && b[4])).map(b => waited_for(steps[b[2]]))]).concat(look ? [waited_for(steps[look[2]])] : []).sort((x, y) => steps.indexOf(x) - steps.indexOf(y)).map(x => [x, -1])), named = x => { const n = [...wanted.keys()].indexOf(x); return n > 0 ? `${result}${n + 1}` : result; };
     const into = g => g.path.map(k => /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : /^\d+$/.test(k) ? `[${k}]` : `[${JSON.stringify(k)}]`).join("");
     steps.forEach((step, n) => {
       if (first + n > end || done[n] === 2) return;
@@ -384,6 +391,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     for (const [step, at] of wanted) if (at >= 0) out[at] = `${named(step)} = ${out[at]}`;
     const m = readable(s, odd)[end - first - steps.length];
     if (m) out.push(m.how === "each" ? "[...o]" : (m.own ? name : "o") + part(m));
+    if (look) out.push(named(waited_for(steps[look[2]])));
     state.name(null);
     return out.join("; ");
   };

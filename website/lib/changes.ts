@@ -254,4 +254,18 @@ export const changes = [
     ->  before: { id: 1 }, now: { id: 2 }
     seen in 224 of 1000 trial runs`,
   },
+  {
+    id: "lines",
+    name: "A list that changes in somebody's hands",
+    about: "The copy looked like a waste, so it was taken out. Now whoever asked for the lines holds the cart's own list, which grows when something is added. The list is looked at once more after the other calls, and that shows it.",
+    code: `  all(): Line[] {
+-   return [...this.lines];
++   return this.lines;
+  }`,
+    output: `✗ Cart.all: not the same
+    o = new Cart(); result = o.all();
+    o.add("a"); result
+    ->  before: [], now: [{ count: 1, sku: "a" }]
+    seen in 565 of 1000 trial runs`,
+  },
 ];

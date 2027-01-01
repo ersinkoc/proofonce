@@ -198,7 +198,7 @@ export const changes = [
   {
     id: "lock",
     name: "A lock that is gone",
-    about: "Two clicks in a row. The second call comes while the first one is still saving, which hardly any test tries. Both versions get these calls, and what save promises takes its time, without anybody waiting for real.",
+    about: "Two clicks in a row. The second call comes while the first one is still saving, which hardly any test tries. Both versions get these calls, and save is not done before the second one has begun.",
     code: `  async deposit(amount: number) {
     if (this.busy) return false;
 -   this.busy = true;

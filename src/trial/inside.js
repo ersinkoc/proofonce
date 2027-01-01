@@ -210,7 +210,9 @@
   const bring = (whose, is_done) => new Promise(done => { passes(done, 0); }).then(() => {
     if (is_done()) return;
     if (!to_come.length) { at_once = true; return; }
-    const k = to_come.findIndex(x => x.turn === whose), [x] = to_come.splice(Math.max(k, 0), 1);
+    // If nobody waits for any of them, it is the oldest or the newest call.
+    const own = to_come.some(x => x.turn === whose) ? whose : (run >> 3) % 2 ? Math.max(...to_come.map(x => x.turn)) : to_come[0].turn;
+    const [x] = to_come.splice(to_come.findIndex(x => x.turn === own), 1);
     turn = x.turn;
     x.go();
     return bring(whose, is_done);
@@ -1011,7 +1013,8 @@
         // Also objects are given twice now and then, as `item` that is in `items`.
         if (!shapes.has(t)) shapes.set(t, JSON.stringify(t));
         const same = pool[shapes.get(t)] ??= [], o = {};
-        if (deep < 3 && same.length && random() < (recalled === null ? .12 : .4)) return pick(same);
+        if (from_answer) { if (deep < 3 && random() < .2) return pick([...pool_then[shapes.get(t)] ?? [], on_shelf(t, deep)]); }
+        else if (deep < 3 && same.length && random() < (recalled === null ? .12 : .4)) return pick(same);
         for (const [name, field, optional] of t.fields) if (field.k === "more") {
           // React keeps `key` for itself, and `ref` if there is a parameter for it.
           for (const name of fields) if (name === "key" || name === "ref") {
@@ -1078,15 +1081,16 @@
             took_so_long(call, ms);
             return new Promise((_, no) => { in_time(() => { failures.set(e, `${run} ${shown}`); no(e); }, ms); });
           }
-          const keep = [seed, label, labels, origin, calls, pool];
-          if (pool_then) pool = pool_of(pool_then);
+          const keep = [seed, label, labels, origin, calls, pool, from_answer];
+          if (pool_then) { pool = Object.create(null); from_answer = true; }
           // It may be called later, when another run has begun.
           calls = own;
           // What a function gives is called after the call.
           [seed, label, labels, origin] = [h, "", Object.create(null), call];
+          lasts = 0;
           const v = make(t.of, deep + 1);
-          if (overlapping && t.of.k === "promise") took_so_long(call, lasts);
-          [seed, label, labels, origin, calls, pool] = keep;
+          if (lasts && t.of.k === "promise") took_so_long(call, lasts);
+          [seed, label, labels, origin, calls, pool, from_answer] = keep;
           return v;
         };
         names.set(f, name);
@@ -1222,6 +1226,7 @@
       turn: n => { turn = n; at_once = false; },
       // Of which call something was answered just now. Nothing if answers take their time.
       whose: () => in_turn ? turn : undefined,
+      waiting: () => to_come.length > 0,
       bring: (whose, is_done) => in_turn ? bring(whose, is_done) : Promise.resolve(),
       // How often a promise was asked for from outside.
       promised: () => promised,
@@ -1316,11 +1321,21 @@
   };
   // The same for all runs.
   globalThis.__job = j => { job = j; types = j.types; forwards = j.forwards; };
-  // What there was before anything was called. An answer may be one of these objects again, but
-  // none of another answer, as then it would count what somebody asked before.
-  let pool_then;
+  // What there was before anything was called. An answer may be one of these objects again, or
+  // one that is there once for each type, so two answers may be the same object. None of them
+  // depends on what somebody asked before.
+  let pool_then, from_answer = false, shelf = new Map();
+  const on_shelf = (t, deep) => {
+    const k = shapes.get(t);
+    if (!shelf.has(k)) {
+      const had = [seed, label, labels, origin, pool, from_answer];
+      [seed, label, labels, origin, pool, from_answer] = [hash(k, run + 11), "", Object.create(null), "shared", Object.create(null), false];
+      try { shelf.set(k, make(t, deep)); } finally { [seed, label, labels, origin, pool, from_answer] = had; }
+    }
+    return shelf.get(k);
+  };
   const pool_of = from => Object.assign(Object.create(null), Object.fromEntries(Object.entries(from).map(([k, all]) => [k, [...all]])));
-  const take = i => { const all = taken(i); pool_then = pool_of(pool); return all; };
+  const take = i => { from_answer = false; shelf = new Map(); const all = taken(i); pool_then = pool_of(pool); return all; };
   const taken = i => {
     // The run before may have been cut off anywhere.
     flush();

@@ -66,7 +66,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     const start = step => { step.open = true; steps.push(step); open.push(step); look(); };
     all.forEach((step, n) => {
       // Whoever waits at all waits until everything is done, so that it does not count how long that takes.
-      if (step.m.how === "time") { if (random() < .5) steps.push({ ...step, ms: DONE }); return; }
+      if (step.m.how === "time") { if (random() < .5) steps.push({ ...step, ms: DONE, hold: random() < .5 }); return; }
       if (!can(step, all[n + 1]) || random() < .2) steps.push(step);
       else {
         start(step);
@@ -223,7 +223,10 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
           const on = n;
           before = reached;
           last = undefined;
-          return (s.waits ? state.bring(-1, () => false).then(() => passes(step.ms)) : passes(step.ms)).then(() => {
+          state.turn(n);
+          // Timers may go off before anything is answered.
+          if (step.hold && state.waiting()) S.done[n] = 4;
+          return (s.waits && !step.hold ? state.bring(-1, () => false).then(() => passes(step.ms)) : passes(step.ms)).then(() => {
             if (!went_on()) return;
             S.steps.push("");
             return next(on + 1);
@@ -332,6 +335,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     const out = [], part = m => m.path ? `.${m.path.join(".")}` : m.name === "" ? "" : /^[A-Za-z_$#][\w$]*$/.test(m.name) ? `.${m.name}` : `[${JSON.stringify(m.name)}]`;
     if (object) out.push(end === 0 ? `new ${name}(${args(made)})` : `o = new ${name}(${args(made)})`);
     let waited = false;
+    const how_done = n => done[n] === 4;
     // What is called later needs a name, and no function that was given has the same one.
     const result = [parameters, ...s.members.map(m => m.params)].some(all => all?.some(p => /^result\d*$/.test(p.name))) ? "what_it_gave" : "result";
     const waited_for = x => steps.find((y, n) => y.join === x && done[n] !== 2) ?? x;
@@ -339,7 +343,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     const into = g => g.path.map(k => /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : /^\d+$/.test(k) ? `[${k}]` : `[${JSON.stringify(k)}]`).join("");
     steps.forEach((step, n) => {
       if (first + n > end || done[n] === 2) return;
-      if (step.m.how === "time") { out.push(`wait(${step.ms})`); waited = false; return; }
+      if (step.m.how === "time") { out.push(`wait(${step.ms})${how_done(n) ? " /* without an answer */" : ""}`); waited = false; return; }
       if (step.join) { out.push(`await ${named(step.join)}`); if (wanted.has(step)) wanted.set(step, out.length - 1); waited = false; return; }
       const { m } = step, how = done[n] % 8, text = m.how === "new" ? `(${args(step.args)})` : `${part(m)}${m.how === "call" ? `(${args(step.args)})` : m.how === "set" ? ` = ${args(step.args) || "undefined"}` : ""}`;
       if (how === 1) out[out.length - 1] = `${waited ? `(${out.at(-1)})` : out.at(-1)}${text}`;

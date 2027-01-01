@@ -100,6 +100,8 @@ function start(job, code) {
     // Whether somebody asked for all that is in a storage.
     lists: () => vm.runInContext("__lists()", c) === true,
     not_listed: () => +vm.runInContext("__not_listed()", c),
+    // Whether what was changed waits for something that nothing else brings.
+    stuck: () => vm.runInContext("__stuck()", c, { timeout: PATIENCE }) === true,
     // How the functions did that it gives: how often they came to an end, and how often that was seen.
     tries: () => Object.entries(JSON.parse(text(vm.runInContext("__tries()", c, { timeout: PATIENCE })))),
     met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
@@ -391,6 +393,7 @@ async function compare(job) {
   if ((job.gives.length || job.play) && /\bPromise\b|\basync\b|\.then\b/.test(code)) job.timers = true;
   // What nobody waits for, as in `void this.load()`, is only done if some time passes.
   if (job.session && !job.timers && /\bPromise\b|\basync\b|\.(?:then|catch|finally)\b/.test(code)) job.timers = job.session.time = "some";
+  if (job.session) job.session.waits = /\bPromise\b|\basync\b/.test(code);
   let old = start(job, job.before), again = start(job, job.before), now;
   try { now = start(job, job.now); } catch (e) { throw e instanceof Refused ? e : new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
@@ -495,7 +498,7 @@ async function compare(job) {
         const rest = new Set(others(x));
         for (const call of x[3]) if (ID.test(call) && !rest.has(call)) useful.add(goes_to(call));
       }
-      visible ||= job.session && (a[i][10] || a[i][2] !== "" || a[i][3].length > 0 || a[i][1].split(STEP).slice(a[i][9]).some(t => !["", "undefined", "itself", "made", "a promise of undefined", "a function"].includes(unmarked(t))));
+      visible ||= job.session && (a[i][10] || a[i][2] !== "" || a[i][3].length > 0 || a[i][1].split(STEP).slice(a[i][9]).some(t => !["", "undefined", "itself", "made", "a promise", "a promise of undefined", "a function"].includes(unmarked(t))));
       if (both) {
         if (a[i][23] !== c[i][23]) unsure ??= "a function that it gives to a component gives something else, and whether that counts is not known";
         if (a[i][25] !== c[i][25]) unsure ??= "something that a component is given is changed in place, and whether anybody sees that is not known";
@@ -578,6 +581,8 @@ async function compare(job) {
     const given = old.tries();
     for (const [name, [good]] of given) if (good < 10) throw new Refused(job.session ? `what \`${name}\` gives threw nearly each time, or was hardly ever there` : name ? `\`${name.split("\n")[0]}\`${job.play === "page" ? "" : " of what it gives"} threw nearly each time, or was hardly ever there` : "the function that it gives threw nearly each time");
     if (given.length && job.play !== "page" && given.every(([, [, seen]]) => seen < 10)) throw new Refused("nothing that a caller can see depends on the functions that it gives");
+    // Nobody has seen what ends that.
+    if (job.session && (old.stuck() || now.stuck())) throw new Refused("it waits for something that never comes");
     if (job.session && !visible) throw new Refused("nothing that a caller can see depends on it");
     return { runs, threw, shared, left: [...left].sort(), constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };
   }
@@ -592,7 +597,9 @@ async function compare(job) {
     const all = new Map();
     for (const [name, text] of [...a[18] ?? [], ...c[18] ?? []].sort((x, y) => x.join() < y.join() ? -1 : 1)) all.set(name, (all.get(name) ?? new Set()).add(text));
     const found = [...all].map(([name, some]) => { const has = [...some].filter(t => t).join(", "); return `${name} = {${has && ` ${has} `}}`; }).join(", "), given = (old.input(i, k, a[11]) + then).replace(/^; /, "");
-    const x = { input: found ? given ? `${found}; ${given}` : found : given, before, now };
+    // How long each of them takes, if the calls overlap.
+    const takes = [...new Map([...a[26] ?? [], ...c[26] ?? []].filter(([n]) => n <= k).map(x => [x[1], x])).values()], lasts = (new Set(takes.map(x => x[2])).size > 1 || takes.length && job.timers === true) && takes.length < 7 ? ` // ${takes.map(([, call, ms], n) => `${call} ${n ? "" : "takes "}${ms} ms`).join(", ")}` : "";
+    const x = { input: found ? given ? `${found}; ${given}` : found : given + lasts, before, now };
     // That one of them puts there what is there already says little.
     const long = x.input.length + x.before.length + x.now.length + (job.storages && /it calls no function/.test(before + now) ? 200 : 0);
     if (!best || long < best.long) best = { ...x, long };

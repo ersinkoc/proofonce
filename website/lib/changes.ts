@@ -195,4 +195,26 @@ export const changes = [
         now: the same, and it calls no function
     seen in 44 of 1000 trial runs`,
   },
+  {
+    id: "lock",
+    name: "A lock that is gone",
+    about: "Two clicks in a row. The second call comes while the first one is still saving, which hardly any test tries. Both versions get these calls, and what save promises takes its time, without anybody waiting for real.",
+    code: `  async deposit(amount: number) {
+    if (this.busy) return false;
+-   this.busy = true;
+    try {
+      await this.save(this.balance + amount);
+      this.balance += amount;
+      return true;
+    } finally {
+      this.busy = false;
+    }
+  }`,
+    output: `✗ Account.deposit: not the same
+    o = new Account(a function);
+    o.deposit(2); await o.deposit(2)
+    ->  before: a promise of false,
+        now: a promise of true
+    seen in 206 of 1000 trial runs`,
+  },
 ];

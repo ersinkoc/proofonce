@@ -1802,6 +1802,53 @@ fn all_tried(group: &str, cases: &[(&str, &str, &str, &str, &str)]) {
 
 /// Timers go off with a clock of their own, which `Date` shows as well.
 #[test]
+fn calls_of_an_object_overlap() {
+    const GET: &str = "export class A {\n  n = 0; busy = false;\n  constructor(private readonly f: (k: string) => Promise<number>) {}\n  async get(k: string): Promise<number> { this.busy = true; try { const v = await this.f(k); this.n += v; return v; } finally { this.busy = false; } }\n}\n";
+    const SEARCH: &str = "export class Search {\n  items: string[] = [];\n  private id = 0;\n  constructor(private readonly find: (q: string) => Promise<string[]>) {}\n  async run(q: string): Promise<void> { const id = ++this.id; const r = await this.find(q); if (id !== this.id) return; this.items = r; }\n}\n";
+    const ONCE: &str = "export class Once {\n  private going = new Map<string, Promise<number>>();\n  constructor(private get: (url: string) => Promise<number>) {}\n  ask(url: string): Promise<number> { const p = this.going.get(url); if (p) return p; const q = this.get(url).finally(() => this.going.delete(url)); this.going.set(url, q); return q; }\n}\n";
+    const LOCK: &str = "export class Lock {\n  private held = false; private all: (() => void)[] = [];\n  acquire(): Promise<void> { if (!this.held) { this.held = true; return Promise.resolve(); } return new Promise(r => this.all.push(r)); }\n  release(): void { const next = this.all.shift(); if (next) next(); else this.held = false; }\n  get waiting(): number { return this.all.length; }\n}\n";
+    const ROOM: &str = "export class Room {\n  private used = 0; private all: (() => void)[] = [];\n  constructor(private readonly size: number = 2) {}\n  get free(): number { return this.size - this.used; }\n  async enter(): Promise<() => void> { if (this.used >= this.size) await new Promise<void>(r => this.all.push(r)); this.used++; let left = false; return () => { if (left) return; left = true; this.used--; this.all.shift()?.(); }; }\n}\n";
+    const BATCH: &str = "export class Batch {\n  sent: string[][] = []; private some: string[] = []; private soon = false;\n  add(x: string): void { this.some.push(x); if (this.soon) return; this.soon = true; Promise.resolve().then(() => { this.soon = false; this.sent.push(this.some); this.some = []; }); }\n}\n";
+    const PAGES: &str = "export class Pages {\n  items: number[] = []; private next: string | undefined;\n  constructor(private readonly load: (at?: string) => Promise<{ items: number[]; next?: string }>) {}\n  async more(): Promise<number[]> { const page = await this.load(this.next); this.items.push(...page.items); this.next = page.next; return page.items; }\n}\n";
+    const PROFILE: &str = "export class Profile {\n  name = ''; error = '';\n  constructor(private readonly me: () => Promise<string>) {}\n  refresh(): void { this.me().then(n => { this.name = n; this.error = ''; }).catch(() => { this.error = 'offline'; }); }\n}\n";
+    const BOTH: &str = "export class Both {\n  sum = 0; last = 0;\n  constructor(private readonly f: (k: string) => Promise<number>) {}\n  async add(a: string, b: string): Promise<void> { const x = await this.f(a).catch(() => 1), y = await this.f(b).catch(() => 2); this.sum += x - y; this.last = x; }\n}\n";
+    const ALONE: &str = "export class Alone {\n  n = 0;\n  wait(): Promise<void> { this.n++; return new Promise(() => {}); }\n}\n";
+    all_tried("overlap", &[
+        ("busy", GET, "this.busy = true; ", "", "A.get different "),
+        ("no-await", GET, "const v = await this.f(k); this.n += v; return v;", "return this.f(k).then(v => { this.n += v; return v; });", "A.get different "),
+        ("one-more", GET, "const v = await this.f(k);", "const p = this.f(k); await null; const v = await p;", "A.get no_difference_seen"),
+        ("then", GET, "try { const v = await this.f(k); this.n += v; return v; } finally { this.busy = false; }", "return this.f(k).then(v => { this.n += v; return v; }).finally(() => { this.busy = false; });", "A.get no_difference_seen"),
+        ("stale", SEARCH, "if (id !== this.id) return; ", "", "Search.run different "),
+        ("stale-same", SEARCH, "if (id !== this.id) return; this.items = r;", "if (id === this.id) this.items = r;", "Search.run no_difference_seen"),
+        ("twice", ONCE, "if (p) return p; ", "", "Once.ask different "),
+        ("twice-same", ONCE, "const p = this.going.get(url); if (p) return p;", "if (this.going.has(url)) return this.going.get(url)!;", "Once.ask no_difference_seen"),
+        ("lock", LOCK, "this.held = true; ", "", "Lock.acquire different "),
+        ("lock-wakes", LOCK, "if (next) next(); else this.held = false;", "this.held = false;", "Lock.release different "),
+        ("lock-same", LOCK, "if (!this.held) { this.held = true; return Promise.resolve(); } return new Promise(r => this.all.push(r));", "return new Promise(r => { if (this.held) this.all.push(r); else { this.held = true; r(); } });", "Lock.acquire no_difference_seen"),
+        // What it gives comes only after somebody else has called what they got.
+        ("room", ROOM, " this.all.shift()?.();", "", "Room.enter different "),
+        ("room-same", ROOM, "this.all.shift()?.();", "const next = this.all.shift(); if (next) next();", "Room.enter no_difference_seen"),
+        ("batch", BATCH, "if (this.soon) return; ", "", "Batch.add different "),
+        // A list that is changed later is not the same as one that is changed before it is read.
+        ("list", PAGES, "this.items.push(...page.items);", "this.items = this.items.concat(page.items);", "Pages.more no_difference_seen"),
+        // Nobody may rely on which of two answers comes first if they come at once.
+        ("order", PROFILE, "this.me().then(n => { this.name = n; this.error = ''; }).catch(() => { this.error = 'offline'; });", "void (async () => { try { this.name = await this.me(); this.error = ''; } catch { this.error = 'offline'; } })();", "Profile.refresh no_difference_seen"),
+        // Nothing was seen that brings it to its end.
+        ("never", ALONE, "this.n++;", "this.n += 1;", "Alone.wait not_compared it waits for something that never comes"),
+        ("never-seen", ALONE, "this.n++;", "this.n += 2;", "Alone.wait different "),
+        // What a second look found: two requests at once instead of one after the other.
+        ("at-once", BOTH, "const x = await this.f(a).catch(() => 1), y = await this.f(b).catch(() => 2);", "const [x, y] = await Promise.all([this.f(a).catch(() => 1), this.f(b).catch(() => 2)]);", "Both.add no_difference_seen"),
+        ("how-long", BOTH, "this.sum += x - y;", "const s = x - y; this.sum += s;", "Both.add no_difference_seen"),
+        ("at-once-not", BOTH, "await this.f(b).catch(() => 2)", "await this.f(b).catch(() => 3)", "Both.add different "),
+        // What is asked for does not depend on what was asked before.
+        ("swapped", "export class Cart {\n  constructor(private readonly find: (id: string) => Promise<{ price: number; name: string }>) {}\n  async sum(a: string, b: string): Promise<number> { const get = (id: string) => this.find(id).then(i => i.price, () => 1); const x = await get('a' + a); const y = await get('b' + b); return x - y; }\n}\n", "const x = await get('a' + a); const y = await get('b' + b);", "const [x, y] = await Promise.all([get('a' + a), get('b' + b)]);", "Cart.sum no_difference_seen"),
+        // Only the class itself can make one.
+        ("private", "export class Lazy {\n  calls = 0; private busy = false;\n  private constructor(private readonly f: (n: number) => Promise<number>) {}\n  static of(f: (n: number) => Promise<number>): Lazy { return new Lazy(f); }\n  async run(n: number): Promise<number | null> { if (this.busy) return null; this.busy = true; try { this.calls++; return await this.f(n); } finally { this.busy = false; } }\n}\n", "if (this.busy) return null; ", "", "Lazy.run different "),
+        ("finally", "export class Saver {\n  saving = false;\n  constructor(private readonly put: (s: string) => Promise<void>) {}\n  save(s: string): Promise<void> { this.saving = true; const p = this.put(s); p.catch(() => {}).then(() => { this.saving = false; }); return p; }\n}\n", "p.catch(() => {}).then(() => { this.saving = false; });", "void p.finally(() => { this.saving = false; }).catch(() => {});", "Saver.save no_difference_seen"),
+    ]);
+}
+
+#[test]
 fn time_passes() {
     const CACHE: &str = "export class Cache {\n  private items = new Map<string, number>();\n  private timer: ReturnType<typeof setInterval> | null;\n  constructor(private ttl = 100, every = 50) { this.timer = setInterval(() => this.clean(), every); (this.timer as any).unref?.(); }\n  private clean() { const now = Date.now(); for (const [k, end] of this.items) if (end <= now) this.items.delete(k); }\n  set(k: string) { this.items.set(k, Date.now() + this.ttl); }\n  get size() { return this.items.size; }\n  key(n: number) { return 'k' + n; }\n  stop() { if (this.timer) { clearInterval(this.timer); this.timer = null; } }\n}\n";
     const LATER: &str = "export class Later {\n  done = 0;\n  private t: any;\n  change() { clearTimeout(this.t); this.t = setTimeout(() => { this.done++; }, 300); }\n}\n";
@@ -2071,7 +2118,7 @@ fn what_a_second_review_of_fields_with_functions_found() {
         ("package", PACKAGE, "'on'", "'ON'", "P.label not_compared it may depend on `use`, which is not tried"),
         ("any", &NULL.replace("{ add(s: string): number } | null", "any"), "this.all.push(s);", "this.all.push(s, s);", "P.add different "),
         ("any-name", &NULL.replace("{ add(s: string): number } | null", "Record0 | null").replace("export class", "type Record0 = { [name: string]: (s: string) => number };\nexport class"), "this.all.push(s);", "this.all.push(s, s);", "P.add different "),
-        ("never", NEVER, "'on'", "'ON'", "P.label not_compared it depends on `hold`"),
+        ("never", NEVER, "'on'", "'ON'", "P.label different o = new P(); o.hold(); o.label() -> "),
         ("looks", LOOKS, "'on'", "'ON'", "P.label not_compared it depends on `mount`"),
     ]);
     let all = tried("fields-getter", SIZE, &getter);

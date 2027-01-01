@@ -86,7 +86,7 @@
   const note = (into, call) => {
     if (changes.size && into === changed_in) flush();
     // When it is asked counts as well, if time has passed.
-    if (into === calls && clock !== said_at) { said_at = clock; note(into, `after ${clock} ms`); }
+    if (into === calls && clock !== said_at && !overlapping) { said_at = clock; note(into, `after ${clock} ms`); }
     if (into.length < MOST) return into.push(call) - 1;
     into.more = (into.more ?? 0) + 1;
     // A number for all of them, so that no change among them is missed.
@@ -200,6 +200,23 @@
     queueMicrotask: f => { Promise.resolve().then(() => go_off({ f, args: [] })); },
   })) Object.defineProperty(world, name, { value, configurable: true });
   let frame = 0;
+  // Calls of an object that overlap, and how long it takes then what others promise.
+  let overlapping = false, promised = 0, takes = new Map(), lasts = 0;
+  // Answers come one by one, first those for the call that somebody waits for. So it does not
+  // count how often a call asks for something, or whether it asks for two things at once. Only
+  // for code with timers they take their time in half of these runs.
+  let in_turn = false, turn = -1, at_once = false, to_come = [];
+  const in_time = (go, ms) => { if (!in_turn) later(go, ms, [], false); else if (at_once) later(go, 0, [], false); else to_come.push({ turn, go }); };
+  const bring = (whose, is_done) => new Promise(done => { passes(done, 0); }).then(() => {
+    if (is_done()) return;
+    if (!to_come.length) { at_once = true; return; }
+    const k = to_come.findIndex(x => x.turn === whose), [x] = to_come.splice(Math.max(k, 0), 1);
+    turn = x.turn;
+    x.go();
+    return bring(whose, is_done);
+  });
+  const took_so_long = (call, ms) => { if (!in_turn && !takes.has(call)) takes.set(call, [recent?.steps?.length ?? 0, ms]); };
+  const LATE = [7, 40, 170, 900];
   const frames = new Map();
   const go_off = t => {
     try { t.f.apply(t.handle, t.args); } catch (e) { if (ended === undefined && !looked) note(calls, "an error that nobody catches"); }
@@ -1019,9 +1036,10 @@
       case "bytes": return Uint8Array.from({ length: below(8) }, () => below(256));
       case "promise": {
         const v = make(t.of, deep + 1);
+        promised++;
         // Some come later, so that a limit of time can win.
-        const ms = job.timers === true && run % 5 === 2 ? pick([3, 5000, 1e7]) : 0;
-        return ms ? new Promise(done => { later(() => done(v), ms, [], false); }) : Promise.resolve(v);
+        const ms = lasts = overlapping ? pick(LATE) : job.timers === true && run % 5 === 2 ? pick([3, 5000, 1e7]) : 0;
+        return ms ? new Promise(done => { in_time(() => done(v), ms); }) : Promise.resolve(v);
       }
       case "node": {
         const r = random();
@@ -1047,21 +1065,28 @@
           let h = start;
           for (let i = 0; i < w.length; i++) h = Math.imul(h ^ w.charCodeAt(i), 16777619);
           // Now and then it fails, if there is something that may take care of that.
-          const times = fails ? (asks.get(call) ?? 0) + 1 : 0, luck = hash(w, start + times), bad = fails && luck % 2 === 0;
+          // If calls overlap, nobody knows which of them asks first.
+          const times = !fails ? 0 : overlapping ? 1 : (asks.get(call) ?? 0) + 1, luck = hash(w, start + times), bad = fails && luck % 2 === 0;
           if (fails) asks.set(call, times);
           const [e, how] = bad ? failure(luck) : [], shown = `${name}(${m.slice(1, -1)})${how ?? ""}`;
           note(own, shown);
           if (bad) {
             if (t.of.k !== "promise") throw e;
-            return rejection(e, shown);
+            promised++;
+            if (!overlapping) return rejection(e, shown);
+            const ms = LATE[luck >>> 5 & 3];
+            took_so_long(call, ms);
+            return new Promise((_, no) => { in_time(() => { failures.set(e, `${run} ${shown}`); no(e); }, ms); });
           }
-          const keep = [seed, label, labels, origin, calls];
+          const keep = [seed, label, labels, origin, calls, pool];
+          if (pool_then) pool = pool_of(pool_then);
           // It may be called later, when another run has begun.
           calls = own;
           // What a function gives is called after the call.
           [seed, label, labels, origin] = [h, "", Object.create(null), call];
           const v = make(t.of, deep + 1);
-          [seed, label, labels, origin, calls] = keep;
+          if (overlapping && t.of.k === "promise") took_so_long(call, lasts);
+          [seed, label, labels, origin, calls, pool] = keep;
           return v;
         };
         names.set(f, name);
@@ -1190,7 +1215,19 @@
         [marked, functions] = had;
         return [text, count];
       },
-      clock: () => clock,
+      // How long it takes does not count if that was made up.
+      clock: () => overlapping ? 0 : clock,
+      now: () => clock,
+      // Whose turn it is from now on.
+      turn: n => { turn = n; at_once = false; },
+      // Of which call something was answered just now. Nothing if answers take their time.
+      whose: () => in_turn ? turn : undefined,
+      bring: (whose, is_done) => in_turn ? bring(whose, is_done) : Promise.resolve(),
+      // How often a promise was asked for from outside.
+      promised: () => promised,
+      passes: ms => new Promise(done => { passes(done, ms); }),
+      // Until it is done, but not for longer than that.
+      within: (p, ms) => new Promise(done => { const t = known_timers.get(later(done, ms, [], false)); t.last = true; p.then(() => { clear(t.handle); done(); }); }),
       // Which class is asked, and which object. The same goes for what others are given.
       // One that is a `Map`, a list or an error, with all that is in it.
       all: v => {
@@ -1279,9 +1316,15 @@
   };
   // The same for all runs.
   globalThis.__job = j => { job = j; types = j.types; forwards = j.forwards; };
-  const take = i => {
+  // What there was before anything was called. An answer may be one of these objects again, but
+  // none of another answer, as then it would count what somebody asked before.
+  let pool_then;
+  const pool_of = from => Object.assign(Object.create(null), Object.fromEntries(Object.entries(from).map(([k, all]) => [k, [...all]])));
+  const take = i => { const all = taken(i); pool_then = pool_of(pool); return all; };
+  const taken = i => {
     // The run before may have been cut off anywhere.
     flush();
+    overlapping = in_turn = at_once = false; takes = new Map(); to_come = []; turn = -1;
     root = undefined;
     foreign = false;
     frame = 0; frames.clear(); stepping = false; quiet = 0; recalled = null; around = asked = null;
@@ -1313,6 +1356,8 @@
     }
     // What was put in is asked for again.
     recalled = Object.create(null);
+    overlapping = sessions.overlaps(job.session, i);
+    in_turn = overlapping && !(job.timers === true && i % 8 === 5);
     const made = job.session.object ? given_for(job.parameters) : [];
     planned = [made, sessions.plan(job.session, i, job.parameters)];
     recalled = null;
@@ -1349,11 +1394,14 @@
         if (!t) continue;
         t[0]++;
         // Whether anything can be seen from then on.
-        if (heard.length || S.steps.slice(n).some(x => !["", "undefined", "itself", "a promise of undefined"].includes(x))) t[1]++;
+        if (heard.length || S.steps.slice(n).some(x => !["", "undefined", "itself", "a promise", "a promise of undefined"].includes(x))) t[1]++;
       }
       around = asked = null;
       const text = S.steps.join("\uFDDB"), plain = unmarked(text), after = show(a);
       out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.done, steps.odd, inner, S.unread.map(m => [m.label || m.name || "[Symbol.iterator]", m.near])];
+      if (overlapping) out[at][27] = true;
+      // Which answer comes first is only known from that.
+      if (takes.size) out[at][26] = [...takes].map(([call, [n, ms]]) => [n, call, ms]);
       if (S.how === "cut") out[at] = ["cut", S.why, "", [], 0, ""];
       // Which of the others could not be run, and whether it has to do with the one that has changed.
       if (S.how === "void") out[at] = S.far ? blamed(S.why, S.far, S.late) : ["void", "", "", [], 0, ""];
@@ -1865,6 +1913,8 @@
     // What they call may be called much later.
     for (const { names, heard, before } of uses.splice(0)) if (heard.length > before) for (const name of names) tries[name][1]++;
     for (const end of [...asking.values()]) end();
+    // So it says nothing in which order they ask.
+    for (const x of out) if (x?.[27]) { x[3].sort(); x[27] = undefined; }
     out.length = Math.max(out.length, begun[1]);
     for (const x of out) if (x?.[3]?.full) { x[19] = x[3].full[0]; if (x[17]) x[17][19] = x[19]; }
     for (const x of out) if (x?.[3]?.reads) {

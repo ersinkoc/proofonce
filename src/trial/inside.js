@@ -955,7 +955,9 @@
   const far = (t, deep) => t.k === "cut" && t.why === LARGE && (!t.type || deep > 9 || opened > 40);
   // A tree that is as deep as it may be ends there: nothing more is in its lists. Whoever goes
   // through all of it would come to something that cannot be made otherwise.
-  const at_end = (t, deep) => t.type && far(t, deep);
+  const at_end = (t, deep) => closing || t.type && far(t, deep);
+  // Set while the last ones are made, which have only what they need.
+  let closing = false;
   // Whether something that is too deep has to be in it, as in a sum of sums.
   const needs = (t, deep) => far(t, deep) || t.k === "object" && t.fields.some(([, f, optional]) => !optional && needs(f, deep + 1)) || t.k === "tuple" && t.of.some(x => needs(x, deep + 1)) || t.k === "or" && t.of.every(x => needs(x, deep));
   const again = (kind, make) => {
@@ -1009,12 +1011,17 @@
       case "some": return some === 0 ? number() : some === 1 ? text() : { id: number(), name: text() };
       case "cut":
         // One that can do without others of its kind is made also at the end of a tree.
-        if (t.type && (!far(t, deep) || deep <= 20 && !needs(types[t.type], deep))) { opened++; return make(types[t.type], deep); }
+        if (t.type && !far(t, deep)) { opened++; return make(types[t.type], deep); }
+        if (t.type && !needs(types[t.type], deep)) {
+          const had = closing;
+          closing = true;
+          try { return make(types[t.type], deep); } finally { closing = had; }
+        }
         if (t.flat) ended = t.why;
         return deeper(t.why, t.name, t.group);
       case "list": return at_end(t.of, deep + 1) ? [] : many(deep, far(t.of, deep + 1) ? 1 : opened && deep > 2 ? 3 : 6, () => make(t.of, deep + 1));
       case "tuple": return t.of.map(x => make(x, deep + 1));
-      case "or": { const near = t.of.filter(x => !needs(x, deep) && !(owns > 0 && x.k === "own")); return make(pick(near.length ? near : t.of), deep); }
+      case "or": { let near = t.of.filter(x => !needs(x, deep) && !(owns > 0 && x.k === "own")); if (closing && near.some(x => !["object", "cut"].includes(x.k))) near = near.filter(x => !["object", "cut"].includes(x.k)); return make(pick(near.length ? near : t.of), deep); }
       case "object": {
         // Also objects are given twice now and then, as `item` that is in `items`.
         if (!shapes.has(t)) shapes.set(t, JSON.stringify(t));
@@ -1027,8 +1034,8 @@
             if (name === "ref" && !field.css && !forwards && !field.not?.includes(name) && random() < .3) o.ref = make({ k: "ref" }, deep + 1);
           } else if ((field.css ? CSS : /^[a-z]/).test(name) && !t.fields.some(f => f[0] === name) && !field.not?.includes(name) && random() < .3) { label = name; o[name] = /^on[A-Z]/.test(name) ? make({ k: "function", of: { k: "undefined" } }, deep + 1) : random() < .6 ? text() : number(); }
         } else if (field.k === "cut" && field.flat && (!field.type || far(field, deep + 1))) {
-          if (!optional || random() < .6) closed_field(o, name, field.why);
-        } else if (!optional || !far(field, deep + 1) && deep <= 20 && random() < .6) { label = name; o[name] = valued(name, field, deep + 1); }
+          if (!optional || !closing && random() < .6) closed_field(o, name, field.why);
+        } else if (!optional || !closing && !far(field, deep + 1) && deep <= 20 && random() < .6) { label = name; o[name] = valued(name, field, deep + 1); }
         same.push(o);
         return o;
       }

@@ -835,7 +835,7 @@ impl<'a> View<'a> {
         if class.r#abstract && !own {
             return Err("it belongs to an abstract class".into());
         }
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default(), called: Cell::default() };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default(), called: Cell::default(), said: RefCell::default() };
         let listed = |m: &Member<'a, 'a>| {
             let (at, class) = m.from;
             kinds.steps.set(0);

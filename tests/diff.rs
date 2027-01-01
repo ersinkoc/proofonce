@@ -1811,6 +1811,10 @@ fn functions_that_given_functions_give() {
     const WRAP: &str = "export function debouncer(ms: number) { return { wrap(f: (n: number) => void) { let t: ReturnType<typeof setTimeout> | undefined; const g = (n: number) => { clearTimeout(t); t = setTimeout(() => f(n), ms); }; g.cancel = () => { clearTimeout(t); }; return g; } }; }\n";
     const CURRY: &str = "export const between = (lo: number) => (hi: number) => (n: number): boolean => n >= lo && n < hi;\n";
     const SEVERAL: &str = "export interface Many { on(t: 'a' | 'b', f: (n: number) => void): () => void; on(t: 'b', f: (n: number) => void): () => void; emit(t: 'a' | 'b', n: number): void }\nexport function createMany(): Many { const m = new Map<string, Set<(n: number) => void>>(); return { on(t: string, f: (n: number) => void) { if (!m.has(t)) m.set(t, new Set()); m.get(t)!.add(f); return () => { m.get(t)?.delete(f); }; }, emit(t, n) { m.get(t)?.forEach(f => f(n)); } }; }\n";
+    const HUB: &str = "export function hub() { const all = new Set<(n: number) => void>(); return { on(f: (n: number) => void): () => void { all.add(f); return () => { all.delete(f); }; }, emit(n: number) { all.forEach(f => f(n)); } }; }\n";
+    const WATCH: &str = "export function watch() { return { start() { const t = Date.now(); return () => Date.now() - t; } }; }\n";
+    const POOL: &str = "export function pool(size: number) { const wait: (() => void)[] = []; let used = 0; return { async enter(): Promise<() => void> { if (used >= size) await new Promise<void>(r => wait.push(r)); used++; let out = false; return () => { if (out) return; out = true; used--; wait.shift()?.(); }; }, used: () => used }; }\n";
+    const TAKE: &str = "export function takes() { const a: number[] = []; return { take(n: number): (() => void) | null { if (a.length < 2) { a.push(n); return () => { a.pop(); }; } return null; } }; }\n";
     all_tried("given-give", &[
         ("off", STORE, "{ l.delete(f); }", "{}", "createStore different first = "),
         ("off-all", STORE, "l.delete(f);", "l.clear();", "createStore different first = "),
@@ -1827,6 +1831,17 @@ fn functions_that_given_functions_give() {
         // All signatures of the type are tried, and nothing that only what is written inside allows.
         ("several", SEVERAL, "m.get(t)?.delete(f);", "", "createMany different "),
         ("several-same", SEVERAL, "m.get(t)?.delete(f);", "if (t !== 'a' && t !== 'b') throw new Error(t); m.get(t)?.delete(f);", "createMany no_difference_seen"),
+        // `void` says that nobody looks at it, also where it is written at the function itself.
+        ("void", HUB, "return () => { all.delete(f); };", "return () => all.delete(f);", "hub no_difference_seen"),
+        // Time passes for whatever asks for it, also without a timer.
+        ("clock", WATCH, "Date.now() - t", "t - Date.now()", "watch different "),
+        ("clock-same", WATCH, "Date.now() - t", "-(t - Date.now())", "watch no_difference_seen"),
+        // Where some calls wait for what never comes, others may still show a difference.
+        ("waits", POOL, "if (out) return; ", "", "pool different "),
+        ("waits-same", POOL, "wait.shift()?.();", "const n = wait.shift(); if (n) n();", "pool not_compared it waits for something that never comes"),
+        ("tuple", "export function pair(): [() => number, (by: number) => void] { let n = 0; return [() => n, by => { n += by; }]; }\n", "n += by", "n -= by", "pair different result[1]("),
+        // The name of what it gave is no difference.
+        ("step", TAKE, "a.length < 2", "a.length < 1", "takes different result.take("),
         ("curry", CURRY, "n < hi", "n <= hi", "between different lo = "),
         ("curry-same", CURRY, "n >= lo && n < hi", "!(n < lo || n >= hi)", "between no_difference_seen"),
     ]);

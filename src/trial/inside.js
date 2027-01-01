@@ -1452,7 +1452,8 @@
   // comes before that.
   // One with several signatures is there once for each of them, with `#2` at the end.
   const ways = () => job.ways ??= job.gives.map(g => /^#\d+$/.test(g.path.at(-1)) ? { ...g, path: g.path.slice(0, -1), way: g.path.at(-1) } : g);
-  const handed_out = (v, from = [], more) => ways().filter(({ path }) => from.length ? path.length >= from.length && from.every((k, n) => path[n] === k) : !path.includes("()")).map(({ path, params, back, way = "" }) => ({ name: path.join(".").replaceAll(".()", "()"), way, path, params, back, to: from.length === path.length ? [undefined, v] : reach(v, path.slice(from.length)), ...more })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
+  const at_path = path => path.map(k => k === "()" ? k : /^\d+$/.test(k) ? `[${k}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`).join("");
+  const handed_out = (v, from = [], more) => ways().filter(({ path }) => from.length ? path.length >= from.length && from.every((k, n) => path[n] === k) : !path.includes("()")).map(({ path, params, back, way = "" }) => ({ name: at_path(path), way, path, params, back, to: from.length === path.length ? [undefined, v] : reach(v, path.slice(from.length)), ...more })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
   const use = (at, all, v, a, heard) => {
     // What was there before any of them was called is compared first.
     flush();
@@ -1514,17 +1515,17 @@
           if (same && objects[k]) { args[n] = objects[k]; again.add(n); } else objects[k] = x;
         });
         const written = () => seen(() => args.map(x => show(x)).join(", "))[0], before = written(), begun_at = clock, place = steps.length;
-        // It gets a name when it is used.
-        if (of && !of.name) { of.name = `${root}${++names_given}`; steps[of.place] = `${of.name} = ${steps[of.place]}`; }
-        const written_as = of ? [of.name, ...path.slice(path.indexOf("()") + 1)].join(".") : `${root}${name && "."}${name}`, before_it = of && seen(() => show(of.v))[0];
+        const written_as = of ? of.name + at_path(path.slice(path.indexOf("()") + 1)) : root + name, before_it = of && seen(() => show(of.v))[0];
         const call = `${written_as}(${args.map((x, n) => (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")})`;
         steps.push("");
         const tell = (how, x, ok, promise) => {
           // Nobody has to call each of them, but each of them can be.
+          let called_it = "";
           if (ok && gives && !elements.has(x) && !beyond.has(x) && x !== v) {
-            const from = { v: x, place }, more = handed_out(x, [...path, "()"], { of: from }).filter(g => !called.has(g.to[1]) || called.get(g.to[1]) === "");
+            const from = { v: x }, more = handed_out(x, [...path, "()"], { of: from }).filter(g => !called.has(g.to[1]) || called.get(g.to[1]) === "");
             for (const g of more) called.set(g.to[1], "");
-            if (more.length) { handed.push(...more); left += below(3); }
+            // One that is not used after that loses its name when it is shown.
+            if (more.length) { called_it = from.name = `${root}${++names_given}`; handed.push(...more); left += below(3); }
           }
           stepping = true;
           const [text, count] = ok ? seen(() => show(x)) : ["", 0];
@@ -1532,7 +1533,7 @@
           kept[4] += count;
           const then = written(), changed = then === before ? "" : `, and the arguments are ${then || "none"} afterwards`;
           if (ok) { t[0]++; if (x !== undefined && x !== v || changed) t[1]++; }
-          steps[place] = `${promise && waits ? "await " : ""}${call}\uFDDC${how}${x === v && ok ? "itself" : text}${promise && clock > begun_at ? ` after ${clock - begun_at} ms` : ""}${changed}${part_of()}`;
+          steps[place] = `${promise && waits ? "await " : ""}${call}\uFDDC${called_it ? `\uFDDE${called_it}\uFDDE` : ""}${how}${x === v && ok ? "itself" : text}${promise && clock > begun_at ? ` after ${clock - begun_at} ms` : ""}${changed}${part_of()}`;
         };
         // What it is part of may be something else then.
         const part_of = () => { if (!of) return ""; const now = seen(() => show(of.v))[0]; return now === before_it ? "" : `, and what it is part of is ${now} then`; };
@@ -1929,7 +1930,7 @@
         const all = job.gives.length && !looked && !ended && !elements.has(r) && !beyond.has(r) ? handed_out(r) : [];
         called = new Map();
         // One with two names is not told apart by its name.
-        for (const g of all) if (!g.way) called.set(g.to[1], called.has(g.to[1]) ? null : `result${g.name && "."}${g.name}`);
+        for (const g of all) if (!g.way) called.set(g.to[1], called.has(g.to[1]) ? null : `result${g.name}`);
         end("returns", r, [looked, ended]);
         if (job.play && out[i - from][0] === "returns") play(i - from, a, heard, (how, v) => end(how, v, [looked, ended]));
         else if (all.length && out[i - from][0] === "returns") use(i - from, all, r, a, heard);

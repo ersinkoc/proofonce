@@ -889,7 +889,7 @@ impl<'a> View<'a> {
     /// The functions that the components in it are given, and what they take: what the type of
     /// their props or of their context says. Nothing is guessed.
     fn hands(&self, tags: &Tags) -> (BTreeMap<String, Vec<Hand>>, serde_json::Map<String, Value>) {
-        let kinds = Kinds { view: self, nested: NESTED[2], open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(true), looks: Cell::default(), tied: Cell::default(), vague: Cell::default(), called: Cell::default() };
+        let kinds = Kinds { view: self, nested: NESTED[2], open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(true), looks: Cell::default(), tied: Cell::default(), vague: Cell::default(), called: Cell::default(), said: RefCell::default() };
         let mut out = BTreeMap::new();
         for t in tags {
             let Some(((i, name), part)) = &t.own else { continue };
@@ -980,7 +980,7 @@ impl<'a> View<'a> {
                 _ => None,
             })
             .ok_or("it is not a plain function")?;
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default(), called: Cell::default() };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default(), called: Cell::default(), said: RefCell::default() };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
         // What is known about a component, where its parameters say nothing.
         let known = |n: usize, p: &FormalParameter<'a>| -> Option<Result<Value, Why>> {
@@ -1859,6 +1859,8 @@ struct Kinds<'v, 'a> {
     signed: Cell<bool>,
     /// Whether it matters as well what the functions take that such a function gives.
     called: Cell<bool>,
+    /// What comes of the functions whose types are written at them.
+    said: RefCell<BTreeMap<String, &'static str>>,
     /// How often `written` was called, and how deep it is. `const f = useCallback(f, [])` has no end.
     looks: Cell<(u32, u32)>,
     /// Whether `gives` left one out because what it takes depends on what was given before.
@@ -2162,6 +2164,12 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         all(&env, &mut more);
         self.untied(&env, &mut more, all);
         more.retain(|m| given.iter().all(|g: &Given| g.0 != m.0));
+        let said = self.said.take();
+        for path in more.iter().map(|m| m.0.join(".")) {
+            if let Some(back) = said.get(&path) {
+                backs.entry(path).or_insert(*back);
+            }
+        }
         given.extend(more);
         given.retain(|g| !g.1.contains(&Value::Null) && (self.called.get() || !g.0.iter().any(|k| k == CALL)));
         (given, backs)
@@ -2245,7 +2253,9 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
     }
 
     fn written_there<'x>(&self, at: usize, e: &'x Expression<'a>, body: &'x [Statement<'a>], env: &Env, path: &[String], out: &mut Vec<Given>) {
-        let add = |params: &FormalParameters<'a>, types: Option<&TSTypeParameterDeclaration<'a>>, out: &mut Vec<Given>| {
+        let add = |params: &FormalParameters<'a>, types: Option<&TSTypeParameterDeclaration<'a>>, back: Option<&TSTypeAnnotation<'a>>, out: &mut Vec<Given>| {
+            let back = back.and_then(|t| self.of(at, &t.type_annotation, &self.generic(at, types, env, 0), 0).ok()).map_or("unknown", |v| asked_for(&v));
+            self.says(path, back);
             let told = params.items.iter().all(|p| p.type_annotation.is_some() || p.initializer.is_some()) && params.rest.as_ref().is_none_or(|r| r.type_annotation.is_some());
             match self.list(at, params, &self.generic(at, types, env, 0), &|_, _| None) {
                 Ok(all) if told => add_given(out, path, all),
@@ -2254,11 +2264,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         };
         match e.get_inner_expression() {
             Expression::ArrowFunctionExpression(f) => {
-                add(&f.params, f.type_parameters.as_deref(), out);
+                add(&f.params, f.type_parameters.as_deref(), f.return_type.as_deref(), out);
                 self.written_inside(at, (f.type_parameters.as_deref(), f.return_type.as_deref(), &f.body, f.expression), body, env, path, out);
             }
             Expression::FunctionExpression(f) => {
-                add(&f.params, f.type_parameters.as_deref(), out);
+                add(&f.params, f.type_parameters.as_deref(), f.return_type.as_deref(), out);
                 if let Some(own) = &f.body {
                     self.written_inside(at, (f.type_parameters.as_deref(), f.return_type.as_deref(), own, false), body, env, path, out);
                 }
@@ -2266,7 +2276,7 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             Expression::Identifier(id) => for s in body {
                 match s {
                     Statement::FunctionDeclaration(f) if f.id.as_ref().is_some_and(|n| n.name == id.name) => {
-                        add(&f.params, f.type_parameters.as_deref(), out);
+                        add(&f.params, f.type_parameters.as_deref(), f.return_type.as_deref(), out);
                         if let Some(own) = &f.body {
                             self.written_inside(at, (f.type_parameters.as_deref(), f.return_type.as_deref(), own, false), body, env, path, out);
                         }
@@ -2337,6 +2347,15 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         }
     }
 
+    /// Notes what comes of a function. Two that are not the same say nothing.
+    fn says(&self, path: &[String], back: &'static str) {
+        let mut all = self.said.borrow_mut();
+        let was = all.entry(path.join(".")).or_insert(back);
+        if *was != back {
+            *was = "unknown";
+        }
+    }
+
     /// What a function gives that is written there, by the type of that or by what it returns.
     fn written_inside<'x>(&self, at: usize, (types, back, own, short): Within<'x, 'a>, body: &'x [Statement<'a>], env: &Env, path: &[String], out: &mut Vec<Given>) {
         if !self.called.get() || path.iter().any(|k| k == CALL) {
@@ -2347,7 +2366,14 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             self.called.set(false);
             let was = self.signed.replace(true);
             if let Ok(v) = self.of(at, &t.type_annotation, &env, 0) {
-                Self::callable(if v["k"] == "promise" { &v["of"] } else { &v }, &path, out);
+                let (v, mut all) = (if v["k"] == "promise" { &v["of"] } else { &v }, vec![]);
+                Self::callable(v, &path, &mut all);
+                for (one, params) in all {
+                    let mut backs = vec![];
+                    given_back(v, &one[path.len()..], &mut backs);
+                    self.says(&one, backs.first().copied().filter(|a| backs.iter().all(|b| a == b)).unwrap_or("unknown"));
+                    add_given(out, &one, params);
+                }
             }
             self.signed.set(was);
             self.called.set(true);
@@ -3381,6 +3407,8 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
         }
         Some((path, agreed(was, now, &found).ok()?))
     }).collect();
+    // What they give may depend on the time as well, as for a cache.
+    let timers = if looks_now && !gives.is_empty() { json!(true) } else { timers };
     // The same for what is around a component.
     let contexts: Vec<Value> = around_before.into_iter().filter_map(|(name, was)| {
         let is = &around_now.iter().find(|n| n.0 == name)?.1;

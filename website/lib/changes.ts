@@ -217,4 +217,26 @@ export const changes = [
         now: a promise of true
     seen in 206 of 1000 trial runs`,
   },
+  {
+    id: "store",
+    name: "Somebody else stops listening",
+    about: "Two lines became one. As long as everybody unsubscribes once, nothing happens. Whoever does it twice takes somebody else out. What subscribe gives is called like everything else, at any time and more than once.",
+    code: `  subscribe(tell: (value: number) => void) {
+    all.push(tell);
+    return () => {
+-     const at = all.indexOf(tell);
+-     if (at >= 0) all.splice(at, 1);
++     all.splice(all.indexOf(tell), 1);
+    };
+  }`,
+    output: `✗ createStore: not the same
+    first = 7;
+    result.subscribe(tell);
+    result2 = result.subscribe(tell#2);
+    result.subscribe(tell);
+    result2(); result2(); result.set(1)
+    ->  before: the same, and it calls tell(1); tell(1),
+        now: the same, and it calls tell(1)
+    seen in 40 of 1000 trial runs`,
+  },
 ];

@@ -194,7 +194,7 @@ function handed(a, b) {
   const x = a.split(FUNCTION), y = b.split(FUNCTION);
   return x.length !== y.length ? a : x.map((p, i) => i % 2 ? `\uFDD2${p && y[i] ? p : y[i]}\uFDD3` : p).join("");
 }
-const unmarked = text => text.replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => { const [from, name] = JSON.parse(id); return name === "default" ? from : name; }).replace(/\uFDD6/g, "#").replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
+const unmarked = text => text.replace(/\uFDDE[^\uFDDE]*\uFDDE/g, "").replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => { const [from, name] = JSON.parse(id); return name === "default" ? from : name; }).replace(/\uFDD6/g, "#").replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
 // Why it is not known whether these are the same, if it is not.
 function unknown(job, a, b) {
   // Whether something from outside gives a promise is not known, if that is what it gives.
@@ -262,8 +262,13 @@ function said_of_given(a, b) {
     const [then] = said_of_given(...[a, b].map(v => v.with(1, v[1].split(STEP).slice(0, k).join(STEP)))), one = v => part(v[1], k).map(unmarked).join(" gives ");
     return [then, one(a), one(b)];
   }
-  const steps = a[1].split(STEP).slice(1, k < 0 ? undefined : k + 1).map(s => unmarked(s.split("\uFDDC")[0])).filter(s => s), last = k > 0 && part(b[1], k)[0];
-  if (k > 0 && !part(a[1], k)[0] && last) steps.push(unmarked(last));
+  // What one of them gave has a name if it is used after that.
+  const all = a[1].split(STEP), names = all.map(s => /\uFDDC\uFDDE([^\uFDDE]*)\uFDDE/.exec(s)?.[1]), until = k < 0 ? all.length : k + 1, used = (name, n) => all.slice(n + 1, until).some(s => (s = unmarked(s.split("\uFDDC")[0]).replace(/^await /, "")).startsWith(name) && /^[.[(]/.test(s.slice(name.length)));
+  // Those that are used are counted without the others.
+  const kept = names.map((name, n) => name && used(name, n) ? name : undefined), short = new Map(kept.filter(x => x).map((name, n) => [name, name.replace(/\d+$/, n + 2)]));
+  const called_as = s => { const [, before, name] = /^(await )?(\w+)(?=[.[(])/.exec(s) ?? []; return short.has(name) ? (before ?? "") + short.get(name) + s.slice((before ?? "").length + name.length) : s; };
+  const steps = all.slice(0, until).map((s, n) => n ? (kept[n] ? `${short.get(kept[n])} = ` : "") + called_as(unmarked(s.split("\uFDDC")[0])) : "").filter(s => s), last = k > 0 && part(b[1], k)[0];
+  if (k > 0 && !part(a[1], k)[0] && last) steps.push(called_as(unmarked(last)));
   const then = steps.map(s => `; ${s}`).join("");
   // Whatever it gives is the same, but not what it calls.
   if (k < 0) return [then, ...said_at(x, y, -1)];
@@ -399,7 +404,7 @@ async function compare(job) {
   const begin = Date.now(), results = new Set(), differ = [];
   // Functions from outside whose answers are part of the result.
   const useful = new Set();
-  let runs = 0, early = 0, threw = 0, short = new Map(), hidden = false, lost = false, unsure, visible = false;
+  let runs = 0, early = 0, threw = 0, short = new Map(), hidden = false, stuck = false, lost = false, unsure, visible = false;
   // Runs that differ after something else was asked that has changed as well.
   const others_too = [];
   // Other parts of the class that could not be run, and the first that matters here.
@@ -481,10 +486,11 @@ async function compare(job) {
         short.set(why, (short.get(why) ?? 0) + 1);
         continue;
       }
+      // Nothing is known about this one, but another one may show a difference.
+      if (a[i][0] === "waits" || c[i][0] === "waits") { stuck = true; continue; }
       for (const x of [a[i], c[i]]) {
         if (x[0] === "lost") throw new Refused("it uses something that is not there, or not yet");
         if (x[0] === "looks") throw new Refused("it looks inside of an element, or of a component that is not run");
-        if (x[0] === "waits") throw new Refused("it waits for something that never comes");
         if (x[4]) hidden = true;
         if (x[1].includes(LOST)) lost = true;
       }
@@ -565,6 +571,7 @@ async function compare(job) {
     }
   } else if (job.session) differ.push(...others_too.filter(d => d[2]));
   if (!differ.length) {
+    if (stuck) throw new Refused("it waits for something that never comes");
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (job.session && !job.only && runs < FEW && early >= FEW) unsure ??= OTHERS;
     if (unsure) throw new Refused(unsure);
@@ -579,7 +586,7 @@ async function compare(job) {
     if (job.lists && old.not_listed() > runs / 2) throw new Refused("it asks a storage for names that are hardly ever tried, because all names in it are listed somewhere");
     if (lost) throw new Refused("what it gives uses something that is not there, or not yet");
     const given = old.tries();
-    for (const [name, [good]] of given) if (good < 10) throw new Refused(job.session ? `what \`${name}\` gives threw nearly each time, or was hardly ever there` : name ? `\`${name.split("\n")[0]}\`${job.play === "page" ? "" : " of what it gives"} threw nearly each time, or was hardly ever there` : "the function that it gives threw nearly each time");
+    for (const [name, [good]] of given) if (good < 10) throw new Refused(job.session ? `what \`${name}\` gives threw nearly each time, or was hardly ever there` : name ? `\`${name.split("\n")[0].replace(/^\./, "")}\`${job.play === "page" ? "" : " of what it gives"} threw nearly each time, or was hardly ever there` : "the function that it gives threw nearly each time");
     if (given.length && job.play !== "page" && given.every(([, [, seen]]) => seen < 10)) throw new Refused("nothing that a caller can see depends on the functions that it gives");
     // Nobody has seen what ends that.
     if (job.session && (old.stuck() || now.stuck())) throw new Refused("it waits for something that never comes");

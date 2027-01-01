@@ -15,7 +15,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
   // runs do without them, so that it is known whose difference it is.
   const some_of = o => { const out = []; for (const x of o) if (out.push(x) >= 50) break; return out; };
   const plan = (s, i, parameters) => {
-    const all = s.members.filter(m => m.how !== "read" || !s.object && m.own && !m.target), clean = all.filter(m => !m.odd), odd = i % 2 === 1 || !s.asked && !s.always && !clean.some(m => m.leads);
+    const all = s.members.filter(m => m.how !== "read" || !s.object && m.own && !m.target || m.target && m.gives?.length), clean = all.filter(m => !m.odd), odd = i % 2 === 1 || !s.asked && !s.always && !clean.some(m => m.leads);
     const some = odd ? all : clean, targets = all.filter(m => m.target), leads = some.filter(m => m.leads), own = some.filter(m => m.own), steps = [];
     // Of a class whose own part has changed, there may be objects or not.
     const object = s.object && (!s.own || i % 4 < 2);
@@ -31,6 +31,18 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     // What the class itself was asked may change the objects that are made after that.
     if (s.own && s.object && random() < .5) steps.push({ m: { name: "", how: "new", own: true }, args: given_for(parameters), chain: false });
     for (let n = pick(s.own ? [0, 1, 2, 4] : [0, 1, 1, 2]); n > 0; n--) add(some, .6);
+    // The functions that one of them gives are called at some time after that, never, once or
+    // more often, as somebody does who got `off` from `on`. What was asked for before is asked
+    // for again then, as only that may show what they did.
+    for (const step of steps.filter(x => x.m.gives?.length)) {
+      let at = steps.indexOf(step) + 1;
+      for (let n = pick([0, 1, 1, 2, 2, 3, 5]) + Math.floor(Math.min(step.m.gives.length, 30) / 6); n > 0; n--) {
+        const g = pick(step.m.gives);
+        at += Math.floor(random() * (steps.length - at + 1));
+        steps.splice(at++, 0, { m: { ...step.m, how: "given", gives: undefined, path: undefined, opens: false }, of: step, g, args: given_for(g.params), chain: false });
+        if (random() < .6) { const before = pick(steps.slice(0, at)); if (before.m.how === "call" && !before.of) { steps.push({ ...before, args: random() < .7 ? before.args : given_for(before.m.params ?? []) }); } else add(some, 0); }
+      }
+    }
     wait();
     return { steps, object, odd: odd && s.members.some(m => m.odd) };
   };
@@ -57,7 +69,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
   // Does all of that. Gives a promise if something has to be waited for.
   const drive = (C, s, made, { steps, object, odd }, S) => {
     current = S;
-    S.steps = []; S.asked = []; S.unread = []; S.hit = -1; S.threw = false; S.done = steps.map(() => 0);
+    S.steps = []; S.asked = []; S.unread = []; S.hit = -1; S.threw = false; S.done = steps.map(() => 0); S.given = [];
     state.about(C, s, undefined);
     let o, last, broken, before = reached = 0;
     // Another object of the class is made as a caller could do it.
@@ -113,7 +125,18 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
         return true;
       }
       const kept = state.keep();
-      const [text, functions] = step.m?.how === "all" ? state.all(v) : state.shown(step.made ? undefined : v, v === o && o !== undefined);
+      if (step.m?.gives?.length) {
+        step.got = v;
+        // Whoever gets these can call them, and has to do so often enough.
+        for (const { path } of state.hand_out(v, step.m.gives)) if (own) state.tried(step.m, path);
+      }
+      let [text, functions] = step.m?.how === "all" ? state.all(v) : state.shown(step.made ? undefined : v, v === o && o !== undefined);
+      if (step.of) {
+        // What it was given before may have changed.
+        const now = state.shown(step.of.got)[0];
+        if (now !== step.was) text += `, and what it is part of is ${now} then`;
+        S.given.push([step.of.m, step.g.path, S.steps.length]);
+      }
       // It gave something that cannot be read.
       const why = state.unread(kept);
       if (why) {
@@ -168,18 +191,23 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
         if (!m.own && o === undefined) { S.steps.push(""); S.done[n] = 2; continue; }
         // Nothing is handed out before somebody has asked for that.
         if (m.path && !offered(o, m.path)) { S.steps.push(""); S.done[n] = 2; continue; }
-        const on = m.path ? o : m.own ? C : step.chain && last ? (S.done[n] = 1, last) : o;
+        if (step.of && !(step.to = state.hand_out(step.of.got, [step.g])[0])) { S.steps.push(""); S.done[n] = 2; continue; }
+        const on = step.of ? undefined : m.path ? o : m.own ? C : step.chain && last ? (S.done[n] = 1, last) : o;
         let how = "returns", v;
         begin();
         try {
           const args = step.args.map(real);
-          v = m.how === "new" ? new C(...args) : m.path ? m.path.slice(0, -1).reduce((o, k) => o[k], on)[m.path.at(-1)](...args) : m.how === "call" ? on[m.name](...args) : m.how !== "set" ? on[m.name] : void (on[m.name] = args[0]);
+          if (step.of) step.was = state.shown(step.of.got)[0];
+          v = step.of ? step.to.f.apply(step.to.on, args) : m.how === "new" ? new C(...args) : m.path ? m.path.slice(0, -1).reduce((o, k) => o[k], on)[m.path.at(-1)](...args) : m.how === "call" ? on[m.name](...args) : m.how !== "set" ? on[m.name] : void (on[m.name] = args[0]);
         } catch (e) { how = "throws"; v = e; }
         busy = false;
+        // Its type says that nobody looks at it, or only at when it is done.
+        const back = step.of ? step.g.back : m.how === "call" && m.back, unseen = ["nothing", "done"].includes(back);
+        if (unseen && how === "returns") { if (!state.is_promise(v)) v = undefined; else if (back === "nothing") { state.alone(v); v = undefined; } }
         if (how === "returns" && state.is_promise(v)) {
           const then = reached, on = n, at = state.clock();
           S.waits = () => { reached = then; return note(step, how, v, true); };
-          return v.then(v => { S.waits = undefined; step.took = state.clock() - at; return note(step, "resolves", v) ? next(on + 1) : undefined; }, e => { S.waits = undefined; step.took = state.clock() - at; return note(step, "rejects", e) ? next(on + 1) : undefined; });
+          return v.then(v => { S.waits = undefined; step.took = state.clock() - at; return note(step, "resolves", unseen ? undefined : v) ? next(on + 1) : undefined; }, e => { S.waits = undefined; step.took = state.clock() - at; return note(step, "rejects", e) ? next(on + 1) : undefined; });
         }
         if (!note(step, how, v)) return;
       }
@@ -207,16 +235,22 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     const out = [], part = m => m.path ? `.${m.path.join(".")}` : m.name === "" ? "" : /^[A-Za-z_$#][\w$]*$/.test(m.name) ? `.${m.name}` : `[${JSON.stringify(m.name)}]`;
     if (object) out.push(end === 0 ? `new ${name}(${args(made)})` : `o = new ${name}(${args(made)})`);
     let waited = false;
+    // What is called later needs a name.
+    const wanted = new Map(steps.filter((x, n) => x.of && first + n <= end && done[n] !== 2).map(x => [x.of, -1])), named = x => { const n = [...wanted.keys()].indexOf(x); return n > 0 ? `f${n + 1}` : "f"; };
+    const into = g => g.path.map(k => /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : /^\d+$/.test(k) ? `[${k}]` : `[${JSON.stringify(k)}]`).join("");
     steps.forEach((step, n) => {
       if (first + n > end || done[n] === 2) return;
       if (step.m.how === "time") { out.push(`wait(${step.ms})`); waited = false; return; }
       const { m } = step, how = done[n] % 8, text = m.how === "new" ? `(${args(step.args)})` : `${part(m)}${m.how === "call" ? `(${args(step.args)})` : m.how === "set" ? ` = ${args(step.args) || "undefined"}` : ""}`;
       if (how === 1) out[out.length - 1] = `${waited ? `(${out.at(-1)})` : out.at(-1)}${text}`;
+      else if (step.of) out.push(`${named(step.of)}${into(step.g)}(${step.g.params.at(-1)?.rest ? step.args.map(v => show(v)).join(", ") : args(step.args)})`);
       else out.push((m.how === "new" ? `new ${name}` : m.own ? name : "o") + text);
+      if (wanted.has(step)) wanted.set(step, out.length - 1);
       waited = done[n] >= 8;
       if (waited) out[out.length - 1] = `await ${out.at(-1)}`;
       if (how === 3 && first + n < end) out[out.length - 1] = `o = ${out.at(-1)}`;
     });
+    for (const [step, at] of wanted) if (at >= 0) out[at] = `${named(step)} = ${out[at]}`;
     const m = readable(s, odd)[end - first - steps.length];
     if (m) out.push(m.how === "each" ? "[...o]" : (m.own ? name : "o") + part(m));
     state.name(null);

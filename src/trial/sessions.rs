@@ -16,9 +16,32 @@ struct Member<'a, 'b> {
     from: (usize, &'b Class<'a>),
     params: Option<&'b FormalParameters<'a>>,
     types: Option<&'b TSTypeParameterDeclaration<'a>>,
+    gives: Gives<'a, 'b>,
     /// Other parts of the object that it uses.
     uses: HashSet<String>,
     touches: Touches,
+}
+
+/// What somebody gets who asks for a part of a class: its type, what is written there, and where
+/// names in that are looked up.
+#[derive(Default, Clone)]
+struct Gives<'a, 'b> {
+    of: Option<&'b TSType<'a>>,
+    /// The type of a field with a function in it.
+    whole: Option<&'b TSType<'a>>,
+    found: Vec<&'b Expression<'a>>,
+    body: &'b [Statement<'a>],
+}
+
+impl<'a, 'b> Gives<'a, 'b> {
+    fn of(of: &'b Option<oxc_allocator::Box<'a, TSTypeAnnotation<'a>>>, body: &'b [Statement<'a>], short: bool) -> Self {
+        let mut all = Returned { found: vec![] };
+        match body.first() {
+            Some(Statement::ExpressionStatement(e)) if short => all.found.push(&e.expression),
+            _ => all.statements(body),
+        }
+        Gives { of: of.as_ref().map(|t| &t.type_annotation), whole: None, found: all.found, body }
+    }
 }
 
 /// What a part of a class has to do with, to know whether two of them can matter to each other.
@@ -611,11 +634,11 @@ impl<'a> View<'a> {
             let Some((at, name)) = next.take() else { break };
             let Some(class) = self.class(at, &name) else { break };
             let before = out.len();
-            let add = |name: String, own, how, hidden: bool, params, types, (uses, touches): (Uses, Touches), out: &mut Vec<Member<'a, 'a>>| {
+            let add = |name: String, own, how, hidden: bool, params, types, gives, (uses, touches): (Uses, Touches), out: &mut Vec<Member<'a, 'a>>| {
                 // What is written further down goes before what is above.
                 if !out[..before].iter().any(|m| m.name == name && m.own == own) {
                     let open = !hidden && !name.starts_with(['_', '#']);
-                    out.push(Member { name, own, how, open, hidden, from: (at, class), params, types, uses: uses.0, touches });
+                    out.push(Member { name, own, how, open, hidden, from: (at, class), params, types, gives, uses: uses.0, touches });
                 }
             };
             let hidden = |a: Option<TSAccessibility>| matches!(a, Some(TSAccessibility::Private | TSAccessibility::Protected));
@@ -634,7 +657,7 @@ impl<'a> View<'a> {
                                 for p in m.value.params.items.iter().filter(|p| p.accessibility.is_some() || p.readonly) {
                                     if let Some(id) = p.pattern.get_binding_identifier() {
                                         uses.1.parts.insert(id.name.to_string());
-                                        add(id.name.to_string(), false, "read", hidden(p.accessibility), None, None, Default::default(), &mut out);
+                                        add(id.name.to_string(), false, "read", hidden(p.accessibility), None, None, Gives::default(), Default::default(), &mut out);
                                     }
                                 }
                                 "new"
@@ -643,12 +666,12 @@ impl<'a> View<'a> {
                             MethodDefinitionKind::Get => "get",
                             MethodDefinitionKind::Set => "set",
                         };
-                        add(name, own, how, hidden(m.accessibility), Some(&m.value.params), m.value.type_parameters.as_deref(), uses, &mut out);
+                        add(name, own, how, hidden(m.accessibility), Some(&m.value.params), m.value.type_parameters.as_deref(), Gives::of(&m.value.return_type, m.value.body.as_ref().map_or(&[], |b| &b.statements), false), uses, &mut out);
                     }
                     ClassElement::PropertyDefinition(p) if !p.declare => match field_function(p) {
-                        Some(Expression::FunctionExpression(f)) => add(name, own, "call", hidden(p.accessibility), Some(&f.params), f.type_parameters.as_deref(), uses, &mut out),
-                        Some(Expression::ArrowFunctionExpression(f)) => add(name, own, "call", hidden(p.accessibility), Some(&f.params), f.type_parameters.as_deref(), uses, &mut out),
-                        _ => add(name, own, "read", hidden(p.accessibility), None, None, uses, &mut out),
+                        Some(Expression::FunctionExpression(f)) => add(name, own, "call", hidden(p.accessibility), Some(&f.params), f.type_parameters.as_deref(), Gives { whole: p.type_annotation.as_ref().map(|t| &t.type_annotation), ..Gives::of(&f.return_type, f.body.as_ref().map_or(&[], |b| &b.statements), false) }, uses, &mut out),
+                        Some(Expression::ArrowFunctionExpression(f)) => add(name, own, "call", hidden(p.accessibility), Some(&f.params), f.type_parameters.as_deref(), Gives { whole: p.type_annotation.as_ref().map(|t| &t.type_annotation), ..Gives::of(&f.return_type, &f.body.statements, f.expression) }, uses, &mut out),
+                        _ => add(name, own, "read", hidden(p.accessibility), None, None, Gives { of: p.type_annotation.as_ref().map(|t| &t.type_annotation), whole: None, found: p.value.iter().collect(), body: &[] }, uses, &mut out),
                     },
                     _ => {}
                 }
@@ -812,7 +835,7 @@ impl<'a> View<'a> {
         if class.r#abstract && !own {
             return Err("it belongs to an abstract class".into());
         }
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default() };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default() };
         let listed = |m: &Member<'a, 'a>| {
             let (at, class) = m.from;
             kinds.steps.set(0);
@@ -1033,6 +1056,22 @@ impl<'a> View<'a> {
                     Err(why) => v["why"] = why.into(),
                 }
             }
+            if m.how != "set" {
+                let (at, class) = m.from;
+                kinds.steps.set(0);
+                let env = kinds.generic(at, class.type_parameters.as_deref(), &Env::new(), 0);
+                kinds.tied.set(false);
+                let (given, backs) = kinds.gives(at, m.types, m.gives.of, &m.gives.found, m.gives.body, &env);
+                // `go: () => void = () => ++this.n` gives nothing that anybody looks at.
+                if let Some(t) = m.gives.whole
+                    && let Ok(v_type) = kinds.of(at, t, &env, 0)
+                    && v_type["k"] == "function"
+                {
+                    v["back"] = asked_for(&v_type["of"]).into();
+                }
+                v["tied"] = kinds.tied.get().into();
+                v["gives"] = given.into_iter().map(|(path, params)| json!({ "back": backs.get(&path.join(".")), "path": path, "params": params })).collect();
+            }
             members.push(v);
         }
         let mut hows: Vec<_> = all.iter().filter(|m| is_target(m) && std::ptr::eq(m.from.1, class)).map(|m| m.how).collect();
@@ -1056,7 +1095,7 @@ impl<'a> View<'a> {
 impl Session {
     pub fn size(&self) -> usize {
         // Of many methods, each run uses only a few.
-        self.made.iter().chain([&self.types]).map(|v| parts(v, PARTS)).sum::<usize>() + self.members.iter().map(|m| parts(m, PARTS)).sum::<usize>() / 4
+        self.made.iter().chain([&self.types]).map(|v| parts(v, PARTS)).sum::<usize>() + self.members.iter().map(|m| parts(&m["params"], PARTS)).sum::<usize>() / 4
     }
 
     /// Whether a getter has become a field, or a field a getter. Both are read in the same way.
@@ -1121,6 +1160,24 @@ impl Session {
                         continue;
                     }
                 }
+            }
+            // Those that one of them does not give, or that take something else, are not called.
+            let given = a["gives"].as_array().into_iter().flatten().filter_map(|was| {
+                let is = b["gives"].as_array()?.iter().find(|g| g["path"] == was["path"])?;
+                let list = |g: &Value| g["params"].as_array().cloned().unwrap_or_default();
+                let mut params = agreed(list(was), list(is), found).ok()?;
+                params.iter_mut().for_each(|p| own(&mut p["type"], &class));
+                let back = if was["back"] == is["back"] { is["back"].clone() } else { Value::Null };
+                Some(json!({ "path": was["path"], "params": params, "back": back }))
+            });
+            // Only of these it matters what the functions do that they give. One may have to do
+            // with the changed part in only one of the versions.
+            m["gives"] = if ["target", "leads", "near"].iter().any(|k| m[*k] == true) { given.collect() } else { json!([]) };
+            if m["near"] == true && m["open"] == true && (a["tied"] == true || b["tied"] == true) {
+                gone.push(json!(format!("it may depend on a function that `{}` gives, and what that takes depends on what was given before", said(&m))));
+            }
+            if a["back"] != b["back"] {
+                m["back"] = Value::Null;
             }
             members.push(m);
         }

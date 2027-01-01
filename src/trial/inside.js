@@ -1202,6 +1202,10 @@
         return [text, count];
       },
       is_far: why => reasons.has(why),
+      // The functions that can be called in something that was given. From now on they are known.
+      hand_out: (v, gives) => gives.map(g => { const [on, f] = reach(v, g.path); return { path: g.path, on, f }; }).filter(({ f }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f) && (called.set(f, ""), true)),
+      tried: (m, path) => tries[[m.label || m.name, ...path].join(".")] ??= [0, 0],
+      alone: p => { if (!rejected.has(p)) p.catch(() => { note(calls, "an error that nobody catches"); }); },
       about: (C, s, o) => { around = [C, s, o]; asked = C; },
       // Whatever is in there more than once gets a name, because it is the same one.
       name: all => {
@@ -1335,9 +1339,18 @@
   const session = (at, i, a, before, heard) => {
     const S = recent = { odd: 0 }, [made, steps] = planned, high = largest;
     inner = 0;
+    called = new Map();
     const end = () => {
       S.done_with = true;
       asking.delete(at);
+      if (S.how === "returns") for (const [m, path, n] of S.given) {
+        // Of others it is enough that they came to the part that has changed.
+        const t = tries[[m.label || m.name, ...path].join(".")];
+        if (!t) continue;
+        t[0]++;
+        // Whether anything can be seen from then on.
+        if (heard.length || S.steps.slice(n).some(x => !["", "undefined", "itself", "a promise of undefined"].includes(x))) t[1]++;
+      }
       around = asked = null;
       const text = S.steps.join("\uFDDB"), plain = unmarked(text), after = show(a);
       out[at] = [S.how, S.how === "cut" ? S.why : text, after === before ? "" : after, heard, S.odd, "", plain === text ? undefined : plain, [], high, S.hit, S.threw, S.done, steps.odd, inner, S.unread.map(m => [m.label || m.name || "[Symbol.iterator]", m.near])];

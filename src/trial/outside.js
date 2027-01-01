@@ -389,6 +389,8 @@ async function compare(job) {
   job.storages = /\b(?:local|session)Storage\b/.test(code);
   // Calls can overlap only while time passes. What is done at once has no order to rely on.
   if ((job.gives.length || job.play) && /\bPromise\b|\basync\b|\.then\b/.test(code)) job.timers = true;
+  // What nobody waits for, as in `void this.load()`, is only done if some time passes.
+  if (job.session && !job.timers && /\bPromise\b|\basync\b|\.then\b/.test(code)) job.timers = job.session.time = "some";
   let old = start(job, job.before), again = start(job, job.before), now;
   try { now = start(job, job.now); } catch (e) { throw e instanceof Refused ? e : new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
@@ -574,7 +576,7 @@ async function compare(job) {
     if (job.lists && old.not_listed() > runs / 2) throw new Refused("it asks a storage for names that are hardly ever tried, because all names in it are listed somewhere");
     if (lost) throw new Refused("what it gives uses something that is not there, or not yet");
     const given = old.tries();
-    for (const [name, [good]] of given) if (good < 10) throw new Refused(name ? `\`${name.split("\n")[0]}\`${job.play === "page" ? "" : " of what it gives"} threw nearly each time, or was hardly ever there` : "the function that it gives threw nearly each time");
+    for (const [name, [good]] of given) if (good < 10) throw new Refused(job.session ? `what \`${name}\` gives threw nearly each time, or was hardly ever there` : name ? `\`${name.split("\n")[0]}\`${job.play === "page" ? "" : " of what it gives"} threw nearly each time, or was hardly ever there` : "the function that it gives threw nearly each time");
     if (given.length && job.play !== "page" && given.every(([, [, seen]]) => seen < 10)) throw new Refused("nothing that a caller can see depends on the functions that it gives");
     if (job.session && !visible) throw new Refused("nothing that a caller can see depends on it");
     return { runs, threw, shared, left: [...left].sort(), constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };

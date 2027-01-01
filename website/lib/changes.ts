@@ -170,4 +170,28 @@ export const changes = [
         now: nothing changes
     seen in 761 of 1000 trial runs`,
   },
+  {
+    id: "off",
+    name: "An off that takes too much",
+    about: "A function that a method gives is called as well, at some time between the other calls. Here the one that on gives now takes out everybody who listens to that name, and not only the one it belongs to.",
+    code: `export class Bus {
+  private all = new Map<string, Set<(n: number) => void>>();
+  on(name: string, f: (n: number) => void): () => void {
+    const some = this.all.get(name) ?? new Set();
+    this.all.set(name, some.add(f));
+-   return () => { some.delete(f); };
++   return () => { this.all.delete(name); };
+  }
+  emit(name: string, n: number) {
+    this.all.get(name)?.forEach(f => f(n));
+  }
+}`,
+    output: `✗ Bus.on: not the same
+    o = new Bus(); o.emit("-3", 9); f = o.on("-3", a function);
+    o.on("-3", x1 = a function); o.on("#ff00003.5", x1);
+    f(); o.emit("-3", 9); f()
+    ->  before: the same, and it calls f#2(9),
+        now: the same, and it calls no function
+    seen in 44 of 1000 trial runs`,
+  },
 ];

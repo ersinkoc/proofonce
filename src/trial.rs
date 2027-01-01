@@ -889,7 +889,7 @@ impl<'a> View<'a> {
     /// The functions that the components in it are given, and what they take: what the type of
     /// their props or of their context says. Nothing is guessed.
     fn hands(&self, tags: &Tags) -> (BTreeMap<String, Vec<Hand>>, serde_json::Map<String, Value>) {
-        let kinds = Kinds { view: self, nested: NESTED[2], open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(true), looks: Cell::default() };
+        let kinds = Kinds { view: self, nested: NESTED[2], open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(true), looks: Cell::default(), tied: Cell::default() };
         let mut out = BTreeMap::new();
         for t in tags {
             let Some(((i, name), part)) = &t.own else { continue };
@@ -979,7 +979,7 @@ impl<'a> View<'a> {
                 _ => None,
             })
             .ok_or("it is not a plain function")?;
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default() };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default() };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
         // What is known about a component, where its parameters say nothing.
         let known = |n: usize, p: &FormalParameter<'a>| -> Option<Result<Value, Why>> {
@@ -996,34 +996,13 @@ impl<'a> View<'a> {
             }
         };
         let out = kinds.list(at, parameters, &env, &known)?;
-        // The functions that it gives, by its type or by what is written there.
-        let (mut given, mut backs) = (vec![], BTreeMap::new());
-        kinds.signed.set(true);
-        let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
-        if let Some(v) = gives.as_ref().and_then(|t| kinds.of(at, &t.type_annotation, &env, 0).ok()) {
-            Kinds::callable(&v, &[], &mut given);
-            for (path, _) in &given {
-                let mut all = vec![];
-                given_back(&v, path, &mut all);
-                if let Some(first) = all.first().filter(|a| all.iter().all(|b| *a == b)) {
-                    backs.insert(path.join("."), *first);
-                }
-            }
-        }
-        kinds.signed.set(false);
         // A type such as `Record<string, unknown>` says less than what is written there.
         let mut all = Returned { found: vec![] };
         match body.first() {
             Some(Statement::ExpressionStatement(e)) if short => all.found.push(&e.expression),
             _ => all.statements(body),
         }
-        let mut more = vec![];
-        for e in all.found {
-            kinds.written(at, e, body, &env, &[], &mut more);
-        }
-        more.retain(|m| given.iter().all(|g: &Given| g.0 != m.0));
-        given.extend(more);
-        given.retain(|g| !g.1.contains(&Value::Null));
+        let (given, backs) = kinds.gives(at, types.as_deref(), gives.as_ref().map(|t| &t.type_annotation), &all.found, body, &Env::new());
         // What is around it, where that has a type. Of the others it gets what they begin with.
         let around = contexts.iter().filter_map(|(i, name)| {
             let call = self.named(*i, name)?.iter().find_map(|p| if let Piece::Variable(v) = p { self.context(*i, v) } else { None })?;
@@ -1864,6 +1843,8 @@ struct Kinds<'v, 'a> {
     signed: Cell<bool>,
     /// How often `written` was called, and how deep it is. `const f = useCallback(f, [])` has no end.
     looks: Cell<(u32, u32)>,
+    /// Whether `gives` left one out because what it takes depends on what was given before.
+    tied: Cell<bool>,
 }
 
 /// A function that is part of what another one gives, as `["api", "reset"]`, and what it takes.
@@ -2081,6 +2062,54 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(id) if self.view.all_react(at, &id.name)) => Some(m.property.name.as_str()),
             _ => None,
         }
+    }
+
+    /// The functions that something gives, by its type or by what is written there, and what
+    /// comes of them. `types` are its own type parameters, `around` has those of its class.
+    fn gives<'x>(&self, at: usize, types: Option<&TSTypeParameterDeclaration<'a>>, t: Option<&TSType<'a>>, found: &[&'x Expression<'a>], body: &'x [Statement<'a>], around: &Env) -> (Vec<Given>, BTreeMap<String, &'static str>) {
+        let (mut given, mut backs) = (vec![], BTreeMap::new());
+        self.signed.set(true);
+        let env = self.generic(at, types, around, 0);
+        if let Some(v) = t.and_then(|t| self.of(at, t, &env, 0).ok()) {
+            Self::callable(&v, &[], &mut given);
+            // `set<K extends keyof State>(k: K): (v: State[K]) => void`: what it takes depends on
+            // what was given before, and the type alone does not say on what.
+            if env.iter().any(|(name, k)| k["k"] == "or" && around.get(name) != Some(k)) {
+                let free: Env = env.iter().map(|(name, k)| (name.clone(), if k["k"] == "or" && around.get(name) != Some(k) { json!({ "k": "some" }) } else { k.clone() })).collect();
+                let mut other = vec![];
+                if let Ok(v) = self.of(at, t.expect("it has one"), &free, 0) {
+                    Self::callable(&v, &[], &mut other);
+                }
+                given.iter_mut().filter(|g| !other.contains(g)).for_each(|g| { g.1 = vec![Value::Null]; self.tied.set(true); });
+            }
+            for (path, _) in &given {
+                let mut all = vec![];
+                given_back(&v, path, &mut all);
+                if let Some(first) = all.first().filter(|a| all.iter().all(|b| *a == b)) {
+                    backs.insert(path.join("."), *first);
+                }
+            }
+            // `Record<string, (a: number) => boolean>` says what each of them takes, but not which ones there are.
+            if let (true, Some(params)) = (v["k"] == "record", v["of"]["params"].as_array()) {
+                for e in found {
+                    let Expression::ObjectExpression(o) = e.get_inner_expression() else { continue };
+                    for name in o.properties.iter().filter_map(|p| if let ObjectPropertyKind::ObjectProperty(p) = p { p.key.static_name() } else { None }) {
+                        add_given(&mut given, &[name.to_string()], params.clone());
+                        backs.insert(name.to_string(), asked_for(&v["of"]["of"]));
+                    }
+                }
+            }
+        }
+        self.signed.set(false);
+        let env = self.generic(at, types, around, 0);
+        let mut more = vec![];
+        for e in found {
+            self.written(at, e, body, &env, &[], &mut more);
+        }
+        more.retain(|m| given.iter().all(|g: &Given| g.0 != m.0));
+        given.extend(more);
+        given.retain(|g| !g.1.contains(&Value::Null));
+        (given, backs)
     }
 
     /// The functions in a value of this kind that can be called.
@@ -2671,6 +2700,10 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             "Date" => kind("date"),
             "RegExp" => kind("regexp"),
             "Error" => kind("error"),
+            "VoidFunction" => Ok(match self.signed.get() {
+                true => json!({ "k": "function", "of": { "k": "undefined" }, "params": [] }),
+                false => json!({ "k": "function", "of": { "k": "undefined" } }),
+            }),
             "Function" => Ok(json!({ "k": "function", "of": any() })),
             "PropertyKey" => kind("string"),
             "Uint8Array" => kind("bytes"),
@@ -3191,7 +3224,7 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
         (name.clone(), both.collect())
     }).collect();
     let types_now = Value::Object(found.out.into_inner());
-    let given: Vec<&Value> = session["members"].as_array().into_iter().flatten().flat_map(|m| m["params"].as_array()).flatten().chain(gives.iter().flat_map(|g| &g.1)).chain(&contexts).collect();
+    let given: Vec<&Value> = session["members"].as_array().into_iter().flatten().flat_map(|m| m["params"].as_array().into_iter().chain(m["gives"].as_array().into_iter().flatten().filter_map(|g| g["params"].as_array()))).flatten().chain(gives.iter().flat_map(|g| &g.1)).chain(&contexts).collect();
     // It could be compared with one that the class itself has, as `Level.HIGH`.
     let mut kinds: Vec<&Value> = parameters.iter().chain(given).map(|p| &p["type"]).chain(types_now.as_object().into_iter().flat_map(|t| t.values())).collect();
     while let Some(v) = kinds.pop() {

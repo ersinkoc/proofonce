@@ -1556,6 +1556,8 @@
     // What they gave that can be handed back, and the names of it.
     const gave = [], gave_names = [];
     let longer = false, loose = false;
+    // All objects that were made for a call so far.
+    const had_it = new Set();
     // Whether one of them came to something that cannot be read. That is forgotten when it waits.
     const stop_here = () => { if (looked || ended !== undefined) { bad ??= looked ? ["looks", "", "", [], 0, ""] : ["cut", ended, "", [], 0, ""]; left = 0; } };
     const never_done = ["waits", "", "", [], 0, ""];
@@ -1602,7 +1604,8 @@
           const k = `${name} ${n}`, same = random() < .3;
           if (backs[n]) { args[n] = backs[n][2]; if (backs[n][4]) (kept[28] ??= []).push(`${steps.length} ${n}`); return; }
           if (x === null || typeof x !== "object" || beyond.has(x) || elements.has(x)) return;
-          if (same && objects[k]) { args[n] = objects[k]; again.add(n); } else objects[k] = x;
+          if (same && objects[k]) { args[n] = objects[k]; again.add(n); } else { objects[k] = x; if (had_it.has(x)) again.add(n); }
+          had_it.add(args[n]);
         });
         const written = () => seen(() => args.map(x => show(x)).join(", "))[0], before = written(), begun_at = clock, place = steps.length;
         const written_as = of ? of.name + at_path(path.slice(path.indexOf("()") + 1)) : root + name, before_it = of && seen(() => show(of.v))[0];

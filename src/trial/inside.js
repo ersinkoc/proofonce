@@ -1027,6 +1027,8 @@
         return o;
       }
       case "record": {
+        // As a key of a `WeakMap`, which is only there for whoever has the same one.
+        if (t.object) return again("object", () => make({ k: "record", of: t.of }, deep));
         const o = {};
         for (let i = deep > 20 ? 0 : below(4); i > 0; i--) o[pick(["a", "b", "c", ...texts.slice(0, 8)])] = make(t.of, deep + 1);
         return o;
@@ -1335,7 +1337,16 @@
           return d === undefined ? optional || name in v : !("value" in d) || deep > 2 || optional && d.value === undefined || f.k === "function" ? true : fits_in(f, d.value, deep + 1);
         });
       }
-      default: return false;
+      case "date": return v instanceof Date;
+      case "map": return v instanceof Map;
+      case "set": return v instanceof Set;
+      case "regexp": return v instanceof RegExp;
+      case "error": return v instanceof Error;
+      case "bytes": return ArrayBuffer.isView(v);
+      case "tuple": return Array.isArray(v) && v.length === t.of.length;
+      case "record": return v !== null && typeof v === "object" && !beyond.has(v) && !elements.has(v) && (t.of.k === "any" || simple(v) && (deep > 2 || Object.values(v).slice(0, 20).every(x => fits_in(t.of, x, deep + 1))));
+      // It is in something that came from the code itself.
+      default: return deep > 0;
     }
   };
   const can_go_back = v => typeof v === "string" || typeof v === "number" || v !== null && typeof v === "object" && !elements.has(v) && !beyond.has(v) && !refs.has(v);
@@ -1355,9 +1366,13 @@
     return all;
   };
   const still_at = (v, path) => path.reduce((o, k) => o === null || o === undefined ? undefined : o[k], v);
-  // `loose` if calls overlap. Gives which one it is, the way to it, and the value.
+  // `loose` if calls overlap. Gives which one it is, the way to it, the value, and how that is
+  // written if it is not there any more. Only what was seen counts for it: what is there now
+  // may not be the same in both versions.
   const handed_back = (p, gave, where, loose) => {
-    if (p.rest || !gave.length) return;
+    // One of those that `...items` takes.
+    if (p.rest) { if (p.type.k !== "list") return; p = { ...p, rest: false, type: p.type.of }; }
+    if (!gave.length) return;
     const h = hash(where, run + 77), kinds = p.type.k === "or" ? p.type.of : [p.type], is_id = /^_?id$|^key$|Id$/.test(p.name), names_of = w => w.filter(k => !/^\d+$/.test(k));
     const plain = kinds.some(t => ["number", "string"].includes(t.k)), all = [];
     gave.forEach((kept, n) => {
@@ -1365,7 +1380,7 @@
         const name = names_of(path).at(-1), object = typeof v === "object";
         // A text or a number in something has to have the name for it.
         if (!object && path.length && name !== undefined && name !== p.name && !(is_id && /^_?id$/.test(name))) return false;
-        if (object && (loose ? path.length || Array.isArray(v) : still_at(kept[0][1], path) !== v)) return false;
+        if (object && loose && (path.length || Array.isArray(v))) return false;
         return fits_in(p.type, v);
       });
       // The nearest one is the one that is meant, and not that of something in it.
@@ -1374,8 +1389,7 @@
     });
     if (!all.length) return;
     const [n, ways] = all[(h >>> 4) % all.length], [path, v] = ways[(h >>> 12) % ways.length];
-    // What is not there any more is written as it was.
-    return [n, path, v, still_at(gave[n][0][1], path) === v ? undefined : show(v)];
+    return [n, path, v, typeof v === "object" ? "" : show(v), still_at(gave[n][0][1], path) !== v];
   };
   const given_for = (list, near, sure = false) => {
     const a = [];
@@ -1583,15 +1597,16 @@
         const args = given_for(params), again = new Set();
         recalled = null; pool = pooled;
         const backs = params.map((p, n) => hands_back() && hash(`${steps.length} ${n}`, run) % 8 < 5 ? handed_back(p, gave, `${steps.length} ${n}`, loose) : undefined);
+        if (params.at(-1)?.rest && backs.at(-1)) args.splice(params.length - 1, Infinity, undefined);
         args.forEach((x, n) => {
           const k = `${name} ${n}`, same = random() < .3;
-          if (backs[n]) { args[n] = backs[n][2]; return; }
+          if (backs[n]) { args[n] = backs[n][2]; if (backs[n][4]) (kept[28] ??= []).push(`${steps.length} ${n}`); return; }
           if (x === null || typeof x !== "object" || beyond.has(x) || elements.has(x)) return;
           if (same && objects[k]) { args[n] = objects[k]; again.add(n); } else objects[k] = x;
         });
         const written = () => seen(() => args.map(x => show(x)).join(", "))[0], before = written(), begun_at = clock, place = steps.length;
         const written_as = of ? of.name + at_path(path.slice(path.indexOf("()") + 1)) : root + name, before_it = of && seen(() => show(of.v))[0];
-        const call = `${written_as}(${args.map((x, n) => backs[n] ? backs[n][3] ?? `\uFDDF${gave_names[backs[n][0]]}\uFDDF${at_path(backs[n][1])}` : (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")})`;
+        const call = `${written_as}(${args.map((x, n) => backs[n] ? `\uFDDF${[gave_names[backs[n][0]], at_path(backs[n][1]), backs[n][3], `${place} ${n}`].join("\uFDDF")}\uFDDF` : (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")})`;
         steps.push("");
         const tell = (how, x, ok, promise) => {
           // Nobody has to call each of them, but each of them can be.

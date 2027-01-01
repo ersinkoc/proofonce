@@ -2410,7 +2410,9 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             TSType::TSNumberKeyword(_) => kind("number"),
             TSType::TSStringKeyword(_) | TSType::TSTemplateLiteralType(_) => kind("string"),
             TSType::TSBooleanKeyword(_) | TSType::TSTypePredicate(_) => kind("boolean"),
-            TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) | TSType::TSObjectKeyword(_) => kind("any"),
+            TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) => kind("any"),
+            // No text and no number.
+            TSType::TSObjectKeyword(_) => Ok(json!({ "k": "record", "of": { "k": "any" }, "object": true })),
             TSType::TSConditionalType(_) => {
                 self.vague.set(true);
                 kind("any")

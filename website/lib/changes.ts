@@ -187,9 +187,10 @@ export const changes = [
   }
 }`,
     output: `✗ Bus.on: not the same
-    o = new Bus(); o.emit("-3", 9); f = o.on("-3", a function);
+    o = new Bus(); o.emit("-3", 9);
+    result = o.on("-3", a function);
     o.on("-3", x1 = a function); o.on("#ff00003.5", x1);
-    f(); o.emit("-3", 9); f()
+    result(); o.emit("-3", 9); result()
     ->  before: the same, and it calls f#2(9),
         now: the same, and it calls no function
     seen in 44 of 1000 trial runs`,

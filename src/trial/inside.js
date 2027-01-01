@@ -1878,7 +1878,7 @@
     if (job.session) {
       take(i);
       plainly = true;
-      const text = sessions.written(planned[1], job.session, planned[0], upto, done, job.session.id[1]);
+      const text = sessions.written(planned[1], job.session, planned[0], upto, done, job.session.id[1], job.parameters);
       plainly = false;
       return text;
     }

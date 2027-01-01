@@ -25,7 +25,7 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
     // Something of the class itself may give an object.
     if (!object && (!s.own || random() < .5)) add(own, 0);
     // What others may wait for comes first in half of the runs.
-    if (object && i % 4 > 1) add(some.filter(m => m.opens), 0);
+    if (object && i % 8 > 3) add(some.filter(m => m.opens), 0);
     for (let n = pick(s.asked ? [0, 0, 1, 1, 2, 3, 5] : [1, 2, 3, 5, 8]); n > 0; n--) add(!s.asked && leads.length && random() < .5 ? leads : some, .3);
     if (s.asked) for (let n = random() < .3 ? 2 : 1; n > 0; n--) add(targets, .3);
     // What the class itself was asked may change the objects that are made after that.
@@ -125,7 +125,8 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
         return true;
       }
       const kept = state.keep();
-      if (step.m?.gives?.length) {
+      // Of another object of the class, its methods are asked as such.
+      if (step.m?.gives?.length && !is_own) {
         step.got = v;
         // Whoever gets these can call them, and has to do so often enough.
         for (const { path } of state.hand_out(v, step.m.gives)) if (own) state.tried(step.m, path);
@@ -228,15 +229,16 @@ const __sessions = ({ random, pick, passes, durations, show, given_for, owned, s
   // As it would be written, up to the step where something is seen. `done` says how each of
   // them went: 1 for one that was asked of what came before, 2 if it was left out, and 3 if
   // it gave the object. 8 more if it was waited for.
-  const written = ({ steps, object, odd }, s, made, upto, done, name) => {
+  const written = ({ steps, object, odd }, s, made, upto, done, name, parameters) => {
     const end = upto < 0 ? Infinity : upto, first = object ? 1 : 0, calls = steps.filter((_, n) => first + n <= end && done[n] !== 2);
     state.name([...object ? made : [], ...calls.flatMap(step => step.args)]);
     const args = all => { const a = [...all]; while (a.length && a.at(-1) === undefined) a.pop(); return a.map(v => show(v)).join(", "); };
     const out = [], part = m => m.path ? `.${m.path.join(".")}` : m.name === "" ? "" : /^[A-Za-z_$#][\w$]*$/.test(m.name) ? `.${m.name}` : `[${JSON.stringify(m.name)}]`;
     if (object) out.push(end === 0 ? `new ${name}(${args(made)})` : `o = new ${name}(${args(made)})`);
     let waited = false;
-    // What is called later needs a name.
-    const wanted = new Map(steps.filter((x, n) => x.of && first + n <= end && done[n] !== 2).map(x => [x.of, -1])), named = x => { const n = [...wanted.keys()].indexOf(x); return n > 0 ? `f${n + 1}` : "f"; };
+    // What is called later needs a name, and no function that was given has the same one.
+    const result = [parameters, ...s.members.map(m => m.params)].some(all => all?.some(p => /^result\d*$/.test(p.name))) ? "what_it_gave" : "result";
+    const wanted = new Map(steps.filter((x, n) => x.of && first + n <= end && done[n] !== 2).map(x => [x.of, -1])), named = x => { const n = [...wanted.keys()].indexOf(x); return n > 0 ? `${result}${n + 1}` : result; };
     const into = g => g.path.map(k => /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : /^\d+$/.test(k) ? `[${k}]` : `[${JSON.stringify(k)}]`).join("");
     steps.forEach((step, n) => {
       if (first + n > end || done[n] === 2) return;

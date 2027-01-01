@@ -390,7 +390,7 @@ async function compare(job) {
   // Calls can overlap only while time passes. What is done at once has no order to rely on.
   if ((job.gives.length || job.play) && /\bPromise\b|\basync\b|\.then\b/.test(code)) job.timers = true;
   // What nobody waits for, as in `void this.load()`, is only done if some time passes.
-  if (job.session && !job.timers && /\bPromise\b|\basync\b|\.then\b/.test(code)) job.timers = job.session.time = "some";
+  if (job.session && !job.timers && /\bPromise\b|\basync\b|\.(?:then|catch|finally)\b/.test(code)) job.timers = job.session.time = "some";
   let old = start(job, job.before), again = start(job, job.before), now;
   try { now = start(job, job.now); } catch (e) { throw e instanceof Refused ? e : new Refused("before it could be loaded on its own, and now it cannot"); }
   const begin = Date.now(), results = new Set(), differ = [];
@@ -495,7 +495,7 @@ async function compare(job) {
         const rest = new Set(others(x));
         for (const call of x[3]) if (ID.test(call) && !rest.has(call)) useful.add(goes_to(call));
       }
-      visible ||= job.session && (a[i][10] || a[i][2] !== "" || a[i][3].length > 0 || a[i][1].split(STEP).slice(a[i][9]).some(t => !["", "undefined", "itself", "made", "a promise of undefined"].includes(t)));
+      visible ||= job.session && (a[i][10] || a[i][2] !== "" || a[i][3].length > 0 || a[i][1].split(STEP).slice(a[i][9]).some(t => !["", "undefined", "itself", "made", "a promise of undefined", "a function"].includes(unmarked(t))));
       if (both) {
         if (a[i][23] !== c[i][23]) unsure ??= "a function that it gives to a component gives something else, and whether that counts is not known";
         if (a[i][25] !== c[i][25]) unsure ??= "something that a component is given is changed in place, and whether anybody sees that is not known";

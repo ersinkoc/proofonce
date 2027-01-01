@@ -835,7 +835,7 @@ impl<'a> View<'a> {
         if class.r#abstract && !own {
             return Err("it belongs to an abstract class".into());
         }
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default() };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default() };
         let listed = |m: &Member<'a, 'a>| {
             let (at, class) = m.from;
             kinds.steps.set(0);
@@ -847,7 +847,18 @@ impl<'a> View<'a> {
                     *v = with_fields(all.iter().cloned().chain([json!(["more", { "k": "number" }, true])]));
                 }
             }
-            kinds.list(at, m.params.expect("it is a function"), &env, &|_, _| None)
+            // `add: (s: string) => void = s => { .. }` says it only there.
+            let whole = m.gives.whole.and_then(|t| {
+                let was = kinds.signed.replace(true);
+                let v = kinds.of(at, t, &env, 0).ok();
+                kinds.signed.set(was);
+                v?["params"].as_array().cloned()
+            });
+            let known = |n: usize, p: &FormalParameter<'a>| match (&p.type_annotation, whole.as_ref().and_then(|w| w.get(n))) {
+                (None, Some(t)) if t["type"].is_object() && t["rest"] != true => Some(Ok(with_nothing(&t["type"], &t["optional"]))),
+                _ => None,
+            };
+            kinds.list(at, m.params.expect("it is a function"), &env, &known)
         };
         // Which parts lead to one of these, also through others.
         let reach = |goal: &dyn Fn(&str) -> bool| {

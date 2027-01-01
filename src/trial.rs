@@ -889,7 +889,7 @@ impl<'a> View<'a> {
     /// The functions that the components in it are given, and what they take: what the type of
     /// their props or of their context says. Nothing is guessed.
     fn hands(&self, tags: &Tags) -> (BTreeMap<String, Vec<Hand>>, serde_json::Map<String, Value>) {
-        let kinds = Kinds { view: self, nested: NESTED[2], open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(true), looks: Cell::default(), tied: Cell::default() };
+        let kinds = Kinds { view: self, nested: NESTED[2], open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(true), looks: Cell::default(), tied: Cell::default(), vague: Cell::default() };
         let mut out = BTreeMap::new();
         for t in tags {
             let Some(((i, name), part)) = &t.own else { continue };
@@ -979,7 +979,7 @@ impl<'a> View<'a> {
                 _ => None,
             })
             .ok_or("it is not a plain function")?;
-        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default() };
+        let kinds = Kinds { view: self, nested, open: RefCell::default(), wanted: RefCell::default(), steps: Cell::new(0), copied: Cell::new(0), signed: Cell::new(false), looks: Cell::default(), tied: Cell::default(), vague: Cell::default() };
         let env = kinds.generic(at, types.as_deref(), &Env::new(), 0);
         // What is known about a component, where its parameters say nothing.
         let known = |n: usize, p: &FormalParameter<'a>| -> Option<Result<Value, Why>> {
@@ -1845,6 +1845,8 @@ struct Kinds<'v, 'a> {
     looks: Cell<(u32, u32)>,
     /// Whether `gives` left one out because what it takes depends on what was given before.
     tied: Cell<bool>,
+    /// Whether a type was met that depends on another one, and is taken for anything.
+    vague: Cell<bool>,
 }
 
 /// A function that is part of what another one gives, as `["api", "reset"]`, and what it takes.
@@ -2069,19 +2071,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
     fn gives<'x>(&self, at: usize, types: Option<&TSTypeParameterDeclaration<'a>>, t: Option<&TSType<'a>>, found: &[&'x Expression<'a>], body: &'x [Statement<'a>], around: &Env) -> (Vec<Given>, BTreeMap<String, &'static str>) {
         let (mut given, mut backs) = (vec![], BTreeMap::new());
         self.signed.set(true);
+        self.vague.set(false);
         let env = self.generic(at, types, around, 0);
         if let Some(v) = t.and_then(|t| self.of(at, t, &env, 0).ok()) {
             Self::callable(&v, &[], &mut given);
-            // `set<K extends keyof State>(k: K): (v: State[K]) => void`: what it takes depends on
-            // what was given before, and the type alone does not say on what.
-            if env.iter().any(|(name, k)| k["k"] == "or" && around.get(name) != Some(k)) {
-                let free: Env = env.iter().map(|(name, k)| (name.clone(), if k["k"] == "or" && around.get(name) != Some(k) { json!({ "k": "some" }) } else { k.clone() })).collect();
-                let mut other = vec![];
-                if let Ok(v) = self.of(at, t.expect("it has one"), &free, 0) {
-                    Self::callable(&v, &[], &mut other);
-                }
-                given.iter_mut().filter(|g| !other.contains(g)).for_each(|g| { g.1 = vec![Value::Null]; self.tied.set(true); });
-            }
+            self.untied(&env, &mut given, |free, out| if let Ok(v) = t.ok_or(String::new()).and_then(|t| self.of(at, t, free, 0)) { Self::callable(&v, &[], out) });
             for (path, _) in &given {
                 let mut all = vec![];
                 given_back(&v, path, &mut all);
@@ -2103,13 +2097,33 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
         self.signed.set(false);
         let env = self.generic(at, types, around, 0);
         let mut more = vec![];
-        for e in found {
-            self.written(at, e, body, &env, &[], &mut more);
-        }
+        self.vague.set(false);
+        let all = |env: &Env, out: &mut Vec<Given>| found.iter().for_each(|e| self.written(at, e, body, env, &[], out));
+        all(&env, &mut more);
+        self.untied(&env, &mut more, all);
         more.retain(|m| given.iter().all(|g: &Given| g.0 != m.0));
         given.extend(more);
         given.retain(|g| !g.1.contains(&Value::Null));
         (given, backs)
+    }
+
+    /// `set<K extends keyof State>(k: K): (v: State[K]) => void`: what it takes depends on what was
+    /// given before, and the type alone does not say on what. The same goes for a type parameter of
+    /// the class and for `T extends "a" ? number : string`. Such functions are not called.
+    fn untied(&self, env: &Env, given: &mut [Given], again: impl Fn(&Env, &mut Vec<Given>)) {
+        let several = |k: &Value| k["k"] == "or";
+        let (vague, mut other) = (self.vague.get(), vec![]);
+        let tied = env.values().any(several);
+        if tied {
+            let free: Env = env.iter().map(|(name, k)| (name.clone(), if several(k) { json!({ "k": "some" }) } else { k.clone() })).collect();
+            again(&free, &mut other);
+        }
+        for g in given.iter_mut().filter(|g| !g.1.contains(&Value::Null)) {
+            if tied && !other.contains(g) || vague && Value::from(g.1.clone()).to_string().contains("\"k\":\"any\"") {
+                g.1 = vec![Value::Null];
+                self.tied.set(true);
+            }
+        }
     }
 
     /// The functions in a value of this kind that can be called.
@@ -2238,7 +2252,11 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
             TSType::TSNumberKeyword(_) => kind("number"),
             TSType::TSStringKeyword(_) | TSType::TSTemplateLiteralType(_) => kind("string"),
             TSType::TSBooleanKeyword(_) | TSType::TSTypePredicate(_) => kind("boolean"),
-            TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) | TSType::TSObjectKeyword(_) | TSType::TSConditionalType(_) => kind("any"),
+            TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_) | TSType::TSObjectKeyword(_) => kind("any"),
+            TSType::TSConditionalType(_) => {
+                self.vague.set(true);
+                kind("any")
+            }
             TSType::TSNullKeyword(_) => kind("null"),
             TSType::TSUndefinedKeyword(_) | TSType::TSVoidKeyword(_) => kind("undefined"),
             TSType::TSBigIntKeyword(_) => kind("bigint"),
@@ -2326,7 +2344,10 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                     Some("list" | "record") => Ok(object["of"].clone()),
                     Some("cut") => Ok(object),
                     Some("tuple") => Ok(json!({ "k": "or", "of": object["of"] })),
-                    _ => Ok(any()),
+                    _ => {
+                        self.vague.set(true);
+                        Ok(any())
+                    }
                 }
             }
             TSType::TSTypeQuery(q) => self.query(at, q),
@@ -2336,6 +2357,15 @@ impl<'v, 'a: 'v> Kinds<'v, 'a> {
                     return Ok(keys);
                 }
                 let mut env = env.clone();
+                // `{ [K in keyof State]: (v: State[K]) => void }` is something else for each of them.
+                if let (Some(names), Some(t)) = (names(&keys).filter(|n| n.len() <= 20), &m.type_annotation) {
+                    let missing = matches!(m.optional, Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus));
+                    let all: Result<Vec<Value>, Why> = names.into_iter().map(|k| {
+                        env.insert(m.key.name.to_string(), json!({ "k": "is", "v": k }));
+                        Ok(json!([k, self.of(at, t, &env, deep + 1)?, missing]))
+                    }).collect();
+                    return Ok(with_fields(all?));
+                }
                 env.insert(m.key.name.to_string(), json!({ "k": "string" }));
                 let value = m.type_annotation.as_ref().map_or_else(|| Ok(any()), |t| self.of(at, t, &env, deep + 1))?;
                 let missing = matches!(m.optional, Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus));

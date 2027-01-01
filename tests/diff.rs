@@ -1848,6 +1848,34 @@ fn functions_that_given_functions_give() {
     ]);
 }
 
+/// `o.release(result)` for `result = o.get()`, and `o.toggle(result.id)`: what a call gave is
+/// handed back to the object or to the other functions, and not only something like it.
+#[test]
+fn values_are_handed_back() {
+    const TODOS: &str = "export interface Todo { id: string; text: string; done: boolean }\nexport function createTodos() { let all: Todo[] = []; let n = 0; return { add(text: string): Todo { const t = { id: `t${++n}`, text, done: false }; all = [...all, t]; return t; }, toggle(id: string): void { all = all.map(t => t.id === id ? { ...t, done: !t.done } : t); }, list(): Todo[] { return all; } }; }\n";
+    const POOL: &str = "export interface Conn { id: number; busy: boolean }\nexport function createPool(max: number) { const free: Conn[] = [], out = new Set<Conn>(); let n = 0; return { get(): Conn | null { const c = free.pop() ?? (n < max ? { id: ++n, busy: false } : null); if (!c) return null; c.busy = true; out.add(c); return c; }, release(c: Conn): boolean { if (!out.delete(c)) return false; c.busy = false; free.push(c); return true; }, used: () => out.size }; }\n";
+    const FILES: &str = "export interface File { name: string; open: boolean }\nexport function createFiles() { const all: File[] = []; return { async open(name: string): Promise<File> { const f = { name, open: true }; all.push(f); return f; }, async finish(f: File): Promise<number> { const i = all.indexOf(f); if (i < 0) return -1; all.splice(i, 1); return all.length; } }; }\n";
+    const TODO: &str = "export class Todo { private items: { id: string; text: string; done: boolean }[] = []; private n = 0; add(text: string) { const item = { id: `t${++this.n}`, text, done: false }; this.items.push(item); return item; } toggle(id: string) { const t = this.items.find(x => x.id === id); if (t) t.done = !t.done; return t?.done; } remove(id: string) { this.items = this.items.filter(x => x.id !== id); } list() { return this.items.map(x => `${x.text}:${x.done}`); } }\n";
+    const CONNS: &str = "export interface Conn { id: number; busy: boolean }\nexport class Pool { private free: Conn[] = []; private n = 0; private out = new Set<Conn>(); get(): Conn { const c = this.free.pop() ?? { id: ++this.n, busy: true }; c.busy = true; this.out.add(c); return c; } release(c: Conn): void { if (!this.out.delete(c)) throw new Error('unknown'); c.busy = false; this.free.push(c); } }\n";
+    const LOADS: &str = "export interface Row { id: number }\nexport class Rows { private all: Row[] = []; private n = 0; async open(): Promise<Row> { const r = { id: ++this.n }; this.all.push(r); await Promise.resolve(); return r; } async close(r: Row): Promise<number> { const i = this.all.indexOf(r); if (i < 0) return -1; this.all.splice(i, 1); return this.all.length; } }\n";
+    all_tried("handed-back", &[
+        ("todo", TODOS, "done: !t.done", "done: true", "createTodos different result2 = result.add("),
+        ("todo-same", TODOS, "t.id === id ? { ...t, done: !t.done } : t", "t.id !== id ? t : { ...t, done: !t.done }", "createTodos no_difference_seen"),
+        ("pool", POOL, "free.push(c); ", "", "createPool different max = "),
+        ("pool-state", POOL, "c.busy = false; ", "", "createPool different max = "),
+        ("pool-same", POOL, "if (!out.delete(c)) return false;", "if (!out.has(c)) return false; out.delete(c);", "createPool no_difference_seen"),
+        ("files", FILES, "all.splice(i, 1); ", "", "createFiles different result2 = await result.open("),
+        ("files-same", FILES, "if (i < 0) return -1;", "if (i === -1) return -1;", "createFiles no_difference_seen"),
+        ("class", TODO, "t.done = !t.done", "t.done = true", "Todo.toggle different o = new Todo(); result = o.add("),
+        ("class-same", TODO, "this.items.find(x => x.id === id)", "this.items.filter(x => x.id === id)[0]", "Todo.toggle no_difference_seen"),
+        ("class-object", CONNS, "this.free.push(c);", "", "Pool.release different o = new Pool(); result = o.get(); o.release(result); o.get()"),
+        ("class-state", CONNS, "c.busy = false; ", "", "Pool.release different o = new Pool(); result = o.get(); o.release(result) -> undefined, and what it was given is { busy: false, id: 1 } then / undefined"),
+        ("class-object-same", CONNS, "if (!this.out.delete(c)) throw new Error('unknown');", "const was = this.out.has(c); this.out.delete(c); if (!was) throw new Error('unknown');", "Pool.release no_difference_seen"),
+        ("class-promise", LOADS, "this.all.splice(i, 1); ", "", "Rows.close different o = new Rows(); result = await o.open(); "),
+        ("class-promise-same", LOADS, "if (i < 0) return -1;", "if (i === -1) return -1;", "Rows.close no_difference_seen"),
+    ]);
+}
+
 /// Timers go off with a clock of their own, which `Date` shows as well.
 #[test]
 fn calls_of_an_object_overlap() {

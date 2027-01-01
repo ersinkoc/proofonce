@@ -1264,6 +1264,10 @@
         all.forEach(v => count(v, 0));
         twice = { times, names: new Map() };
       },
+      // In some of the runs what it gave is handed back to it.
+      hands_back: (p, gave, where) => hands_back() && hash(where, run) % 8 < 5 ? handed_back(p, gave, where, overlapping) : undefined,
+      kept_of: v => kept_of(v),
+      can_go_back: v => can_go_back(v),
       is_own: (v, C) => !beyond.has(v) && !elements.has(v) && v instanceof C,
       is_promise: v => v !== null && typeof v === "object" && !elements.has(v) && !beyond.has(v) && v instanceof Promise,
     },
@@ -1307,6 +1311,71 @@
       return ids.length && random() < .65 ? [pick(ids)] : undefined;
     }
     return random() < .25 ? [pick(fits)[1]] : undefined;
+  };
+  // What was given before is handed back, as `item.id` to `toggle`, or `conn` to `release`.
+  // `gave` has all that was given and looked at so far, so it is the same in both versions.
+  // No random number is taken for it, as the others would not be the same ones then. Gives
+  // the place of it and the way to it, or nothing.
+  const fits_in = (t, v, deep = 0) => {
+    switch (t.k) {
+      case "number": case "string": case "boolean": case "bigint": case "undefined": return typeof v === t.k;
+      case "null": return v === null;
+      case "is": return v === t.v;
+      case "any": return true;
+      case "or": return t.of.some(x => fits_in(x, v, deep));
+      case "cut": return !!t.type && deep < 6 && fits_in(types[t.type], v, deep + 1);
+      case "own": return v !== null && typeof v === "object" && !beyond.has(v) && !elements.has(v) && asked !== null && v instanceof asked;
+      case "list": return Array.isArray(v) && (deep > 2 || v.slice(0, 20).every(x => fits_in(t.of, x, deep + 1)));
+      case "object": {
+        if (v === null || typeof v !== "object" || Array.isArray(v) || elements.has(v) || beyond.has(v) || refs.has(v)) return false;
+        // Nothing of it is run to find that out.
+        return t.fields.some(f => f[1].k !== "more" && f[0] in v) && t.fields.every(([name, f, optional]) => {
+          if (f.k === "more") return true;
+          const d = Object.getOwnPropertyDescriptor(v, name);
+          return d === undefined ? optional || name in v : !("value" in d) || deep > 2 || optional && d.value === undefined || f.k === "function" ? true : fits_in(f, d.value, deep + 1);
+        });
+      }
+      default: return false;
+    }
+  };
+  const can_go_back = v => typeof v === "string" || typeof v === "number" || v !== null && typeof v === "object" && !elements.has(v) && !beyond.has(v) && !refs.has(v);
+  const hands_back = () => hash("back", run) % 3 > 0;
+  // All that is in something that was given, with the way to it, as it was when that was looked
+  // at. A list may be another one later, and how far it is then may depend on who was faster.
+  const kept_of = v => {
+    const all = [], around = [], look = (v, path) => {
+      if (all.length > 60 || v === undefined || v === null || typeof v === "boolean" || typeof v === "function") return;
+      all.push([path, v]);
+      if (typeof v !== "object" || path.length > 3 || around.includes(v) || !Array.isArray(v) && !simple(v)) return;
+      around.push(v);
+      for (const k of Array.isArray(v) ? Object.keys(v).slice(0, 10) : Object.keys(v).sort()) { const d = Object.getOwnPropertyDescriptor(v, k); if (d && "value" in d) look(d.value, [...path, k]); }
+      around.pop();
+    };
+    look(v, []);
+    return all;
+  };
+  const still_at = (v, path) => path.reduce((o, k) => o === null || o === undefined ? undefined : o[k], v);
+  // `loose` if calls overlap. Gives which one it is, the way to it, and the value.
+  const handed_back = (p, gave, where, loose) => {
+    if (p.rest || !gave.length) return;
+    const h = hash(where, run + 77), kinds = p.type.k === "or" ? p.type.of : [p.type], is_id = /^_?id$|^key$|Id$/.test(p.name), names_of = w => w.filter(k => !/^\d+$/.test(k));
+    const plain = kinds.some(t => ["number", "string"].includes(t.k)), all = [];
+    gave.forEach((kept, n) => {
+      const ways = kept.filter(([path, v]) => {
+        const name = names_of(path).at(-1), object = typeof v === "object";
+        // A text or a number in something has to have the name for it.
+        if (!object && path.length && name !== undefined && name !== p.name && !(is_id && /^_?id$/.test(name))) return false;
+        if (object && (loose ? path.length || Array.isArray(v) : still_at(kept[0][1], path) !== v)) return false;
+        return fits_in(p.type, v);
+      });
+      // The nearest one is the one that is meant, and not that of something in it.
+      const least = Math.min(...ways.map(([w]) => names_of(w).length)), near = plain ? ways.filter(([w]) => names_of(w).length === least) : ways;
+      if (near.length) all.push([n, near]);
+    });
+    if (!all.length) return;
+    const [n, ways] = all[(h >>> 4) % all.length], [path, v] = ways[(h >>> 12) % ways.length];
+    // What is not there any more is written as it was.
+    return [n, path, v, still_at(gave[n][0][1], path) === v ? undefined : show(v)];
   };
   const given_for = (list, near, sure = false) => {
     const a = [];
@@ -1470,6 +1539,9 @@
     let left = 1 + below(6), open = 0, bad, done_with = false, names_given = 1;
     // What the functions gave that were called, with functions of its own.
     const handed = [];
+    // What they gave that can be handed back, and the names of it.
+    const gave = [], gave_names = [];
+    let longer = false, loose = false;
     // Whether one of them came to something that cannot be read. That is forgotten when it waits.
     const stop_here = () => { if (looked || ended !== undefined) { bad ??= looked ? ["looks", "", "", [], 0, ""] : ["cut", ended, "", [], 0, ""]; left = 0; } };
     const never_done = ["waits", "", "", [], 0, ""];
@@ -1510,14 +1582,16 @@
         recalled = store; pool = Object.create(null);
         const args = given_for(params), again = new Set();
         recalled = null; pool = pooled;
+        const backs = params.map((p, n) => hands_back() && hash(`${steps.length} ${n}`, run) % 8 < 5 ? handed_back(p, gave, `${steps.length} ${n}`, loose) : undefined);
         args.forEach((x, n) => {
           const k = `${name} ${n}`, same = random() < .3;
+          if (backs[n]) { args[n] = backs[n][2]; return; }
           if (x === null || typeof x !== "object" || beyond.has(x) || elements.has(x)) return;
           if (same && objects[k]) { args[n] = objects[k]; again.add(n); } else objects[k] = x;
         });
         const written = () => seen(() => args.map(x => show(x)).join(", "))[0], before = written(), begun_at = clock, place = steps.length;
         const written_as = of ? of.name + at_path(path.slice(path.indexOf("()") + 1)) : root + name, before_it = of && seen(() => show(of.v))[0];
-        const call = `${written_as}(${args.map((x, n) => (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")})`;
+        const call = `${written_as}(${args.map((x, n) => backs[n] ? backs[n][3] ?? `\uFDDF${gave_names[backs[n][0]]}\uFDDF${at_path(backs[n][1])}` : (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")})`;
         steps.push("");
         const tell = (how, x, ok, promise) => {
           // Nobody has to call each of them, but each of them can be.
@@ -1528,6 +1602,13 @@
             for (const g of more) { called.set(g.to[1], ""); tries[g.name + g.way] ??= [0, 0]; }
             // One that is not used after that loses its name when it is shown.
             if (more.length) { called_it = from.name = `${root}${++names_given}`; handed.push(...more); left += below(3); }
+          }
+          // Of those that nobody waits for it is not known which one is there first.
+          if (ok && (waits || !promise) && x !== v && !["nothing", "done"].includes(back) && can_go_back(x)) {
+            called_it ||= `${root}${++names_given}`;
+            gave.push(kept_of(x)); gave_names.push(called_it);
+            // What was done with it may be seen only after some more calls.
+            if (!longer && hands_back() && all.some(g => g.params.some(p => handed_back(p, [kept_of(x)], "")))) { longer = true; left += below(6); }
           }
           stepping = true;
           const [text, count] = ok ? seen(() => show(x)) : ["", 0];
@@ -1556,7 +1637,7 @@
           const go_on = () => { if (job.timers) passes(next, 0); else next(); };
           const done = () => { open--; if (waits) go_on(); else if (done_with && !open) finish(); };
           x.then(x => { tell("a promise of ", back === "done" ? undefined : x, true, true); done(); }, e => { if (e instanceof ReferenceError) left = 0; tell(e instanceof ReferenceError ? "\uFDDD" : "a promise that is rejected", undefined, false, true); done(); });
-          if (!waits) go_on();
+          if (!waits) { loose = true; go_on(); }
           return true;
         }
         tell("", x, true);

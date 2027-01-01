@@ -239,4 +239,19 @@ export const changes = [
         now: the same, and it calls tell(1)
     seen in 40 of 1000 trial runs`,
   },
+  {
+    id: "pool",
+    name: "A connection that never comes back",
+    about: "Somebody tidied up release and lost the line that matters. To see it, a connection has to be taken, given back and taken again, and it has to be the same one. What take gave is handed to release, as your code would do it.",
+    code: `  release(c: Connection) {
+-   if (!this.used.delete(c)) return;
+-   this.free.push(c);
++   this.used.delete(c);
+  }`,
+    output: `✗ Pool.release: not the same
+    o = new Pool(); result = o.take();
+    o.release(result); o.take()
+    ->  before: { id: 1 }, now: { id: 2 }
+    seen in 224 of 1000 trial runs`,
+  },
 ];

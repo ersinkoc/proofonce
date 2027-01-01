@@ -194,7 +194,7 @@ function handed(a, b) {
   const x = a.split(FUNCTION), y = b.split(FUNCTION);
   return x.length !== y.length ? a : x.map((p, i) => i % 2 ? `\uFDD2${p && y[i] ? p : y[i]}\uFDD3` : p).join("");
 }
-const unmarked = text => text.replace(/\uFDDE[^\uFDDE]*\uFDDE/g, "").replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => { const [from, name] = JSON.parse(id); return name === "default" ? from : name; }).replace(/\uFDD6/g, "#").replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
+const unmarked = text => text.replace(/\uFDDE[^\uFDDE]*\uFDDE|\uFDDF/g, "").replace(/\uFDD4([^\uFDD5]*)\uFDD5/g, (_, id) => { const [from, name] = JSON.parse(id); return name === "default" ? from : name; }).replace(/\uFDD6/g, "#").replace(/\uFDD2([^]*?)\uFDD3/g, (_, name) => name || "a function");
 // Why it is not known whether these are the same, if it is not.
 function unknown(job, a, b) {
   // Whether something from outside gives a promise is not known, if that is what it gives.
@@ -253,25 +253,27 @@ function said_at(a, b, k) {
 }
 // The same for the functions that it gives: how they are called up to the first difference, and
 // what comes of that.
-function said_of_given(a, b) {
+function said_of_given(a, b, last_of = []) {
   // Only names of classes are not the same.
   if (first_step(a, b) < 0 && classes(a[7], b[7]) && (a[6] ?? a[1]) !== (b[6] ?? b[1])) [a, b] = [a, b].map(v => v.with(1, v[6] ?? v[1]));
   const k = first_step(a, b), part = (x, i) => (x?.split(STEP)[i] ?? "").split("\uFDDC"), [x, y] = [a, b].map(v => v.with(1, part(v[1], 0)[0]).with(6, v[6] === undefined ? undefined : part(v[6], 0)[0]));
   // It may be called with something that is not the same any more.
   if (k > 0 && part(a[1], k)[0] && part(b[1], k)[0] && part(a[1], k)[0] !== part(b[1], k)[0]) {
-    const [then] = said_of_given(...[a, b].map(v => v.with(1, v[1].split(STEP).slice(0, k).join(STEP)))), one = v => part(v[1], k).map(unmarked).join(" gives ");
+    const [then, , , short_in = unmarked] = said_of_given(...[a, b].map(v => v.with(1, v[1].split(STEP).slice(0, k).join(STEP))), [a, b].map(v => part(v[1], k)[0])), one = v => { const [call, ...more] = part(v[1], k); return [short_in(call), ...more.map(unmarked)].join(" gives "); };
     return [then, one(a), one(b)];
   }
   // What one of them gave has a name if it is used after that.
-  const all = a[1].split(STEP), names = all.map(s => /\uFDDC\uFDDE([^\uFDDE]*)\uFDDE/.exec(s)?.[1]), until = k < 0 ? all.length : k + 1, used = (name, n) => all.slice(n + 1, until).some(s => (s = unmarked(s.split("\uFDDC")[0]).replace(/^await /, "")).startsWith(name) && /^[.[(]/.test(s.slice(name.length)));
+  const all = a[1].split(STEP), names = all.map(s => /\uFDDC\uFDDE([^\uFDDE]*)\uFDDE/.exec(s)?.[1]), until = k < 0 ? all.length : k + 1, used = (name, n) => all.slice(n + 1, until).concat(last_of).some(s => s.split("\uFDDC")[0].includes(`\uFDDF${name}\uFDDF`) || (s = unmarked(s.split("\uFDDC")[0]).replace(/^await /, "")).startsWith(name) && /^[.[(]/.test(s.slice(name.length)));
   // Those that are used are counted without the others.
   const kept = names.map((name, n) => name && used(name, n) ? name : undefined), short = new Map(kept.filter(x => x).map((name, n) => [name, name.replace(/\d+$/, n + 2)]));
   const called_as = s => { const [, before, name] = /^(await )?(\w+)(?=[.[(])/.exec(s) ?? []; return short.has(name) ? (before ?? "") + short.get(name) + s.slice((before ?? "").length + name.length) : s; };
-  const steps = all.slice(0, until).map((s, n) => n ? (kept[n] ? `${short.get(kept[n])} = ` : "") + called_as(unmarked(s.split("\uFDDC")[0])) : "").filter(s => s), last = k > 0 && part(b[1], k)[0];
-  if (k > 0 && !part(a[1], k)[0] && last) steps.push(called_as(unmarked(last)));
+  // The same goes for one that is handed back.
+  const back_as = s => s.replace(/\uFDDF([^\uFDDF]*)\uFDDF/g, (_, name) => short.get(name) ?? name);
+  const steps = all.slice(0, until).map((s, n) => n ? (kept[n] ? `${short.get(kept[n])} = ` : "") + called_as(unmarked(back_as(s.split("\uFDDC")[0]))) : "").filter(s => s), last = k > 0 && part(b[1], k)[0];
+  if (k > 0 && !part(a[1], k)[0] && last) steps.push(called_as(unmarked(back_as(last))));
   const then = steps.map(s => `; ${s}`).join("");
   // Whatever it gives is the same, but not what it calls.
-  if (k < 0) return [then, ...said_at(x, y, -1)];
+  if (k < 0) return [then, ...said_at(x, y, -1), s => called_as(unmarked(back_as(s)))];
   if (k === 0) return ["", said(x, y), said(y, x)];
   return [then, ...[a, b].map(v => unmarked(part(v[1], k)[1] ?? "") || "nothing else happens")];
 }

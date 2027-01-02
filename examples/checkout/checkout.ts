@@ -4,15 +4,29 @@ import { type Coupon, type Country, type Line, type Quote, type Status, type Tie
 export interface Order { id: string; lines: Line[]; tier: Tier; coupon?: Coupon; country: Country; status: Status }
 
 export interface Outside {
+  /** Only one caller at a time gets `true` for an order, until it is released. */
+  claim(id: string): Promise<boolean>;
+  release(id: string): Promise<void>;
   load(id: string): Promise<Order | undefined>;
   save(order: Order): Promise<void>;
+  /** At most once for each order: for one that was charged before, it takes nothing and gives `true`. */
   charge(id: string, cents: number): Promise<boolean>;
   now(): number;
 }
 
-export type Result = { ok: true; quote: Quote } | { ok: false; why: "unknown order" | "cannot be paid" | "payment failed" };
+export type Result = { ok: true; quote: Quote } | { ok: false; why: "busy" | "unknown order" | "cannot be paid" | "payment failed" };
 
 export async function pay(id: string, outside: Outside): Promise<Result> {
+  // Before it is loaded: what was loaded earlier may be paid by now.
+  if (!(await outside.claim(id))) return { ok: false, why: "busy" };
+  try {
+    return await payClaimed(id, outside);
+  } finally {
+    await outside.release(id);
+  }
+}
+
+async function payClaimed(id: string, outside: Outside): Promise<Result> {
   const order = await outside.load(id);
   if (!order) return { ok: false, why: "unknown order" };
   const status = nextStatus(order.status, "pay");

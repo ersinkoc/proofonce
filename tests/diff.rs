@@ -2709,7 +2709,7 @@ fn only_time_with_a_processor_counts() {
             }} catch (e) {{ if (!(e instanceof Starved)) return [...limits, e instanceof Busy ? "busy" : late(e) ? "late" : e].join(" "); }}
         }};
         const show = (...of) => {{ slack = 1; seen = {{ passed: now, worked: cpu }}; console.log(tries(...of)); }};
-        show(1500, 1000, 1); show(1500, 1e9, 1); show(1500, 1000, .5); show(5000, 4000, .3); show(5000, 1e9, .4); show(5000, 4000, .1); show(100, 50, .05);"#,
+        show(1500, 1000, 1); show(1500, 1e9, 1); show(1500, 1000, .5); show(5000, 4000, .3); show(5000, 1e9, .4); show(5000, 4000, .05); show(100, 50, .05);"#,
         part("const MOST = 4", "const input ="),
         part("const late = e", "const text = v"),
     );

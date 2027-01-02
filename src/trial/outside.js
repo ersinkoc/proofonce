@@ -46,11 +46,11 @@ function timed(ms, f) {
     seen = { passed: p, worked: w };
   }
   // Short ones may take longer than that, as it does not matter for them.
-  const most = MOST * Math.max(ms, PATIENCE), limit = Math.ceil(Math.min(ms * slack, most));
+  const most = (ms === SURE ? 2 : 1) * MOST * Math.max(ms, PATIENCE), limit = Math.ceil(Math.min(ms * slack, most));
   try { return f(limit); } catch (e) {
     // That something never ends is a difference, so this has to be certain.
     const had = ms === SURE ? alone_worked() - own : worked() - w;
-    if (!late(e) || had > .7 * ms) throw e;
+    if (!late(e) || had > (ms === SURE ? .95 : .7) * ms) throw e;
     if (limit >= most) throw new Busy("it takes too long on a computer that is this busy");
     slack = Math.max(1.5, 1.2 * ms / Math.max(had, 1)) * limit / ms;
     seen = { passed: passed(), worked: worked() };
@@ -519,7 +519,8 @@ async function compare(job) {
     try { c = now.runs(from, step, job.session && step === 1 ? BRIEF : PATIENCE); } catch (e) {
       if (too_many(e)) continue;
       if (enough(e)) break;
-      if (!late(e)) throw e;
+      // Below it gets much more time.
+      if (!late(e) && !(e instanceof Busy && !job.session)) throw e;
       if (job.session && step > 1) {
         // One by one, to know what was asked.
         now = start(job, job.now);

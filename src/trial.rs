@@ -2,7 +2,7 @@
 //! modules of the user are never loaded: only the function and what it needs is cut out,
 //! and only if that cannot reach anything outside of the language.
 
-use crate::changed::{Before, Name, Outline, Piece, Pieces, Project, Stems, Taken, Wrapped, follow};
+use crate::changed::{Before, Name, Outline, Piece, Pieces, Project, Stems, Taken, Wrapped, follow, those};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -34,9 +34,22 @@ pub enum Trial {
     /// `shared` if there was one, but none that comes from this part of a class alone.
     /// `from` are the parts of the class that explain that one.
     /// `left` are other parts of the class that could not be run.
-    Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn>, outside: Vec<String>, shared: bool, from: Vec<String>, left: Vec<String> },
+    /// `example` shows the shared one.
+    Alike { runs: u64, threw: u64, constant: bool, draws: Vec<Drawn>, outside: Vec<String>, shared: bool, from: Vec<String>, left: Vec<String>, example: Option<Example> },
+    /// The class does something else now, but it is not known which part of it makes that.
+    Unclaimed { why: String, example: Example },
     Not(String),
 }
+
+/// What is called, and what comes of that before and now.
+#[derive(Clone, Debug)]
+pub struct Example {
+    pub input: String,
+    pub before: String,
+    pub now: String,
+}
+
+const TOGETHER: &str = "something is different, but only together with others that have changed as well";
 
 /// Whether this says that a difference was seen, but not which part of a class makes it.
 pub fn is_seen(why: &str) -> bool {
@@ -255,6 +268,21 @@ impl<'a> View<'a> {
 
     fn named(&self, at: usize, name: &str) -> Option<&Vec<Piece<'a, 'a>>> {
         self.at(at)?.pieces.named.iter().find(|n| n.0 == name).map(|n| &n.1)
+    }
+
+    /// What it throws, if nothing is in its body but one `throw` of an error of the language with
+    /// a text that is written there, as for what a class leaves to those below it.
+    fn only_throws(&self, at: usize, name: &str, member: Option<&str>) -> Option<&Expression<'a>> {
+        let bodies: Vec<&FunctionBody<'a>> = match member {
+            Some(m) => those(self.class(at, name)?, m).into_iter().map(|e| if let ClassElement::MethodDefinition(m) = e { Some(&m.value.body) } else { None }).collect::<Option<Vec<_>>>()?,
+            None => self.named(at, name)?.iter().map(|p| if let Piece::Function(f) = p { Some(&f.body) } else { None }).collect::<Option<Vec<_>>>()?,
+        }.into_iter().filter_map(|b| b.as_deref()).collect();
+        let [FunctionBody { statements, .. }] = bodies[..] else { return None };
+        let [Statement::ThrowStatement(t)] = &statements[..] else { return None };
+        let plain = matches!(&t.argument, Expression::NewExpression(n)
+            if matches!(&n.callee, Expression::Identifier(id) if id.name.ends_with("Error") && KNOWN.contains(&id.name.as_str()) && self.named(at, &id.name).is_none() && self.outline(at).is_some_and(|o| !o.imports.contains_key(id.name.as_str())))
+                && n.arguments.iter().all(|a| a.as_expression().is_some_and(|a| a.is_literal())));
+        plain.then_some(&t.argument)
     }
 
     /// Where a name is declared that a file imports.
@@ -3045,12 +3073,15 @@ pub fn run(p: &Project, names: &[Name]) -> Vec<Trial> {
     let (again, nobody): (Vec<usize>, Vec<usize>) = shared.into_iter().partition(|i| !of(&names[*i]).is_empty());
     for (i, t) in again.iter().zip(all(&again.iter().map(|i| &names[*i]).collect::<Vec<_>>(), &of)) {
         out[*i] = match t {
-            Trial::Alike { runs, threw, constant, draws, outside, shared: true, left, .. } => Trial::Alike { runs, threw, constant, draws, outside, shared: true, from: of(&names[*i]), left },
+            Trial::Alike { runs, threw, constant, draws, outside, shared: true, left, .. } => Trial::Alike { runs, threw, constant, draws, outside, shared: true, from: of(&names[*i]), left, example: None },
             t => t,
         };
     }
     for i in nobody {
-        out[i] = Trial::Not("something is different, but only together with others that have changed as well".into());
+        out[i] = match &mut out[i] {
+            Trial::Alike { example: Some(example), .. } => Trial::Unclaimed { why: TOGETHER.into(), example: example.clone() },
+            _ => Trial::Not(TOGETHER.into()),
+        };
     }
     out
 }
@@ -3068,7 +3099,7 @@ fn run_all(jobs: &[Result<Job, Why>], node: &Result<(), Why>) -> Vec<Trial> {
                         (Err(why), _) | (_, Err(why)) => Trial::Not(harmless(why)),
                         (Ok(job), Ok(())) => match compare(&job.text) {
                             Trial::Alike { .. } if job.hidden.is_some() => Trial::Not(harmless(job.hidden.as_deref().unwrap_or_default())),
-                            Trial::Alike { runs, threw, constant, draws: met, shared, left, .. } => Trial::Alike { runs, threw, constant, draws: [&job.parts[..], &met].concat(), outside: job.outside.clone(), shared, from: vec![], left },
+                            Trial::Alike { runs, threw, constant, draws: met, shared, left, example, .. } => Trial::Alike { runs, threw, constant, draws: [&job.parts[..], &met].concat(), outside: job.outside.clone(), shared, from: vec![], left, example },
                             Trial::Different { input, before, now, differ, runs, .. } => Trial::Different { input, before, now, differ, runs, outside: job.outside.clone() },
                             t => t,
                         },
@@ -3572,7 +3603,10 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     }).collect();
     let object = object.map(|o| json!({ "class": [o.class.0, o.class.1], "whole": o.whole }));
     let repeat = (repeat && page == 0 && play.is_null()).then(|| name.rsplit('.').next().unwrap_or(name));
-    let job = json!({ "object": object, "repeat": repeat, "gives": gives, "play": play, "hands": hands, "router": router, "source": source, "patterns": before.patterns.union(&now.patterns).take(40).collect::<Vec<_>>(), "styled": classes, "contexts": contexts, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    // One that only throws says all that there is to say about it with that. Texts of errors are
+    // not compared, so the code has to be the same there.
+    let throws = old.only_throws(at, name, member).zip(new.only_throws(at, name, member)).is_some_and(|(a, b)| a.content_eq(b));
+    let job = json!({ "throws": throws, "object": object, "repeat": repeat, "gives": gives, "play": play, "hands": hands, "router": router, "source": source, "patterns": before.patterns.union(&now.patterns).take(40).collect::<Vec<_>>(), "styled": classes, "contexts": contexts, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let mut hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     // Nobody can see one with `#`.
@@ -3644,12 +3678,19 @@ fn compare(job: &str) -> Trial {
         reader.join().ok().and_then(|r| r.ok())
     });
     let Some(v) = text.and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return not("it takes too long or needs too much memory") };
+    let example = v["example"].is_object().then(|| {
+        let of = |k: &str| harmless(v["example"][k].as_str().unwrap_or_default());
+        Example { input: of("input"), before: of("before"), now: of("now") }
+    });
     if let Some(why) = v["refused"].as_str() {
-        return not(&harmless(why));
+        return match example {
+            Some(example) => Trial::Unclaimed { why: harmless(why), example },
+            None => not(&harmless(why)),
+        };
     }
     let (number, text) = (|k: &str| v[k].as_u64().unwrap_or(0), |k: &str| harmless(v[k].as_str().unwrap_or_default()));
     match number("differ") {
-        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: v["met"].as_array().into_iter().flatten().filter_map(|m| Some(((m[0].as_u64()? as usize, m[1].as_str()?.to_string()), false))).collect(), outside: vec![], shared: v["shared"] == true, from: vec![], left: v["left"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(harmless).collect() },
+        0 => Trial::Alike { runs: number("runs"), threw: number("threw"), constant: v["constant"] == true, draws: v["met"].as_array().into_iter().flatten().filter_map(|m| Some(((m[0].as_u64()? as usize, m[1].as_str()?.to_string()), false))).collect(), outside: vec![], shared: v["shared"] == true, from: vec![], left: v["left"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(harmless).collect(), example },
         differ => Trial::Different { input: text("input"), before: text("before"), now: text("now"), differ, runs: number("runs"), outside: vec![] },
     }
 }

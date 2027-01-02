@@ -609,7 +609,7 @@ impl<'a> View<'a> {
         false
     }
 
-    fn class(&self, at: usize, name: &str) -> Option<&'a Class<'a>> {
+    pub(super) fn class(&self, at: usize, name: &str) -> Option<&'a Class<'a>> {
         self.named(at, name)?.iter().find_map(|p| if let Piece::Class(c) = p { Some(*c) } else { None })
     }
 

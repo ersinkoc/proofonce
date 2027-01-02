@@ -5,7 +5,7 @@ use crate::{USAGE, cache_file, json};
 use proofonce::changed::{Before, Changed, Name, Project, Source};
 use proofonce::same::{self, Compared, Outcome, Version};
 use proofonce::smt::Smt;
-use proofonce::trial::{self, Trial, harmless};
+use proofonce::trial::{self, Example, Trial, harmless};
 use proofonce::types::{Files, real, shown};
 use serde_json::json as object;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -201,6 +201,8 @@ enum Found<'f> {
     Uncertain(&'f Compared, &'f same::Function),
     /// No difference when it was run.
     Alike(&'f Trial),
+    /// The class does something else now, but it is not known which part of it makes that.
+    Unclaimed(&'f str, &'f Example),
     Nothing(&'f str),
 }
 
@@ -220,6 +222,7 @@ impl File {
             let found = match self.trials.get(name) {
                 Some(t @ Trial::Different { .. }) => Found::Seen(t),
                 Some(t @ Trial::Alike { .. }) => Found::Alike(t),
+                Some(Trial::Unclaimed { why, example }) => Found::Unclaimed(why, example),
                 Some(Trial::Not(why)) => Found::Nothing(why),
                 None => Found::Nothing(why),
             };
@@ -241,7 +244,7 @@ struct All {
 impl All {
     fn code(&self, strict: bool) -> u8 {
         let found: Vec<_> = self.files.iter().flat_map(|f| f.found()).collect();
-        let different = found.iter().any(|f| matches!(f.1, Found::Different(..) | Found::Seen(_)) || matches!(f.1, Found::Nothing(why) if trial::is_seen(why)));
+        let different = found.iter().any(|f| matches!(f.1, Found::Different(..) | Found::Seen(_) | Found::Unclaimed(..)) || matches!(f.1, Found::Nothing(why) if trial::is_seen(why)));
         let unclear = !self.users.is_empty()
             || !self.removed.is_empty()
             || found.iter().any(|f| match &f.1 {
@@ -347,9 +350,9 @@ fn compare(l: Look, run: bool, smt: &mut Smt) -> All {
         let mut keep: Vec<String> = vec![];
         for (name, f) in more.found() {
             match f {
-                Found::Nothing(_) if concerned.contains(&(i, name.to_string())) => users.entry(more.path.clone()).or_default().push(name.into()),
+                Found::Nothing(_) | Found::Unclaimed(..) if concerned.contains(&(i, name.to_string())) => users.entry(more.path.clone()).or_default().push(name.into()),
                 Found::Same(_, f) if f.gaps => keep.push(name.into()),
-                Found::Same(..) | Found::Nothing(_) => {}
+                Found::Same(..) | Found::Nothing(_) | Found::Unclaimed(..) => {}
                 _ => keep.push(name.into()),
             }
         }
@@ -476,6 +479,7 @@ fn as_text(commit: &str, sha: &str, all: &All) {
         }
         // One reason for several functions is said once.
         let mut reasons: Vec<(&str, Vec<String>)> = vec![];
+        unclaimed_text(f);
         for (name, found) in f.found() {
             match found {
                 Found::Same(c, x) | Found::Different(c, x) | Found::Uncertain(c, x) => {
@@ -483,7 +487,7 @@ fn as_text(commit: &str, sha: &str, all: &All) {
                     notes.see(x);
                 }
                 Found::Seen(t) | Found::Alike(t) => trial_text(name, t),
-                Found::Nothing(why) => match reasons.iter_mut().find(|r| r.0 == why) {
+                Found::Nothing(why) | Found::Unclaimed(why, _) => match reasons.iter_mut().find(|r| r.0 == why) {
                     Some(r) => r.1.push(name.into()),
                     None => reasons.push((why, vec![name.into()])),
                 },
@@ -519,13 +523,40 @@ fn as_text(commit: &str, sha: &str, all: &All) {
         (count(|f| matches!(f, Found::Different(..) | Found::Seen(_))), "not the same"),
         (count(|f| matches!(f, Found::Same(..))), "proved to be the same"),
         (count(|f| matches!(f, Found::Alike(_) | Found::Uncertain(..))), "without a difference, but not proved"),
-        (count(|f| matches!(f, Found::Nothing(_))), "not compared"),
+        (count(|f| matches!(f, Found::Nothing(_) | Found::Unclaimed(..))), "not compared"),
     ];
     let counts: Vec<_> = counts.iter().filter(|c| c.0 > 0).map(|c| format!("{} {}", c.0, c.1)).collect();
     if !counts.is_empty() {
         println!("\nfunctions: {}", counts.join(", "));
     }
     notes.print("fractions were only tried");
+}
+
+/// What a class does now, if that is different and none of its parts is said to make it.
+fn unclaimed_text(f: &File) {
+    let class = |name: &str| name.split_once('.').map_or(name, |n| n.0).to_string();
+    let found = f.found();
+    let said: HashSet<String> = found.iter().filter(|x| matches!(x.1, Found::Seen(_))).map(|x| class(x.0)).collect();
+    let mut all: Vec<(String, Vec<String>, &Example)> = vec![];
+    for (name, x) in &found {
+        let (Found::Unclaimed(_, example), name_of) = (x, class(name)) else { continue };
+        let size = |e: &Example| e.input.len() + e.before.len() + e.now.len();
+        match all.iter_mut().find(|a| a.0 == name_of) {
+            Some(a) => {
+                a.1.push(name.to_string());
+                if size(example) < size(a.2) {
+                    a.2 = example;
+                }
+            }
+            None => all.push((name_of, vec![name.to_string()], example)),
+        }
+    }
+    for (class, names, Example { input, before, now }) in all.iter().filter(|a| !said.contains(&a.0)) {
+        println!("  ✗ {class}: not the same");
+        let (before, now) = differing(before, now);
+        println!("      {}  ->  before: {before}, now: {now}", short(input));
+        println!("      which of its changes makes that is not known; it was seen with {}", some(names));
+    }
 }
 
 /// Names from outside that a function calls and that were only written down.
@@ -560,7 +591,7 @@ fn trial_text(name: &str, t: &Trial) {
                 println!("      calls of {} were left out: they cannot be run here", all(left));
             }
         }
-        Trial::Not(_) => {}
+        Trial::Unclaimed { .. } | Trial::Not(_) => {}
     }
 }
 
@@ -600,6 +631,10 @@ fn as_json(commit: &str, sha: &str, all: &All, code: u8) {
                 "name": name, "status": "no_difference_seen", "trial_runs": runs, "threw_in": threw, "always_the_same": constant, "not_called": outside, "explained_by": from, "not_run": left,
             }),
             Found::Seen(_) | Found::Alike(_) => unreachable!("it was run"),
+            Found::Unclaimed(why, Example { input, before, now }) => object!({
+                "name": name, "status": "not_compared", "reason": why,
+                "seen": { "arguments": { "code": input }, "before": { "code": before }, "now": { "code": now } },
+            }),
             Found::Nothing(why) => object!({ "name": name, "status": "not_compared", "reason": why }),
         }).collect();
         let mut out = object!({

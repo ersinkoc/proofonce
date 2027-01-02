@@ -28,7 +28,7 @@ const input = globalThis.__given;
 delete globalThis.__given;
 setImmediate(async () => {
   let out;
-  try { out = await compare(JSON.parse(input)); } catch (e) { out = { refused: e instanceof Refused ? e.message : late(e) ? "it takes too long" : "it does not run on its own" }; }
+  try { out = await compare(JSON.parse(input)); } catch (e) { out = { refused: e instanceof Refused ? e.message : late(e) ? "it takes too long" : "it does not run on its own", example: e.example }; }
   stdout.write(JSON.stringify(out));
 });
 class Refused extends Error {}
@@ -673,6 +673,34 @@ async function judged(job) {
   let shared = false;
   // Whoever waits for all of this does so for 20 seconds, or `MOST` times that if others need the processor.
   const until = Math.min(clock() + 2 * TOTAL, begin + 15000);
+  // The one that is read most easily. Those first where it is seen in what this part does.
+  const clearest = differ => {
+    let best;
+    if (job.session) differ.sort((a, b) => (a[3] === undefined) - (b[3] === undefined));
+    for (const [i, a, c, step] of differ.slice(0, 300)) {
+      if (best && step === undefined && differ[0][3] !== undefined) break;
+      const k = job.session ? step ?? first_step(a, c) : -1, [then, before, now] = job.session ? ["", ...said_at(a, c, k)] : job.gives.length || job.play ? said_of_given(a, c) : ["", said(a, c), said(c, a)];
+      // What any of them found in a storage.
+      const all = new Map();
+      for (const [name, text] of [...a[18] ?? [], ...c[18] ?? []].sort((x, y) => x.join() < y.join() ? -1 : 1)) all.set(name, (all.get(name) ?? new Set()).add(text));
+      const found = [...all].map(([name, some]) => { const has = [...some].filter(t => t).join(", "); return `${name} = {${has && ` ${has} `}}`; }).join(", "), given = (old.input(i, k, both_gone(a, c)) + then).replace(/^; /, "");
+      // How long each of them takes, if the calls overlap.
+      const takes = [...new Map([...a[26] ?? [], ...c[26] ?? []].filter(([n]) => n <= k).map(x => [x[1], x])).values()], lasts = (new Set(takes.map(x => x[2])).size > 1 || takes.length && job.timers === true) && takes.length < 7 ? ` // ${takes.map(([, call, ms], n) => `${call} ${n ? "" : "takes "}${ms} ms`).join(", ")}` : "";
+      const x = { input: found ? given ? `${found}; ${given}` : found : given + lasts, before, now };
+      // That one of them puts there what is there already says little.
+      const long = x.input.length + x.before.length + x.now.length + (job.storages && /it calls no function/.test(before + now) ? 200 : 0);
+      if (!best || long < best.long) best = { ...x, long };
+    }
+    const { input } = best, [before, after] = shorter(best.before, best.now);
+    return { input, before, now: after };
+  };
+  // What both versions of the class do, if it is not known which part of it makes that. Only
+  // what would count as a difference if nothing else had changed.
+  const at_first = [...differ], witness = () => {
+    const all = [...at_first], sure = x => x[0] === "returns" && !x[4] && !x[1].includes(LOST);
+    for (const d of others_too) if (all.length < 50 && d[2] && sure(d[1]) && sure(d[2]) && first_step(d[1], d[2]) >= 0 && !unknown(job, d[1], d[2])) all.push(d);
+    return all.length ? clearest(all) : undefined;
+  };
   // If nothing else has changed, there is nobody else.
   if (job.session && !job.only) {
     const far = differ.filter(([, a, c]) => !job.session.asked || job.timers === true || first_step(a, c) !== a[9]), clean = far.length ? await blamed(job, far, until) : undefined, cleared = [];
@@ -703,7 +731,7 @@ async function judged(job) {
     if (apart && job.gives.length && !job.hinted) return { hints: [...hints].slice(0, 12) };
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (job.session && !job.only && runs < FEW && early >= FEW) unsure ??= OTHERS;
-    if (unsure) throw Object.assign(new Refused(unsure), { seen: true });
+    if (unsure) throw Object.assign(new Refused(unsure), { seen: true, example: [OTHERS, TOGETHER].includes(unsure) ? witness() : undefined });
     for (const [why, times] of short) if (why !== LARGE && (why !== MANY || runs < FEW) || why === LARGE && times > runs) throw new Refused(why);
     if (near) throw new Refused(near);
     for (const { name, type } of job.contexts ?? []) if (!type) throw new Refused(`nothing says what \`${name.split(" ")[1]}\` may have in it`);
@@ -711,7 +739,7 @@ async function judged(job) {
     if (job.session && runs < FEW && first) throw new Refused(first);
     if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
     if (job.session && runs < FEW) throw new Refused(runs ? "it was hardly ever reached" : "no call that was tried came to it");
-    if (threw === runs) throw new Refused("it threw for all arguments that were tried");
+    if (threw === runs && !job.throws) throw new Refused("it threw for all arguments that were tried");
     if (silent) throw new Refused("it only leaves something behind for other functions");
     if (job.lists && old.not_listed() > runs / 2) throw new Refused("it asks a storage for names that are hardly ever tried, because all names in it are listed somewhere");
     if (lost) throw new Refused("what it gives uses something that is not there, or not yet");
@@ -721,26 +749,7 @@ async function judged(job) {
     // Nobody has seen what ends that.
     if (job.session && (old.stuck() || now.stuck())) throw new Refused("it waits for something that never comes");
     if (job.session && !visible) throw new Refused("nothing that a caller can see depends on it");
-    return { runs, threw, shared, left: [...left].sort(), constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };
+    return { runs, threw, shared, example: shared ? witness() : undefined, left: [...left].sort(), constant: results.size === 1 && (job.session !== null || job.parameters.length > 0), met: [...new Set([...old.met(), ...now.met()])].map(m => JSON.parse(m)).filter(m => JSON.stringify(m) !== JSON.stringify(job.session?.id)) };
   }
-  // The one that is read most easily.
-  let best;
-  // Those first where it is seen in what this part does.
-  if (job.session) differ.sort((a, b) => (a[3] === undefined) - (b[3] === undefined));
-  for (const [i, a, c, step] of differ.slice(0, 300)) {
-    if (best && step === undefined && differ[0][3] !== undefined) break;
-    const k = job.session ? step ?? first_step(a, c) : -1, [then, before, now] = job.session ? ["", ...said_at(a, c, k)] : job.gives.length || job.play ? said_of_given(a, c) : ["", said(a, c), said(c, a)];
-    // What any of them found in a storage.
-    const all = new Map();
-    for (const [name, text] of [...a[18] ?? [], ...c[18] ?? []].sort((x, y) => x.join() < y.join() ? -1 : 1)) all.set(name, (all.get(name) ?? new Set()).add(text));
-    const found = [...all].map(([name, some]) => { const has = [...some].filter(t => t).join(", "); return `${name} = {${has && ` ${has} `}}`; }).join(", "), given = (old.input(i, k, both_gone(a, c)) + then).replace(/^; /, "");
-    // How long each of them takes, if the calls overlap.
-    const takes = [...new Map([...a[26] ?? [], ...c[26] ?? []].filter(([n]) => n <= k).map(x => [x[1], x])).values()], lasts = (new Set(takes.map(x => x[2])).size > 1 || takes.length && job.timers === true) && takes.length < 7 ? ` // ${takes.map(([, call, ms], n) => `${call} ${n ? "" : "takes "}${ms} ms`).join(", ")}` : "";
-    const x = { input: found ? given ? `${found}; ${given}` : found : given + lasts, before, now };
-    // That one of them puts there what is there already says little.
-    const long = x.input.length + x.before.length + x.now.length + (job.storages && /it calls no function/.test(before + now) ? 200 : 0);
-    if (!best || long < best.long) best = { ...x, long };
-  }
-  const { input } = best, [before, after] = shorter(best.before, best.now);
-  return { runs, threw, differ: differ.length, input, before, now: after };
+  return { runs, threw, differ: differ.length, ...clearest(differ) };
 }

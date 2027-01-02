@@ -2294,6 +2294,50 @@ fn what_a_review_of_mixed_classes_found() {
     });
 }
 
+/// If it is not known which part of a class makes a difference, what the class does is shown.
+#[test]
+fn a_difference_that_nobody_is_blamed_for_is_shown() {
+    let slug = "export class Slug {\n  constructor(private s: string) {}\n  private a(s: string) { return s; }\n  private b(s: string) { return `${s}`; }\n  text() { return this.b(this.a(this.s)); }\n}\n";
+    let low = slug.replace("{ return s; }", "{ return s.toLowerCase(); }").replace("return `${s}`;", "return s.toLowerCase();");
+    let dir = repository("nobody", &[("a.ts", slug)]);
+    write(&dir, &[("a.ts", &low)]);
+    let (code, out) = run(&dir, &[]);
+    assert!(code == 1 && out.contains("✗ Slug: not the same\n      o = new Slug(") && out.contains(".text()  ->  before: ") && out.contains("seen with Slug.a, Slug.b\n") && out.contains("only together with others"), "{out}");
+    let all = json(&dir, &[]);
+    for f in all["files"][0]["functions"].as_array().unwrap() {
+        let text = |k: &str| f["seen"][k]["code"].as_str().unwrap_or_default();
+        assert!(f["status"] == "not_compared" && text("arguments").ends_with(".text()") && text("now") == text("before").to_lowercase() && text("now") != text("before"), "{all:#}");
+    }
+    // One that is blamed shows its own, so nothing is said twice.
+    let more = |t: &str, n: &str| t.replace("  text()", &format!("  len() {{ return this.s.length{n}; }}\n  text()"));
+    let dir = repository("somebody", &[("a.ts", &more(slug, ""))]);
+    write(&dir, &[("a.ts", &more(&low, " + 1"))]);
+    let (code, out) = run(&dir, &[]);
+    assert!(code == 1 && out.contains("✗ Slug.len: not the same") && !out.contains("✗ Slug: "), "{out}");
+    // Nothing is shown where there is none.
+    let dir = repository("nobody-same", &[("a.ts", slug)]);
+    write(&dir, &[("a.ts", &slug.replace("{ return s; }", "{ const t = s; return t; }").replace("return `${s}`;", "return s;"))]);
+    let (code, out) = run(&dir, &[]);
+    assert!(code == 0 && !out.contains('✗') && !json(&dir, &[]).to_string().contains("\"seen\""), "{out}");
+}
+
+/// A body that only throws has nothing else to show. One that may do more was never seen doing it.
+#[test]
+fn what_only_throws_is_compared_by_that() {
+    let store = "export class Store {\n  async get(_key: string): Promise<string> { throw new Error('get() is missing'); }\n  size(): number { throw new Error('size() is missing'); }\n}\n";
+    all_tried("throws", &[
+        ("same", store, "_key: string", "key: string", "Store.get no_difference_seen"),
+        // Nobody compares the texts of errors, and here nothing else has changed.
+        ("text", store, "'size() is missing'", "'size is missing'", "Store.size not_compared it threw for all arguments"),
+        ("other", store, "new Error('size()", "new TypeError('size()", "Store.size not_compared it threw for all arguments"),
+        ("no-more", store, "{ throw new Error('size() is missing'); }", "{ return 0; }", "Store.size different "),
+        ("gate", "export class Gate {\n  open(n: number) { if (n !== Math.PI * 1234.5) throw new Error('no'); return 1; }\n}\n", "return 1;", "return 2;", "Gate.open not_compared it threw for all arguments"),
+        ("second", "export class Late {\n  open(n: number): number { const t = n; throw new Error('no'); }\n}\n", "const t = n;", "const t = n + 1;", "Late.open not_compared it threw for all arguments"),
+        ("function", "export function gone(_a: string, b = {}): string { throw new Error('gone'); }\n", "_a: string", "a: string", "gone no_difference_seen"),
+        ("function-gate", "export function gate(s: string, b = {}) { if (s !== 'a' + 'kq' + 'z') throw new Error('no'); return 1; }\n", "return 1;", "return 2;", "gate not_compared it threw for all arguments"),
+    ]);
+}
+
 /// Methods that are handed out in a field, or that wait for another one.
 #[test]
 fn methods_are_reached_as_a_program_would_do_it() {

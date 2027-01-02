@@ -1,0 +1,24 @@
+// What cannot be proved: loading, paying, saving. It decides nothing itself, so a few tests are enough.
+import { type Coupon, type Country, type Line, type Quote, type Status, type Tier, nextStatus, quote } from "./rules.ts";
+
+export interface Order { id: string; lines: Line[]; tier: Tier; coupon?: Coupon; country: Country; status: Status }
+
+export interface Outside {
+  load(id: string): Promise<Order | undefined>;
+  save(order: Order): Promise<void>;
+  charge(id: string, cents: number): Promise<boolean>;
+  now(): number;
+}
+
+export type Result = { ok: true; quote: Quote } | { ok: false; why: "unknown order" | "cannot be paid" | "payment failed" };
+
+export async function pay(id: string, outside: Outside): Promise<Result> {
+  const order = await outside.load(id);
+  if (!order) return { ok: false, why: "unknown order" };
+  const status = nextStatus(order.status, "pay");
+  if (status === order.status) return { ok: false, why: "cannot be paid" };
+  const seen = quote(order.lines, order.tier, order.coupon, order.country, outside.now());
+  if (!(await outside.charge(id, seen.total))) return { ok: false, why: "payment failed" };
+  await outside.save({ ...order, status });
+  return { ok: true, quote: seen };
+}

@@ -977,6 +977,7 @@ fn what_stays_from_one_call_to_the_next_is_seen() {
     let load = "const seen = new Map<string, { value: string; at: number }>();\nexport function f(key: string, read: (key: string) => string): string {\n  const old = seen.get(key);\n  if (old && Date.now() - old.at < 5000) return old.value;\n  const value = read(key);\n  seen.set(key, { value, at: Date.now() });\n  return value;\n}\n";
     let namer = "let n = 0;\nlet made = 0;\nexport function f(prefix: string): () => string {\n  made++;\n  let n = 0;\n  return () => `${prefix}${++n}`;\n}\n";
     let locale = "let current = 'en';\nexport function f(next: string): void { if (next === 'de' || next === 'tr') current = next; }\nexport function greet() { return current === 'de' ? 'Hallo' : current === 'tr' ? 'Merhaba' : 'Hello'; }\n";
+    let only = "let made = false;\nclass Meter {\n  constructor(private start: number) {}\n  read(): number { return this.start; }\n}\nexport function f(name: string): Meter {\n  if (made) throw new Error(name);\n  made = true;\n  return new Meter(5);\n}\n";
     let once = "let config: { name: string } | undefined;\nexport function f(name: string) { config ??= { name }; return config; }\n";
     let cases = [
         (count, "  last += 1;\n  return prefix + last;", "  last += 2;\n  return prefix + (last - 1);", "f different ", "; f("),
@@ -989,6 +990,8 @@ fn what_stays_from_one_call_to_the_next_is_seen() {
         (once, "return config;", "return { ...config };", "f no_difference_seen", ""),
         // What two calls gave has to do with each other.
         (namer, "  let n = 0;\n  return", "  n = 0;\n  return", "f different ", "; f("),
+        // It can only be called once. What it gives is used all the same.
+        (only, "new Meter(5)", "new Meter(7)", "f different ", "result.read()"),
         // Nobody can see here what it did.
         (locale, "|| next === 'tr'", "", "f not_compared it only leaves something behind for other functions", ""),
         (once, "config ??=", "config =", "f different ", "; f("),
@@ -2775,6 +2778,30 @@ fn functions_that_methods_give_are_called() {
 }
 
 /// A computer that is busy gives code less of its time, which says nothing about the code.
+/// If calls say nothing, those of the function itself are left out first, then those of what it gives.
+#[test]
+fn calls_are_given_up_one_kind_at_a_time() {
+    let all = include_str!("../src/trial/outside.js");
+    let i = all.find("async function compare(job)").unwrap();
+    let compare = &all[i..i + all[i..].find("async function judged").unwrap()];
+    let script = format!(
+        r#"class Refused extends Error {{}}
+        const PRIVATE = "", TOTAL = 4000, clock = () => 0;
+        let last;
+        const judged = async job => {{ const said = [...job.gives.map(g => g.own ?? g.path[0]), ...job.quiet ? ["quiet"] : []].join("+") || "none"; tried.push(said); if (said !== last) throw Object.assign(new Refused("no"), {{ seen: last === "seen" }}); return said; }};
+        let tried;
+        {compare}
+        (async () => {{ for (const [object, gives, end] of [[1, ["m"], "quiet"], [1, ["m"], "m"], [1, ["m"], "m+f"], [0, ["g"], "g"], [0, [], "none"], [1, ["m"], "seen"]]) {{
+            tried = []; last = end;
+            try {{ await compare({{ repeat: "f", object: object ? {{ whole: true }} : null, gives: gives.map(g => ({{ path: [g] }})), parameters: [], literals: [] }}); }} catch {{ tried.push("refused"); }}
+            console.log(tried.join(" "));
+        }} }})();"#
+    );
+    let out = Command::new("node").args(["-e", &script]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(said.lines().collect::<Vec<_>>(), ["m+f m quiet", "m+f m", "m+f", "g+f g", "f none", "m+f refused"], "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn only_time_with_a_processor_counts() {
     let all = include_str!("../src/trial/outside.js");

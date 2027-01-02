@@ -485,7 +485,9 @@ async function compare(job) {
   } catch (e) {
     // A difference was seen, but not whether it counts.
     if (!(e instanceof Refused) || e.seen || clock() > 4 * TOTAL) throw e;
-    return judged({ ...first, gives: object ? [] : first.gives.filter(g => !g.own), quiet: !!object, object: object && { ...object, whole: false } });
+    // First without the calls of the function itself, and only then without those of what it gives.
+    if (job.repeat) return compare({ ...first, gives: first.gives.filter(g => !g.own), repeat: null, stays: true });
+    return judged({ ...first, gives: [], quiet: true, object: { ...object, whole: false } });
   }
 }
 async function judged(job) {
@@ -516,7 +518,7 @@ async function judged(job) {
   // Whether what is private in an object was not the same.
   let apart = false;
   // Whether it gave nothing and did nothing that somebody could see.
-  let silent = !!job.repeat;
+  let silent = !!(job.repeat || job.stays);
   const nothing = x => x[0] === "returns" && !x[2] && !x[3].length && x[1].split(STEP).every((s, n) => ["", "undefined"].includes(n ? s.split("\uFDDC").slice(1).join("") : s));
   // Other parts of the class that could not be run, and the first that matters here.
   const left = new Set();

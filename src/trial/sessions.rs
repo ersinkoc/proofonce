@@ -808,6 +808,113 @@ impl<'a> View<'a> {
         self.all_members(at, name).into_iter().filter(|m| !m.own && !m.open).map(|m| m.name).collect()
     }
 
+    /// The class of the object that a function gives, by its type or by what is written there,
+    /// and what is given to its type parameters.
+    pub(super) fn instance<'x>(&self, at: usize, t: Option<&'x TSType<'a>>, found: &[&'x Expression<'a>], body: &'x [Statement<'a>]) -> Option<(Name, Vec<&'x TSType<'a>>)> {
+        let place = |name: &str| -> Option<Name> {
+            let to = if self.named(at, name).is_some() { (at, name.to_string()) } else { self.import(at, name).ok()? };
+            self.class(to.0, &to.1).map(|_| to)
+        };
+        match t {
+            Some(TSType::TSParenthesizedType(p)) => self.instance(at, Some(&p.type_annotation), found, body),
+            Some(TSType::TSUnionType(u)) => {
+                let mut all = u.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_)));
+                all.next().filter(|_| all.next().is_none()).and_then(|t| self.instance(at, Some(t), found, body))
+            }
+            Some(t @ TSType::TSTypeReference(r)) => match &r.type_name {
+                TSTypeName::IdentifierReference(id) => Some((place(&id.name)?, given(t))),
+                _ => None,
+            },
+            Some(_) => None,
+            None => {
+                let made = |e: &'x Expression<'a>| match e.get_inner_expression() {
+                    Expression::NewExpression(n) => match &n.callee {
+                        Expression::Identifier(id) => Some((id.name.as_str(), n.type_arguments.iter().flat_map(|a| &a.params).collect::<Vec<_>>())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let one = |e: &'x Expression<'a>| match e.get_inner_expression() {
+                    Expression::Identifier(id) => body.iter().find_map(|s| match s {
+                        Statement::VariableDeclaration(v) => v.declarations.iter().find(|d| d.id.get_binding_identifier().is_some_and(|n| n.name == id.name))?.init.as_ref(),
+                        _ => None,
+                    }).and_then(made),
+                    _ => made(e),
+                };
+                let mut all = found.iter().filter(|e| !matches!(e.get_inner_expression(), Expression::NullLiteral(_)) && !e.is_specific_id("undefined")).map(|e| one(e));
+                let first = all.next()??;
+                let same = all.all(|o| o.is_some_and(|o| o.0 == first.0));
+                Some((place(first.0).filter(|_| same)?, first.1))
+            }
+        }
+    }
+
+    /// What anybody can ask of an object of a class: what its methods take and give, and which
+    /// of them are getters. The last one says whether that is all. Nothing if it is not known
+    /// what its type parameters are.
+    pub(super) fn methods(&self, kinds: &Kinds<'_, 'a>, (at, name): &Name, of: &[Value]) -> Option<(Vec<Given>, BTreeMap<String, &'static str>, BTreeSet<String>, bool)> {
+        let class = self.class(*at, name)?;
+        let mut env = Env::new();
+        for (n, p) in class.type_parameters.iter().flat_map(|t| &t.params).enumerate() {
+            let kind = match (of.get(n), &p.default) {
+                (Some(kind), _) => kind.clone(),
+                (None, Some(t)) => kinds.of(*at, t, &env, 0).ok()?,
+                _ => return None,
+            };
+            env.insert(p.name.name.to_string(), kind);
+        }
+        // Some parts of it cannot be asked for here, and some have several signatures.
+        let (mut whole, mut several) = (!self.iterates(*at, name), HashSet::new());
+        let mut next = Some((*at, name.clone()));
+        for _ in 0..20 {
+            let Some(here) = next.take() else { break };
+            let c = self.class(here.0, &here.1)?;
+            for e in &c.body.body {
+                match (e, part(e)) {
+                    (ClassElement::MethodDefinition(m), Some((name, false))) if m.value.body.is_none() => _ = several.insert(name),
+                    (ClassElement::MethodDefinition(_) | ClassElement::PropertyDefinition(_), Some(_)) | (ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_), _) => {}
+                    _ => whole = false,
+                }
+            }
+            next = self.parent(&here);
+            whole &= next.is_some() || c.super_class.is_none();
+        }
+        let (mut out, mut backs, mut getters) = (vec![], BTreeMap::new(), BTreeSet::new());
+        for m in self.all_members(*at, name).into_iter().filter(|m| m.open && !m.own && ["call", "get", "set"].contains(&m.how)) {
+            // What a class above it gets for its type parameters is not known.
+            let known = std::ptr::eq(m.from.1, class) || m.from.1.type_parameters.is_none();
+            let (own, none) = (if std::ptr::eq(m.from.1, class) { env.clone() } else { Env::new() }, Env::new());
+            let from = m.from.0;
+            kinds.steps.set(0);
+            let env = kinds.generic(from, m.types, if known { &own } else { &none }, 0);
+            let typed = m.params.is_none_or(|p| p.items.iter().all(|p| p.type_annotation.is_some() || p.initializer.is_some()) && p.rest.as_ref().is_none_or(|r| r.type_annotation.is_some()));
+            let params = match m.params {
+                _ if !known || !typed || several.contains(&m.name) => None,
+                Some(p) => kinds.list(from, p, &env, &|_, _| None).ok().filter(|all| !all.iter().any(|p| has_class(p) || p["type"]["k"] == "cut" && p["type"]["type"].is_null())),
+                None => None,
+            };
+            let Some(params) = params.filter(|_| out.len() < MOST) else {
+                whole = false;
+                continue;
+            };
+            if let Some(v) = m.gives.of.and_then(|t| kinds.of(from, t, &env, 0).ok()) {
+                backs.insert(m.name.clone(), asked_for(&v));
+            }
+            if m.how == "get" {
+                getters.insert(m.name.clone());
+            }
+            if m.how == "set" {
+                // `volume.level = 3`
+                let name = format!("{}{SETS}", m.name);
+                backs.insert(name.clone(), "nothing");
+                out.push((vec![name], params));
+                continue;
+            }
+            out.push((vec![m.name], params));
+        }
+        Some((out, backs, getters, whole))
+    }
+
     pub(super) fn parent(&self, (at, name): &Name) -> Option<Name> {
         let Some(Expression::Identifier(id)) = &self.class(*at, name)?.super_class else { return None };
         match self.named(*at, &id.name) {

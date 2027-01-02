@@ -802,9 +802,9 @@ impl<'a> View<'a> {
                         if new != id.name.as_str() {
                             *code += &format!("__named({new}, {own});\n");
                         }
-                        if !look.hidden && self.steady(i, &id.name, &changed) {
-                            *code += &format!("__class({new}, [{i}, {own}], {own}, {});\n", Value::from(self.private_fields(i, &id.name)));
-                        }
+                        // Of some it is not known what they do, whatever their fields are.
+                        let sure = !look.hidden && self.steady(i, &id.name, &changed);
+                        *code += &format!("__class({new}, [{i}, {own}], {own}, {}, {sure});\n", Value::from(self.private_fields(i, &id.name)));
                     }
                 }
                 Piece::Function(_) | Piece::Loose(_) => *code += &format!("{written};\n"),
@@ -1028,7 +1028,30 @@ impl<'a> View<'a> {
                 backs.extend(more.into_iter().filter(|(path, _)| path.contains(CALL)));
             }
         }
-        Ok((out, known, given, around, backs))
+        // The methods of an object of a class are called as well.
+        let mut object = None;
+        if given.is_empty()
+            && let Some((class, of)) = self.instance(at, gives, &all.found, body)
+        {
+            kinds.steps.set(0);
+            let of: Option<Vec<Value>> = of.iter().map(|t| kinds.of(at, t, &env, 0).ok()).collect();
+            let (methods, more, mut getters, mut whole) = of.and_then(|of| self.methods(&kinds, &class, &of)).unwrap_or_default();
+            let size = |v: &Value| parts(v, COMFORT);
+            if let Ok(Value::Object(all)) = kinds.types()
+                && !all.values().any(has_class)
+                && size(&known) + all.values().map(size).sum::<usize>() + methods.iter().flat_map(|g| &g.1).map(size).sum::<usize>() < COMFORT
+                && let Some(known) = known.as_object_mut()
+            {
+                known.extend(all);
+                given = methods;
+                backs = more;
+            } else {
+                whole = false;
+            }
+            getters.retain(|g| given.iter().any(|m| m.0[0] == *g));
+            object = (!given.is_empty()).then_some(Object { class, getters, whole });
+        }
+        Ok((out, known, given, around, backs, object))
     }
 }
 
@@ -1872,6 +1895,8 @@ struct Kinds<'v, 'a> {
 /// A function that is part of what another one gives, as `["api", "reset"]`, and what it takes.
 type Given = (Vec<String>, Vec<Value>);
 
+/// At the end of a name, that it gets a value.
+const SETS: &str = " =";
 /// In a path, that what is there is called.
 const CALL: &str = "()";
 /// How many functions are looked at that other functions give.
@@ -1969,7 +1994,25 @@ fn given_back(v: &Value, path: &[String], out: &mut Vec<&'static str>) {
 
 /// What a function takes, the types in there that are looked up later, and the functions that
 /// it gives.
-type Signature = (Vec<Value>, Value, Vec<Given>, Vec<(String, Value)>, BTreeMap<String, &'static str>);
+type Signature = (Vec<Value>, Value, Vec<Given>, Vec<(String, Value)>, BTreeMap<String, &'static str>, Option<Object>);
+
+/// The class of an object that a function gives, and what of it is read and not called.
+#[derive(PartialEq)]
+struct Object {
+    class: Name,
+    getters: BTreeSet<String>,
+    /// Whether all that anybody can ask of it is known.
+    whole: bool,
+}
+
+/// Whether an object of a class is asked for in there.
+fn has_class(v: &Value) -> bool {
+    match v {
+        Value::Array(all) => all.iter().any(has_class),
+        Value::Object(all) => all.contains_key("class") || all.values().any(has_class),
+        _ => false,
+    }
+}
 
 /// The types that are given to another one, as `P` in `FC<P>`.
 fn given<'t, 'a>(t: &'t TSType<'a>) -> Vec<&'t TSType<'a>> {
@@ -3370,6 +3413,7 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     let (mut gives_before, mut gives_now) = (vec![], vec![]);
     let (mut around_before, mut around_now) = (vec![], vec![]);
     let (mut backs_before, mut backs_now) = (BTreeMap::new(), BTreeMap::new());
+    let (mut object_before, mut object_now) = (None, None);
     if let Some(member) = member {
         let others = others.iter().filter_map(|n| n.strip_prefix(name)?.strip_prefix('.')).filter(|n| *n != member).map(String::from).collect();
         let (a, b) = fitting(|n| Ok((old.session(at, name, member, &others, n)?, new.session(at, name, member, &others, n)?)), |s| s.size())?;
@@ -3377,7 +3421,7 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
         sessions = Some((a, b));
     } else {
         let size = |all: &Signature| all.0.iter().chain([&all.1]).map(|v| parts(v, PARTS)).sum::<usize>();
-        ((was, types_before, gives_before, around_before, backs_before), (parameters, types, gives_now, around_now, backs_now)) = fitting(|n| Ok((old.parameters(at, name, &before.contexts, n)?, new.parameters(at, name, &now.contexts, n)?)), size)?;
+        ((was, types_before, gives_before, around_before, backs_before, object_before), (parameters, types, gives_now, around_now, backs_now, object_now)) = fitting(|n| Ok((old.parameters(at, name, &before.contexts, n)?, new.parameters(at, name, &now.contexts, n)?)), size)?;
         sessions = None;
         let (more_before, more_now);
         (hands_before, more_before) = old.hands(&before.tags);
@@ -3414,7 +3458,22 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
         }
         Some((path, agreed(was, now, &found).ok()?))
     }).collect();
+    // Both have to give an object of the same class.
+    let mut gives = gives;
+    let object = match (object_before, object_now) {
+        (Some(a), Some(b)) if a.class == b.class => {
+            gives.retain(|(path, _)| a.getters.contains(&path[0]) == b.getters.contains(&path[0]));
+            let whole = a.whole && b.whole && gives.len() == all_before.len() && gives.len() == gives_now.len();
+            (!gives.is_empty()).then_some(Object { class: b.class, getters: b.getters, whole })
+        }
+        (None, None) => None,
+        _ => {
+            gives.clear();
+            None
+        }
+    };
     // What they give may depend on the time as well, as for a cache.
+    let of_class = object.is_some();
     let timers = if looks_now && !gives.is_empty() { json!(true) } else { timers };
     // The same for what is around a component.
     let contexts: Vec<Value> = around_before.into_iter().filter_map(|(name, was)| {
@@ -3499,11 +3558,13 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     };
     // Types outside of it say what is in an address.
     let source = [new, old].iter().filter(|_| !router.is_null()).filter_map(|v| v.files[at].text).collect::<Vec<_>>().join("\n");
-    let gives: Vec<Value> = gives.iter().filter(|_| page == 0).map(|(path, params)| {
+    let object = object.filter(|_| page == 0 && play.is_null());
+    let gives: Vec<Value> = gives.iter().filter(|_| page == 0 && (object.is_some() || !of_class)).map(|(path, params)| {
         let back = backs_before.get(&path.join(".")).filter(|b| backs_now.get(&path.join(".")) == Some(b));
-        json!({ "path": path, "params": params, "back": back })
+        json!({ "path": path, "params": params, "back": back, "get": object.as_ref().is_some_and(|o| o.getters.contains(&path[0])), "set": object.as_ref().and_then(|_| path[0].strip_suffix(SETS)) })
     }).collect();
-    let job = json!({ "gives": gives, "play": play, "hands": hands, "router": router, "source": source, "patterns": before.patterns.union(&now.patterns).take(40).collect::<Vec<_>>(), "styled": classes, "contexts": contexts, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let object = object.map(|o| json!({ "class": [o.class.0, o.class.1], "whole": o.whole }));
+    let job = json!({ "object": object, "gives": gives, "play": play, "hands": hands, "router": router, "source": source, "patterns": before.patterns.union(&now.patterns).take(40).collect::<Vec<_>>(), "styled": classes, "contexts": contexts, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let mut hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     // Nobody can see one with `#`.

@@ -900,10 +900,11 @@ fn objects_of_classes_are_compared_by_their_fields() {
     assert_eq!(statuses(&json(&dir, &[])), ["a.ts f: no_difference_seen", "a.ts g: different"]);
     // The class does something else now, or uses something that does.
     let new = old.replace("x * 2", "x + x");
-    for changed in [point.replace("return far(this.x)", "return !far(this.x)"), point.replace("x > 100", "x > 101")] {
+    for (changed, seen) in [(point.replace("return far(this.x)", "return !far(this.x)"), true), (point.replace("x > 100", "x > 1e9"), false)] {
         write(&dir, &[("a.ts", &new), ("point.ts", &changed)]);
         let all = json(&dir, &[]);
-        assert!(all.to_string().contains("it uses `Point`, which may do something else now") && statuses(&all).contains(&"a.ts f: not_compared".to_string()), "{all:#}");
+        // The methods of what `f` gives are called. What is in a list is only looked at.
+        assert!(statuses(&all).contains(&"a.ts f: different".to_string()) || !seen && all.to_string().contains("it uses `Point`, which may do something else now"), "{all:#}");
     }
     // What it uses is written in another way, but does the same.
     write(&dir, &[("point.ts", &point.replace("x > 100", "100 < x"))]);
@@ -911,12 +912,58 @@ fn objects_of_classes_are_compared_by_their_fields() {
     // Nobody can see `#x`.
     let hidden = "class P { #x: number; constructor(x: number) { this.#x = x; } get() { return this.#x; } }\nexport function f(x: number) { return new P(x); }\n";
     let all = tried("classes-hidden", hidden, &hidden.replace("new P(x)", "new P(x + 1)"));
+    assert!(all[0].starts_with("f different ") && all[0].contains("result.get()"), "{all:#?}");
+    let all = tried("classes-hidden-same", hidden, &hidden.replace("new P(x)", "new P(0 + x)"));
     assert!(all[0].starts_with("f not_compared it returns a function"), "{all:#?}");
     // A type that contains itself many times.
     let methods: String = (0..30).map(|n| format!("m{n}(): Color; ")).collect();
     let old = format!("interface Color {{ r: number; {methods}}}\nexport function f(c: Color | string) {{ return typeof c === 'string' ? c.length : c.r; }}\n");
     let all = tried("type-large", &old, &old.replace("c.length : c.r", "c.length : c.r + 1"));
     assert!(all[0].starts_with("f different "), "{all:#?}");
+}
+
+#[test]
+fn methods_of_what_a_function_gives_are_called() {
+    let basket = "export class Basket {\n  _items: string[] = [];\n  protected closed = false;\n  constructor(public owner: string) {}\n  put(item: string): boolean { if (this.closed) return false; this._items.push(item); return true; }\n  close(): void { this.closed = true; }\n  get size() { return this._items.length; }\n}\nexport function f(owner: string, items: string[]): Basket | null {\n  if (owner === '-') return null;\n  const b = new Basket(owner);\n  for (const i of items) b.put(i);\n  return b;\n}\n";
+    let session = "class Session {\n  private expires: number;\n  constructor(readonly user: string, start: number, minutes: number) { this.expires = start + minutes * 60; }\n  isOpen(now: number): boolean { return now < this.expires; }\n}\nexport function f(user: string, start: number, remember: boolean) {\n  return new Session(user, start, remember ? 1440 : 30);\n}\n";
+    let range = "class Range {\n  private cached?: number;\n  constructor(readonly from: number, readonly to: number) {}\n  length(): number { return (this.cached ??= this.to - this.from); }\n}\nexport function f(a: number, b: number) {\n  const range = new Range(a, b);\n  return range;\n}\n";
+    let stack = "class Stack<T> {\n  private all: T[] = [];\n  push(x: T): this { this.all.push(x); return this; }\n  pop(): T | undefined { return this.all.pop(); }\n  merge(o: Stack<T>): void { this.all.push(...o.all); }\n}\nexport function f(list: number[]): Stack<number> {\n  const s = new Stack<number>();\n  for (const n of list) s.push(n);\n  return s;\n}\n";
+    let job = "class Job {\n  constructor(readonly id: string, private left: number) {}\n  next(): number { return --this.left; }\n  load() { return fetch(this.id); }\n}\nexport function f(id: string, n: number): Job { return new Job(id, n); }\n";
+    let volume = "class Volume {\n  #changes = 0;\n  private now: number;\n  constructor(private min: number, private max: number) { this.now = max; }\n  get level() { return this.now; }\n  set level(n: number) { this.#changes++; this.now = Math.min(this.max, Math.max(this.min, n)); }\n}\nexport function f(max: number) { return new Volume(5, Math.abs(max) + 20); }\n";
+    let long = session.replace("1440 : 30", "90000 : 86400");
+    let private = "f not_compared it gives an object that is not the same in what is private";
+    let cases = [
+        (basket, "  return b;", "  b.close();\n  return b;", "f different ", "result.put("),
+        (basket, "b.put(i);", "if (!b.put(i)) break;", "f no_difference_seen", ""),
+        (basket, "for (const i of items)", "for (const i of items.slice(1))", "f different ", "result.size"),
+        (session, ": 30)", ": 15)", "f different ", "result.isOpen("),
+        (session, "remember ? 1440 : 30", "!remember ? 30 : 1440", "f no_difference_seen", ""),
+        // What is private is no difference by itself, and nobody says that all is the same.
+        (range, "  return range;", "  range.length();\n  return range;", private, ""),
+        (range, "new Range(a, b)", "new Range(b, a)", "f different ", ""),
+        (stack, "for (const n of list)", "for (const n of list.reverse())", "f different ", ""),
+        (stack, "for (const n of list) s.push(n);", "list.forEach(n => s.push(n));", "f no_difference_seen", ""),
+        // One of them asks for something outside, so what such an object does is not known by its fields.
+        (job, "new Job(id, n)", "new Job(id, 0 + n)", "f not_compared it returns a function", ""),
+        (job, "new Job(id, n)", "new Job(id, n + 1)", "f different ", "result.next()"),
+        // No number in the code comes near to where they differ. What is private says which ones would.
+        (&long, ": 86400)", ": 70000)", "f different ", "result.isOpen("),
+        (volume, "new Volume(5", "new Volume(0", "f different ", "result.level = "),
+    ];
+    std::thread::scope(|s| {
+        for part in 0..3 {
+            let mine = cases.iter().enumerate().filter(move |c| c.0 % 3 == part);
+            s.spawn(move || mine.for_each(|(n, (old, from, to, want, call))| {
+                assert!(old.contains(from), "{old}{from}");
+                let all = tried(&format!("result-methods{n}"), old, &old.replace(from, to));
+                let f = all.iter().find(|f| f.starts_with("f ")).unwrap_or_else(|| panic!("{old}{all:#?}"));
+                assert!(f.starts_with(want) && f.contains(call), "{old}{to}{all:#?}");
+            }));
+        }
+    });
+    // Another name for what is private.
+    let all = tried("result-methods-name", basket, &basket.replace("_items", "_entries"));
+    assert!(!all.iter().any(|f| f.contains(" different ")), "{all:#?}");
 }
 
 #[test]
@@ -1002,8 +1049,8 @@ fn what_an_object_hides_is_not_denied() {
         ("export function f(m: string) { return new Error('bad', { cause: m }); }\n".into(), "cause: m", "cause: m + 1", "f different "),
         ("export function f(n: number) { return Object.assign([n], { total: n }); }\n".into(), "total: n", "total: n + 1", "f different "),
         ("export function f(s: string) { return s.match(/a/); }\n".into(), "s.match(/a/)", "/a/.exec(s)", "f no_difference_seen"),
-        (format!("{unit}export function f(n: number) {{ unit = 'px'; return new Size(n); }}\n"), "unit = 'px'; return", "unit = 'em'; return", "f not_compared it returns a function, or something else"),
-        (format!("{names}export function f(s: string) {{ return new User(s); }}\n"), "User(s)", "User(s + '!')", "f not_compared it returns a function, or something else"),
+        (format!("{unit}export function f(n: number) {{ unit = 'px'; return new Size(n); }}\n"), "unit = 'px'; return", "unit = 'em'; return", "f different "),
+        (format!("{names}export function f(s: string) {{ return new User(s); }}\n"), "User(s)", "User(s + '!')", "f different "),
         // Here nothing changes what the method uses.
         (format!("{unit}export function other() {{ unit = 'em'; }}\nexport function f(n: number) {{ return new Size(n); }}\n"), "Size(n)", "Size(0 + n)", "f no_difference_seen"),
         ("class Pt { x: number; constructor(x: number) { this.x = x; } }\nexport function f(x: number) { return new Pt(x); }\n".into(), "Pt", "Point", another),
@@ -1068,7 +1115,6 @@ fn names_are_looked_up_where_they_are_used() {
 fn what_a_second_look_found() {
     let kinds = "class Money { cents: number; constructor(c: number) { this.cents = c; } }\n";
     let people = "interface User { name: string; manager?: User; friends: User[]; posts: Post[]; comments: Comment[]; team: Team }\ninterface Post { title: string; author: User; comments: Comment[]; team: Team }\ninterface Comment { text: string; author: User; post: Post; replies: Comment[] }\ninterface Team { name: string; members: User[]; posts: Post[]; parent: Team | null }\n";
-    let hidden = "f not_compared it returns a function, or something else";
     let cases = [
         // Calls after an `await` belong to the run that they were made in.
         ("export async function f(id: string, load: (s: string) => Promise<string>, log: (s: string) => void) { const a = await load(id); log(a); await load(a); log('done'); return a; }\n".into(), "'done'", "'saved'", "f different "),
@@ -1086,8 +1132,8 @@ fn what_a_second_look_found() {
         ("type P = number | [P, P];\nexport function f(x: P) { return `${Array.isArray(x) ? 'l' : 'n'}`; }\n".into(), "Array.isArray(x) ? 'l' : 'n'", "typeof x === 'number' ? 'n' : 'l'", "f no_difference_seen"),
         // What a class gets while the file is loaded.
         ("class Config { static flags = new Set<string>(); }\nConfig.flags.add('x');\nexport function f(n: number) { return Config.flags.has('x') && n < 0 ? `${n}` : ''; }\n".into(), "`${n}`", "`${n}!`", "f different "),
-        ("class Ticket { label: string; static made = 0; constructor(l: string) { this.label = l; ++Ticket.made; } total() { return Ticket.made; } }\nexport function f(l: string) { return new Ticket(l); }\n".into(), "{ return new Ticket(l)", "{ new Ticket('x'); return new Ticket(l)", hidden),
-        ("const all = new Map<string, string[]>([['a', []]]);\nclass Item { l: string; constructor(l: string) { this.l = l; all.get('a')!.push(l); } count() { return all.get('a')!.length; } }\nexport function f(l: string) { return new Item(l); }\n".into(), "{ return new Item(l)", "{ new Item('x'); return new Item(l)", hidden),
+        ("class Ticket { label: string; static made = 0; constructor(l: string) { this.label = l; ++Ticket.made; } total() { return Ticket.made; } }\nexport function f(l: string) { return new Ticket(l); }\n".into(), "{ return new Ticket(l)", "{ new Ticket('x'); return new Ticket(l)", "f different "),
+        ("const all = new Map<string, string[]>([['a', []]]);\nclass Item { l: string; constructor(l: string) { this.l = l; all.get('a')!.push(l); } count() { return all.get('a')!.length; } }\nexport function f(l: string) { return new Item(l); }\n".into(), "{ return new Item(l)", "{ new Item('x'); return new Item(l)", "f different "),
         // It may be the same one, but which class has it is not known.
         ("export function f(els: HTMLElement[], active: HTMLElement) { return els.map(e => e === active ? 'on' : 'off'); }\n".into(), "'on'", "'ON'", "f different "),
         ("class Level { n: number; constructor(n: number) { this.n = n; } static HIGH = new Level(2); }\nexport function f(l: Level) { return l === Level.HIGH ? 'high' : 'low'; }\n".into(), "'high'", "'HIGH'", "f not_compared a parameter is an object of the class `Level`"),
@@ -1150,7 +1196,6 @@ fn what_a_third_look_found() {
     let action = "interface Add { type: 'add'; n: number }\ninterface Remove { type: 'remove'; id: string }\ninterface Clear { type: 'clear' }\ntype Action = Add | Remove | Clear;\n";
     // So much of it that its parts are only looked up when they are needed.
     let rest: String = (0..70).map(|n| format!("interface R{n} {{ a: string; b: number; c: boolean; d: string[]; e: number[] }}\n")).collect::<String>() + "interface Rest { " + &(0..70).map(|n| format!("r{n}: R{n}; ")).collect::<String>() + "}\n";
-    let hidden = "f not_compared it returns a function, or something else";
     let (same, other) = ("f no_difference_seen", "f different ");
     let cases = [
         // What is called while the file is loaded gives them their values.
@@ -1161,7 +1206,7 @@ fn what_a_third_look_found() {
         (format!("{item}export function f(list: Item[], item: Item) {{ return list.includes(item) ? list.filter(i => i !== item) : [...list, item]; }}\n"), "list.filter(i => i !== item)", "[]", other),
         ("export function f(active: Element | null, el: HTMLElement) { return active === el ? 'on' : 'off'; }\n".into(), "'on'", "'ON'", other),
         // Under another name.
-        ("class Pool { static items: string[] = []; l: string; constructor(l: string) { this.l = l; } get size() { return Pool.items.length; } }\nexport function f(l: string) { const { items } = Pool; items.push(l); return new Pool(l); }\n".into(), "items.push(l);", "items.push(l, l);", hidden),
+        ("class Pool { static items: string[] = []; l: string; constructor(l: string) { this.l = l; } get size() { return Pool.items.length; } }\nexport function f(l: string) { const { items } = Pool; items.push(l); return new Pool(l); }\n".into(), "items.push(l);", "items.push(l, l);", other),
         (format!("{money}export function f(v: number) {{ return new Money(v + 1); }}\n"), "v + 1", "1 + v", same),
         (format!("{action}{rest}interface State {{ rest: Rest; box: {{ b: {{ act: Exclude<Action, {{ type: 'clear' }}> }} }} }}\nexport function f(s: State) {{ return s.box.b.act.type === 'add' ? 1 : 2; }}\n"), "=== 'add' ? 1 : 2", "=== 'remove' ? 2 : 1", same),
         (format!("{action}export function f(t: Action['type']) {{ return t === 'add' ? 'A' : t === 'remove' ? 'R' : 'C'; }}\n"), "t === 'add' ? 'A' : t === 'remove' ? 'R' : 'C'", "t === 'clear' ? 'C' : t === 'remove' ? 'R' : 'A'", same),
@@ -1200,7 +1245,7 @@ fn what_a_third_look_found() {
     assert_eq!(tried("third-raw", old, &old.replace("n + 1", "1 + n")), ["f no_difference_seen"]);
     // But not if it is something that stays.
     let old = "const items: string[] = [];\nfunction all() { return items; }\nclass Pool { l: string; constructor(l: string) { this.l = l; } get size() { return items.length; } }\nexport function f(l: string) { all().push(l); return new Pool(l); }\n";
-    assert!(tried("third-all", old, &old.replace("push(l)", "push(l, l)"))[0].starts_with("f not_compared it returns a function"));
+    assert!(tried("third-all", old, &old.replace("push(l)", "push(l, l)"))[0].starts_with("f different "));
 }
 
 #[test]

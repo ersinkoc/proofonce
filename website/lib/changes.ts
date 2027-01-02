@@ -255,6 +255,21 @@ export const changes = [
     seen in 224 of 1000 trial runs`,
   },
   {
+    id: "session",
+    name: "What the returned object does",
+    about: "The function returns an object of a class, and the only thing that is not the same in it is private. So its methods are called: for somebody who did not ask to be remembered, the session is over too early.",
+    code: `  function openSession(user: string, start: number,
+      remember: boolean): Session {
+-   return new Session(user, start, remember ? 1440 : 30);
++   return new Session(user, start, remember ? 1440 : 15);
+  }`,
+    output: `✗ openSession: not the same
+    user = "1", start = 9, remember = false;
+    result.isOpen(1440)
+    ->  before: true, now: false
+    seen in 101 of 1000 trial runs`,
+  },
+  {
     id: "lines",
     name: "A list that changes in somebody's hands",
     about: "The copy looked like a waste, so it was taken out. Now whoever asked for the lines holds the cart's own list, which grows when something is added. The list is looked at once more after the other calls, and that shows it.",

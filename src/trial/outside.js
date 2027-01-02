@@ -134,7 +134,7 @@ function loaded(job, code) {
   const missed = vm.runInContext("__missed()", c);
   if (typeof missed === "string" && missed) throw new Refused(missed);
   if (error) throw error[0];
-  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, play: job.play, hands: job.hands, router: job.router, styled: job.styled, arrays: job.arrays, patterns: job.patterns, decodes: job.decodes, counts: job.counts, parses: job.parses, contexts: job.contexts, storages: job.storages, queries: job.queries, lists: job.lists, forwards: job.forwards, session: job.session });
+  const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, hinted: job.hinted, object: job.object, quiet: job.quiet, play: job.play, hands: job.hands, router: job.router, styled: job.styled, arrays: job.arrays, patterns: job.patterns, decodes: job.decodes, counts: job.counts, parses: job.parses, contexts: job.contexts, storages: job.storages, queries: job.queries, lists: job.lists, forwards: job.forwards, session: job.session });
   timed(SURE, timeout => vm.runInContext(`__job(${rest})`, c, { timeout }));
   const whose = vm.runInContext("__whose", c);
   // Timers go off one by one, and what waits for something goes on in between.
@@ -159,7 +159,7 @@ function loaded(job, code) {
       const rows = JSON.parse(text(timed(PATIENCE, timeout => vm.runInContext("__out()", c, { timeout }))));
       // What is left out in the middle comes back as `null`.
       const back = x => x.forEach((v, i) => { if (v === null) x[i] = undefined; else if (i === 17 || i === 21) back(v); });
-      if (job.gives.length || job.play) rows.forEach(back);
+      if (job.gives.length || job.play || job.quiet) rows.forEach(back);
       if (job.play) rows.forEach(ids_in_order);
       return this.last = rows;
     },
@@ -467,7 +467,23 @@ async function follows(job, all, steps, until) {
   }
   return out;
 }
+// An object of a class that a function gives is asked for what its class has. If that says
+// nothing, only what can be read of it is compared.
 async function compare(job) {
+  if (!job.object) return judged(job);
+  const first = { ...job }, { literals, object } = job;
+  try {
+    const out = await judged(job);
+    if (!out.hints) return out;
+    // What is private is not the same. These numbers and texts, or more calls, may bring that to light.
+    return await judged({ ...first, hinted: true, literals: [...literals, ...out.hints] });
+  } catch (e) {
+    // A difference was seen, but not whether it counts.
+    if (!(e instanceof Refused) || e.seen) throw e;
+    return judged({ ...first, gives: [], quiet: true, object: { ...object, whole: false } });
+  }
+}
+async function judged(job) {
   // 2 if something may also catch what is thrown at once. Comments and texts say nothing.
   const code = [job.before, job.now].join("\n").replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[^]*?\*\//g, " ");
   job.fails = /\btry\b|\.(?:catch|then)\b/.test(code) ? 2 : FAILS.test(code) ? 1 : 0;
@@ -491,7 +507,9 @@ async function compare(job) {
   const useful = new Set();
   let runs = 0, early = 0, threw = 0, short = new Map(), hidden = false, stuck = false, lost = false, unsure, visible = false;
   // Runs that differ after something else was asked that has changed as well.
-  const others_too = [];
+  const others_too = [], hints = new Set();
+  // Whether what is private in an object was not the same.
+  let apart = false;
   // Other parts of the class that could not be run, and the first that matters here.
   const left = new Set();
   let near, first;
@@ -546,7 +564,7 @@ async function compare(job) {
       throw new Refused("it takes too long");
     }
     // Then only names that are listed may be in there, also for the version that asks for one.
-    if (job.storages && !job.lists && (old.lists() || now.lists())) return compare(Object.assign(job, { lists: true }));
+    if (job.storages && !job.lists && (old.lists() || now.lists())) return judged(Object.assign(job, { lists: true }));
     if (job.fails) await abandoned([old, again, now]);
     for (let i = 0; i < step; i++) {
       if (!same(a[i], b[i])) throw new Refused("it gives something else each time");
@@ -602,6 +620,7 @@ async function compare(job) {
       }
       visible ||= job.session && (a[i][10] || a[i][2] !== "" || a[i][3].length > 0 || a[i][1].split(STEP).slice(a[i][9]).some(t => !["", "undefined", "itself", "made", "a promise", "a promise of undefined", "a function"].includes(unmarked(t))));
       if (both) {
+        if (a[i][29] && hints.size < 12 && a[i][29].join() !== c[i][29]?.join() && (apart = true)) for (const x of [...a[i][29], ...c[i][29] ?? []]) if (!job.literals.includes(x)) hints.add(x);
         if (a[i][23] !== c[i][23]) unsure ??= "a function that it gives to a component gives something else, and whether that counts is not known";
         if (a[i][25] !== c[i][25]) unsure ??= "something that a component is given is changed in place, and whether anybody sees that is not known";
         if ((a[i][13] ?? 0) !== (c[i][13] ?? 0)) unsure ??= "it gives an object that is not the same in what is private";
@@ -668,9 +687,10 @@ async function compare(job) {
   } else if (job.session) differ.push(...others_too.filter(d => d[2]));
   if (!differ.length) {
     if (stuck) throw new Refused("it waits for something that never comes");
+    if (apart && job.gives.length && !job.hinted) return { hints: [...hints].slice(0, 12) };
     if (hidden) throw new Refused("it returns a function, or something else that cannot be compared");
     if (job.session && !job.only && runs < FEW && early >= FEW) unsure ??= OTHERS;
-    if (unsure) throw new Refused(unsure);
+    if (unsure) throw Object.assign(new Refused(unsure), { seen: true });
     for (const [why, times] of short) if (why !== LARGE && (why !== MANY || runs < FEW) || why === LARGE && times > runs) throw new Refused(why);
     if (near) throw new Refused(near);
     for (const { name, type } of job.contexts ?? []) if (!type) throw new Refused(`nothing says what \`${name.split(" ")[1]}\` may have in it`);

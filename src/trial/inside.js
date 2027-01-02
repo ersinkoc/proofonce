@@ -736,7 +736,9 @@
     const p = Object.getPrototypeOf(v), c = p === null ? undefined : made.get(p), up = c && Object.getPrototypeOf(p);
     return c && (BASIC.has(up) || made.has(up)) ? c : undefined;
   };
-  Object.defineProperty(globalThis, "__class", { value: (C, id, name, inner) => { made.set(C.prototype, { id, name, inner }); } });
+  // Whether two of them do the same if their fields are the same.
+  const sure_of = v => { for (let p = Object.getPrototypeOf(v), c; c = made.get(p); p = Object.getPrototypeOf(p)) if (!c.sure) return false; return true; };
+  Object.defineProperty(globalThis, "__class", { value: (C, id, name, inner, sure) => { made.set(C.prototype, { id, name, inner, sure }); } });
   // A class that had to be called something else keeps its name.
   Object.defineProperty(globalThis, "__named", { value: (C, name) => { if (typeof C.name === "string") Object.defineProperty(C, "name", { value: name, configurable: true }); } });
   // `clsx` and the like: names of classes with one space between them.
@@ -1173,7 +1175,7 @@
     // Private fields, getters of a class and what an iterator gives cannot be seen.
     const type = Object.getPrototypeOf(v), own = asked !== null && v instanceof asked ? { id: job.session.id, name: job.session.id[1], inner: job.session.inner } : known_class(v);
     if (own) met.add(JSON.stringify(own.id));
-    if (!own && type !== null && !BASIC.has(type) || Object.getOwnPropertySymbols(v).length) functions++;
+    if (own && !(asked !== null && v instanceof asked) && !sure_of(v) || !own && type !== null && !BASIC.has(type) || Object.getOwnPropertySymbols(v).length) functions++;
     const name = !own ? "" : marked ? `\uFDD4${JSON.stringify(own.id)}\uFDD5 ` : `${own.name} `;
     // What a list, an error and so on have besides what makes them one.
     const more = usual => {
@@ -1206,7 +1208,8 @@
   };
   // A number for all that was left out, in whichever order.
   const hidden_in = (k, value, inside) => {
-    const text = `${k} ${written_out(value, inside)}`;
+    // If all that it can be asked for is asked, another name for a field is no difference.
+    const text = `${job.object?.whole && inside.length === 1 && inside[0] === given_object ? "" : k} ${written_out(value, inside)}`;
     inner = inner + hash(text, 7) >>> 0;
   };
   const field = (k, value, inside) => {
@@ -1221,6 +1224,8 @@
   let job, forwards, planned, recalled = null, around = null, inner = 0, asked = null, twice = null;
   // Set while something is looked at once more. What is longer than that is not, as it would take too long.
   let in_view = false;
+  // The object of a class that a function gave, whose methods are called.
+  let given_object;
   // Set while something is shown that came from a function that a function gives.
   let giving = false;
   const LONG = 30000;
@@ -1561,12 +1566,17 @@
     }
     return [on, x];
   };
+  const getter = (v, k) => {
+    let o = v, d;
+    while (o !== null && typeof o === "object" && !BASIC.has(o) && !(d = Object.getOwnPropertyDescriptor(o, k))) o = Object.getPrototypeOf(o);
+    return d?.get ? [v, () => v[k]] : [];
+  };
   // `off = result.on(f)` gives one as well. Those have a `()` in their path, `from` is what
   // comes before that.
   // One with several signatures is there once for each of them, with `#2` at the end.
   const ways = () => job.ways ??= job.gives.map(g => /^#\d+$/.test(g.path.at(-1)) ? { ...g, path: g.path.slice(0, -1), way: g.path.at(-1) } : g);
   const at_path = path => path.map(k => k === "()" ? k : /^\d+$/.test(k) ? `[${k}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`).join("");
-  const handed_out = (v, from = [], more) => ways().filter(({ path }) => from.length ? path.length >= from.length && from.every((k, n) => path[n] === k) : !path.includes("()")).map(({ path, params, back, way = "" }) => ({ name: at_path(path), way, path, params, back, to: from.length === path.length ? [undefined, v] : reach(v, path.slice(from.length)), ...more })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
+  const handed_out = (v, from = [], more) => ways().filter(({ path }) => from.length ? path.length >= from.length && from.every((k, n) => path[n] === k) : !path.includes("()")).map(({ path, params, back, get, set, way = set ? " =" : "" }) => ({ name: at_path(set ? [set] : path), way, path, params, back, get, set, to: set ? [v, x => { v[set] = x; }] : get ? getter(v, path[0]) : from.length === path.length ? [undefined, v] : reach(v, path.slice(from.length)), ...more })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
   const use = (at, all, v, a, heard) => {
     // What was there before any of them was called is compared first.
     flush();
@@ -1589,7 +1599,7 @@
       return [text, count];
     };
     const [first_v] = seen(() => show(v)), [first_a] = seen(() => show(a));
-    let left = 1 + below(6), open = 0, bad, done_with = false, names_given = 1;
+    let left = 1 + below(job.hinted ? 16 : 6), open = 0, bad, done_with = false, names_given = 1;
     // What the functions gave that were called, with functions of its own.
     const handed = [];
     // What they gave that can be handed back, and the names of it.
@@ -1632,7 +1642,7 @@
           passes(next, ms);
           return true;
         }
-        const which = handed.length && random() < .45 ? pick(handed) : pick(all), { name, way, path, params, back, of, to: [on, f] } = which, had = calls, t = tries[name + way] ??= [0, 0];
+        const which = handed.length && random() < .45 ? pick(handed) : pick(all), { name, way, path, params, back, get, set, of, to: [on, f] } = which, had = calls, t = tries[name + way] ??= [0, 0];
         // Somebody waits for what is called later.
         const gives = !path.includes("()") && job.gives.some(g => g.path[path.length] === "()" && path.every((k, n) => g.path[n] === k)), waits = random() < .7 || gives;
         used.names.add(name + way);
@@ -1652,7 +1662,7 @@
         });
         const written = () => seen(() => args.map(x => show(x)).join(", "))[0], before = written(), begun_at = clock, place = steps.length;
         const written_as = of ? of.name + at_path(path.slice(path.indexOf("()") + 1)) : root + name, before_it = of && seen(() => show(of.v))[0];
-        const call = `${written_as}(${args.map((x, n) => backs[n] ? `\uFDDF${[gave_names[backs[n][0]], at_path(backs[n][1]), backs[n][3], `${place} ${n}`].join("\uFDDF")}\uFDDF` : (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")})`;
+        const call = get ? written_as : `${written_as}${set ? " = " : "("}${args.map((x, n) => backs[n] ? `\uFDDF${[gave_names[backs[n][0]], at_path(backs[n][1]), backs[n][3], `${place} ${n}`].join("\uFDDF")}\uFDDF` : (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")}${set ? "" : ")"}`;
         steps.push("");
         const tell = (how, x, ok, promise) => {
           // Nobody has to call each of them, but each of them can be.
@@ -2028,7 +2038,7 @@
         if (job.timers) {
           // How long it took, and what goes off after that and does something to what it gave.
           took = clock > 0 ? ` after ${clock} ms` : "";
-          const seen = () => { const had = [marked, functions]; marked = true; const all = [how === "returns" || how === "resolves" ? show(v) : "", show(a)]; [marked, functions] = had; return all; }, then = seen();
+          const seen = () => { const had = [marked, functions]; marked = true; giving = given_object !== undefined; const all = [how === "returns" || how === "resolves" ? show(v) : "", show(a)]; [marked, functions] = had; giving = false; return all; }, then = seen();
           ending = () => { const [x, y] = seen(); if (x !== then[0]) note(heard, `what it gave is ${x} then`); if (y !== then[1]) note(heard, `the arguments are ${y} then`); };
         }
         if (looked) how = "looks";
@@ -2037,6 +2047,8 @@
         const before_it = came, time_taken = took;
         // First without the classes, which are compared on their own.
         bare = marked = true;
+        // What is private in an object counts only if one of its methods shows it.
+        giving = given_object !== undefined; inner = 0;
         // They are called later on.
         if (job.play === "page" && how === "returns") called = new Map(everywhere(v).flatMap(in_objects).map(([, , f]) => [f, ""]));
         // `null`, `false` and a fragment around it may count for whoever uses this, but not on a page.
@@ -2044,14 +2056,19 @@
         const loose = some && job.draws && !(job.draws === 1 && object), result = !some ? "" : loose ? (job.draws === 1 && v === true ? "true" : drawn([v]).map(c => piece(c, [])).join("") || "nothing") : typeof v === "string" && [...merged].some(m => v.includes(m)) ? (lists.push(classes(v, false)), ".") : show(v), parts = kinds + (v === true ? "t" : "") + [...merges].sort().join("|"), count = functions;
         bare = marked = false;
         const found = lists, plain = loose && job.draws === 2 ? drawn([v]).map(c => piece(c, [])).join("") || "nothing" : show(v);
-        functions = count;
+        functions = count; giving = false;
         const odd = functions, after = show(a);
         // What it returns, what it made of its arguments, and how it called those that are functions.
         out[i - from] = [how, result, after === before ? "" : after, heard, odd, parts + time_taken, plain === result ? undefined : plain, found, largest];
+        if (given_object !== undefined) {
+          out[i - from][13] = inner;
+          out[i - from][29] = known_class(v)?.inner.flatMap(k => { const x = Object.getOwnPropertyDescriptor(v, k)?.value; return typeof x === "number" && isFinite(x) || typeof x === "string" && x.length < 50 ? [x] : []; }) ?? [];
+        }
         // Something in it cannot be read.
         if (came > before_it) out[i - from] = ["cut", reason_now(), "", [], 0, ""];
       };
       let r;
+      given_object = undefined;
       // Every run starts as if the file had just been loaded.
       try {
         if (job.play) {
@@ -2074,6 +2091,7 @@
       } else {
         const all = job.gives.length && !looked && !ended && !elements.has(r) && !beyond.has(r) ? handed_out(r) : [];
         called = new Map();
+        if (job.object && (job.quiet || all.length) && r !== null && typeof r === "object") given_object = r;
         // One with two names is not told apart by its name.
         for (const g of all) if (!g.way) called.set(g.to[1], called.has(g.to[1]) ? null : `result${g.name}`);
         end("returns", r, [looked, ended]);

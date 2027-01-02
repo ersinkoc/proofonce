@@ -2689,3 +2689,34 @@ fn functions_that_methods_give_are_called() {
         ("opens", "export class Link { private shut = false; private log: string[] = []; connect(ok: boolean): void { void this.open(ok); } private async open(ok: boolean) { await null; if (!this.shut) this.log.push(ok ? 'open' : 'closed'); } close(): void { this.shut = true; } get state() { return this.log.join(); } }\n", "void this.open(ok)", "void this.open(!ok)", "Link.connect different "),
     ]);
 }
+
+/// A computer that is busy gives code less of its time, which says nothing about the code.
+#[test]
+fn only_time_with_a_processor_counts() {
+    let all = include_str!("../src/trial/outside.js");
+    let part = |from: &str, to: &str| { let i = all.find(from).unwrap(); &all[i..i + all[i..].find(to).unwrap()] };
+    // Each call says how much was worked until it was cut off, or that it came to an end.
+    let script = format!(
+        r#"let cpu = 0, now = 0; process.cpuUsage = process.threadCpuUsage = () => ({{ user: cpu * 1000, system: 0 }}); performance.now = () => now;
+        const types = require("node:util").types, PATIENCE = 1500, SURE = 5000;
+        class Refused extends Error {{}}
+        {}{}
+        const cut = () => Object.assign(new Error(), {{ code: "ERR_SCRIPT_EXECUTION_TIMEOUT" }});
+        const tries = (ms, needs, share) => {{
+            const limits = [];
+            for (;;) try {{
+                const end = timed(ms, limit => {{ limits.push(limit); const done = needs <= limit * share; now += done ? needs / share : limit; cpu += done ? needs : limit * share; if (!done) throw cut(); return "done"; }}); return [...limits, end].join(" ");
+            }} catch (e) {{ if (!(e instanceof Starved)) return [...limits, e instanceof Busy ? "busy" : late(e) ? "late" : e].join(" "); }}
+        }};
+        const show = (...of) => {{ slack = 1; seen = {{ passed: now, worked: cpu }}; console.log(tries(...of)); }};
+        show(1500, 1000, 1); show(1500, 1e9, 1); show(1500, 1000, .5); show(5000, 4000, .3); show(5000, 1e9, .4); show(5000, 4000, .1); show(100, 50, .05);"#,
+        part("const MOST = 4", "const input ="),
+        part("const late = e", "const text = v"),
+    );
+    let out = Command::new("node").args(["-e", &script]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    let ends: Vec<_> = said.lines().map(|l| (l.split(' ').count() - 1, l.rsplit(' ').next().unwrap())).collect();
+    // One that is only slow is never called endless: what has no end is `late`, the others are done or given up.
+    assert_eq!(ends.iter().map(|e| e.1).collect::<Vec<_>>(), ["done", "late", "done", "done", "late", "busy", "done"], "{said}{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(ends[..2].iter().map(|e| e.0).collect::<Vec<_>>(), [1, 1], "a free computer needs no second try: {said}");
+}

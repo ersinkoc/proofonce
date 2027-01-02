@@ -14,6 +14,16 @@ for (const C of [Object, Function, Array, String, Number, Boolean, RegExp, Date,
 }
 const LARGE = "the type of a parameter is too large", MANY = "it sets too many timers";
 const RUNS = 1000, AT_ONCE = 50, FEW = 100, BRIEF = 100, PATIENCE = 1500, SURE = 5000, TOTAL = 4000;
+// Limits are in time that this process had a processor for itself. If others need it as well, what
+// passes meanwhile may be up to `MOST` times as long.
+const MOST = 4, sum = t => (t.user + t.system) / 1000, worked = () => sum(process.cpuUsage());
+// Without what cleans up the memory meanwhile, where Node knows that.
+const alone_worked = () => process.threadCpuUsage ? sum(process.threadCpuUsage()) : worked();
+const passed = () => performance.now(), since = { passed: passed(), worked: worked() };
+// How long this has worked so far.
+const clock = () => { const p = passed() - since.passed; return Math.max(Math.min(p, worked() - since.worked), p / MOST); };
+// How much more time passes than is worked, as last seen.
+let slack = 1, seen = { ...since };
 const input = globalThis.__given;
 delete globalThis.__given;
 setImmediate(async () => {
@@ -24,6 +34,29 @@ setImmediate(async () => {
 class Refused extends Error {}
 // What was thrown inside must not run anything out here, as a getter would.
 const late = e => types.isNativeError(e) && Object.getOwnPropertyDescriptor(e, "code")?.value === "ERR_SCRIPT_EXECUTION_TIMEOUT";
+// It was cut off although it had no processor for most of that time, so nothing is known.
+class Starved extends Error {}
+// Even with all the time that it may have.
+class Busy extends Refused {}
+function timed(ms, f) {
+  const p = passed(), w = worked(), own = alone_worked();
+  if (p - seen.passed > 200) {
+    const ratio = (p - seen.passed) / Math.max(w - seen.worked, 1);
+    slack = ratio > 1.3 ? ratio * 1.1 : 1;
+    seen = { passed: p, worked: w };
+  }
+  // Short ones may take longer than that, as it does not matter for them.
+  const most = MOST * Math.max(ms, PATIENCE), limit = Math.ceil(Math.min(ms * slack, most));
+  try { return f(limit); } catch (e) {
+    // That something never ends is a difference, so this has to be certain.
+    const had = ms === SURE ? alone_worked() - own : worked() - w;
+    if (!late(e) || had > .7 * ms) throw e;
+    if (limit >= most) throw new Busy("it takes too long on a computer that is this busy");
+    slack = Math.max(1.5, 1.2 * ms / Math.max(had, 1)) * limit / ms;
+    seen = { passed: passed(), worked: worked() };
+    throw new Starved();
+  }
+}
 const text = v => { if (typeof v !== "string") throw new Refused("it does not run on its own"); return v; };
 // One limit for many parts, because each limit costs more than a run.
 const begin_all = new vm.Script("__parts()");
@@ -54,18 +87,55 @@ function limited(f, timeout) {
   globalThis.__parts = f;
   try { begin_all.runInThisContext({ timeout }); } finally { delete globalThis.__parts; }
 }
+// Whatever was cut off for no reason of its own begins anew, with more time.
 function start(job, code) {
+  const fresh = () => { for (;;) try { return loaded(job, code); } catch (e) { if (!(e instanceof Starved)) throw e; } };
+  let v = fresh();
+  const met = new Set(), tries = new Map(), known = { lists: false, not_listed: 0 };
+  const add = (to, [name, [good, all]]) => { const t = to.get(name) ?? [0, 0]; return to.set(name, [t[0] + good, t[1] + all]); };
+  const again = f => {
+    for (;;) try { return f(); } catch (e) {
+      if (!(e instanceof Starved || e instanceof Busy)) throw e;
+      // What was seen in there still counts.
+      for (const m of v.met()) met.add(m);
+      for (const t of v.tries()) add(tries, t);
+      known.lists ||= v.lists();
+      known.not_listed += v.not_listed();
+      v = fresh();
+      if (e instanceof Busy) throw e;
+    }
+  };
+  return {
+    get last() { return v.last; },
+    get from() { return v.from; },
+    whose: e => v.whose(e),
+    runs: (...of) => again(() => v.runs(...of)),
+    once_more: i => v.once_more(i),
+    where: () => v.where(),
+    reached: () => v.reached(),
+    lists: () => known.lists || v.lists(),
+    not_listed: () => known.not_listed + v.not_listed(),
+    stuck: () => v.stuck(),
+    tries: () => [...v.tries().reduce(add, new Map(tries))],
+    met: () => [...new Set([...met, ...v.met()])],
+    input: (...of) => again(() => v.input(...of)),
+  };
+}
+function loaded(job, code) {
   const c = vm.createContext(Object.create(null), { microtaskMode: "afterEvaluate", codeGeneration: { strings: false, wasm: false } });
   vm.runInContext(job.inside, c);
   // As in a module, everything is strict.
-  vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout: SURE });
+  timed(SURE, timeout => vm.runInContext(stripTypeScriptTypes(`globalThis.__load = () => { "use strict";\n${code}};`), c, { timeout }));
   let error;
-  try { vm.runInContext("__load()", c, { timeout: SURE }); } catch (e) { error = [e]; }
+  try { timed(SURE, timeout => vm.runInContext("__load()", c, { timeout })); } catch (e) {
+    if (e instanceof Starved || e instanceof Refused) throw e;
+    error = [e];
+  }
   const missed = vm.runInContext("__missed()", c);
   if (typeof missed === "string" && missed) throw new Refused(missed);
   if (error) throw error[0];
   const rest = JSON.stringify({ parameters: job.parameters, literals: job.literals, examples: job.examples, fields: job.fields, fails: job.fails, draws: job.draws, timers: job.timers, types: job.types, gives: job.gives, play: job.play, hands: job.hands, router: job.router, styled: job.styled, arrays: job.arrays, patterns: job.patterns, decodes: job.decodes, counts: job.counts, parses: job.parses, contexts: job.contexts, storages: job.storages, queries: job.queries, lists: job.lists, forwards: job.forwards, session: job.session });
-  vm.runInContext(`__job(${rest})`, c, { timeout: SURE });
+  timed(SURE, timeout => vm.runInContext(`__job(${rest})`, c, { timeout }));
   const whose = vm.runInContext("__whose", c);
   // Timers go off one by one, and what waits for something goes on in between.
   const tick = new vm.Script("__tick()"), pass = () => { while (job.timers && tick.runInContext(c) === true); };
@@ -73,7 +143,7 @@ function start(job, code) {
     last: [], from: 0,
     // Whose failure it is. It may be something that the code made.
     whose: e => { const w = whose(e); return typeof w === "string" ? w : ""; },
-    runs(from, count = AT_ONCE, timeout = PATIENCE) {
+    runs(from, count = AT_ONCE, patience = PATIENCE) {
       this.last = [];
       this.from = from;
       // What waits for something goes on after that, so nothing else may have begun.
@@ -85,8 +155,8 @@ function start(job, code) {
         else if (job.timers) to = i % 4 === 3 ? i + 1 : Math.min(to, i - i % 4 + 3);
         parts.push(new vm.Script(`__run(${i}, ${to}, ${from})`));
       }
-      limited(() => { for (const part of parts) { part.runInContext(c); pass(); } }, timeout);
-      const rows = JSON.parse(text(vm.runInContext("__out()", c, { timeout: PATIENCE })));
+      timed(patience, timeout => limited(() => { for (const part of parts) { part.runInContext(c); pass(); } }, timeout));
+      const rows = JSON.parse(text(timed(PATIENCE, timeout => vm.runInContext("__out()", c, { timeout }))));
       // What is left out in the middle comes back as `null`.
       const back = x => x.forEach((v, i) => { if (v === null) x[i] = undefined; else if (i === 17 || i === 21) back(v); });
       if (job.gives.length || job.play) rows.forEach(back);
@@ -101,11 +171,11 @@ function start(job, code) {
     lists: () => vm.runInContext("__lists()", c) === true,
     not_listed: () => +vm.runInContext("__not_listed()", c),
     // Whether what was changed waits for something that nothing else brings.
-    stuck: () => vm.runInContext("__stuck()", c, { timeout: PATIENCE }) === true,
+    stuck: () => vm.runInContext("__stuck()", c, { timeout: MOST * PATIENCE }) === true,
     // How the functions did that it gives: how often they came to an end, and how often that was seen.
-    tries: () => Object.entries(JSON.parse(text(vm.runInContext("__tries()", c, { timeout: PATIENCE })))),
-    met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: PATIENCE }))),
-    input: (i, upto = -1, chained = []) => text(vm.runInContext(`__input(${i}, ${upto}, ${JSON.stringify(chained)})`, c, { timeout: PATIENCE })),
+    tries: () => Object.entries(JSON.parse(text(vm.runInContext("__tries()", c, { timeout: MOST * PATIENCE })))),
+    met: () => JSON.parse(text(vm.runInContext("__met()", c, { timeout: MOST * PATIENCE }))),
+    input: (i, upto = -1, chained = []) => text(timed(PATIENCE, timeout => vm.runInContext(`__input(${i}, ${upto}, ${JSON.stringify(chained)})`, c, { timeout }))),
   };
 }
 // Only what was rounded has that many digits. `1.10` and `1.1` in a text are not the same.
@@ -351,12 +421,13 @@ async function blamed(job, all, until) {
     else out.open++;
   };
   const one = async d => {
-    if (Date.now() > until) return out.open++;
+    if (clock() > until) return out.open++;
     try {
       const [x] = mixed.runs(d[0], 1, d[2] ? PATIENCE : BRIEF);
       if (job.fails) await abandoned([mixed]);
       judge(d, x);
     } catch (e) {
+      if (e instanceof Busy) return out.open++;
       if (!late(e)) throw e;
       mixed = start(job, job.mixed);
       judge(d, undefined);
@@ -364,12 +435,12 @@ async function blamed(job, all, until) {
   };
   for (const [from, some] of batches) {
     let rows;
-    if (from >= 0 && some.length > 1 && Date.now() < until) try {
+    if (from >= 0 && some.length > 1 && clock() < until) try {
       rows = mixed.runs(from);
       if (job.fails) await abandoned([mixed]);
     } catch (e) {
-      if (!late(e)) throw e;
-      mixed = start(job, job.mixed);
+      if (!late(e) && !(e instanceof Busy)) throw e;
+      if (late(e)) mixed = start(job, job.mixed);
     }
     for (const d of some) rows ? judge(d, rows[d[0] - from]) : await one(d);
   }
@@ -382,13 +453,14 @@ async function follows(job, all, steps, until) {
   try { placed = start(job, job.placed); } catch { return []; }
   const out = [];
   for (const d of all) {
-    if (Date.now() > until) break;
+    if (clock() > until) break;
     const [i, before, now] = d, k = steps.get(i);
     try {
       const [x] = placed.runs(i, 1, PATIENCE);
       if (job.fails) await abandoned([placed]);
       if (x[0] === "returns" && first_step(before, x) === k && x[1].split(STEP)[k] === now[1].split(STEP)[k]) out.push(d);
     } catch (e) {
+      if (e instanceof Busy) break;
       if (!late(e)) throw e;
       placed = start(job, job.placed);
     }
@@ -414,7 +486,7 @@ async function compare(job) {
   if (job.session) job.session.waits = /\bPromise\b|\basync\b/.test(code);
   let old = start(job, job.before), again = start(job, job.before), now;
   try { now = start(job, job.now); } catch (e) { throw e instanceof Refused ? e : new Refused("before it could be loaded on its own, and now it cannot"); }
-  const begin = Date.now(), results = new Set(), differ = [];
+  const begin = clock(), results = new Set(), differ = [];
   // Functions from outside whose answers are part of the result.
   const useful = new Set();
   let runs = 0, early = 0, threw = 0, short = new Map(), hidden = false, stuck = false, lost = false, unsure, visible = false;
@@ -426,11 +498,17 @@ async function compare(job) {
   // How many at once: one by one as soon as some take long, as with a million rounds of a
   // loop. Those are left out.
   let step = AT_ONCE, slow = 0;
-  // A computer that is busy gets more time, up to a few runs.
+  // Slow ones get more time, up to a few runs.
   let from = 0;
-  for (; from < (job.session && runs < FEW ? 4 : 1) * RUNS && Date.now() - begin < (runs < FEW ? 3 : 1) * TOTAL; from += step) {
+  // What is known by then is enough, or a difference was seen.
+  const enough = e => e instanceof Busy && (runs >= FEW || differ.length > 0);
+  // One by one they may fit.
+  const too_many = e => e instanceof Busy && step > 1 && (from -= step = 1, true);
+  for (; from < (job.session && runs < FEW ? 4 : 1) * RUNS && clock() - begin < (runs < FEW ? 3 : 1) * TOTAL; from += step) {
     let a, b, c;
     try { [a, b] = [old, again].map(x => x.runs(from, step, step === 1 ? BRIEF : PATIENCE)); } catch (e) {
+      if (too_many(e)) continue;
+      if (enough(e)) break;
       if (!late(e)) throw e;
       // What was cut off would go on in there.
       if (job.fails) [old, again] = [start(job, job.before), start(job, job.before)];
@@ -439,6 +517,8 @@ async function compare(job) {
       continue;
     }
     try { c = now.runs(from, step, job.session && step === 1 ? BRIEF : PATIENCE); } catch (e) {
+      if (too_many(e)) continue;
+      if (enough(e)) break;
       if (!late(e)) throw e;
       if (job.session && step > 1) {
         // One by one, to know what was asked.
@@ -454,7 +534,7 @@ async function compare(job) {
       }
       // One of these does not end any more.
       const fresh = start(job, job.now);
-      for (let i = 0; i < step; i++) {
+      for (let i = 0; i < step && clock() - begin < 15000; i++) {
         try { fresh.runs(from + i, 1, SURE); } catch (e) {
           if (!late(e)) throw e;
           // It may be one of the calls after that which has no end.
@@ -558,8 +638,8 @@ async function compare(job) {
   // The object may not be the same from the beginning, or somebody else asked for it later.
   // What the method itself gives has changed, wherever that comes from.
   let shared = false;
-  // Whoever waits for all of this does so for 20 seconds.
-  const until = Math.min(Date.now() + 2 * TOTAL, begin + 15000);
+  // Whoever waits for all of this does so for 20 seconds, or `MOST` times that if others need the processor.
+  const until = Math.min(clock() + 2 * TOTAL, begin + 15000);
   // If nothing else has changed, there is nobody else.
   if (job.session && !job.only) {
     const far = differ.filter(([, a, c]) => !job.session.asked || job.timers === true || first_step(a, c) !== a[9]), clean = far.length ? await blamed(job, far, until) : undefined, cleared = [];

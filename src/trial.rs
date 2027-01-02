@@ -91,7 +91,7 @@ const NAME: usize = 2_000;
 /// How often a type may be inside of itself, and how deep objects are: less if it is too large then.
 const NESTED: [(usize, u32); 6] = [(2, 30), (1, 30), (1, 12), (1, 7), (1, 4), (1, 2)];
 const LARGE: &str = "the type of a parameter is too large";
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(80);
 
 type Why = String;
 

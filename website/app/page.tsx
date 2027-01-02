@@ -21,8 +21,8 @@ const steps = [
 ];
 
 const measured = [
-  ["88%", "of the changed plain functions got an answer: 755 of 854, in 235 commits of 15 projects. Of React components it is 80%."],
-  ["29%", "of the changed methods of classes got one. They hold more state, and many of them talk to the outside. Of everything together it is 60%."],
+  ["88%", "of the changed plain functions got an answer: 756 of 854, in 235 commits of 15 projects. Of React components it is 80%."],
+  ["34%", "of the changed methods of classes got one. They hold more state, and many of them talk to the outside. Of everything together it is 63%."],
   ["0", "false alarms in 318 answers about methods of 6 projects, after an edit that changes nothing."],
 ];
 

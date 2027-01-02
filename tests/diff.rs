@@ -437,7 +437,7 @@ fn helpers_of_other_files_come_along() {
 fn rewritten_code_is_not_different() {
     let cases = [
         ("enum C { Red = \"red\", Blue = \"blue\", Amber = \"amber\" }\nexport function f(s: string) { return Object.values(C).filter(c => c !== s); }\n", "export function f(s: string) { return [\"red\", \"blue\", \"amber\"].filter(c => c !== s); }\n"),
-        ("const RE = /a/g;\nexport function f(s: string) { return RE.test(s); }\n", "const RE = /a/;\nexport function f(s: string) { return RE.test(s); }\n"),
+        ("const RE = /a/g;\nexport function f(s: string) { return s.replace(RE, \"\").trim(); }\n", "const RE = new RegExp(\"a\", \"g\");\nexport function f(s: string) { return s.replace(RE, \"\").trim(); }\n"),
         ("const T = new Intl.DateTimeFormat(\"en-US\", { timeZone: \"UTC\" });\nexport function f(s: string) { return s.trim() + T.format(); }\n", "const T = new Intl.DateTimeFormat(\"en-US\", { timeZone: \"UTC\" });\nexport function f(s: string) { return s.trim() + T.format(new Date()); }\n"),
         ("export function f(s: string) { return s.trim() + typeof Date(); }\n", "export function f(s: string) { return s.trim() + \"string\"; }\n"),
         ("const m0 = 1, m1 = 2;\nexport function f(s: string) { return s.trim() + m0 + m1; }\n", "const m0 = 1, m1 = 2;\nexport function f(s: string) { return `${s.trim()}${m0}${m1}`; }\n"),
@@ -967,6 +967,42 @@ fn methods_of_what_a_function_gives_are_called() {
     // Another name for what is private.
     let all = tried("result-methods-name", basket, &basket.replace("_items", "_entries"));
     assert!(!all.iter().any(|f| f.contains(" different ")), "{all:#?}");
+}
+
+#[test]
+fn what_stays_from_one_call_to_the_next_is_seen() {
+    let count = "let last = 0;\nexport function f(prefix: string) {\n  last += 1;\n  return prefix + last;\n}\n";
+    let area = "const cache = new Map<string, number>();\nexport function f(w: number, h: number): number {\n  const key = `${w}x${h}`;\n  const known = cache.get(key);\n  if (known !== undefined) return known;\n  cache.set(key, w * h);\n  return w * h;\n}\n";
+    let tag = "const TAG = /#(\\w+)/;\nexport function f(text: string) { return TAG.test(text); }\n";
+    let load = "const seen = new Map<string, { value: string; at: number }>();\nexport function f(key: string, read: (key: string) => string): string {\n  const old = seen.get(key);\n  if (old && Date.now() - old.at < 5000) return old.value;\n  const value = read(key);\n  seen.set(key, { value, at: Date.now() });\n  return value;\n}\n";
+    let namer = "let n = 0;\nlet made = 0;\nexport function f(prefix: string): () => string {\n  made++;\n  let n = 0;\n  return () => `${prefix}${++n}`;\n}\n";
+    let locale = "let current = 'en';\nexport function f(next: string): void { if (next === 'de' || next === 'tr') current = next; }\nexport function greet() { return current === 'de' ? 'Hallo' : current === 'tr' ? 'Merhaba' : 'Hello'; }\n";
+    let once = "let config: { name: string } | undefined;\nexport function f(name: string) { config ??= { name }; return config; }\n";
+    let cases = [
+        (count, "  last += 1;\n  return prefix + last;", "  last += 2;\n  return prefix + (last - 1);", "f different ", "; f("),
+        (count, "  last += 1;\n  return prefix + last;", "  return `${prefix}${++last}`;", "f no_difference_seen", ""),
+        (area, "`${w}x${h}`", "`${w}`", "f different ", "; f("),
+        (area, "  cache.set(key, w * h);\n", "", "f no_difference_seen", ""),
+        (tag, "/;", "/g;", "f different ", "; f("),
+        ("const RE = /a/g;\nexport function f(s: string) { return RE.test(s); }\n", "/g", "/", "f different ", "; f("),
+        (load, "< 5000", "< 50", "f different ", "wait("),
+        (once, "return config;", "return { ...config };", "f no_difference_seen", ""),
+        // What two calls gave has to do with each other.
+        (namer, "  let n = 0;\n  return", "  n = 0;\n  return", "f different ", "; f("),
+        // Nobody can see here what it did.
+        (locale, "|| next === 'tr'", "", "f not_compared it only leaves something behind for other functions", ""),
+        (once, "config ??=", "config =", "f different ", "; f("),
+    ];
+    std::thread::scope(|s| {
+        for part in 0..3 {
+            let mine = cases.iter().enumerate().filter(move |c| c.0 % 3 == part);
+            s.spawn(move || mine.for_each(|(n, (old, from, to, want, call))| {
+                assert!(old.contains(from), "{old}{from}");
+                let all = tried(&format!("stays{n}"), old, &old.replace(from, to));
+                assert!(all[0].starts_with(want) && all[0].contains(call), "{old}{to}{all:#?}");
+            }));
+        }
+    });
 }
 
 #[test]

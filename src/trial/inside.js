@@ -1226,6 +1226,8 @@
   let job, forwards, planned, recalled = null, around = null, inner = 0, asked = null, twice = null;
   // Set while something is looked at once more. What is longer than that is not, as it would take too long.
   let in_view = false;
+  // The function itself, which is called once more if something stays from one call to the next.
+  let itself;
   // The object of a class that a function gave, whose methods are called.
   let given_object;
   // Set while something is shown that came from a function that a function gives.
@@ -1578,7 +1580,7 @@
   // One with several signatures is there once for each of them, with `#2` at the end.
   const ways = () => job.ways ??= job.gives.map(g => /^#\d+$/.test(g.path.at(-1)) ? { ...g, path: g.path.slice(0, -1), way: g.path.at(-1) } : g);
   const at_path = path => path.map(k => k === "()" ? k : /^\d+$/.test(k) ? `[${k}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? `.${k}` : `[${JSON.stringify(k)}]`).join("");
-  const handed_out = (v, from = [], more) => ways().filter(({ path }) => from.length ? path.length >= from.length && from.every((k, n) => path[n] === k) : !path.includes("()")).map(({ path, params, back, get, set, way = set ? " =" : "" }) => ({ name: at_path(set ? [set] : path), way, path, params, back, get, set, to: set ? [v, x => { v[set] = x; }] : get ? getter(v, path[0]) : from.length === path.length ? [undefined, v] : reach(v, path.slice(from.length)), ...more })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
+  const handed_out = (v, from = [], more) => ways().filter(({ path }) => from.length ? path.length >= from.length && from.every((k, n) => path[n] === k) : !path.includes("()")).map(({ path, params, back, get, set, own, way = set ? " =" : "" }) => ({ name: own ?? at_path(set ? [set] : path), way, path, params, back, get, set, own, to: own ? [undefined, itself] : set ? [v, x => { v[set] = x; }] : get ? getter(v, path[0]) : from.length === path.length ? [undefined, v] : reach(v, path.slice(from.length)), ...more })).filter(({ to: [, f] }) => typeof f === "function" && !names.has(f) && !components.has(f) && !beyond.has(f));
   const use = (at, all, v, a, heard) => {
     // What was there before any of them was called is compared first.
     flush();
@@ -1644,7 +1646,7 @@
           passes(next, ms);
           return true;
         }
-        const which = handed.length && random() < .45 ? pick(handed) : pick(all), { name, way, path, params, back, get, set, of, to: [on, f] } = which, had = calls, t = tries[name + way] ??= [0, 0];
+        const which = handed.length && random() < .45 ? pick(handed) : pick(all), { name, way, path, params, back, get, set, own, of, to: [on, f] } = which, had = calls, t = tries[name + way] ??= [0, 0];
         // Somebody waits for what is called later.
         const gives = !path.includes("()") && job.gives.some(g => g.path[path.length] === "()" && path.every((k, n) => g.path[n] === k)), waits = random() < .7 || gives;
         used.names.add(name + way);
@@ -1663,13 +1665,17 @@
           had_it.add(args[n]);
         });
         const written = () => seen(() => args.map(x => show(x)).join(", "))[0], before = written(), begun_at = clock, place = steps.length;
-        const written_as = of ? of.name + at_path(path.slice(path.indexOf("()") + 1)) : root + name, before_it = of && seen(() => show(of.v))[0];
+        const written_as = of ? of.name + at_path(path.slice(path.indexOf("()") + 1)) : own ?? root + name, before_it = of && seen(() => show(of.v))[0];
         const call = get ? written_as : `${written_as}${set ? " = " : "("}${args.map((x, n) => backs[n] ? `\uFDDF${[gave_names[backs[n][0]], at_path(backs[n][1]), backs[n][3], `${place} ${n}`].join("\uFDDF")}\uFDDF` : (again.has(n) ? "the same " : "") + seen(() => show(x))[0]).join(", ")}${set ? "" : ")"}`;
         steps.push("");
         const tell = (how, x, ok, promise) => {
           // Nobody has to call each of them, but each of them can be.
           let called_it = "";
-          if (ok && gives && !elements.has(x) && !beyond.has(x) && x !== v) {
+          if (ok && own && x !== null && ["object", "function"].includes(typeof x) && !elements.has(x) && !beyond.has(x)) {
+            // What another call of the same function gave is used in the same way. It may be the same object.
+            const from = { v: x }, more = handed_out(x, [], { of: from }).filter(g => !g.own);
+            if (more.length) { called_it = from.name = `${root}${++names_given}`; handed.push(...more); left += below(4); }
+          } else if (ok && gives && !elements.has(x) && !beyond.has(x) && x !== v) {
             const from = { v: x }, more = handed_out(x, [...path, "()"], { of: from }).filter(g => !called.has(g.to[1]) || called.get(g.to[1]) === "");
             // One that is never called is noticed.
             for (const g of more) { called.set(g.to[1], ""); tries[g.name + g.way] ??= [0, 0]; }
@@ -1677,7 +1683,7 @@
             if (more.length) { called_it = from.name = `${root}${++names_given}`; handed.push(...more); left += below(3); }
           }
           // Of those that nobody waits for it is not known which one is there first.
-          if (ok && (waits || !promise) && x !== v && !["nothing", "done"].includes(back) && can_go_back(x)) {
+          if (ok && (waits || !promise) && (x !== v || own) && !["nothing", "done"].includes(back) && can_go_back(x)) {
             called_it ||= `${root}${++names_given}`;
             gave.push(kept_of(x)); gave_names.push(called_it);
             // What was done with it may be seen only after some more calls.
@@ -1690,7 +1696,7 @@
           kept[4] += count;
           const then = written(), changed = then === before ? "" : `, and the arguments are ${then || "none"} afterwards`;
           if (ok) { t[0]++; if (x !== undefined && x !== v || changed) t[1]++; }
-          steps[place] = `${promise && waits ? "await " : ""}${call}\uFDDC${called_it ? `\uFDDE${called_it}\uFDDE` : ""}${how}${x === v && ok ? "itself" : text}${promise && clock > begun_at ? ` after ${clock - begun_at} ms` : ""}${changed}${part_of()}`;
+          steps[place] = `${promise && waits ? "await " : ""}${call}\uFDDC${called_it ? `\uFDDE${called_it}\uFDDE` : ""}${how}${x === v && ok && !own ? "itself" : text}${promise && clock > begun_at ? ` after ${clock - begun_at} ms` : ""}${changed}${part_of()}`;
         };
         // What it is part of may be something else then.
         const part_of = () => { if (!of) return ""; const now = seen(() => show(of.v))[0]; return now === before_it ? "" : `, and what it is part of is ${now} then`; };
@@ -2078,7 +2084,7 @@
           root.contexts = contexts_now(); root.attach = job.play === "hook" && random() < .8;
           draw(root);
           r = root.tree;
-        } else r = world.__load()(...a);
+        } else r = (itself = world.__load())(...a);
       } catch (e) {
         end(e instanceof ReferenceError ? "lost" : e instanceof RangeError && /call stack/.test(e.message) ? "endless" : "throws", undefined, [looked, ended]);
         continue;

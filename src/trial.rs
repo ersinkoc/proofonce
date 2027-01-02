@@ -173,6 +173,8 @@ struct Cut {
     outside: BTreeSet<String>,
     /// Whether timers go off in it.
     timers: bool,
+    /// Whether something stays from one call to the next, as a counter of the file does.
+    stays: bool,
     /// The contexts of React that it makes, by the name of their variable.
     contexts: BTreeSet<Name>,
     /// The CSS modules that it takes classes from, and which of them it reads by name.
@@ -767,6 +769,9 @@ impl<'a> View<'a> {
         }
         let unknown = !pictures.is_empty() || all.values().any(|n| !n.things.is_empty());
         let changed = self.changed(&all);
+        // `/a/g` knows where it was.
+        let goes_on = |p: &Piece| matches!(p, Piece::Variable(v) if matches!(v.init.as_ref().map(|e| e.get_inner_expression()), Some(Expression::RegExpLiteral(r)) if r.regex.flags.intersects(RegExpFlags::G | RegExpFlags::Y)));
+        let stays = !changed.is_empty() || all.iter().any(|(i, needed)| needed.names.iter().filter_map(|n| self.named(*i, n)).flatten().any(goes_on));
         let outside = all.values().flat_map(|n| n.outside.values().map(called)).collect();
         let mut contexts = BTreeSet::new();
         let mut write = |i: usize, piece: &Piece<'_, 'a>, code: &mut String| -> Result<(), Why> {
@@ -848,7 +853,7 @@ impl<'a> View<'a> {
             true => format!("return {};\n", global(at, name)),
             false => format!("return __m{at}.{name};\n"),
         };
-        Ok(Cut { code, literals: literals.values, large: literals.large, fields: literals.fields, tags: tags.into_inner(), classes, outside, timers, contexts, styles, pictures, patterns: literals.patterns })
+        Ok(Cut { code, literals: literals.values, large: literals.large, fields: literals.fields, tags: tags.into_inner(), classes, outside, timers, stays, contexts, styles, pictures, patterns: literals.patterns })
     }
 
     /// The component in `forwardRef(...)` or `memo(...)`, if this is one.
@@ -3474,7 +3479,9 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
     };
     // What they give may depend on the time as well, as for a cache.
     let of_class = object.is_some();
-    let timers = if looks_now && !gives.is_empty() { json!(true) } else { timers };
+    // One that leaves something behind for the next call is called several times.
+    let repeat = member.is_none() && (before.stays || now.stays);
+    let timers = if looks_now && (!gives.is_empty() || repeat) { json!(true) } else { timers };
     // The same for what is around a component.
     let contexts: Vec<Value> = around_before.into_iter().filter_map(|(name, was)| {
         let is = &around_now.iter().find(|n| n.0 == name)?.1;
@@ -3564,7 +3571,8 @@ fn job<'v, 'a: 'v>(old: &View<'a>, new: &View<'a>, [grown, near, kept]: [&dyn Fn
         json!({ "path": path, "params": params, "back": back, "get": object.as_ref().is_some_and(|o| o.getters.contains(&path[0])), "set": object.as_ref().and_then(|_| path[0].strip_suffix(SETS)) })
     }).collect();
     let object = object.map(|o| json!({ "class": [o.class.0, o.class.1], "whole": o.whole }));
-    let job = json!({ "object": object, "gives": gives, "play": play, "hands": hands, "router": router, "source": source, "patterns": before.patterns.union(&now.patterns).take(40).collect::<Vec<_>>(), "styled": classes, "contexts": contexts, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
+    let repeat = (repeat && page == 0 && play.is_null()).then(|| name.rsplit('.').next().unwrap_or(name));
+    let job = json!({ "object": object, "repeat": repeat, "gives": gives, "play": play, "hands": hands, "router": router, "source": source, "patterns": before.patterns.union(&now.patterns).take(40).collect::<Vec<_>>(), "styled": classes, "contexts": contexts, "timers": timers, "mixed": mixed, "placed": placed, "only": only, "explain": !explain.is_empty(), "explained": explained, "bare": bare, "inside": concat!(include_str!("trial/classes.js"), include_str!("trial/sessions.js"), include_str!("trial/inside.js")), "parameters": parameters, "types": types_now, "forwards": forwards(new), "session": session, "literals": literals, "examples": examples, "fields": fields, "draws": page, "before": before.code, "now": now.code }).to_string();
     // Fields of a function, as in `Card.Row = Row`. Calls say nothing about them.
     let mut hidden = (old.put_on(at, name) != new.put_on(at, name)).then(|| format!("what is put on `{name}` has changed"));
     // Nobody can see one with `#`.

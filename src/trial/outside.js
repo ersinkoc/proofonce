@@ -471,8 +471,10 @@ const PRIVATE = "it gives an object that is not the same in what is private";
 // An object of a class that a function gives is asked for what its class has. If that says
 // nothing, only what can be read of it is compared.
 async function compare(job) {
-  if (!job.object) return judged(job);
+  if (!job.object && !job.repeat) return judged(job);
   const first = { ...job }, { literals, object } = job;
+  // What an earlier call left there may show only then.
+  if (job.repeat) job.gives = first.gives = [...job.gives, { path: [`${job.repeat}()`], params: job.parameters, back: null, own: job.repeat }];
   try {
     const out = await judged(job);
     if (!out.hints) return out;
@@ -483,7 +485,7 @@ async function compare(job) {
   } catch (e) {
     // A difference was seen, but not whether it counts.
     if (!(e instanceof Refused) || e.seen || clock() > 4 * TOTAL) throw e;
-    return judged({ ...first, gives: [], quiet: true, object: { ...object, whole: false } });
+    return judged({ ...first, gives: object ? [] : first.gives.filter(g => !g.own), quiet: !!object, object: object && { ...object, whole: false } });
   }
 }
 async function judged(job) {
@@ -513,6 +515,9 @@ async function judged(job) {
   const others_too = [], hints = new Set();
   // Whether what is private in an object was not the same.
   let apart = false;
+  // Whether it gave nothing and did nothing that somebody could see.
+  let silent = !!job.repeat;
+  const nothing = x => x[0] === "returns" && !x[2] && !x[3].length && x[1].split(STEP).every((s, n) => ["", "undefined"].includes(n ? s.split("\uFDDC").slice(1).join("") : s));
   // Other parts of the class that could not be run, and the first that matters here.
   const left = new Set();
   let near, first;
@@ -615,6 +620,7 @@ async function judged(job) {
       // Until then it was something else that is not the same.
       if (k >= 0 && k < hit) { early++; continue; }
       runs++;
+      silent &&= nothing(a[i]) && nothing(c[i]);
       if (a[i][0] === "throws" || a[i][0] === "rejects" || a[i][10]) threw++;
       if (results.size < 2 && !(job.fails && (from + i) % 5 === 4)) results.add(JSON.stringify(job.session ? a[i][1].split(STEP).slice(a[i][9]) : [...a[i].slice(0, 4), a[i][7]]));
       if (job.fails) for (const x of [a[i], c[i]]) {
@@ -702,6 +708,7 @@ async function judged(job) {
     if (runs === 0 && !job.session || (slow || from < RUNS) && runs < FEW) throw new Refused("it takes too long");
     if (job.session && runs < FEW) throw new Refused(runs ? "it was hardly ever reached" : "no call that was tried came to it");
     if (threw === runs) throw new Refused("it threw for all arguments that were tried");
+    if (silent) throw new Refused("it only leaves something behind for other functions");
     if (job.lists && old.not_listed() > runs / 2) throw new Refused("it asks a storage for names that are hardly ever tried, because all names in it are listed somewhere");
     if (lost) throw new Refused("what it gives uses something that is not there, or not yet");
     const given = old.tries();

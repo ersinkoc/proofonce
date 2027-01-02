@@ -255,6 +255,19 @@ export const changes = [
     seen in 224 of 1000 trial runs`,
   },
   {
+    id: "stale",
+    name: "A cache that mixes things up",
+    about: "The key of the cache lost its second part. The first call is right, and so is every test that calls the function once. Only a second call with the same width shows it.",
+    code: `  function area(w: number, h: number): number {
+-   const key = \`\${w}x\${h}\`;
++   const key = \`\${w}\`;
+    const known = cache.get(key);`,
+    output: `✗ area: not the same
+    w = 8, h = 7; area(8, 0.5)
+    ->  before: 4, now: 56
+    seen in 627 of 1000 trial runs`,
+  },
+  {
     id: "session",
     name: "What the returned object does",
     about: "The function returns an object of a class, and the only thing that is not the same in it is private. So its methods are called: for somebody who did not ask to be remembered, the session is over too early.",

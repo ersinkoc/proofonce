@@ -6,10 +6,11 @@ import { pay } from "./checkout.ts";
 /** A shop with one order. Every step takes a moment, so that two payments can overlap. */
 function shop(status, { paid = true, failingSaves = 0 } = {}) {
   let order = status && { id: "7", lines: [{ sku: "a", price: 20_00, quantity: 2 }], tier: "basic", country: "DE", status };
-  const claimed = new Set(), charged = new Set(), log = [];
+  const claimed = new Set(), charged = new Map(), log = [];
   const moment = () => new Promise((done) => setImmediate(done));
   return {
     log,
+    change: (quantity) => { order = { ...order, lines: [{ ...order.lines[0], quantity }] }; },
     claim: async (id) => (await moment(), !claimed.has(id) && !!claimed.add(id)),
     release: async (id) => void claimed.delete(id),
     load: async () => (await moment(), order),
@@ -21,8 +22,8 @@ function shop(status, { paid = true, failingSaves = 0 } = {}) {
     },
     charge: async (id, cents) => {
       await moment();
-      if (paid && !charged.has(id)) { charged.add(id); log.push(`charge ${cents}`); }
-      return paid;
+      if (paid && !charged.has(id)) { charged.set(id, cents); log.push(`charge ${cents}`); }
+      return charged.get(id);
     },
     now: () => 0,
   };
@@ -50,7 +51,7 @@ test("charges nothing for an order that is paid or unknown", async () => {
 
 test("two payments at the same time charge once", async () => {
   const s = shop("cart"), all = [];
-  s.charge = async (_, cents) => (s.log.push(`charge ${cents}`), true); // without help from the payment provider
+  s.charge = async (_, cents) => (s.log.push(`charge ${cents}`), cents); // without help from the payment provider
   for (const r of await Promise.all([pay("7", s), pay("7", s)])) all.push(r.ok);
   assert.deepEqual(all.sort(), [false, true]);
   assert.deepEqual(s.log, ["charge 4490", "save paid"]);
@@ -61,4 +62,12 @@ test("paying again after a failed save does not charge again", async () => {
   await assert.rejects(pay("7", s));
   assert.equal((await pay("7", s)).ok, true);
   assert.deepEqual(s.log, ["charge 4490", "save paid"]);
+});
+
+test("a cart that grew after a failed save is not paid by the earlier charge", async () => {
+  const s = shop("cart", { failingSaves: 1 });
+  await assert.rejects(pay("7", s));
+  s.change(5);
+  assert.deepEqual(await pay("7", s), { ok: false, why: "another amount was paid" });
+  assert.deepEqual(s.log, ["charge 4490"]);
 });

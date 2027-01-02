@@ -335,7 +335,9 @@ function both_gone(a, b) {
 function said_of_given(a, b, last_of = []) {
   // Only names of classes are not the same.
   if (first_step(a, b) < 0 && classes(a[7], b[7]) && (a[6] ?? a[1]) !== (b[6] ?? b[1])) [a, b] = [a, b].map(v => v.with(1, v[6] ?? v[1]));
-  const k = first_step(a, b), part = (x, i) => (x?.split(STEP)[i] ?? "").split("\uFDDC"), [x, y] = [a, b].map(v => v.with(1, part(v[1], 0)[0]).with(6, v[6] === undefined ? undefined : part(v[6], 0)[0]));
+  // Another function may do the same, so what comes later says more, if there is something.
+  const x_of = a[1].split(STEP), y_of = b[1].split(STEP), later = x_of.length === y_of.length ? x_of.findIndex((s, i) => !close(handed(s, y_of[i]), y_of[i]) && unmarked(s) !== unmarked(y_of[i])) : -1;
+  const k = later < 0 ? first_step(a, b) : later, part = (x, i) => (x?.split(STEP)[i] ?? "").split("\uFDDC"), [x, y] = [a, b].map(v => v.with(1, part(v[1], 0)[0]).with(6, v[6] === undefined ? undefined : part(v[6], 0)[0]));
   // It may be called with something that is not the same any more.
   if (k > 0 && part(a[1], k)[0] && part(b[1], k)[0] && part(a[1], k)[0] !== part(b[1], k)[0]) {
     const [then, , , short_in = unmarked] = said_of_given(...[a, b].map(v => v.with(1, v[1].split(STEP).slice(0, k).join(STEP))), [a, b].map(v => part(v[1], k)[0])), one = v => { const [call, ...more] = part(v[1], k); return [short_in(call), ...more.map(unmarked)].join(" gives "); };

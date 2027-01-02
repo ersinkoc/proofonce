@@ -21,8 +21,8 @@ const steps = [
 ];
 
 const measured = [
-  ["68%", "of the changed functions got an answer: 679 of 999, in 235 commits of 15 projects."],
-  ["1 in 3", "changed methods of classes got one. They hold more state, and many of them talk to the outside."],
+  ["88%", "of the changed plain functions got an answer: 755 of 854, in 235 commits of 15 projects. Of React components it is 80%."],
+  ["29%", "of the changed methods of classes got one. They hold more state, and many of them talk to the outside. Of everything together it is 60%."],
   ["0", "false alarms in 318 answers about methods of 6 projects, after an edit that changes nothing."],
 ];
 
@@ -134,7 +134,7 @@ export default function Page() {
           </dl>
           <p className="mt-10 max-w-[44rem]">
             How much that is depends on how the code is written. Of 128 small everyday functions that we wrote to
-            measure it, 102 are proved. In 15 existing projects it could write a contract for only 31 of 1,111
+            measure it, 104 are proved. In 15 existing projects it could write a contract for only 31 of 1,111
             functions, because their rules are mixed with loading, saving and drawing. Move a rule into a small
             function of its own, and it can be proved.
           </p>

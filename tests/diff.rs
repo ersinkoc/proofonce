@@ -977,6 +977,7 @@ fn what_stays_from_one_call_to_the_next_is_seen() {
     let load = "const seen = new Map<string, { value: string; at: number }>();\nexport function f(key: string, read: (key: string) => string): string {\n  const old = seen.get(key);\n  if (old && Date.now() - old.at < 5000) return old.value;\n  const value = read(key);\n  seen.set(key, { value, at: Date.now() });\n  return value;\n}\n";
     let namer = "let n = 0;\nlet made = 0;\nexport function f(prefix: string): () => string {\n  made++;\n  let n = 0;\n  return () => `${prefix}${++n}`;\n}\n";
     let locale = "let current = 'en';\nexport function f(next: string): void { if (next === 'de' || next === 'tr') current = next; }\nexport function greet() { return current === 'de' ? 'Hallo' : current === 'tr' ? 'Merhaba' : 'Hello'; }\n";
+    let store = "let total = 0;\nlet store: { add(n: number): void; total(): number } | undefined;\nfunction make() { return { add(n: number): void { total += n; }, total(): number { return total; } }; }\nexport function f(): { add(n: number): void; total(): number } {\n  store ??= make();\n  return store;\n}\n";
     let only = "let made = false;\nclass Meter {\n  constructor(private start: number) {}\n  read(): number { return this.start; }\n}\nexport function f(name: string): Meter {\n  if (made) throw new Error(name);\n  made = true;\n  return new Meter(5);\n}\n";
     let once = "let config: { name: string } | undefined;\nexport function f(name: string) { config ??= { name }; return config; }\n";
     let cases = [
@@ -990,6 +991,9 @@ fn what_stays_from_one_call_to_the_next_is_seen() {
         (once, "return config;", "return { ...config };", "f no_difference_seen", ""),
         // What two calls gave has to do with each other.
         (namer, "  let n = 0;\n  return", "  n = 0;\n  return", "f different ", "; f("),
+        // Another object is no difference, but what it does is one.
+        (store, "store ??= make();", "store = make();", "f no_difference_seen", ""),
+        (store, "store ??= make();", "total = 0;\n  store = make();", "f different ", ".total()"),
         // It can only be called once. What it gives is used all the same.
         (only, "new Meter(5)", "new Meter(7)", "f different ", "result.read()"),
         // Nobody can see here what it did.

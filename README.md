@@ -42,7 +42,7 @@ export function pageCount(items: int, size: int): int {
 
 The file stays ordinary TypeScript. Editors and `tsc` need no plugin, and Node 23.6 or newer runs it directly.
 
-A larger one is [`examples/checkout`](examples/checkout): all rules of a checkout in `rules.ts` (coupons, tax, shipping, instalments, states, refunds), each proved, and a thin `checkout.ts` that loads, charges and saves, with the six tests that are left: a proof says nothing about two payments at the same time. 93 mistakes were put into the rules, one at a time: the proofs noticed all 93, and ten ordinary unit tests 64. At first the proofs noticed 84; for the other nine, what the rule promises had not been written down. A proof finds only what its contract says.
+A larger one is [`examples/checkout`](examples/checkout): all rules of a checkout in `rules.ts` (coupons, tax, shipping, instalments, states, refunds), each proved, and a thin `checkout.ts` that loads, charges and saves, with the six tests that are left: a proof says nothing about two payments at the same time. 94 changes were made to the rules, one at a time. One of them changes no result; of the other 93, which are mistakes, the proofs noticed all, and ten ordinary unit tests 64. At first the proofs noticed 84; for the other nine, what the rule promises had not been written down. A proof finds only what its contract says.
 
 ## Getting started
 

@@ -1208,8 +1208,10 @@
   };
   // A number for all that was left out, in whichever order.
   const hidden_in = (k, value, inside) => {
-    // If all that it can be asked for is asked, another name for a field is no difference.
-    const text = `${job.object?.whole && inside.length === 1 && inside[0] === given_object ? "" : k} ${written_out(value, inside)}`;
+    // If all that it can be asked for is asked, another name for a field is no difference. Two
+    // that changed their places are one.
+    const top = job.object?.whole && inside.length === 1 && inside[0] === given_object, all = top && known_class(given_object)?.inner;
+    const text = `${top ? Object.keys(given_object).filter(x => all?.includes(x)).indexOf(k) : k} ${written_out(value, inside)}`;
     inner = inner + hash(text, 7) >>> 0;
   };
   const field = (k, value, inside) => {

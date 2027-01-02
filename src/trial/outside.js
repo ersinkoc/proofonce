@@ -467,6 +467,7 @@ async function follows(job, all, steps, until) {
   }
   return out;
 }
+const PRIVATE = "it gives an object that is not the same in what is private";
 // An object of a class that a function gives is asked for what its class has. If that says
 // nothing, only what can be read of it is compared.
 async function compare(job) {
@@ -475,11 +476,13 @@ async function compare(job) {
   try {
     const out = await judged(job);
     if (!out.hints) return out;
+    // All of this together has to come to an end in time.
+    if (clock() > 2 * TOTAL) throw Object.assign(new Refused(PRIVATE), { seen: true });
     // What is private is not the same. These numbers and texts, or more calls, may bring that to light.
     return await judged({ ...first, hinted: true, literals: [...literals, ...out.hints] });
   } catch (e) {
     // A difference was seen, but not whether it counts.
-    if (!(e instanceof Refused) || e.seen) throw e;
+    if (!(e instanceof Refused) || e.seen || clock() > 4 * TOTAL) throw e;
     return judged({ ...first, gives: [], quiet: true, object: { ...object, whole: false } });
   }
 }
@@ -623,7 +626,7 @@ async function judged(job) {
         if (a[i][29] && hints.size < 12 && a[i][29].join() !== c[i][29]?.join() && (apart = true)) for (const x of [...a[i][29], ...c[i][29] ?? []]) if (!job.literals.includes(x)) hints.add(x);
         if (a[i][23] !== c[i][23]) unsure ??= "a function that it gives to a component gives something else, and whether that counts is not known";
         if (a[i][25] !== c[i][25]) unsure ??= "something that a component is given is changed in place, and whether anybody sees that is not known";
-        if ((a[i][13] ?? 0) !== (c[i][13] ?? 0)) unsure ??= "it gives an object that is not the same in what is private";
+        if ((a[i][13] ?? 0) !== (c[i][13] ?? 0)) unsure ??= PRIVATE;
         continue;
       }
       if (a[i][24] || c[i][24]) {

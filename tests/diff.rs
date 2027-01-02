@@ -929,6 +929,7 @@ fn methods_of_what_a_function_gives_are_called() {
     let range = "class Range {\n  private cached?: number;\n  constructor(readonly from: number, readonly to: number) {}\n  length(): number { return (this.cached ??= this.to - this.from); }\n}\nexport function f(a: number, b: number) {\n  const range = new Range(a, b);\n  return range;\n}\n";
     let stack = "class Stack<T> {\n  private all: T[] = [];\n  push(x: T): this { this.all.push(x); return this; }\n  pop(): T | undefined { return this.all.pop(); }\n  merge(o: Stack<T>): void { this.all.push(...o.all); }\n}\nexport function f(list: number[]): Stack<number> {\n  const s = new Stack<number>();\n  for (const n of list) s.push(n);\n  return s;\n}\n";
     let job = "class Job {\n  constructor(readonly id: string, private left: number) {}\n  next(): number { return --this.left; }\n  load() { return fetch(this.id); }\n}\nexport function f(id: string, n: number): Job { return new Job(id, n); }\n";
+    let limits = "class Limits {\n  constructor(private low: string[], private high: string[]) {}\n  odd(x: number): boolean { return x === 7919 * 7907 && this.low.length > this.high.length; }\n}\nexport function f(a: string[], b: string[]): Limits { return new Limits(a, b); }\n";
     let volume = "class Volume {\n  #changes = 0;\n  private now: number;\n  constructor(private min: number, private max: number) { this.now = max; }\n  get level() { return this.now; }\n  set level(n: number) { this.#changes++; this.now = Math.min(this.max, Math.max(this.min, n)); }\n}\nexport function f(max: number) { return new Volume(5, Math.abs(max) + 20); }\n";
     let long = session.replace("1440 : 30", "90000 : 86400");
     let private = "f not_compared it gives an object that is not the same in what is private";
@@ -943,6 +944,8 @@ fn methods_of_what_a_function_gives_are_called() {
         (range, "new Range(a, b)", "new Range(b, a)", "f different ", ""),
         (stack, "for (const n of list)", "for (const n of list.reverse())", "f different ", ""),
         (stack, "for (const n of list) s.push(n);", "list.forEach(n => s.push(n));", "f no_difference_seen", ""),
+        // Hardly any call shows that two of them have changed their places.
+        (limits, "new Limits(a, b)", "new Limits(b, a)", private, ""),
         // One of them asks for something outside, so what such an object does is not known by its fields.
         (job, "new Job(id, n)", "new Job(id, 0 + n)", "f not_compared it returns a function", ""),
         (job, "new Job(id, n)", "new Job(id, n + 1)", "f different ", "result.next()"),
